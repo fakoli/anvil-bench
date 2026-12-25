@@ -90,3 +90,15 @@ Upstream `Set-Cookie` headers are stripped by `bench-proxy` so a guest container
 - `{"action":"reload"}` (or `SIGHUP`) — atomically reloads `/etc/roam-proxy/routes.json` and any persisted revocation file without dropping unrelated connections.
 
 When revoking a user, always remove the route from `routes.json` and issue `control.sock` revocation before sending `SIGHUP` (do not rely on a plain `restart`, which clears in-memory revocations).
+
+## Related Designs and Working Lab References
+
+- Upstream edge, Authelia OIDC, and `acai1` origin handoff: [08 — Edge Ingress and Zero-Trust Identity Stack](08-edge-ingress-and-identity-stack.md).
+- Visual switcher, invite UI, and operator revocation controls replacing raw `/_anvil/*` paths: [09 — Dedicated Frontend and Control API](09-frontend-and-control-api.md).
+
+| Component | Repository | Source path(s) |
+| --- | --- | --- |
+| `bench-proxy` implementation | Fleet Ops Staging | `modern/services/pi-roam-proxy/proxy.mjs`, `modern/tests/test_pi_roam_proxy.mjs` |
+| `anvil.connect` runtime plugin | Fleet Ops Staging | `modern/services/pi-roam-plugin/server.ts`, `modern/tests/test_pi_roam_plugin.mjs` |
+| SSO wire contract | Fleet Ops Staging | `modern/config/pi-roam/sso-contract.json` |
+| Connect `acai1` issuer | `fakoli/anvil-serving` | `connect/internal/browseridentity/`, `connect/internal/httpedge/` |

@@ -44,3 +44,14 @@ Ungranted principals fail closed (`404`). Cross-site requests and WebSocket upgr
 ## Memory Auto-Enrollment
 
 When `auto_enroll_memory` is enabled and no local user memory key file exists yet, the provisioner invokes Anvil Connect's governed enrollment commands (`users memory` and `users memory-key`). If enrollment is temporarily deferred (for example, before a user's first OIDC login completes), sandbox provisioning still succeeds with inference enabled, and subsequent 60-second reconcile passes retry memory enrollment and attach the `anvil-pi-roam-memory` provider automatically.
+
+## Related Designs and Working Lab References
+
+- Real-time SSE provisioning stages and UI-driven user/fleet actions: [09 — Dedicated Frontend and Control API](09-frontend-and-control-api.md).
+- Onboarding polish (`G03`, `G10`) and unified installer (`G01`): [10 — Production Gaps and Roadmap](10-production-gaps-and-roadmap.md).
+
+| Component | Repository | Source path(s) |
+| --- | --- | --- |
+| `bench-provisioner` daemon | Fleet Ops Staging | `modern/services/pi-roam-provisioner/provisioner.py`, `modern/playbooks/pi-roam-provisioner.yml` |
+| Provisioner unit tests | Fleet Ops Staging | `modern/tests/test_pi_roam_provisioner.py` |
+| Connect grant roster & memory CLI | `fakoli/anvil-serving` | `anvil_serving/connect/application_roles.py`, `user_memory.py`, `user_memory_key.py` |
