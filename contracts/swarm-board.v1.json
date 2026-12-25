@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bench.example.test/schemas/swarm-board.v1.json",
+  "title": "Anvil Bench Persistent Bot Swarm and Agent Message Board (v1)",
+  "type": "object",
+  "$defs": {
+    "WorkspaceMode": { "enum": ["inherit", "branch", "share"] },
+    "BudgetLimitAction": { "enum": ["pause", "fallback-local"] },
+    "MemoryScope": { "enum": ["swarm", "project"] },
+    "SwarmStatus": { "enum": ["active", "paused", "completed"] },
+    "BoardPostKind": { "enum": ["message", "brief", "decision", "review", "budget", "system"] },
+    "RoleBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowedProviders", "maxTokens", "onLimit"],
+      "properties": {
+        "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "maxTokens": { "type": "integer", "minimum": 0 },
+        "onLimit": { "$ref": "#/$defs/BudgetLimitAction" }
+      }
+    },
+    "RoleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "roleId",
+        "title",
+        "source",
+        "instructions",
+        "tools",
+        "workspaceMode",
+        "model",
+        "budget",
+        "wakeOn",
+        "memoryScope"
+      ],
+      "properties": {
+        "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "source": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "instructions": { "type": "string", "maxLength": 64000 },
+        "tools": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 120 } },
+        "workspaceMode": { "$ref": "#/$defs/WorkspaceMode" },
+        "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },
+        "budget": { "$ref": "#/$defs/RoleBudget" },
+        "wakeOn": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "memoryScope": { "$ref": "#/$defs/MemoryScope" }
+      }
+    },
+    "PolicyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "defaultModel",
+        "allowedProviders",
+        "meteredProviders",
+        "requireOptInForMetered",
+        "maxWorkers",
+        "defaultOnLimit"
+      ],
+      "properties": {
+        "defaultModel": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "meteredProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "requireOptInForMetered": { "type": "boolean" },
+        "maxWorkers": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "defaultOnLimit": { "$ref": "#/$defs/BudgetLimitAction" }
+      }
+    },
+    "SwarmMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "roleId",
+        "roleTitle",
+        "roleSource",
+        "conversation",
+        "workspaceMode",
+        "worktreePath",
+        "model",
+        "budget",
+        "tokensUsed",
+        "paused",
+        "fallbackActive",
+        "archived",
+        "joinedAt"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "roleTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "roleSource": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "conversation": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "workspaceMode": { "$ref": "#/$defs/WorkspaceMode" },
+        "worktreePath": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },
+        "budget": { "$ref": "#/$defs/RoleBudget" },
+        "tokensUsed": { "type": "integer", "minimum": 0 },
+        "paused": { "type": "boolean" },
+        "fallbackActive": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "joinedAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BoardPost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "at", "from", "kind", "body", "mentions", "requestId"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "at": { "type": "integer", "minimum": 0 },
+        "from": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "kind": { "$ref": "#/$defs/BoardPostKind" },
+        "body": { "type": "string", "minLength": 1, "maxLength": 64000 },
+        "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
+        "requestId": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "AnvilStateLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "prdId", "revision", "openDecisions", "readyTasks", "activeClaims", "lastEventSeq"],
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "prdId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "openDecisions": { "type": "integer", "minimum": 0 },
+        "readyTasks": { "type": "integer", "minimum": 0 },
+        "activeClaims": { "type": "integer", "minimum": 0 },
+        "lastEventSeq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SwarmBoard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["goal", "status", "members", "posts"],
+      "properties": {
+        "goal": { "type": "string", "maxLength": 4000 },
+        "status": { "$ref": "#/$defs/SwarmStatus" },
+        "members": { "type": "array", "items": { "$ref": "#/$defs/SwarmMember" } },
+        "posts": { "type": "array", "items": { "$ref": "#/$defs/BoardPost" } },
+        "stateLink": { "$ref": "#/$defs/AnvilStateLink" }
+      }
+    }
+  }
+}

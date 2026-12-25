@@ -1,6 +1,6 @@
 # AGENTS.md — Anvil Bench
 
-`anvil-bench` is a standalone, public-source product repository in the Anvil family for a complete, end-to-end self-hosted multi-tenant AI developer workbench platform—spanning edge ingress (**Cloudflare Tunnels**, **Caddy**), identity & authority (**Authelia**, **Anvil Connect**), a dedicated production frontend & control API (**`web/`**, **`bench-api`**), host control-plane daemons, and stateful OpenShell runtimes.
+`anvil-bench` is a standalone, public-source product repository in the Anvil family for a complete, end-to-end self-hosted multi-tenant AI developer workbench platform—spanning edge ingress (**Cloudflare Tunnels** optional / direct ACME, **Caddy**), identity & authority (**Authelia**, **Anvil Connect**), a single compiled Go control-plane binary deployed as **four OS-isolated UIDs/services** (`bench-proxy`, `bench-egress`, `bench-api` embedding `web/dist/`, `bench-provisioner`), stateful OpenShell runtimes, and direct **`anvil-state-rs`** + **`pi-anvil-swarm`** persistent bot & **Agent Message Board** capabilities.
 
 ## Working Conventions
 
@@ -10,24 +10,22 @@
   - Fleet node names: `primary-node`, `companion-node`
   - Example accounts: `operator`, `alice`, `bob`, `human:<64-hex-principal>`
   - Loopback URLs: always `127.0.0.1`, never `localhost` URLs
-- **Cohesive end-to-end product scope:** Anvil Bench owns and packages the complete E2E workbench stack (edge, identity, frontend, control plane, runtimes). Upstream model serving and Hindsight memory engines remain owned by [`anvil-serving`](https://github.com/fakoli/anvil-serving) and [`anvil-state-python`](https://github.com/fakoli/anvil-state-python) and are consumed over versioned contracts (with [`anvil-review`](https://github.com/fakoli/anvil-review) gating PRs).
-- **Pluggable runtime boundary:** Keep the control plane (`bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, `bench-api`, `web/`, ext4 volume custody, OpenShell policy lifecycle) independent of the agent runtime. Ship `PiRoamRuntime` first behind the adapter contract in [`docs/design/06-runtime-adapter-boundary.md`](docs/design/06-runtime-adapter-boundary.md).
-- **Stdlib-first host services & interactive onboarding:** Keep host control-plane daemons (`bench-proxy`, `bench-provisioner`, `bench-egress-proxy`) stdlib-first (Node stdlib / Python stdlib). Prefer interactive CLI onboarding (`anvil-bench init` with `--yes`, `--dry-run`, `--json`) over copy-paste shell scripts.
-- **Security invariants:** Never place Anvil Connect's `acai1` HMAC secret, raw router keys, raw memory keys, Cloudflare tokens, or Ed25519 private keys inside guest containers or browser bundles. Drop root privileges for OpenShell, `systemctl --user`, and router-key CLI commands. Fail closed on authentication, peer verification, SSRF checks, and revocation cutoffs.
-- **Docs stay in sync:** Update the corresponding spec under `docs/design/` whenever a contract, schema, port allocation, security boundary, UI surface, or adapter interface changes.
+- **Single Go binary, four isolated UIDs:** Compile `cmd/anvil-bench` once and deploy `proxy`, `egress`, `api`, and `provisioner` as **four separate systemd units under four distinct OS users** (`bench-proxy` with `IPAddressDeny=any`, dedicated `bench-egress` with `InaccessiblePaths`, unprivileged `bench-api` with per-resource HMAC key only, minimal `root` `bench-provisioner` dropping to UID `1000`). Never collapse them into one root daemon.
+- **External engine boundaries:** Consume upstream model serving & Hindsight memory engines from [`anvil-serving`](https://github.com/fakoli/anvil-serving) and the `anvil-rs` Rust binary from [`anvil-state-rs`](https://github.com/fakoli/anvil-state-rs) over versioned contracts (with [`anvil-review`](https://github.com/fakoli/anvil-review) gating PRs).
+- **Pluggable runtime & sandbox seams:** Keep core Go control plane independent of `PiRoamRuntime` (`/chord`, `pi.sign-in`) inside `adapters/pi-roam/` and abstract OpenShell v1 behind `internal/sandbox.SandboxBackend`.
+- **Security invariants:** Never place Anvil Connect's `acai1` HMAC secret, shared multi-resource `gateway.env`, raw router keys, raw memory keys, Cloudflare tokens, or Ed25519 private keys inside guest containers or browser bundles. Fail closed on authentication, replay saturation (`ErrReplayCacheFull` → `503`), SSRF checks, and revocation cutoffs. Always use crash-consistent backups (`fsfreeze` + XFS reflink or mounted-tree `restic`/`borg`—never raw-copy live mounted `.ext4` files).
+- **Anvil State RS PRD discipline:** Manage project PRDs strictly through `anvil-rs` (`prds/*.md`, `anvil-rs prd parse`/`show`/`list`). Never run `anvil-rs prd approve` without explicit human owner authorization. Keep every task at `<= 8` files across `<= 2` scopes.
+- **Docs & contracts stay in sync:** Update `docs/design/` and `contracts/` together whenever a schema, wire format, port allocation, security boundary, UI surface, or adapter interface changes.
 
-## Documentation Layout
+## Repository Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `README.md` | Landing page, E2E five-layer diagram, product boundaries, and design index. |
-| `docs/design/01-overview-and-trust-model.md` | Five-layer product model, dual-track isolation, trust boundaries, and security invariants. |
-| `docs/design/02-identity-sso-and-routing.md` | Two-hop `acai1` → `ari1` SSO, single-origin switching, invites, and live revocation. |
-| `docs/design/03-provisioning-and-lifecycle.md` | Grant reconciler, on-demand Unix socket UX, state transitions, and safety guardrails. |
-| `docs/design/04-runtime-storage-and-toolchains.md` | Digest-pinned layers, `16 GiB` stateful ext4 volumes, XDG layout, and toolchains. |
-| `docs/design/05-egress-and-capabilities.md` | Split L7/L4 egress, SSRF-hardened proxy, and immutable guest capabilities. |
-| `docs/design/06-runtime-adapter-boundary.md` | Control-plane vs. runtime adapter contract for Pi Roam and future runtimes. |
-| `docs/design/07-component-inventory-and-migration.md` | Full E2E lab-to-product inventory and consolidation layout. |
-| `docs/design/08-edge-ingress-and-identity-stack.md` | Cloudflare Tunnels, Caddy, Authelia, and Anvil Connect E2E architecture. |
-| `docs/design/09-frontend-and-control-api.md` | Dedicated `web/` production frontend and `bench-api` control contract. |
-| `docs/design/10-production-gaps-and-roadmap.md` | Concrete E2E production gap register (`G01`–`G10`) and milestones (`M1`–`M4`). |
+| `README.md` | Landing page, E2E diagram, PRD status table, and index. |
+| `contracts/` | Machine-readable JSON Schemas (`bench-manifest`, `sso-contract`, `control-api`, `swarm-board`). |
+| `prds/` | Five parser-verified Anvil State RS PRDs (`bench-foundation` through `bench-web-mvp`). |
+| `docs/design/01`–`10` | Trust model, SSO/routing, provisioning, runtime/storage/toolchains, egress, adapter boundary, inventory, edge/auth stack, frontend/API, and gap register. |
+| `docs/design/11-anvil-state-and-swarm-integration.md` | Direct `anvil-state-rs` + `pi-anvil-swarm` persistent bots & Agent Message Board architecture. |
+| `docs/design/12-contracts-and-data-model.md` | Canonical ER diagram, SQLite WAL schema, `owners.json`, and swarm/wire models. |
+| `docs/design/13-project-structure-and-architecture.md` | Single-Go-binary 4-UID matrix, directory tree, and post-audit decisions. |
+| `docs/design/14-v1-mvp-roadmap.md` | Phase 0–5 roadmap, First-Customer MVP release gate, and v1.1/v2 backlog. |

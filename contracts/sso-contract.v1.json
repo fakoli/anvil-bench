@@ -1,0 +1,97 @@
+{
+  "schema": "anvil-bench-sso-contract/v1",
+  "public_origin": "https://bench.example.test",
+  "public_host": "bench.example.test",
+  "resource_id": "bench",
+  "grants": [
+    "bench:member",
+    "bench:admin"
+  ],
+  "connect_identity_header": {
+    "name": "x-anvil-connect-identity",
+    "format": "acai1.<base64url-json>.<base64url-hmac-sha256-43>",
+    "strip_before_upstream": true,
+    "kid": "bench-v1",
+    "iss": "anvil-connect",
+    "max_ttl_seconds": 30,
+    "max_header_bytes": 2048,
+    "max_clock_skew_seconds": 5,
+    "replay_policy": "bounded_fail_closed_503",
+    "required_claims": [
+      "v",
+      "iss",
+      "kid",
+      "sub",
+      "role",
+      "resource",
+      "host",
+      "method",
+      "target_sha256",
+      "sid",
+      "epoch",
+      "pg",
+      "sg",
+      "iat",
+      "exp",
+      "session_exp",
+      "jti"
+    ]
+  },
+  "bench_identity_header": {
+    "name": "x-anvil-roam-identity",
+    "format": "ari1.<base64url-json>.<base64url-ed25519-sig>",
+    "algorithm": "Ed25519",
+    "ttl_seconds": 30,
+    "replay_protection": "jti_single_use_fail_closed",
+    "required_claims": [
+      "v",
+      "sandbox_id",
+      "sub",
+      "username",
+      "role",
+      "iat",
+      "exp",
+      "jti"
+    ]
+  },
+  "target_cookie": {
+    "name": "__Host-roam-target",
+    "attributes": "HttpOnly; Secure; SameSite=Lax; Path=/",
+    "signing": "HMAC-SHA256",
+    "bound_fields": [
+      "sub",
+      "epoch",
+      "pg",
+      "target_sandbox_id",
+      "exp"
+    ]
+  },
+  "proxy_routes": {
+    "mine": "/_anvil/mine",
+    "switch_prefix": "/_anvil/switch/",
+    "join_prefix": "/_anvil/join/",
+    "blocked_prefixes": [
+      "/_pi-roam/invite/",
+      "/_p4/"
+    ],
+    "sign_in_prefix": "/_pi-roam/sign-in/anvil-connect/",
+    "websocket_path_prefix": "/chord"
+  },
+  "sandbox_config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "sandbox_id",
+      "owner_principal",
+      "owner_username",
+      "public_origin"
+    ],
+    "properties": {
+      "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+      "owner_principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+      "owner_username": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "public_origin": { "type": "string", "const": "https://bench.example.test" },
+      "admin_only": { "type": "boolean" }
+    }
+  }
+}

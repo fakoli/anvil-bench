@@ -1,27 +1,28 @@
 # Anvil Bench
 
-A complete, self-hosted, end-to-end production platform for multi-tenant, stateful, zero-trust AI developer workbenches—unifying public edge ingress (**Cloudflare Named Tunnels** + **Caddy**), identity & authority (**Authelia** + **Anvil Connect**), a dedicated production frontend & control API (**`web/`** + **`bench-api`**), automated lifecycle & SSRF-hardened egress, and persistent polyglot toolchains backed by local inference and private memory.
+A complete, self-hosted, end-to-end production platform for multi-tenant, stateful, zero-trust AI developer workbenches—unifying public edge ingress (**Cloudflare Named Tunnels** or direct ACME + **Caddy**), identity & authority (**Authelia** + **Anvil Connect**), a dedicated production frontend & control API (**`web/`** + **`anvil-bench api`**), direct **`anvil-state-rs`** PRD/task management and **`pi-anvil-swarm`** persistent bot swarms over a live **Agent Message Board**, automated lifecycle & host-local SSRF-hardened egress, and persistent polyglot toolchains.
 
-> **Status:** Design & Consolidation Phase (**M1**). Every core runtime, edge, and identity component is already operating live in the Anvil lab; this repository designs and consolidates them into one turnkey end-to-end product.
+> **Status:** **M1 Design & PRD Freeze.** Every core runtime, edge, identity, state, and swarm component is proven in the Anvil lab; this repository holds the consolidated v1 architecture, canonical data models, machine-readable contracts, and five `anvil-rs` PRDs ready for owner Q&A and execution toward First-Customer MVP.
 
 ## End-to-End Architecture
 
 ```mermaid
 flowchart LR
-    Browser["Browser / CLI"] --> CF["Cloudflare DNS\n& Named Tunnel"]
-    CF -->|"TLS 1.3 + CA leaf\n127.0.0.1:19443"| Caddy["Caddy Edge\n(23-header scrub)"]
+    Browser["Browser / CLI"] --> Edge["Cloudflare Tunnel (optional)\nor Direct ACME :443"]
+    Edge --> Caddy["Caddy Edge\n(SO_PEERCRED, 23-header scrub)"]
     Caddy --> Authelia["Authelia 4.39\n(OIDC, Passkeys, TOTP)"]
-    Caddy -->|"ingress.sock"| Connect["Anvil Connect\n(acai1 + wstunnel)"]
-    Connect --> Web["web/ Frontend\n& bench-api (:18468)"]
-    Connect --> Proxy["bench-proxy (:18470\nari1 Ed25519)"]
+    Caddy -->|"ingress.sock"| Connect["Anvil Connect\n(acai1 + local_tunnel)"]
+    Connect --> API["anvil-bench api\n(embedded web/dist/, :18468)"]
+    Connect --> Proxy["anvil-bench proxy\n(ari1 Ed25519, :18470)"]
     Proxy -->|"admin_only: true"| TrackA["Track A: Operator Bench\n(127.0.0.1:8799)"]
     Proxy -->|"per-user route"| TrackB["Track B: Guest OpenShell\n(16 GiB /sandbox/data)"]
-    Web -.->|"provision / revoke / users"| Provisioner["bench-provisioner\n(60s + Unix socket)"]
-    Provisioner -.->|"roster & admin"| Connect
-    Provisioner -.->|"routes & revoke"| Proxy
-    Provisioner -.->|"volumes & lifecycle"| TrackB
-    TrackB -->|"L7 rest enforce\n$ANVIL_ROUTER_KEY / $ANVIL_MEMORY_KEY"| Router["Anvil Router & Memory\n(router.example.ts.net:443)"]
-    TrackB -->|"L4 tls: skip"| Egress["bench-egress-proxy\n(100.64.0.10:18469)"]
+    API -.->|"PRDs / tasks / SSE board"| Swarm["anvil-rs + anvil.swarm\n(Persistent Bots & Board)"]
+    Swarm --- TrackB
+    API -.->|"provision / admin / health"| Prov["anvil-bench provisioner\n(root -> UID 1000 drop)"]
+    Prov -.->|"routes & revoke"| Proxy
+    Prov -.->|"volumes & backups"| TrackB
+    TrackB -->|"L7 rest enforce\n$ANVIL_ROUTER_KEY / $ANVIL_MEMORY_KEY"| Router["Anvil Router & Memory\n(host-local endpoint)"]
+    TrackB -->|"host-local bridge / UDS"| Egress["anvil-bench egress\n(dedicated UID, SSRF filter)"]
     Egress -->|"ports 80/443\npublic unicast only"| Internet["Public Internet"]
 ```
 
@@ -29,33 +30,54 @@ flowchart LR
 
 | Layer | Components | Responsibility |
 | --- | --- | --- |
-| **1. Edge Ingress** | Cloudflare Named Tunnels (`cloudflared`) + Caddy (`provided`/`acme` TLS) | Public DNS, encrypted ingress, 23-header anti-spoof scrubbing, `h2c`/WebSocket split, secret-free logging. |
-| **2. Identity & Zero-Trust Authority** | Authelia `4.39` + Anvil Connect (`bbolt`, `wstunnel` + inner mTLS) | Passkeys/TOTP OIDC login, opaque subject grants, scoped API keys, `acai1` signed identity, outbound origin tunneling. |
-| **3. Frontend & Control Plane** | Dedicated `web/` bundle + `bench-api`, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy` | Unified launcher, live SSE provisioning, visual switcher/invites, UI user onboarding, fleet ops, `acai1` → `ari1` SSO, SSRF filter. |
-| **4. Stateful Runtimes & Toolchains** | OpenShell `0.1.6-guest.1` + pluggable adapters (`PiRoamRuntime` v1) + Track A Operator Bench | Digest-pinned images (Node, Python, C/C++, Rust, Zig, Pixi, `uv`, `gh`, Headless Chrome), `16 GiB` persistent ext4 volumes. |
-| **5. Governed AI Capabilities** | Anvil Router (`llm.primary`), personal Hindsight (`memory_user`), `anvil-rs`, `pi-swarm`, `workbench` | Credential-injected L7 inference and per-user isolated memory with zero raw host secrets inside guest containers. |
+| **1. Edge Ingress** | Optional Cloudflare Named Tunnels + Caddy (`v2.11.9`) | Public DNS, `local_tunnel: true` (zero boomerang hops), `SO_PEERCRED` 2-UID edge boundary, 23-header scrub, `h2c`/WS split. |
+| **2. Identity & Authority** | Authelia `4.39` + Anvil Connect | Passkeys/TOTP OIDC login, opaque subjects, `principal_aliases` portability, scoped API keys, `acai1` signed identity. |
+| **3. Frontend & Control Plane** | Single Go binary (`anvil-bench`) as **4 isolated UIDs** + embedded `web/dist/` | `bench-api` (`web/` Launcher, Switcher, State/Swarm UI, Operator Console), `bench-proxy`, `bench-egress`, `bench-provisioner`. |
+| **4. Runtimes & State/Swarms** | OpenShell `0.1.6-guest.1` (`SandboxBackend`) + `PiRoamRuntime` + **`anvil-rs` & `anvil.swarm`** | Digest-pinned images (Node, Python, C/C++, Rust, Zig, Pixi, `uv`, `gh`, Headless Chrome), `16 GiB` ext4 volumes + crash-consistent backups, persistent bots & Agent Message Board. |
+| **5. Governed AI Capabilities** | Anvil Router (`llm.primary`) + personal Hindsight (`memory_user`) | Credential-injected L7 inference and per-user isolated memory with zero raw host secrets inside guest containers. |
+
+## Anvil State RS PRDs (v1 → First-Customer MVP)
+
+| PRD | Phase | Rev | Status | Open Questions | Summary |
+| --- | --- | --- | --- | --- | --- |
+| [`bench-foundation`](prds/bench-foundation.md) | Phase 0 | `1` | `draft` | 3 | Go binary scaffold, `contracts/` validator, `anvil-bench init` TUI, canonical `acai1`/`ari1`/`hrt1`, 4-UID systemd units, SQLite WAL + `principal_aliases`. |
+| [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `3` | `draft` | 3 | `anvil-bench proxy`, dedicated-UID host-local `anvil-bench egress` (no `tailscaled`), Caddy renderer, optional Cloudflare / direct ACME, health probes. |
+| [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `2` | `draft` | 3 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + crash-consistent backups, `PiRoamRuntime` images, `anvil.connect`, Track A pairing. |
+| [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `2` | `draft` | 3 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}`, persistent bots + worktrees + budgets, `@mention` Agent Message Board, `internal/swarmbridge`. |
+| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `2` | `draft` | 3 | `anvil-bench api` + embedded `web/dist/`, Launcher/SSE, Switcher/Invites, State/Swarm Board UI, Operator Console, MVP qualification suite. |
+
+## Design Documents & Contracts
+
+- **Architecture & Product Specs (`docs/design/`):**
+  - [01 — Overview and Trust Model](docs/design/01-overview-and-trust-model.md)
+  - [02 — Identity, SSO, and Routing](docs/design/02-identity-sso-and-routing.md)
+  - [03 — Provisioning and Lifecycle](docs/design/03-provisioning-and-lifecycle.md)
+  - [04 — Runtime, Storage, and Toolchains](docs/design/04-runtime-storage-and-toolchains.md)
+  - [05 — Egress and Built-in Capabilities](docs/design/05-egress-and-capabilities.md)
+  - [06 — Runtime Adapter Boundary](docs/design/06-runtime-adapter-boundary.md)
+  - [07 — Component Inventory and Migration](docs/design/07-component-inventory-and-migration.md)
+  - [08 — Edge Ingress and Zero-Trust Identity Stack](docs/design/08-edge-ingress-and-identity-stack.md)
+  - [09 — Dedicated Frontend and Control API](docs/design/09-frontend-and-control-api.md)
+  - [10 — Production Gaps and Roadmap](docs/design/10-production-gaps-and-roadmap.md)
+  - [11 — Anvil State RS and Persistent Bot Swarm Integration](docs/design/11-anvil-state-and-swarm-integration.md)
+  - [12 — Contracts and Canonical Data Model](docs/design/12-contracts-and-data-model.md)
+  - [13 — Project Structure and v1 Architecture](docs/design/13-project-structure-and-architecture.md)
+  - [14 — v1 Foundational to First-Customer MVP Roadmap](docs/design/14-v1-mvp-roadmap.md)
+
+- **Machine-Readable Contracts (`contracts/`):**
+  - [`bench-manifest.schema.json`](contracts/bench-manifest.schema.json)
+  - [`sso-contract.v1.json`](contracts/sso-contract.v1.json)
+  - [`control-api.v1.json`](contracts/control-api.v1.json)
+  - [`swarm-board.v1.json`](contracts/swarm-board.v1.json)
 
 ## Anvil Family Boundaries
 
 | Repository | Role |
 | --- | --- |
-| `anvil-bench` *(this repo)* | Complete end-to-end workbench product: edge ingress, auth/Connect packaging, dedicated `web/` frontend, `bench-api`, control plane, and runtime adapters. |
+| `anvil-bench` *(this repo)* | Complete end-to-end workbench product: edge/auth packaging, 4-UID Go control plane, embedded `web/` UI, `anvil-state-rs` + `pi-anvil-swarm` message board UX, and runtime adapters. |
 | [`anvil-serving`](https://github.com/fakoli/anvil-serving) | Upstream model serving, capability router, Hindsight memory engines, and shared Anvil Connect Go/Python implementation. |
-| [`anvil-state-python`](https://github.com/fakoli/anvil-state-python) | Project-state engine and `anvil-rs` MCP bundled inside workbenches. |
+| [`anvil-state-rs`](https://github.com/fakoli/anvil-state-rs) | Rust event-sourced project-state engine, 12-tool MCP server, and API v2 Workbench embedded in benches. |
 | [`anvil-review`](https://github.com/fakoli/anvil-review) | Adversarial code-review engine used to gate product changes. |
-
-## Design Documents
-
-- [01 — Overview and Trust Model](docs/design/01-overview-and-trust-model.md)
-- [02 — Identity, SSO, and Routing](docs/design/02-identity-sso-and-routing.md)
-- [03 — Provisioning and Lifecycle](docs/design/03-provisioning-and-lifecycle.md)
-- [04 — Runtime, Storage, and Toolchains](docs/design/04-runtime-storage-and-toolchains.md)
-- [05 — Egress and Built-in Capabilities](docs/design/05-egress-and-capabilities.md)
-- [06 — Runtime Adapter Boundary](docs/design/06-runtime-adapter-boundary.md)
-- [07 — Component Inventory and Migration](docs/design/07-component-inventory-and-migration.md)
-- [08 — Edge Ingress and Zero-Trust Identity Stack](docs/design/08-edge-ingress-and-identity-stack.md)
-- [09 — Dedicated Frontend and Control API](docs/design/09-frontend-and-control-api.md)
-- [10 — Production Gaps and Roadmap](docs/design/10-production-gaps-and-roadmap.md)
 
 ## License
 

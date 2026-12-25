@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bench.example.test/schemas/control-api.v1.json",
+  "title": "Anvil Bench Control API (v1)",
+  "version": "1.0.0",
+  "base_path": "/api/v1",
+  "auth": "acai1-verified-plus-csrf-on-mutations",
+  "endpoints": [
+    { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User bench state, storage/inodes, runtime toolchains, and capability flags." },
+    { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream." },
+    { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches for the switcher hub." },
+    { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create an expiring single-origin invite link." },
+    { "method": "GET", "path": "/me/capabilities", "scope": "member", "description": "Personal memory enrollment, scoped router keys, and device-login status." },
+    { "method": "GET", "path": "/me/state/prds", "scope": "member", "description": "List Anvil State RS PRDs, revisions, and open decisions in the user bench." },
+    { "method": "GET", "path": "/me/state/tasks", "scope": "member", "description": "List task waves, holders, dependencies, and status counts for a PRD." },
+    { "method": "GET", "path": "/me/swarms", "scope": "member", "description": "List persistent bot swarm boards in the user bench." },
+    { "method": "GET", "path": "/me/swarms/{swarm_id}/board/events", "scope": "member", "transport": "sse", "description": "Stream Agent Message Board posts, @mentions, member state, and budgets." },
+    { "method": "POST", "path": "/me/swarms/{swarm_id}/board/posts", "scope": "member", "csrf": true, "description": "Post an idempotent message onto the Agent Message Board." },
+    { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Hire, pause, resume, archive, or update budget caps for a persistent bot." },
+    { "method": "GET", "path": "/admin/users", "scope": "admin", "description": "List users, opaque principals, and bench grants." },
+    { "method": "POST", "path": "/admin/users", "scope": "admin", "csrf": true, "description": "Create a user account, assign initial grants, and request password setup." },
+    { "method": "PATCH", "path": "/admin/users/{principal}", "scope": "admin", "csrf": true, "description": "Update grants, role, or disabled state." },
+    { "method": "GET", "path": "/admin/fleet", "scope": "admin", "description": "Global capacity, edge/auth health, and live sandbox telemetry." },
+    { "method": "POST", "path": "/admin/sandboxes/{sandbox_id}/action", "scope": "admin", "csrf": true, "description": "Execute start, stop, revoke, or upgrade (preserving /sandbox/data)." },
+    { "method": "GET", "path": "/admin/health", "scope": "admin", "description": "Tunnel, Caddy TLS leaf, Connect 24h cert window, Authelia, backup, and daemon health." }
+  ],
+  "$defs": {
+    "CreateUserRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["username", "email", "role", "grants", "send_password_setup_email"],
+      "properties": {
+        "username": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "enum": ["member", "admin"] },
+        "grants": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "send_password_setup_email": { "type": "boolean" }
+      }
+    },
+    "SandboxActionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "confirm"],
+      "properties": {
+        "action": { "enum": ["start", "stop", "revoke", "upgrade"] },
+        "confirm": { "const": true }
+      }
+    },
+    "CreateBoardPostRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["body", "request_id"],
+      "properties": {
+        "body": { "type": "string", "minLength": 1, "maxLength": 64000 },
+        "kind": { "enum": ["message", "brief", "decision", "review", "budget", "system"] },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    }
+  }
+}

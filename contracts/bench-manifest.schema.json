@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bench.example.test/schemas/bench-manifest.schema.json",
+  "title": "Anvil Bench Unified Deployment Manifest (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "public_origin",
+    "edge",
+    "identity",
+    "storage",
+    "egress",
+    "runtime",
+    "ai_engines",
+    "backup"
+  ],
+  "properties": {
+    "schema": { "const": "anvil-bench-manifest/v1" },
+    "public_origin": {
+      "type": "string",
+      "pattern": "^https://[a-z0-9.-]+$"
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "caddy_listen", "local_tunnel_enabled"],
+      "properties": {
+        "mode": { "enum": ["cloudflare", "direct-acme"] },
+        "caddy_listen": { "type": "string", "minLength": 1 },
+        "local_tunnel_enabled": { "type": "boolean" },
+        "trust_cf_connecting_ip_on_loopback": { "type": "boolean" },
+        "cloudflare": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["account_id", "zone_name", "tunnel_id", "ca_pool_path", "token_env"],
+          "properties": {
+            "account_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+            "zone_name": { "type": "string", "minLength": 3 },
+            "tunnel_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
+            "ca_pool_path": { "type": "string", "minLength": 1 },
+            "token_env": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,63}$" }
+          }
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "connect_manifest_path", "auth_origin"],
+      "properties": {
+        "mode": { "enum": ["shared-connect", "bundled-connect"] },
+        "connect_manifest_path": { "type": "string", "minLength": 1 },
+        "auth_origin": { "type": "string", "pattern": "^https://[a-z0-9.-]+$" },
+        "admin_host_principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "data_root",
+        "volume_size_bytes",
+        "volume_inode_limit",
+        "tmp_size_bytes",
+        "min_host_free_bytes",
+        "max_sandboxes"
+      ],
+      "properties": {
+        "data_root": { "type": "string", "minLength": 1 },
+        "volume_size_bytes": { "type": "integer", "minimum": 4294967296 },
+        "volume_inode_limit": { "type": "integer", "minimum": 65536 },
+        "tmp_size_bytes": { "type": "integer", "minimum": 67108864 },
+        "min_host_free_bytes": { "type": "integer", "minimum": 10737418240 },
+        "max_sandboxes": { "type": "integer", "minimum": 1, "maximum": 128 }
+      }
+    },
+    "egress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transport", "bind_addr", "allowed_ports", "allow_direct_registries"],
+      "properties": {
+        "transport": { "enum": ["host-bridge", "unix-socket"] },
+        "bind_addr": { "type": "string", "minLength": 1 },
+        "allowed_ports": {
+          "type": "array",
+          "items": { "type": "integer", "enum": [80, 443] },
+          "minItems": 1
+        },
+        "allow_direct_registries": { "type": "boolean" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "sandbox_backend", "port_min", "port_max", "cpus", "memory_bytes"],
+      "properties": {
+        "adapter": { "enum": ["pi-roam", "hermes"] },
+        "sandbox_backend": { "enum": ["openshell", "firecracker", "kata"] },
+        "port_min": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "port_max": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "cpus": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "memory_bytes": { "type": "integer", "minimum": 1073741824 },
+        "anvil_state_enabled": { "type": "boolean" },
+        "swarm_enabled": { "type": "boolean" }
+      }
+    },
+    "ai_engines": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["router_url", "default_model", "auto_enroll_memory"],
+      "properties": {
+        "router_url": { "type": "string", "pattern": "^https?://[a-z0-9.:-]+(/.*)?$" },
+        "default_model": { "type": "string", "minLength": 1 },
+        "auto_enroll_memory": { "type": "boolean" }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "method", "schedule", "retention_days", "target_dir"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "method": { "enum": ["xfs-reflink", "restic", "borg"] },
+        "schedule": { "type": "string", "minLength": 1 },
+        "retention_days": { "type": "integer", "minimum": 1, "maximum": 365 },
+        "target_dir": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

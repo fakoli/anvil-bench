@@ -1,0 +1,46 @@
+# 14 — v1 Foundational to First-Customer MVP Roadmap
+
+This roadmap sequences Anvil Bench from an empty repository (**M1 Design Freeze**, complete) through a turnkey, single-command, end-to-end **First-Customer MVP (v1.0)**—backed directly by five parser-verified Anvil State RS PRDs under [`prds/`](../../prds/).
+
+## Phase-to-PRD Map
+
+```mermaid
+flowchart LR
+    P0["Phase 0: Foundation\nPRD: bench-foundation"] --> P1["Phase 1: Edge & Egress\nPRD: bench-edge-and-egress"]
+    P1 --> P2["Phase 2: Runtime & Storage\nPRD: bench-runtime-and-storage"]
+    P2 --> P3["Phase 3: State & Swarm Board\nPRD: bench-state-and-swarm"]
+    P3 --> P4["Phase 4: Web Frontend & API\nPRD: bench-web-mvp"]
+    P4 --> P5["Phase 5: First-Customer MVP\nRelease Gate"]
+```
+
+| Phase | PRD | Primary deliverables | Exit milestone |
+| --- | --- | --- | --- |
+| **0 — Foundation** | [`bench-foundation`](../../prds/bench-foundation.md) | Go module, `cmd/anvil-bench` CLI, `contracts/` schema validator, interactive `anvil-bench init` TUI (`--yes`, `--dry-run`, `--json`), canonical `acai1`/`ari1`/`hrt1` crypto package, 4-UID systemd hardening templates, SQLite WAL DB + `PrincipalAlias`. | Empty-host `anvil-bench init --dry-run` validates cleanly; canonical crypto & schema unit tests green. |
+| **1 — Edge & Host-Local Egress** | [`bench-edge-and-egress`](../../prds/bench-edge-and-egress.md) | `anvil-bench proxy`, `anvil-bench egress` (dedicated UID, `InaccessiblePaths`, host-local bridge/UDS removing `tailscaled`, public-unicast DNS SSRF filter), Caddy renderer (`SO_PEERCRED` + `h2c` + 23-header scrub), optional Cloudflare Tunnel (`local_tunnel` enabled) & direct ACME `:443`, Connect/Authelia integration. | Unauthenticated requests fail closed (`401`); SSRF suite blocks private/metadata/tailnet/IPv4-mapped IPv6; zero `tailscaled` dependency on guest egress. |
+| **2 — Stateful Runtimes & Storage** | [`bench-runtime-and-storage`](../../prds/bench-runtime-and-storage.md) | `SandboxBackend` + OpenShell v1 driver, `anvil-bench provisioner` (60s roster + `provision.sock`, privilege drop, `owners.json`, `--upgrade-existing`), `16 GiB / 524,288`-inode ext4 manager + crash-consistent backup/restore (`fsfreeze` + XFS reflink / mounted `restic`), `PiRoamRuntime` two-layer images (Rust/Zig/Pixi/Chrome/`uv`/`gh`), `anvil.connect` plugin, Track A operator pairing. | Fresh guest boots with all pinned toolchains, persists `npm`/`uv`/`cargo` installs across restart + `--upgrade-existing`, and passes backup restore drill. |
+| **3 — Anvil State RS & Persistent Bot Swarm** | [`bench-state-and-swarm`](../../prds/bench-state-and-swarm.md) | Bundled `anvil-rs` CLI + 12 MCP tools + persistent `$ANVIL_RS_HOME` on `/sandbox/data`, `anvil.swarm.{role,board,policy}` Chord Kinds, `@earendil-works/pi-durable` persistent bot worker extension + git worktrees + budget guardrails (`pause`/`fallback-local`), `anvil.state` role inheritance (`@prd-lead`, `@implementer`, `@verifier`, `@monitor`), durable `@mention` wakeups + `board.jsonl` replay, `internal/swarmbridge`. | Live persistent bot swarm claims an `anvil-rs` task in an isolated worktree, coordinates exclusively via `@mention` posts on `anvil.swarm.board`, enforces token caps, and survives restart. |
+| **4 — Dedicated Frontend & MVP Launch** | [`bench-web-mvp`](../../prds/bench-web-mvp.md) | `anvil-bench api` (`127.0.0.1:18468`, per-resource HMAC key, CSRF, SSE streams), standalone `web/` production build embedded via `embed.FS` (Launcher, SSE setup, Switcher/Invites, **State/PRD & Agent Message Board UI**, Operator Console with Create User & Fleet Ops), full 2-user qualification + browser check. | Desktop (`1280×800`) + mobile (`390×844`) live verification green, strict CSP, zero overflow, `anvil-review` `Approve`. |
+
+## First-Customer MVP Release Gate Checklist
+
+Before onboarding external or paying first customers on **Anvil Bench v1.0**:
+
+- [ ] **Turnkey install:** Fresh Linux `amd64` host bootstraps from one `anvil-bench init` command (no ad-hoc multi-playbook stitching or Tailscale requirement for guest data paths).
+- [ ] **Zero known privilege leaks:** Per-resource `0600` HMAC keys (no shared `gateway.env`), `bench-egress` on its own isolated UID with `InaccessiblePaths`, `bench-proxy` locked to `IPAddressDeny=any`, and canonical fail-closed `acai1`/`ari1`/`hrt1` verification.
+- [ ] **UI-first onboarding:** Operator creates a new customer account directly in the Operator Console (`POST /api/v1/admin/users`), customer completes password/passkey setup, watches live SSE provisioning steps, and opens a ready `16 GiB` stateful bench with Rust, Zig, Pixi, Headless Chrome, `uv`, `gh`, Node, Python, C/C++, and SSRF-safe internet.
+- [ ] **Collaboration & switching:** Owner shares an invite link via the Switcher/Invite Hub, guest collaborates with `roam:member` isolation, and revocation terminates live `/chord` WebSockets immediately without deleting the user's `16 GiB` volume.
+- [ ] **Anvil State + Persistent Bot Swarm:** Customer manages PRDs/tasks via `anvil-rs`, launches `@prd-lead`/`@impl-1`/`@verifier` persistent bots with role budgets, watches live `@mention` handoffs on the Agent Message Board, and inspects full transcript tabs.
+- [ ] **Crash-consistent backup & restore:** Automated timer creates verified `fsfreeze`/reflink or mounted-tree `restic` snapshots for active `16 GiB` volumes, `control.db`, and Connect/Authelia state, proven by an isolated restore drill.
+- [ ] **Verification & review:** Two-user isolation + SSRF qualification suite passing, desktop/mobile browser checks green, CI green, and independent `anvil-review` `Approve`.
+
+## Post-MVP Backlog (v1.1 / v2)
+
+Deferred cleanly outside the v1.0 critical path:
+
+| Target | Item | Rationale |
+| --- | --- | --- |
+| **v1.1** | Replace `wstunnel` (`v10.7.1`) across Anvil Connect with pure Go `coder/websocket` + per-resource stream mux + `GetClientCertificate` live rotation | Removes 18 Rust processes, daily 23-hour gateway restarts, and `linux/amd64` lock-in across all shared fleet services. |
+| **v1.1** | Automated zero-downtime Caddy leaf cert renewal & Connect gateway cert telemetry | Eliminates separate renewal playbooks and surfaced restart windows. |
+| **v2.0** | `Firecracker` / `Kata` `SandboxBackend` driver + host UDS credential proxy | Needed before serving hostile untrusted internet tenants running unsandboxed Headless Chrome (`--no-sandbox`) on shared Linux kernels. |
+| **v2.0** | Pluggable external OIDC (Pocket ID / enterprise) or native Go auth migrating via `principal_aliases` | Retires Authelia `users.yml` / SQLite schema-29 dual-authority glue without breaking existing `human:<64-hex>` principals or memory banks. |
+| **v2.0** | Multi-node worker scheduler (`G08`) | Scales beyond single-host `max_sandboxes = 16` behind one edge/Connect control plane. |

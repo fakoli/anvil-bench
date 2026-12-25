@@ -17,6 +17,10 @@ The lab already operates every underlying building block live—Cloudflare Named
 | **G09** | Packaging & release boundary | Working pieces live across `fakoli/anvil-serving` (Go + Python + `connect/packaging/`) and Fleet Ops Staging (`modern/`). | External adopters cannot install Anvil Bench cleanly from one versioned release without stitching repos. | **P0:** Define a pinned release bundle consuming versioned `anvil-connect`, Authelia, Caddy, and `cloudflared` artifacts cleanly alongside `anvil-bench` binaries and `web/dist/`. |
 | **G10** | Lifecycle & onboarding polish | `HTTP 202` uses 3s HTML meta-refresh; `Admin -> Member` on the pinned operator spans two reconcile passes; pre-OIDC users wait for first login before provisioning. | Slightly rough transitions during cold start and operator role toggles. | **P1:** Replace meta-refresh with real-time SSE provisioning stages, show clear onboarding state for pre-OIDC users, and collapse operator downgrade into one atomic pass. |
 
+## Milestone Alignment
+
+Detailed phase sequencing, the First-Customer MVP release gate checklist, and the five Anvil State RS PRDs (`bench-foundation`, `bench-edge-and-egress`, `bench-runtime-and-storage`, `bench-state-and-swarm`, `bench-web-mvp`) live in [14 — v1 Foundational to First-Customer MVP Roadmap](14-v1-mvp-roadmap.md).
+
 ## Four-Milestone E2E Production Roadmap
 
 | Milestone | Scope | Exit gate |

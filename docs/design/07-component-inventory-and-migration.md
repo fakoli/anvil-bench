@@ -10,7 +10,8 @@ Every core layer of Anvil Bench already operates live across `fakoli/anvil-servi
 | **Caddy Edge Proxy** | `fakoli/anvil-serving`: `anvil_serving/connect/render.py`<br>Fleet Ops Staging: `modern/playbooks/connect-edge-leaf.yml`, `modern/playbooks/connect-install.yml` | `deploy/caddy/`<br>`src/anvil_bench/edge/` | Hardened static JSON renderer (`admin.disabled: true`, secret-free logs, 23-header scrub, `h2c`/WS split, `provided`/`acme` TLS). |
 | **Authelia IdP** | `fakoli/anvil-serving`: `anvil_serving/connect/{render,users,user_backup,user_delete,user_schedule}.py`<br>Fleet Ops Staging: `modern/playbooks/connect-{branding,identity,deletion-recovery}.yml`, `modern/scripts/provision-connect-identity.py` | `deploy/authelia/`<br>`src/anvil_bench/identity/` | Authelia `4.39` OIDC, passkeys/TOTP, opaque subject mapping, CRLF password-setup templates, branding, daily backups. |
 | **Anvil Connect Core & Packaging** | `fakoli/anvil-serving`: `connect/cmd/anvil-connect/`, `connect/internal/{runtime,httpedge,session,store,tunnelgate,control,administration}/`, `connect/packaging/{build_bundle,install}.py`, `anvil_serving/connect/{config,manage,extend,recovery,application_roles,user_memory,user_memory_key,standalone}.py`<br>Fleet Ops Staging: `modern/playbooks/connect-{bootstrap,isolation,gateway-handoff,manager-upgrade}.yml` | `deploy/connect/`<br>*(pinned release bundle consumed cleanly)* | Go gateway, outbound origin connector (`wstunnel` + inner mTLS), `bbolt` store, `acai1` signed-identity, grant/memory management. |
-| **Frontend Baseline → New Build** | `fakoli/anvil-serving`: `connect/internal/httpedge/portal/{home.html,home.js}`, `connect/internal/httpedge/{portal,access_administration,router_keys,memory}.go`<br>Fleet Ops Staging: `modern/services/pi-roam-proxy/proxy.mjs` (`buildProvisioningHtml`, `buildSwitchHtml`) | `web/` *(new build)*<br>`services/bench-api/` *(new)* | Replaces fragmented portal/meta-refresh/CLI UX with unified launcher, SSE progress, switcher/invites, user creation, and fleet ops. |
+| **Anvil State RS & Persistent Bot Swarm** | [`fakoli/anvil-state-rs`](https://github.com/fakoli/anvil-state-rs): `crates/anvil-{core,store,git,actions,protocol,mcp,server,cli}/`<br>Fleet Ops Staging (`pi-anvil-swarm`): `{contract,messages,mentions,policy,replay,server,worker,worktree}.ts`, `web.tsx`, `docs/architecture.md` | `adapters/pi-roam/swarm/`<br>`internal/swarmbridge/`<br>*(pinned `anvil-rs` binary)* | Bundled `anvil-rs` CLI + 12 MCP tools + persistent `$ANVIL_RS_HOME`, `anvil.swarm.{role,board,policy}` Chord Kinds, persistent bots, worktrees, budgets, Agent Message Board, and SSE/POST bridge. |
+| **Frontend Baseline → New Build** | `fakoli/anvil-serving`: `connect/internal/httpedge/portal/{home.html,home.js}`, `connect/internal/httpedge/{portal,access_administration,router_keys,memory}.go`<br>Fleet Ops Staging: `modern/services/pi-roam-proxy/proxy.mjs` (`buildProvisioningHtml`, `buildSwitchHtml`) | `web/` *(builds to `web/dist/`)*<br>`internal/api/` *(embedded via `embed.FS`)* | Replaces fragmented portal/meta-refresh/CLI UX with unified launcher, SSE progress, switcher/invites, State/Swarm Board UI, user creation, and fleet ops. |
 | **Authenticating Proxy** | Fleet Ops Staging: `modern/services/pi-roam-proxy/{proxy.mjs,roam-proxy.service}`, `modern/playbooks/roam-proxy.yml`, `modern/tests/test_pi_roam_proxy.mjs` | `services/bench-proxy/`<br>`tests/proxy/` | Unprivileged `acai1` → `ari1` Ed25519 proxy, `__Host-roam-target` switcher, `control.sock` WS revocation, `provision.sock` client. |
 | **Automatic Provisioner** | Fleet Ops Staging: `modern/services/pi-roam-provisioner/{provisioner.py,anvil-pi-roam-provisioner.service}`, `modern/playbooks/pi-roam-provisioner.yml`, `modern/tests/test_pi_roam_provisioner.py` | `services/bench-provisioner/`<br>`tests/provisioner/` | 60s Connect grant reconciler, on-demand Unix socket, `16 GiB` ext4 volume custody, privilege drop, `--upgrade-existing`. |
 | **SSRF Egress Proxy** | Fleet Ops Staging: `modern/services/pi-roam-egress-proxy/{egress-proxy.mjs,anvil-guest-egress-proxy.service}`, `modern/playbooks/pi-roam-egress-proxy.yml`, `modern/tests/test_pi_roam_egress_proxy.py` | `services/bench-egress-proxy/`<br>`tests/egress/` | Same-host peer-allowlisted, ports `80`/`443`, public-unicast DNS-validated HTTP/HTTPS egress proxy. |
@@ -30,28 +31,8 @@ These backend engines remain owned upstream and are consumed over versioned cont
 
 ## Target Repository Layout
 
-```text
-anvil-bench/
-├── contracts/                  # Versioned pins.json, sso-contract.json, API schemas
-├── web/                        # New standalone production frontend (builds to web/dist/)
-├── src/anvil_bench/            # Unified manifest, interactive `anvil-bench init` CLI, edge/identity renderers
-├── services/
-│   ├── bench-api/              # Authenticated control API (acai1, SSE progress, users, fleet, health)
-│   ├── bench-proxy/            # Unprivileged acai1 -> ari1 proxy (Node stdlib)
-│   ├── bench-provisioner/      # Grant reconciler + volume lifecycle (Python stdlib)
-│   └── bench-egress-proxy/     # SSRF-hardened egress proxy (Node stdlib)
-├── adapters/
-│   └── pi-roam/                # PiRoamRuntime (plugin, guest images, operator bench)
-├── deploy/
-│   ├── cloudflare/             # Tunnel & DNS publishing templates + watchdog
-│   ├── caddy/                  # Hardened Caddy JSON + leaf TLS templates
-│   ├── authelia/               # Authelia 4.39 templates, branding, backup units
-│   ├── connect/                # Pinned Anvil Connect deployment manifests & systemd units
-│   └── openshell/              # Guest OpenShell policy & gateway units
-├── tests/                      # Unit, contract, SSRF, UI, and two-user qualification suites
-└── docs/design/                # Architecture, frontend/API specs, and production gap register
-```
+See [13 — Project Structure and v1 Architecture](13-project-structure-and-architecture.md) for the finalized single-Go-binary, four-UID directory tree (`cmd/anvil-bench/`, `internal/`, `web/`, `adapters/`, `contracts/`, `deploy/`, `prds/`, `tests/`).
 
 ## Milestone Alignment
 
-Execution follows the four milestones (**M1**–**M4**) and gap IDs (`G01`–`G10`) tracked in [10 — Production Gaps and Roadmap](10-production-gaps-and-roadmap.md).
+Execution follows the five Anvil State RS PRDs (`bench-foundation` through `bench-web-mvp`) and First-Customer MVP release gate in [14 — v1 Foundational to First-Customer MVP Roadmap](14-v1-mvp-roadmap.md), resolving gap IDs `G01`–`G10` tracked in [10 — Production Gaps and Roadmap](10-production-gaps-and-roadmap.md).
