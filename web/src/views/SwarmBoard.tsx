@@ -1,0 +1,2934 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
+import {
+  AnvilApiClient,
+  ApiError,
+  api as defaultApi,
+  mapPlainLanguageError,
+  type BenchResponse,
+  type BoardPostKind,
+  type RuntimeBridgeMessage,
+} from "../api";
+import type { WorkspaceSlotContext } from "../App";
+import type { ToastKind } from "../components/Shell";
+import { StatePanel } from "./StatePanel";
+import "./SwarmBoard.css";
+
+export type WorkspaceMode = "inherit" | "branch" | "share";
+export type BudgetLimitAction = "pause" | "fallback-local";
+export type SwarmStatus = "active" | "paused" | "completed";
+export type BoardFilterKind = "all" | BoardPostKind;
+
+export interface RoleBudget {
+  allowedProviders: string[];
+  maxTokens: number;
+  onLimit: BudgetLimitAction;
+}
+
+export interface PolicyConfig {
+  defaultModel: string;
+  allowedProviders: string[];
+  meteredProviders: string[];
+  requireOptInForMetered: boolean;
+  maxWorkers: number;
+  defaultOnLimit: BudgetLimitAction;
+  defaultMaxTokens?: number;
+}
+
+export interface SwarmMember {
+  name: string;
+  roleId: string;
+  roleTitle: string;
+  roleSource: string;
+  conversation: string | null;
+  workspaceMode: WorkspaceMode;
+  worktreePath: string | null;
+  model: string | null;
+  budget: RoleBudget;
+  tokensUsed: number;
+  paused: boolean;
+  fallbackActive: boolean;
+  archived: boolean;
+  joinedAt: number;
+}
+
+export interface BoardPost {
+  seq: number;
+  at: number;
+  from: string;
+  kind: BoardPostKind;
+  body: string;
+  mentions: string[];
+  requestId: string | null;
+}
+
+export interface SwarmSummary {
+  id: string;
+  goal: string;
+  status: SwarmStatus;
+  members: SwarmMember[];
+  posts: BoardPost[];
+  policy: PolicyConfig;
+  availableModels: string[];
+}
+
+export interface SwarmBoardProps {
+  context?: WorkspaceSlotContext;
+  api?: AnvilApiClient;
+  bench?: BenchResponse | null;
+  notify?: (message: string, kind?: ToastKind) => void;
+  fetchImpl?: typeof fetch;
+  onOpenConversation?: (conversationKey: string, memberName: string) => void;
+  onBridgeMessage?: (message: RuntimeBridgeMessage) => void;
+  runtimeOrigin?: string;
+  availableModels?: string[];
+  windowSize?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  batchWindowMs?: number;
+}
+
+type MobilePane = "state" | "board" | "roster";
+type SseState = "connecting" | "live" | "reconnecting" | "offline";
+
+const PRIMARY_FILTER_TABS: Array<{ id: BoardFilterKind; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "message", label: "Messages" },
+  { id: "brief", label: "Briefs" },
+  { id: "budget", label: "Budget" },
+];
+
+const MORE_FILTER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
+  { id: "decision", label: "Decisions" },
+  { id: "review", label: "Reviews" },
+  { id: "system", label: "System" },
+];
+
+const COMPOSER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
+  { id: "message", label: "Message" },
+  { id: "brief", label: "Brief" },
+  { id: "decision", label: "Decision" },
+  { id: "review", label: "Review" },
+];
+
+const DEFAULT_POLICY: PolicyConfig = {
+  defaultModel: "anvil/llm.primary",
+  allowedProviders: ["anvil"],
+  meteredProviders: [],
+  requireOptInForMetered: true,
+  maxWorkers: 4,
+  defaultOnLimit: "pause",
+  defaultMaxTokens: 200000,
+};
+
+const DEFAULT_ROLES: Array<{
+  roleId: string;
+  label: string;
+  workspaceMode: WorkspaceMode;
+}> = [
+  { roleId: "prd-lead", label: "PRD Lead (prd-lead)", workspaceMode: "inherit" },
+  { roleId: "implementer", label: "Implementer (implementer)", workspaceMode: "branch" },
+  { roleId: "verifier", label: "Verifier (verifier)", workspaceMode: "inherit" },
+  { roleId: "monitor", label: "Monitor (monitor)", workspaceMode: "inherit" },
+];
+
+const SAFE_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const MENTION_TOKEN_RE = /(^|[^a-zA-Z0-9_])(@[a-z0-9][a-z0-9_-]{0,31})/gi;
+const ACTIVE_MENTION_QUERY_RE = /(?:^|[\s(])@([a-z0-9_-]{0,32})$/i;
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseOrigin(urlStr?: string): string {
+  if (!urlStr) return "https://runtime.bench.example.test";
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol === "https:") {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall back to canonical synthetic runtime origin.
+  }
+  return "https://runtime.bench.example.test";
+}
+
+function generateRequestId(prefix = "req"): string {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return `${prefix}-${globalThis.crypto.randomUUID()}`;
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}-${Date.now()}-${rand}`;
+}
+
+function isValidPostKind(value: unknown): value is BoardPostKind {
+  return (
+    value === "message" ||
+    value === "brief" ||
+    value === "decision" ||
+    value === "review" ||
+    value === "budget" ||
+    value === "system"
+  );
+}
+
+function isValidWorkspaceMode(value: unknown): value is WorkspaceMode {
+  return value === "inherit" || value === "branch" || value === "share";
+}
+
+function isValidOnLimit(value: unknown): value is BudgetLimitAction {
+  return value === "pause" || value === "fallback-local";
+}
+
+function normalizePolicy(raw: unknown): PolicyConfig {
+  const rec = asRecord(raw);
+  if (!rec) return { ...DEFAULT_POLICY };
+
+  const defaultModel =
+    typeof rec.defaultModel === "string" && rec.defaultModel.trim()
+      ? rec.defaultModel.trim()
+      : DEFAULT_POLICY.defaultModel;
+
+  const allowedProviders = Array.isArray(rec.allowedProviders)
+    ? rec.allowedProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : DEFAULT_POLICY.allowedProviders;
+
+  const meteredProviders = Array.isArray(rec.meteredProviders)
+    ? rec.meteredProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : DEFAULT_POLICY.meteredProviders;
+
+  const requireOptInForMetered =
+    typeof rec.requireOptInForMetered === "boolean"
+      ? rec.requireOptInForMetered
+      : DEFAULT_POLICY.requireOptInForMetered;
+
+  const maxWorkers =
+    typeof rec.maxWorkers === "number" && Number.isFinite(rec.maxWorkers) && rec.maxWorkers >= 1
+      ? Math.trunc(rec.maxWorkers)
+      : DEFAULT_POLICY.maxWorkers;
+
+  const defaultOnLimit = isValidOnLimit(rec.defaultOnLimit)
+    ? rec.defaultOnLimit
+    : DEFAULT_POLICY.defaultOnLimit;
+
+  const defaultMaxTokens =
+    typeof rec.defaultMaxTokens === "number" && Number.isFinite(rec.defaultMaxTokens) && rec.defaultMaxTokens >= 0
+      ? Math.trunc(rec.defaultMaxTokens)
+      : DEFAULT_POLICY.defaultMaxTokens;
+
+  return {
+    defaultModel,
+    allowedProviders,
+    meteredProviders,
+    requireOptInForMetered,
+    maxWorkers,
+    defaultOnLimit,
+    defaultMaxTokens,
+  };
+}
+
+function normalizeBudget(
+  raw: unknown,
+  policy: PolicyConfig,
+  fallback?: RoleBudget
+): RoleBudget {
+  const rec = asRecord(raw);
+  const allowedProviders =
+    rec && Array.isArray(rec.allowedProviders)
+      ? rec.allowedProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : (fallback?.allowedProviders ?? policy.allowedProviders);
+
+  const maxTokens =
+    rec && typeof rec.maxTokens === "number" && Number.isFinite(rec.maxTokens) && rec.maxTokens >= 0
+      ? Math.trunc(rec.maxTokens)
+      : (fallback?.maxTokens ?? policy.defaultMaxTokens ?? 200000);
+
+  const onLimit =
+    rec && isValidOnLimit(rec.onLimit)
+      ? rec.onLimit
+      : (fallback?.onLimit ?? policy.defaultOnLimit);
+
+  return {
+    allowedProviders,
+    maxTokens,
+    onLimit,
+  };
+}
+
+function normalizeMember(raw: unknown, policy: PolicyConfig): SwarmMember | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const name =
+    typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "";
+  if (!name) return null;
+
+  const roleId =
+    typeof rec.roleId === "string" && rec.roleId.trim()
+      ? rec.roleId.trim()
+      : "implementer";
+  const roleTitle =
+    typeof rec.roleTitle === "string" && rec.roleTitle.trim()
+      ? rec.roleTitle.trim()
+      : roleId;
+  const roleSource =
+    typeof rec.roleSource === "string" && rec.roleSource.trim()
+      ? rec.roleSource.trim()
+      : "local";
+  const conversation =
+    typeof rec.conversation === "string" && rec.conversation.trim()
+      ? rec.conversation.trim()
+      : null;
+  const workspaceMode = isValidWorkspaceMode(rec.workspaceMode)
+    ? rec.workspaceMode
+    : "inherit";
+  const worktreePath =
+    typeof rec.worktreePath === "string" && rec.worktreePath.trim()
+      ? rec.worktreePath.trim()
+      : null;
+  const model =
+    typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : null;
+  const tokensUsed =
+    typeof rec.tokensUsed === "number" && Number.isFinite(rec.tokensUsed) && rec.tokensUsed >= 0
+      ? Math.trunc(rec.tokensUsed)
+      : 0;
+  const joinedAt =
+    typeof rec.joinedAt === "number" && Number.isFinite(rec.joinedAt) && rec.joinedAt >= 0
+      ? Math.trunc(rec.joinedAt)
+      : 0;
+
+  return {
+    name,
+    roleId,
+    roleTitle,
+    roleSource,
+    conversation,
+    workspaceMode,
+    worktreePath,
+    model,
+    budget: normalizeBudget(rec.budget, policy),
+    tokensUsed,
+    paused: Boolean(rec.paused),
+    fallbackActive: Boolean(rec.fallbackActive),
+    archived: Boolean(rec.archived),
+    joinedAt,
+  };
+}
+
+function normalizePost(raw: unknown): BoardPost | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const seq =
+    typeof rec.seq === "number" && Number.isFinite(rec.seq) && rec.seq >= 1
+      ? Math.trunc(rec.seq)
+      : null;
+  const body = typeof rec.body === "string" ? rec.body : "";
+  if (seq === null || body.length === 0) return null;
+
+  const at =
+    typeof rec.at === "number" && Number.isFinite(rec.at) && rec.at >= 0
+      ? Math.trunc(rec.at)
+      : Date.now();
+  const from =
+    typeof rec.from === "string" && rec.from.trim() ? rec.from.trim() : "system";
+  const kind: BoardPostKind = isValidPostKind(rec.kind) ? rec.kind : "message";
+  const mentions = Array.isArray(rec.mentions)
+    ? rec.mentions.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+    : [];
+  const requestId =
+    typeof rec.requestId === "string" && rec.requestId.trim()
+      ? rec.requestId.trim()
+      : typeof rec.request_id === "string" && rec.request_id.trim()
+        ? rec.request_id.trim()
+        : null;
+
+  return { seq, at, from, kind, body, mentions, requestId };
+}
+
+function normalizeSwarms(raw: unknown): SwarmSummary[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else {
+    const rec = asRecord(raw);
+    if (rec && Array.isArray(rec.swarms)) {
+      list = rec.swarms;
+    } else if (rec && typeof rec.id === "string") {
+      list = [rec];
+    }
+  }
+
+  const out: SwarmSummary[] = [];
+  for (const item of list) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const id =
+      typeof rec.id === "string" && rec.id.trim()
+        ? rec.id.trim()
+        : typeof rec.swarm_id === "string" && rec.swarm_id.trim()
+          ? rec.swarm_id.trim()
+          : "";
+    if (!id) continue;
+
+    const policy = normalizePolicy(rec.policy);
+    const status: SwarmStatus =
+      rec.status === "paused" || rec.status === "completed" ? rec.status : "active";
+    const goal = typeof rec.goal === "string" ? rec.goal : "";
+
+    const rawMembers = Array.isArray(rec.members) ? rec.members : [];
+    const members = rawMembers
+      .map((m) => normalizeMember(m, policy))
+      .filter((m): m is SwarmMember => m !== null);
+
+    const rawPosts = Array.isArray(rec.posts) ? rec.posts : [];
+    const posts = mergePosts([], rawPosts
+      .map((p) => normalizePost(p))
+      .filter((p): p is BoardPost => p !== null));
+
+    const availableModels = Array.isArray(rec.availableModels)
+      ? rec.availableModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      : Array.isArray(rec.available_models)
+        ? rec.available_models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        : [];
+
+    out.push({
+      id,
+      goal,
+      status,
+      members,
+      posts,
+      policy,
+      availableModels,
+    });
+  }
+  return out;
+}
+
+/**
+ * Merges incoming posts into existing posts while maintaining strict monotonic
+ * ascending `#seq` ordering and deduplicating by both `seq` and `requestId`.
+ */
+export function mergePosts(existing: BoardPost[], incoming: BoardPost[]): BoardPost[] {
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, BoardPost>();
+  const seqByRequestId = new Map<string, number>();
+
+  for (const post of existing) {
+    bySeq.set(post.seq, post);
+    if (post.requestId) {
+      seqByRequestId.set(post.requestId, post.seq);
+    }
+  }
+
+  for (const post of incoming) {
+    if (post.requestId) {
+      const priorSeq = seqByRequestId.get(post.requestId);
+      if (priorSeq !== undefined && priorSeq !== post.seq) {
+        // Prefer canonical lower seq for identical idempotency key.
+        continue;
+      }
+      seqByRequestId.set(post.requestId, post.seq);
+    }
+    bySeq.set(post.seq, post);
+  }
+
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function mergeMemberPatch(
+  existing: SwarmMember[],
+  patchRaw: Record<string, unknown>,
+  policy: PolicyConfig
+): SwarmMember[] {
+  const name =
+    typeof patchRaw.name === "string" && patchRaw.name.trim()
+      ? patchRaw.name.trim()
+      : "";
+  if (!name) return existing;
+
+  const idx = existing.findIndex((m) => m.name === name);
+  if (idx === -1) {
+    const full = normalizeMember(patchRaw, policy);
+    return full ? [...existing, full] : existing;
+  }
+
+  const prev = existing[idx];
+  const nextBudget = patchRaw.budget
+    ? normalizeBudget(patchRaw.budget, policy, prev.budget)
+    : prev.budget;
+
+  const updated: SwarmMember = {
+    ...prev,
+    roleId:
+      typeof patchRaw.roleId === "string" && patchRaw.roleId.trim()
+        ? patchRaw.roleId.trim()
+        : prev.roleId,
+    roleTitle:
+      typeof patchRaw.roleTitle === "string" && patchRaw.roleTitle.trim()
+        ? patchRaw.roleTitle.trim()
+        : prev.roleTitle,
+    roleSource:
+      typeof patchRaw.roleSource === "string" && patchRaw.roleSource.trim()
+        ? patchRaw.roleSource.trim()
+        : prev.roleSource,
+    conversation:
+      patchRaw.conversation === null
+        ? null
+        : typeof patchRaw.conversation === "string"
+          ? patchRaw.conversation
+          : prev.conversation,
+    workspaceMode: isValidWorkspaceMode(patchRaw.workspaceMode)
+      ? patchRaw.workspaceMode
+      : prev.workspaceMode,
+    worktreePath:
+      patchRaw.worktreePath === null
+        ? null
+        : typeof patchRaw.worktreePath === "string"
+          ? patchRaw.worktreePath
+          : prev.worktreePath,
+    model:
+      patchRaw.model === null
+        ? null
+        : typeof patchRaw.model === "string"
+          ? patchRaw.model
+          : prev.model,
+    budget: nextBudget,
+    tokensUsed:
+      typeof patchRaw.tokensUsed === "number" &&
+      Number.isFinite(patchRaw.tokensUsed) &&
+      patchRaw.tokensUsed >= 0
+        ? Math.trunc(patchRaw.tokensUsed)
+        : prev.tokensUsed,
+    paused:
+      typeof patchRaw.paused === "boolean" ? patchRaw.paused : prev.paused,
+    fallbackActive:
+      typeof patchRaw.fallbackActive === "boolean"
+        ? patchRaw.fallbackActive
+        : prev.fallbackActive,
+    archived:
+      typeof patchRaw.archived === "boolean" ? patchRaw.archived : prev.archived,
+  };
+
+  const copy = existing.slice();
+  copy[idx] = updated;
+  return copy;
+}
+
+/**
+ * Pure React text rendering for board post bodies with XSS-safe `@mention`
+ * highlighting using React text nodes only (zero raw HTML injection).
+ */
+export function renderSafePostBody(body: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let keyIdx = 0;
+
+  for (const match of body.matchAll(MENTION_TOKEN_RE)) {
+    const matchStart = match.index ?? 0;
+    const prefix = match[1] ?? "";
+    const mention = match[2] ?? "";
+    const mentionStart = matchStart + prefix.length;
+
+    if (mentionStart > lastIndex) {
+      nodes.push(
+        <Fragment key={`t-${keyIdx++}`}>
+          {body.slice(lastIndex, mentionStart)}
+        </Fragment>
+      );
+    }
+    nodes.push(
+      <mark key={`m-${keyIdx++}`} className="board-mention">
+        {mention}
+      </mark>
+    );
+    lastIndex = mentionStart + mention.length;
+  }
+
+  if (lastIndex < body.length) {
+    nodes.push(
+      <Fragment key={`t-${keyIdx++}`}>{body.slice(lastIndex)}</Fragment>
+    );
+  }
+  return nodes;
+}
+
+function getProviderFromModel(model: string): string {
+  const slashIdx = model.indexOf("/");
+  if (slashIdx <= 0) return "";
+  return model.slice(0, slashIdx).toLowerCase();
+}
+
+function isMeteredModel(model: string, policy: PolicyConfig, member?: SwarmMember): boolean {
+  const provider = getProviderFromModel(model);
+  if (!provider) return false;
+  const allowed = member?.budget.allowedProviders.length
+    ? member.budget.allowedProviders
+    : policy.allowedProviders;
+  if (policy.meteredProviders.some((p) => p.toLowerCase() === provider)) {
+    return true;
+  }
+  if (allowed.length > 0 && !allowed.some((p) => p.toLowerCase() === provider)) {
+    return true;
+  }
+  return false;
+}
+
+function roleColorClass(roleId: string): string {
+  const normalized = roleId.toLowerCase();
+  if (normalized.includes("prd") || normalized.includes("lead")) {
+    return "role-teal";
+  }
+  if (normalized.includes("impl") || normalized.includes("build")) {
+    return "role-amber";
+  }
+  if (normalized.includes("verif") || normalized.includes("review")) {
+    return "role-cobalt";
+  }
+  if (normalized.includes("mon") || normalized.includes("audit")) {
+    return "role-red";
+  }
+  return "role-teal";
+}
+
+function postKindStamp(kind: BoardPostKind): { className: string; label: string } {
+  switch (kind) {
+    case "brief":
+      return { className: "stamp", label: "BRIEF" };
+    case "decision":
+      return { className: "stamp stamp-cobalt", label: "DECISION" };
+    case "review":
+      return { className: "stamp stamp-red", label: "REVIEW" };
+    case "budget":
+      return { className: "stamp stamp-amber", label: "BUDGET" };
+    case "system":
+      return { className: "stamp stamp-muted", label: "SYSTEM" };
+    case "message":
+    default:
+      return { className: "stamp stamp-muted", label: "MESSAGE" };
+  }
+}
+
+function formatPostTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const date = new Date(ms);
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mm = String(date.getUTCMinutes()).padStart(2, "0");
+  const ss = String(date.getUTCSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}Z`;
+}
+
+function formatTokens(n: number): string {
+  return Math.max(0, Math.trunc(n)).toLocaleString("en-US");
+}
+
+function syncDialogOpen(dialog: HTMLDialogElement | null, open: boolean): void {
+  if (!dialog) return;
+  if (open) {
+    if (!dialog.open) {
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    }
+  } else if (dialog.open) {
+    if (typeof dialog.close === "function") {
+      dialog.close();
+    } else {
+      dialog.removeAttribute("open");
+    }
+  }
+}
+
+interface ParsedSseEvent {
+  id?: string;
+  event: string;
+  data: string;
+}
+
+function parseSseBlock(block: string): ParsedSseEvent | null {
+  let id: string | undefined;
+  let event = "message";
+  const dataLines: string[] = [];
+
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(":")) continue;
+    const colon = rawLine.indexOf(":");
+    const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+    let value = colon === -1 ? "" : rawLine.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+
+    if (field === "id") {
+      id = value;
+    } else if (field === "event") {
+      event = value || "message";
+    } else if (field === "data") {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) return null;
+  return { id, event, data: dataLines.join("\n") };
+}
+
+export function SwarmBoard({
+  context,
+  api: apiProp,
+  bench: benchProp,
+  notify: notifyProp,
+  fetchImpl,
+  onOpenConversation,
+  onBridgeMessage,
+  runtimeOrigin: runtimeOriginProp,
+  availableModels: availableModelsProp,
+  windowSize = 80,
+  reconnectBaseMs = 1000,
+  reconnectMaxMs = 16000,
+  batchWindowMs = 16,
+}: SwarmBoardProps) {
+  const apiClient = apiProp ?? context?.api ?? defaultApi;
+  const bench = benchProp ?? context?.bench ?? null;
+  const notify = notifyProp ?? context?.notify;
+  const resolvedRuntimeOrigin = parseOrigin(
+    runtimeOriginProp ?? bench?.runtime?.ui?.embed_url
+  );
+  const sseFetch: typeof fetch = fetchImpl ?? ((...args) => fetch(...args));
+
+  // Core swarm state
+  const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
+  const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(null);
+  const [loadingSwarms, setLoadingSwarms] = useState(true);
+  const [swarmError, setSwarmError] = useState<{ status: number; message: string } | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  // Active swarm live state
+  const [posts, setPosts] = useState<BoardPost[]>([]);
+  const [members, setMembers] = useState<SwarmMember[]>([]);
+  const [goal, setGoal] = useState("");
+  const [swarmStatus, setSwarmStatus] = useState<SwarmStatus>("active");
+  const [policy, setPolicy] = useState<PolicyConfig>(DEFAULT_POLICY);
+  const [sseState, setSseState] = useState<SseState>("offline");
+  const [sseBanner, setSseBanner] = useState<string | null>(null);
+
+  // Mobile pane navigation & state-panel summary badge
+  const [mobilePane, setMobilePane] = useState<MobilePane>("board");
+  const [stateSummary, setStateSummary] = useState({ prdCount: 0, conflictCount: 0 });
+
+  // Board filter & windowed view
+  const [filterKind, setFilterKind] = useState<BoardFilterKind>("all");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(windowSize);
+  const moreWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Composer state + deterministic idempotency key per draft
+  const [draft, setDraft] = useState("");
+  const [postKind, setPostKind] = useState<BoardPostKind>("message");
+  const [submittingPost, setSubmittingPost] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const draftRequestIdRef = useRef<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Inline @mention autocomplete
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionStartIndex, setMentionStartIndex] = useState<number>(-1);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  // Scoped per-bot pending actions (bot A never blocks bot B)
+  const [pendingByBot, setPendingByBot] = useState<Record<string, string | undefined>>({});
+  const [botErrorByName, setBotErrorByName] = useState<Record<string, string | undefined>>({});
+  const [pendingMeteredModel, setPendingMeteredModel] = useState<
+    Record<string, string | undefined>
+  >({});
+
+  // Archived disclosure & confirm dialog
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<SwarmMember | null>(null);
+  const archiveDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // Hire modal state
+  const [hireOpen, setHireOpen] = useState(false);
+  const [hireName, setHireName] = useState("");
+  const [hireRoleId, setHireRoleId] = useState("implementer");
+  const [hireWorkspaceMode, setHireWorkspaceMode] = useState<WorkspaceMode>("branch");
+  const [hireModel, setHireModel] = useState(DEFAULT_POLICY.defaultModel);
+  const [hireMaxTokens, setHireMaxTokens] = useState("200000");
+  const [hireOnLimit, setHireOnLimit] = useState<BudgetLimitAction>("pause");
+  const [hireMeteredOptIn, setHireMeteredOptIn] = useState(false);
+  const [hireSubmitting, setHireSubmitting] = useState(false);
+  const [hireError, setHireError] = useState<string | null>(null);
+  const hireRequestIdRef = useRef<string | null>(null);
+  const hireDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // Replay export state
+  const [exportingReplay, setExportingReplay] = useState(false);
+
+  // Batched SSE refs
+  const lastSeqRef = useRef(0);
+  const lastEventIdRef = useRef<string | null>(null);
+  const pendingSseEventsRef = useRef<ParsedSseEvent[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
+  const policyRef = useRef<PolicyConfig>(policy);
+  policyRef.current = policy;
+  const activeSwarmIdRef = useRef<string | null>(selectedSwarmId);
+  activeSwarmIdRef.current = selectedSwarmId;
+
+  const hireTitleId = useId();
+  const archiveTitleId = useId();
+
+  // Load swarm list
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoadingSwarms(true);
+    setSwarmError(null);
+
+    void apiClient
+      .listSwarms<unknown>(controller.signal)
+      .then((raw) => {
+        if (controller.signal.aborted) return;
+        const list = normalizeSwarms(raw);
+        setSwarms(list);
+        setSelectedSwarmId((prev) => {
+          if (prev && list.some((s) => s.id === prev)) return prev;
+          return list[0]?.id ?? null;
+        });
+      })
+      .catch((err) => {
+        if (isAbortError(err) || controller.signal.aborted) return;
+        if (err instanceof ApiError) {
+          setSwarmError({ status: err.status, message: err.userMessage });
+        } else {
+          setSwarmError({
+            status: 503,
+            message:
+              "Unable to reach the swarm service right now. Retry in a moment.",
+          });
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadingSwarms(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [apiClient, reloadTick]);
+
+  const activeSwarm = useMemo(
+    () => swarms.find((s) => s.id === selectedSwarmId) ?? null,
+    [swarms, selectedSwarmId]
+  );
+
+  // Seed board & roster state when selected swarm changes
+  useEffect(() => {
+    if (!activeSwarm) {
+      setPosts([]);
+      setMembers([]);
+      setGoal("");
+      setSwarmStatus("active");
+      setPolicy(DEFAULT_POLICY);
+      lastSeqRef.current = 0;
+      lastEventIdRef.current = null;
+      return;
+    }
+
+    setPosts(activeSwarm.posts);
+    setMembers(activeSwarm.members);
+    setGoal(activeSwarm.goal);
+    setSwarmStatus(activeSwarm.status);
+    setPolicy(activeSwarm.policy);
+    setHireModel(activeSwarm.policy.defaultModel);
+    setHireMaxTokens(String(activeSwarm.policy.defaultMaxTokens ?? 200000));
+    setHireOnLimit(activeSwarm.policy.defaultOnLimit);
+    setVisibleLimit(windowSize);
+
+    const maxSeq = activeSwarm.posts.reduce((acc, p) => Math.max(acc, p.seq), 0);
+    lastSeqRef.current = maxSeq;
+    lastEventIdRef.current = maxSeq > 0 ? String(maxSeq) : null;
+  }, [activeSwarm, windowSize]);
+
+  // Apply batched SSE frames into React state in a single pass
+  const flushQueuedSseEvents = useCallback(() => {
+    flushTimerRef.current = null;
+    const queued = pendingSseEventsRef.current;
+    if (queued.length === 0) return;
+    pendingSseEventsRef.current = [];
+
+    const incomingPosts: BoardPost[] = [];
+    const memberPatches: Record<string, unknown>[] = [];
+    let replacementMembers: SwarmMember[] | null = null;
+    let nextGoal: string | null = null;
+    let nextStatus: SwarmStatus | null = null;
+    let nextPolicy: PolicyConfig | null = null;
+
+    for (const evt of queued) {
+      if (evt.id && evt.id.trim()) {
+        lastEventIdRef.current = evt.id.trim();
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(evt.data);
+      } catch {
+        continue;
+      }
+
+      const rec = asRecord(parsed);
+      const evtType = evt.event.toLowerCase();
+
+      if (evtType === "board.snapshot" || evtType === "snapshot") {
+        if (!rec) continue;
+        const snapPolicy = rec.policy ? normalizePolicy(rec.policy) : policyRef.current;
+        if (rec.policy) nextPolicy = snapPolicy;
+        if (typeof rec.goal === "string") nextGoal = rec.goal;
+        if (rec.status === "active" || rec.status === "paused" || rec.status === "completed") {
+          nextStatus = rec.status;
+        }
+        if (Array.isArray(rec.members)) {
+          replacementMembers = rec.members
+            .map((m) => normalizeMember(m, snapPolicy))
+            .filter((m): m is SwarmMember => m !== null);
+        }
+        if (Array.isArray(rec.posts)) {
+          for (const p of rec.posts) {
+            const np = normalizePost(p);
+            if (np) {
+              incomingPosts.push(np);
+              if (np.seq > lastSeqRef.current) {
+                lastSeqRef.current = np.seq;
+                lastEventIdRef.current = String(np.seq);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      if (
+        evtType === "member.update" ||
+        evtType === "member.budget" ||
+        evtType === "member" ||
+        evtType === "budget"
+      ) {
+        if (rec) {
+          const innerMember = asRecord(rec.member);
+          if (innerMember) {
+            memberPatches.push(innerMember);
+          } else if (typeof rec.name === "string") {
+            memberPatches.push(rec);
+          }
+          const innerPost = asRecord(rec.post);
+          if (innerPost) {
+            const np = normalizePost(innerPost);
+            if (np) {
+              incomingPosts.push(np);
+              if (np.seq > lastSeqRef.current) {
+                lastSeqRef.current = np.seq;
+                lastEventIdRef.current = String(np.seq);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      if (evtType === "members.snapshot" || evtType === "members") {
+        const list = Array.isArray(parsed)
+          ? parsed
+          : rec && Array.isArray(rec.members)
+            ? rec.members
+            : null;
+        if (list) {
+          replacementMembers = list
+            .map((m) => normalizeMember(m, policyRef.current))
+            .filter((m): m is SwarmMember => m !== null);
+        }
+        continue;
+      }
+
+      if (evtType === "swarm.status" && rec) {
+        if (rec.status === "active" || rec.status === "paused" || rec.status === "completed") {
+          nextStatus = rec.status;
+        }
+        if (typeof rec.goal === "string") {
+          nextGoal = rec.goal;
+        }
+        continue;
+      }
+
+      // Default: board.post / post / message
+      const candidate = rec && asRecord(rec.post) ? rec.post : parsed;
+      const post = normalizePost(candidate);
+      if (post) {
+        incomingPosts.push(post);
+        if (post.seq > lastSeqRef.current) {
+          lastSeqRef.current = post.seq;
+          lastEventIdRef.current = String(post.seq);
+        }
+      }
+      if (rec && asRecord(rec.member)) {
+        memberPatches.push(rec.member as Record<string, unknown>);
+      }
+    }
+
+    if (nextPolicy) setPolicy(nextPolicy);
+    if (nextGoal !== null) setGoal(nextGoal);
+    if (nextStatus !== null) setSwarmStatus(nextStatus);
+    if (incomingPosts.length > 0) {
+      setPosts((prev) => mergePosts(prev, incomingPosts));
+    }
+    if (replacementMembers !== null) {
+      const base = replacementMembers;
+      setMembers(
+        memberPatches.reduce(
+          (acc, patch) => mergeMemberPatch(acc, patch, nextPolicy ?? policyRef.current),
+          base
+        )
+      );
+    } else if (memberPatches.length > 0) {
+      setMembers((prev) =>
+        memberPatches.reduce(
+          (acc, patch) => mergeMemberPatch(acc, patch, nextPolicy ?? policyRef.current),
+          prev
+        )
+      );
+    }
+  }, []);
+
+  const enqueueSseEvent = useCallback(
+    (evt: ParsedSseEvent) => {
+      if (evt.id && evt.id.trim()) {
+        lastEventIdRef.current = evt.id.trim();
+        const numericId = Number.parseInt(evt.id.trim(), 10);
+        if (Number.isFinite(numericId) && numericId > lastSeqRef.current) {
+          lastSeqRef.current = numericId;
+        }
+      }
+      pendingSseEventsRef.current.push(evt);
+      if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(
+          flushQueuedSseEvents,
+          batchWindowMs
+        );
+      }
+    },
+    [batchWindowMs, flushQueuedSseEvents]
+  );
+
+  // Live SSE subscription with Last-Event-ID + since resumption, exponential backoff, and clean abort on unmount
+  useEffect(() => {
+    if (!selectedSwarmId) {
+      setSseState("offline");
+      setSseBanner(null);
+      return;
+    }
+
+    let disposed = false;
+    let activeController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const scheduleReconnect = (message?: string) => {
+      if (disposed) return;
+      attempt += 1;
+      const delay = Math.min(
+        reconnectMaxMs,
+        reconnectBaseMs * Math.pow(2, attempt - 1)
+      );
+      setSseState("reconnecting");
+      setSseBanner(
+        message ??
+          `Live board stream interrupted. Reconnecting in ${Math.max(1, Math.round(delay / 1000))}s…`
+      );
+      reconnectTimer = window.setTimeout(() => {
+        if (!disposed) {
+          void connect();
+        }
+      }, delay);
+    };
+
+    const connect = async () => {
+      if (disposed) return;
+      activeController = new AbortController();
+      const { signal } = activeController;
+
+      setSseState(attempt === 0 ? "connecting" : "reconnecting");
+
+      const baseUrl = apiClient.swarmBoardEventsUrl(selectedSwarmId);
+      const sinceSeq = lastSeqRef.current;
+      const url = sinceSeq > 0 ? `${baseUrl}?since=${sinceSeq}` : baseUrl;
+
+      const headers = new Headers({
+        Accept: "text/event-stream",
+        "Cache-Control": "no-cache",
+      });
+      const resumeId = lastEventIdRef.current ?? (sinceSeq > 0 ? String(sinceSeq) : null);
+      if (resumeId) {
+        headers.set("Last-Event-ID", resumeId);
+      }
+
+      let response: Response;
+      try {
+        response = await sseFetch(url, {
+          method: "GET",
+          headers,
+          credentials: "same-origin",
+          cache: "no-store",
+          signal,
+        });
+      } catch (err) {
+        if (disposed || signal.aborted || isAbortError(err)) return;
+        scheduleReconnect();
+        return;
+      }
+
+      if (disposed || signal.aborted) return;
+
+      if (!response.ok) {
+        let errCode = `http_${response.status}`;
+        try {
+          const parsed = (await response.json()) as { error?: unknown };
+          if (typeof parsed.error === "string") errCode = parsed.error;
+        } catch {
+          // Ignore non-JSON body.
+        }
+        const msg = mapPlainLanguageError(response.status, errCode);
+        if (response.status === 401 || response.status === 403) {
+          setSseState("offline");
+          setSseBanner(msg);
+          return;
+        }
+        scheduleReconnect(msg);
+        return;
+      }
+
+      attempt = 0;
+      setSseState("live");
+      setSseBanner(null);
+
+      try {
+        if (response.body && typeof response.body.getReader === "function") {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          while (!disposed && !signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              buffer += decoder.decode(value, { stream: true });
+              const normalized = buffer.replace(/\r\n/g, "\n");
+              const parts = normalized.split("\n\n");
+              buffer = parts.pop() ?? "";
+              for (const part of parts) {
+                const parsed = parseSseBlock(part);
+                if (parsed) {
+                  enqueueSseEvent(parsed);
+                }
+              }
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            const parsed = parseSseBlock(buffer);
+            if (parsed) enqueueSseEvent(parsed);
+          }
+        } else {
+          const fullText = await response.text();
+          for (const part of fullText.replace(/\r\n/g, "\n").split("\n\n")) {
+            const parsed = parseSseBlock(part);
+            if (parsed) enqueueSseEvent(parsed);
+          }
+        }
+      } catch (err) {
+        if (disposed || signal.aborted || isAbortError(err)) return;
+        scheduleReconnect();
+        return;
+      }
+
+      if (!disposed && !signal.aborted) {
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        flushQueuedSseEvents();
+        scheduleReconnect();
+      }
+    };
+
+    void connect();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      pendingSseEventsRef.current = [];
+      activeController?.abort();
+    };
+  }, [
+    apiClient,
+    selectedSwarmId,
+    sseFetch,
+    enqueueSseEvent,
+    flushQueuedSseEvents,
+    reconnectBaseMs,
+    reconnectMaxMs,
+  ]);
+
+  // Close More popover on outside click / Escape
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (
+        moreWrapRef.current &&
+        !moreWrapRef.current.contains(event.target as Node)
+      ) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
+
+  // Sync native <dialog> modals
+  useEffect(() => {
+    syncDialogOpen(archiveDialogRef.current, archiveTarget !== null);
+  }, [archiveTarget]);
+
+  useEffect(() => {
+    syncDialogOpen(hireDialogRef.current, hireOpen);
+  }, [hireOpen]);
+
+  // Auto-expand textarea height
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(200, Math.max(60, el.scrollHeight))}px`;
+  }, [draft]);
+
+  // Derived collections
+  const activeMembers = useMemo(
+    () => members.filter((m) => !m.archived),
+    [members]
+  );
+  const archivedMembers = useMemo(
+    () => members.filter((m) => m.archived),
+    [members]
+  );
+
+  const memberRoleMap = useMemo(() => {
+    const map = new Map<string, SwarmMember>();
+    for (const m of members) {
+      map.set(m.name, m);
+    }
+    return map;
+  }, [members]);
+
+  const modelOptions = useMemo(() => {
+    const set = new Set<string>();
+    if (policy.defaultModel) set.add(policy.defaultModel);
+    for (const m of availableModelsProp ?? []) set.add(m);
+    for (const m of activeSwarm?.availableModels ?? []) set.add(m);
+    for (const member of members) {
+      if (member.model) set.add(member.model);
+    }
+    return Array.from(set);
+  }, [policy.defaultModel, availableModelsProp, activeSwarm, members]);
+
+  // Post counts per kind
+  const kindCounts = useMemo(() => {
+    const counts: Record<BoardFilterKind, number> = {
+      all: posts.length,
+      message: 0,
+      brief: 0,
+      decision: 0,
+      review: 0,
+      budget: 0,
+      system: 0,
+    };
+    for (const post of posts) {
+      counts[post.kind] += 1;
+    }
+    return counts;
+  }, [posts]);
+
+  const filteredPosts = useMemo(() => {
+    if (filterKind === "all") return posts;
+    return posts.filter((p) => p.kind === filterKind);
+  }, [posts, filterKind]);
+
+  const hiddenPostCount = Math.max(0, filteredPosts.length - visibleLimit);
+  const visiblePosts = useMemo(
+    () =>
+      hiddenPostCount > 0
+        ? filteredPosts.slice(filteredPosts.length - visibleLimit)
+        : filteredPosts,
+    [filteredPosts, hiddenPostCount, visibleLimit]
+  );
+
+  const activeMoreFilter = MORE_FILTER_KINDS.find((k) => k.id === filterKind);
+
+  // @mention autocomplete candidates (active members + @all + @coordinator)
+  const mentionCandidates = useMemo(() => {
+    const list: Array<{ handle: string; detail: string }> = [
+      ...activeMembers.map((m) => ({
+        handle: m.name,
+        detail: m.roleTitle,
+      })),
+      { handle: "coordinator", detail: "Swarm coordinator" },
+      { handle: "all", detail: "Notify all active agents" },
+    ];
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return list.filter(
+      (item) =>
+        item.handle.toLowerCase().includes(q) ||
+        item.detail.toLowerCase().includes(q)
+    );
+  }, [activeMembers, mentionQuery]);
+
+  const updateMentionAutocomplete = (value: string, caret: number) => {
+    const beforeCaret = value.slice(0, caret);
+    const match = ACTIVE_MENTION_QUERY_RE.exec(beforeCaret);
+    if (!match) {
+      setMentionQuery(null);
+      setMentionStartIndex(-1);
+      setMentionIndex(0);
+      return;
+    }
+    const query = match[1] ?? "";
+    const atPos = beforeCaret.length - query.length - 1;
+    setMentionQuery(query);
+    setMentionStartIndex(atPos);
+    setMentionIndex(0);
+  };
+
+  const applyMentionCandidate = (handle: string) => {
+    const el = textareaRef.current;
+    const caret = el?.selectionStart ?? draft.length;
+    if (mentionStartIndex < 0) return;
+
+    const before = draft.slice(0, mentionStartIndex);
+    const after = draft.slice(caret);
+    const inserted = `@${handle} `;
+    const nextValue = `${before}${inserted}${after}`;
+
+    setDraft(nextValue);
+    setMentionQuery(null);
+    setMentionStartIndex(-1);
+    setMentionIndex(0);
+
+    const nextCaret = before.length + inserted.length;
+    window.requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  // Composer submit with deterministic request_id reused across retries
+  const submitBoardPost = async () => {
+    const targetSwarmId = selectedSwarmId;
+    if (!targetSwarmId || submittingPost) return;
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      setComposerError("Enter a message before posting to the board.");
+      return;
+    }
+
+    if (!draftRequestIdRef.current) {
+      draftRequestIdRef.current = generateRequestId("post");
+    }
+    const requestId = draftRequestIdRef.current;
+
+    setSubmittingPost(true);
+    setComposerError(null);
+
+    try {
+      const res = await apiClient.postBoardMessage<unknown>(targetSwarmId, {
+        body: trimmed,
+        kind: postKind,
+        request_id: requestId,
+      });
+
+      if (activeSwarmIdRef.current !== targetSwarmId) return;
+
+      const returnedPost = normalizePost(res);
+      if (returnedPost) {
+        setPosts((prev) => mergePosts(prev, [returnedPost]));
+        if (returnedPost.seq > lastSeqRef.current) {
+          lastSeqRef.current = returnedPost.seq;
+          lastEventIdRef.current = String(returnedPost.seq);
+        }
+      }
+
+      // Clear draft & rotate request_id only after confirmed success.
+      setDraft("");
+      draftRequestIdRef.current = null;
+      setMentionQuery(null);
+      setMentionStartIndex(-1);
+    } catch (err) {
+      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      // Keep draftRequestIdRef.current intact so retrying is strictly idempotent.
+      const msg =
+        err instanceof ApiError
+          ? err.userMessage
+          : "Unable to post to the board. Retry to send with the same request ID.";
+      setComposerError(msg);
+      notify?.(msg, "error");
+    } finally {
+      setSubmittingPost(false);
+    }
+  };
+
+  const handleComposerFormSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void submitBoardPost();
+  };
+
+  const handleComposerKeyDown = (
+    event: ReactKeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      setMentionQuery(null);
+      void submitBoardPost();
+      return;
+    }
+
+    if (mentionQuery !== null && mentionCandidates.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionIndex(
+          (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
+        );
+      } else if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+        if (chosen) {
+          applyMentionCandidate(chosen.handle);
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+      }
+    }
+  };
+
+  // Per-bot scoped mutation helper
+  const runScopedBotAction = async (
+    botName: string,
+    pendingLabel: string,
+    payload: Record<string, unknown>,
+    applyLocalFallback: (prev: SwarmMember) => SwarmMember,
+    successToast: string
+  ) => {
+    const targetSwarmId = selectedSwarmId;
+    if (!targetSwarmId) return;
+    if (pendingByBot[botName]) return;
+
+    setPendingByBot((prev) => ({ ...prev, [botName]: pendingLabel }));
+    setBotErrorByName((prev) => ({ ...prev, [botName]: undefined }));
+
+    try {
+      const res = await apiClient.request<unknown>(
+        "POST",
+        `/me/swarms/${encodeURIComponent(targetSwarmId)}/members`,
+        { body: payload }
+      );
+      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      const resRec = asRecord(res);
+      const returnedMember = resRec ? asRecord(resRec.member) ?? (typeof resRec.name === "string" ? resRec : null) : null;
+
+      if (returnedMember) {
+        setMembers((prev) => mergeMemberPatch(prev, returnedMember, policy));
+      } else {
+        setMembers((prev) =>
+          prev.map((m) => (m.name === botName ? applyLocalFallback(m) : m))
+        );
+      }
+      notify?.(successToast, "ok");
+    } catch (err) {
+      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      const msg =
+        err instanceof ApiError
+          ? err.userMessage
+          : `Unable to update @${botName}. Try again in a moment.`;
+      setBotErrorByName((prev) => ({ ...prev, [botName]: msg }));
+      notify?.(msg, "error");
+    } finally {
+      setPendingByBot((prev) => {
+        const next = { ...prev };
+        delete next[botName];
+        return next;
+      });
+    }
+  };
+
+  const handleTogglePause = (member: SwarmMember) => {
+    const nextPaused = !member.paused;
+    void runScopedBotAction(
+      member.name,
+      nextPaused ? "pause" : "resume",
+      {
+        action: nextPaused ? "pause" : "resume",
+        name: member.name,
+      },
+      (m) => ({ ...m, paused: nextPaused }),
+      nextPaused ? `Paused @${member.name}.` : `Resumed @${member.name}.`
+    );
+  };
+
+  const handleConfirmArchive = async () => {
+    if (!archiveTarget) return;
+    const target = archiveTarget;
+    setArchiveTarget(null);
+    await runScopedBotAction(
+      target.name,
+      "archive",
+      {
+        action: "archive",
+        name: target.name,
+      },
+      (m) => ({ ...m, archived: true, paused: true }),
+      `Archived @${target.name}.`
+    );
+  };
+
+  const handleRestoreBot = (member: SwarmMember) => {
+    void runScopedBotAction(
+      member.name,
+      "restore",
+      {
+        action: "restore",
+        name: member.name,
+      },
+      (m) => ({ ...m, archived: false, paused: false }),
+      `Restored @${member.name}.`
+    );
+  };
+
+  const handleModelSelection = (member: SwarmMember, nextModel: string) => {
+    if (!nextModel || nextModel === (member.model ?? policy.defaultModel)) {
+      setPendingMeteredModel((prev) => {
+        const next = { ...prev };
+        delete next[member.name];
+        return next;
+      });
+      return;
+    }
+
+    if (
+      policy.requireOptInForMetered &&
+      isMeteredModel(nextModel, policy, member)
+    ) {
+      setPendingMeteredModel((prev) => ({ ...prev, [member.name]: nextModel }));
+      return;
+    }
+
+    void runScopedBotAction(
+      member.name,
+      "model",
+      {
+        action: "set_model",
+        name: member.name,
+        model: nextModel,
+        meteredOptIn: false,
+      },
+      (m) => ({ ...m, model: nextModel, fallbackActive: false }),
+      `Switched @${member.name} to ${nextModel}.`
+    );
+  };
+
+  const handleConfirmMeteredModel = (member: SwarmMember) => {
+    const nextModel = pendingMeteredModel[member.name];
+    if (!nextModel) return;
+    setPendingMeteredModel((prev) => {
+      const next = { ...prev };
+      delete next[member.name];
+      return next;
+    });
+    void runScopedBotAction(
+      member.name,
+      "model",
+      {
+        action: "set_model",
+        name: member.name,
+        model: nextModel,
+        meteredOptIn: true,
+      },
+      (m) => ({ ...m, model: nextModel, fallbackActive: false }),
+      `Switched @${member.name} to metered model ${nextModel}.`
+    );
+  };
+
+  // Origin-pinned postMessage deep-link + callback for Open transcript / Focus worktree
+  const dispatchBridgeMessage = useCallback(
+    (msg: RuntimeBridgeMessage) => {
+      onBridgeMessage?.(msg);
+      if (typeof document !== "undefined") {
+        const runtimeFrame = document.querySelector<HTMLIFrameElement>(
+          'iframe[data-anvil-runtime="true"]'
+        );
+        if (runtimeFrame?.contentWindow) {
+          runtimeFrame.contentWindow.postMessage(msg, resolvedRuntimeOrigin);
+        }
+      }
+    },
+    [onBridgeMessage, resolvedRuntimeOrigin]
+  );
+
+  const handleOpenTranscript = (member: SwarmMember) => {
+    if (!member.conversation) return;
+    onOpenConversation?.(member.conversation, member.name);
+    dispatchBridgeMessage({
+      type: "anvil:open-conversation",
+      payload: { conversationKey: member.conversation },
+    });
+    notify?.(`Opening transcript for @${member.name}.`, "ok");
+  };
+
+  const handleFocusWorktree = useCallback(
+    (worktreePath: string, branch: string) => {
+      dispatchBridgeMessage({
+        type: "anvil:focus-worktree",
+        payload: { path: worktreePath, branch },
+      });
+      notify?.(`Focused worktree ${worktreePath}.`, "ok");
+    },
+    [dispatchBridgeMessage, notify]
+  );
+
+  // Hire role submission
+  const hireNeedsMeteredOptIn =
+    policy.requireOptInForMetered && isMeteredModel(hireModel, policy);
+
+  const openHireModal = () => {
+    setHireName("");
+    setHireRoleId("implementer");
+    setHireWorkspaceMode("branch");
+    setHireModel(policy.defaultModel);
+    setHireMaxTokens(String(policy.defaultMaxTokens ?? 200000));
+    setHireOnLimit(policy.defaultOnLimit);
+    setHireMeteredOptIn(false);
+    setHireError(null);
+    hireRequestIdRef.current = generateRequestId("hire");
+    setHireOpen(true);
+  };
+
+  const handleHireSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const targetSwarmId = selectedSwarmId;
+    if (!targetSwarmId || hireSubmitting) return;
+
+    const cleanName = hireName.trim().toLowerCase();
+    if (!SAFE_MEMBER_NAME_RE.test(cleanName)) {
+      setHireError(
+        "Handle must start with a lowercase letter or digit and use only a-z, 0-9, -, or _ (max 32 chars)."
+      );
+      return;
+    }
+
+    const parsedMaxTokens = Number.parseInt(hireMaxTokens.trim(), 10);
+    if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
+      setHireError("Max tokens must be a non-negative integer.");
+      return;
+    }
+
+    if (hireNeedsMeteredOptIn && !hireMeteredOptIn) {
+      setHireError(
+        "Confirm metered provider opt-in before hiring a bot on a metered model."
+      );
+      return;
+    }
+
+    const requestId =
+      hireRequestIdRef.current ?? (hireRequestIdRef.current = generateRequestId("hire"));
+
+    setHireSubmitting(true);
+    setHireError(null);
+
+    try {
+      const res = await apiClient.request<unknown>(
+        "POST",
+        `/me/swarms/${encodeURIComponent(targetSwarmId)}/members`,
+        {
+          body: {
+            action: "hire",
+            name: cleanName,
+            roleId: hireRoleId.trim() || "implementer",
+            workspaceMode: hireWorkspaceMode,
+            model: hireModel.trim() || policy.defaultModel,
+            budget: {
+              allowedProviders: policy.allowedProviders,
+              maxTokens: parsedMaxTokens,
+              onLimit: hireOnLimit,
+            },
+            meteredOptIn: hireNeedsMeteredOptIn ? hireMeteredOptIn : false,
+            request_id: requestId,
+          },
+        }
+      );
+
+      if (activeSwarmIdRef.current !== targetSwarmId) return;
+
+      const resRec = asRecord(res);
+      const returnedMember = resRec
+        ? asRecord(resRec.member) ?? (typeof resRec.name === "string" ? resRec : null)
+        : null;
+
+      if (returnedMember) {
+        setMembers((prev) => mergeMemberPatch(prev, returnedMember, policy));
+      } else {
+        const synthetic: SwarmMember = {
+          name: cleanName,
+          roleId: hireRoleId.trim() || "implementer",
+          roleTitle:
+            DEFAULT_ROLES.find((r) => r.roleId === hireRoleId)?.label.split(" (")[0] ??
+            hireRoleId,
+          roleSource: "local",
+          conversation: null,
+          workspaceMode: hireWorkspaceMode,
+          worktreePath: null,
+          model: hireModel.trim() || policy.defaultModel,
+          budget: {
+            allowedProviders: policy.allowedProviders,
+            maxTokens: parsedMaxTokens,
+            onLimit: hireOnLimit,
+          },
+          tokensUsed: 0,
+          paused: false,
+          fallbackActive: false,
+          archived: false,
+          joinedAt: Date.now(),
+        };
+        setMembers((prev) =>
+          prev.some((m) => m.name === cleanName) ? prev : [...prev, synthetic]
+        );
+      }
+
+      setHireOpen(false);
+      hireRequestIdRef.current = null;
+      notify?.(`Hired @${cleanName} (${hireRoleId}).`, "ok");
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.userMessage
+          : "Unable to hire that role right now. Review the form and try again.";
+      setHireError(msg);
+    } finally {
+      setHireSubmitting(false);
+    }
+  };
+
+  // Export replay snapshot
+  const handleExportReplay = async () => {
+    if (!selectedSwarmId || exportingReplay) return;
+    setExportingReplay(true);
+
+    try {
+      let content: string;
+      let filename = `swarm-${selectedSwarmId}-board.jsonl`;
+      let mimeType = "application/x-ndjson";
+
+      try {
+        const payload = await apiClient.getSwarmReplay<unknown>(selectedSwarmId);
+        if (typeof payload === "string") {
+          content = payload;
+        } else {
+          const rec = asRecord(payload);
+          if (rec && typeof rec.board_jsonl === "string") {
+            content = rec.board_jsonl;
+          } else {
+            content = JSON.stringify(payload, null, 2);
+            filename = `swarm-${selectedSwarmId}-replay.json`;
+            mimeType = "application/json";
+          }
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "invalid_json") {
+          // Handle raw application/x-ndjson replay stream from swarmbridge.
+          const replayUrl = apiClient
+            .swarmBoardEventsUrl(selectedSwarmId)
+            .replace(/\/board\/events$/, "/replay");
+          const rawRes = await sseFetch(replayUrl, {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store",
+          });
+          if (!rawRes.ok) {
+            throw new ApiError(
+              rawRes.status,
+              `http_${rawRes.status}`,
+              mapPlainLanguageError(rawRes.status)
+            );
+          }
+          content = await rawRes.text();
+        } else {
+          throw err;
+        }
+      }
+
+      if (
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function" &&
+        typeof document !== "undefined"
+      ) {
+        const blob = new Blob([content], { type: mimeType });
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(objectUrl);
+      }
+
+      notify?.(`Exported replay snapshot (${filename}).`, "ok");
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.userMessage
+          : "Unable to export swarm replay right now.";
+      notify?.(msg, "error");
+    } finally {
+      setExportingReplay(false);
+    }
+  };
+
+  return (
+    <div className="swarm-room" data-testid="swarm-control-room">
+      <header className="swarm-room-header">
+        <div className="swarm-room-title-wrap">
+          <div className="swarm-room-title-row">
+            <h1>State &amp; Swarm Control Room</h1>
+            {selectedSwarmId && (
+              <span
+                className={
+                  swarmStatus === "paused"
+                    ? "stamp stamp-amber"
+                    : swarmStatus === "completed"
+                      ? "stamp stamp-cobalt"
+                      : "stamp"
+                }
+              >
+                {swarmStatus.toUpperCase()}
+              </span>
+            )}
+            {selectedSwarmId && (
+              <span
+                className="sse-pill"
+                role="status"
+                aria-live="polite"
+                data-testid="sse-status"
+              >
+                <span
+                  className={`sse-dot${
+                    sseState === "reconnecting" || sseState === "connecting"
+                      ? " reconnecting"
+                      : sseState === "offline"
+                        ? " offline"
+                        : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {sseState === "live"
+                    ? "Live SSE"
+                    : sseState === "reconnecting"
+                      ? "Reconnecting"
+                      : sseState === "connecting"
+                        ? "Connecting"
+                        : "Offline"}
+                </span>
+              </span>
+            )}
+          </div>
+          <p className="swarm-room-goal">
+            {goal ||
+              "Direct anvil-rs PRDs, task waves, persistent bot roster, and live Agent Message Board."}
+          </p>
+        </div>
+
+        <div className="swarm-room-actions">
+          {swarms.length > 1 && (
+            <label className="swarm-select-wrap">
+              <span className="sr-only">Active swarm board</span>
+              <select
+                className="input input-sm swarm-select"
+                aria-label="Select swarm board"
+                value={selectedSwarmId ?? ""}
+                onChange={(e) => setSelectedSwarmId(e.target.value)}
+              >
+                {swarms.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.id} ({s.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!selectedSwarmId || exportingReplay}
+            aria-busy={exportingReplay}
+            onClick={() => void handleExportReplay()}
+          >
+            {exportingReplay ? "Exporting…" : "Export replay"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!selectedSwarmId}
+            onClick={openHireModal}
+          >
+            + Hire role
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile / Tablet Pane Switcher */}
+      <nav
+        className="swarm-pane-tabs"
+        aria-label="Control Room panes"
+        role="tablist"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === "state"}
+          className={`swarm-pane-tab${mobilePane === "state" ? " active" : ""}`}
+          onClick={() => setMobilePane("state")}
+        >
+          <span>PRDs &amp; Waves</span>
+          <span className="tab-count tabular">{stateSummary.prdCount}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === "board"}
+          className={`swarm-pane-tab${mobilePane === "board" ? " active" : ""}`}
+          onClick={() => setMobilePane("board")}
+        >
+          <span>Board</span>
+          <span className="tab-count tabular">{posts.length}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === "roster"}
+          className={`swarm-pane-tab${mobilePane === "roster" ? " active" : ""}`}
+          onClick={() => setMobilePane("roster")}
+        >
+          <span>Bots</span>
+          <span className="tab-count tabular">{activeMembers.length}</span>
+        </button>
+      </nav>
+
+      {/* 3-Pane Workbench Grid */}
+      <div className="swarm-grid">
+        {/* Pane 1: anvil-rs PRDs & Task Waves */}
+        <div
+          className={`swarm-pane${mobilePane !== "state" ? " pane-hidden-mobile" : ""}`}
+        >
+          <StatePanel
+            api={apiClient}
+            onFocusWorktree={handleFocusWorktree}
+            onSummaryChange={setStateSummary}
+          />
+        </div>
+
+        {/* Pane 2: Agent Message Board */}
+        <section
+          className={`swarm-pane${mobilePane !== "board" ? " pane-hidden-mobile" : ""}`}
+          aria-label="Agent Message Board"
+          data-testid="board-pane"
+        >
+          <div className="pane-head">
+            <h2 className="pane-head-title">Agent Message Board</h2>
+            <span className="mono-muted tabular">
+              {selectedSwarmId ? `${posts.length} posts · ${selectedSwarmId}` : "No board selected"}
+            </span>
+          </div>
+
+          {swarmError ? (
+            <div className="pane-scroll">
+              <div className="swarm-empty" role="alert" data-testid="swarm-error">
+                <span className="stamp stamp-red">
+                  {swarmError.status === 403 ? "Access Denied" : "Swarm Unavailable"}
+                </span>
+                <h3>
+                  {swarmError.status === 403
+                    ? "Not authorized for this bench swarm"
+                    : "Swarm control service unavailable"}
+                </h3>
+                <p>{swarmError.message}</p>
+                {swarmError.status !== 403 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setReloadTick((t) => t + 1)}
+                  >
+                    Retry connection
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : loadingSwarms && !selectedSwarmId ? (
+            <div className="pane-scroll">
+              <div className="inline-alert" role="status" aria-live="polite">
+                Loading persistent bot swarms…
+              </div>
+            </div>
+          ) : !selectedSwarmId ? (
+            <div className="pane-scroll">
+              <div className="swarm-empty" data-testid="swarm-empty">
+                <span className="stamp stamp-muted">Zero Swarms</span>
+                <h3>No active swarm boards in this bench</h3>
+                <p>
+                  Initialize a PRD or start a persistent swarm in your bench to
+                  coordinate @prd-lead, @implementer, and @verifier over the
+                  shared board.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setReloadTick((t) => t + 1)}
+                >
+                  Refresh swarms
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 4 Primary Filter Tabs + More Popover */}
+              <div className="board-toolbar">
+                <div
+                  className="board-filters"
+                  role="tablist"
+                  aria-label="Filter board posts"
+                >
+                  {PRIMARY_FILTER_TABS.map((tab) => {
+                    const isActive = filterKind === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        className={`seg-btn${isActive ? " active" : ""}`}
+                        onClick={() => {
+                          setFilterKind(tab.id);
+                          setMoreOpen(false);
+                        }}
+                      >
+                        <span>{tab.label}</span>
+                        <span className="tab-count tabular">
+                          {kindCounts[tab.id]}
+                        </span>
+                      </button>
+                    );
+                  })}
+
+                  <div className="board-more-wrap" ref={moreWrapRef}>
+                    <button
+                      type="button"
+                      className={`seg-btn${activeMoreFilter ? " active" : ""}`}
+                      aria-haspopup="menu"
+                      aria-expanded={moreOpen}
+                      aria-controls="board-more-menu"
+                      onClick={() => setMoreOpen((prev) => !prev)}
+                    >
+                      <span>
+                        {activeMoreFilter
+                          ? `More: ${activeMoreFilter.label} ▾`
+                          : "More ▾"}
+                      </span>
+                    </button>
+
+                    {moreOpen && (
+                      <div
+                        id="board-more-menu"
+                        className="board-more-menu"
+                        role="menu"
+                        aria-label="Additional post filters"
+                      >
+                        {MORE_FILTER_KINDS.map((item) => {
+                          const isSelected = filterKind === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              className={`board-more-item${isSelected ? " active" : ""}`}
+                              onClick={() => {
+                                setFilterKind(item.id);
+                                setMoreOpen(false);
+                              }}
+                            >
+                              <span>{item.label}</span>
+                              <span className="tab-count tabular">
+                                {kindCounts[item.id]}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {sseBanner && (
+                <div
+                  className={`inline-alert ${sseState === "offline" ? "error" : "warn"}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {sseBanner}
+                </div>
+              )}
+
+              {/* Windowed, Monotonic #seq Feed */}
+              <div
+                className="board-feed"
+                role="log"
+                aria-live="polite"
+                aria-label="Board post stream"
+                data-testid="board-feed"
+              >
+                {hiddenPostCount > 0 && (
+                  <div className="board-window-bar">
+                    <span className="mono-muted tabular">
+                      Showing latest {visiblePosts.length} of{" "}
+                      {filteredPosts.length} posts ({hiddenPostCount} earlier
+                      windowed)
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        setVisibleLimit((prev) => prev + windowSize)
+                      }
+                    >
+                      Load earlier posts
+                    </button>
+                  </div>
+                )}
+
+                {visiblePosts.length === 0 ? (
+                  <div
+                    className="swarm-empty"
+                    data-testid="board-filtered-empty"
+                  >
+                    <span className="stamp stamp-muted">No Posts</span>
+                    <h3>
+                      {filterKind === "all"
+                        ? "Board is ready for your first post"
+                        : `No ${filterKind} posts yet`}
+                    </h3>
+                    <p>
+                      {filterKind === "all"
+                        ? "Send a brief or @mention a persistent bot below to wake it on the board."
+                        : "Switch back to All to inspect the full Agent Message Board timeline."}
+                    </p>
+                    {filterKind !== "all" && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setFilterKind("all")}
+                      >
+                        Show all posts
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  visiblePosts.map((post) => {
+                    const stamp = postKindStamp(post.kind);
+                    const authorMember = memberRoleMap.get(post.from);
+                    return (
+                      <article
+                        key={post.seq}
+                        className={`board-post${
+                          post.kind === "budget"
+                            ? " board-post-budget"
+                            : post.kind === "system"
+                              ? " board-post-system"
+                              : ""
+                        }`}
+                        data-testid={`board-post-${post.seq}`}
+                        data-post-kind={post.kind}
+                      >
+                        <div className="board-seq">#{post.seq}</div>
+                        <div className="board-post-main">
+                          <div className="board-post-head">
+                            <div className="board-post-meta">
+                              <span className="board-author">
+                                {post.from.startsWith("@")
+                                  ? post.from
+                                  : `@${post.from}`}
+                              </span>
+                              {authorMember && (
+                                <span className="mono-muted">
+                                  {authorMember.roleTitle}
+                                </span>
+                              )}
+                              <span className={stamp.className}>
+                                {stamp.label}
+                              </span>
+                            </div>
+                            <time className="board-time">
+                              {formatPostTime(post.at)}
+                            </time>
+                          </div>
+                          <p className="board-body">
+                            {renderSafePostBody(post.body)}
+                          </p>
+                        </div>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Board Composer Form */}
+              <form
+                className="board-composer"
+                onSubmit={handleComposerFormSubmit}
+                aria-label="Post to Agent Message Board"
+              >
+                {composerError && (
+                  <div className="inline-alert error" role="alert">
+                    {composerError}
+                  </div>
+                )}
+
+                <div className="composer-input-wrap">
+                  {mentionQuery !== null && mentionCandidates.length > 0 && (
+                    <div
+                      className="mention-popover"
+                      role="listbox"
+                      aria-label="Mention suggestions"
+                      data-testid="mention-autocomplete"
+                    >
+                      {mentionCandidates.map((item, idx) => (
+                        <button
+                          key={item.handle}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === mentionIndex}
+                          className="mention-option"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyMentionCandidate(item.handle);
+                          }}
+                        >
+                          <span className="mention-handle">@{item.handle}</span>
+                          <span className="mono-muted">{item.detail}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <label className="sr-only" htmlFor="swarm-composer-input">
+                    Board message
+                  </label>
+                  <textarea
+                    id="swarm-composer-input"
+                    ref={textareaRef}
+                    className="textarea composer-textarea"
+                    placeholder="Coordinate on the board… Type @ to mention a bot, @coordinator, or @all"
+                    value={draft}
+                    disabled={submittingPost}
+                    onChange={(event) => {
+                      const nextVal = event.target.value;
+                      setDraft(nextVal);
+                      setComposerError(null);
+                      if (!nextVal.trim()) {
+                        draftRequestIdRef.current = null;
+                      }
+                      updateMentionAutocomplete(
+                        nextVal,
+                        event.target.selectionStart ?? nextVal.length
+                      );
+                    }}
+                    onKeyDown={handleComposerKeyDown}
+                    rows={2}
+                  />
+                </div>
+
+                <div className="composer-footer">
+                  <div className="composer-controls">
+                    <label className="sr-only" htmlFor="swarm-composer-kind">
+                      Post category
+                    </label>
+                    <select
+                      id="swarm-composer-kind"
+                      className="input input-sm composer-kind-select"
+                      value={postKind}
+                      disabled={submittingPost}
+                      onChange={(e) =>
+                        setPostKind(e.target.value as BoardPostKind)
+                      }
+                    >
+                      {COMPOSER_KINDS.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="composer-shortcut-hint">
+                      ⌘/Ctrl+Enter to send
+                    </span>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={submittingPost || !draft.trim()}
+                    aria-busy={submittingPost}
+                  >
+                    {submittingPost ? "Posting…" : "Post to board"}
+                  </button>
+                </div>
+              </form>
+            </>
+          )}
+        </section>
+
+        {/* Pane 3: Persistent Bot Roster */}
+        <section
+          className={`swarm-pane${mobilePane !== "roster" ? " pane-hidden-mobile" : ""}`}
+          aria-label="Persistent Bot Roster"
+          data-testid="roster-pane"
+        >
+          <div className="pane-head">
+            <h2 className="pane-head-title">Persistent Bot Roster</h2>
+            <span className="mono-muted tabular">
+              {activeMembers.length} / {policy.maxWorkers} active
+            </span>
+          </div>
+
+          <div className="pane-scroll">
+            {!selectedSwarmId ? (
+              <div className="swarm-empty">
+                <p>Select or start a swarm to manage persistent bots.</p>
+              </div>
+            ) : (
+              <>
+                {activeMembers.length === 0 ? (
+                  <div className="swarm-empty" data-testid="roster-empty">
+                    <span className="stamp stamp-muted">No Active Bots</span>
+                    <h3>No active bots enrolled</h3>
+                    <p>
+                      Hire a persistent role such as @prd-lead, @impl-1, or
+                      @verifier to begin coordinating on the board.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={openHireModal}
+                    >
+                      + Hire role
+                    </button>
+                  </div>
+                ) : (
+                  <div className="roster-list">
+                    {activeMembers.map((member) => {
+                      const pendingAction = pendingByBot[member.name];
+                      const isBotBusy = Boolean(pendingAction);
+                      const botError = botErrorByName[member.name];
+                      const pendingMetered = pendingMeteredModel[member.name];
+                      const maxTokens = member.budget.maxTokens;
+                      const ratio =
+                        maxTokens > 0
+                          ? Math.min(100, Math.round((member.tokensUsed / maxTokens) * 100))
+                          : 0;
+                      const meterClass =
+                        ratio >= 95
+                          ? "meter danger"
+                          : ratio >= 75
+                            ? "meter warn"
+                            : "meter";
+                      const resolvedModel =
+                        pendingMetered ?? member.model ?? policy.defaultModel;
+
+                      return (
+                        <article
+                          key={member.name}
+                          className={`bot-card ${roleColorClass(member.roleId)}`}
+                          data-testid={`bot-card-${member.name}`}
+                        >
+                          <div className="bot-card-top">
+                            <div className="bot-identity">
+                              <span className="bot-name">@{member.name}</span>
+                              <span className="bot-role-title">
+                                {member.roleTitle}
+                              </span>
+                            </div>
+                            <div className="bot-stamps">
+                              {member.paused ? (
+                                <span className="stamp stamp-amber">PAUSED</span>
+                              ) : (
+                                <span className="stamp">ACTIVE</span>
+                              )}
+                              {member.fallbackActive && (
+                                <span className="stamp stamp-amber">
+                                  FALLBACK LOCAL
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="bot-provenance">
+                            <span
+                              className={
+                                member.roleSource === "anvil.state"
+                                  ? "provenance-badge"
+                                  : "chip"
+                              }
+                            >
+                              {member.roleSource}
+                            </span>
+                            <span className="chip">{member.workspaceMode}</span>
+                          </div>
+
+                          {member.worktreePath && (
+                            <div className="bot-worktree">
+                              wt: {member.worktreePath}
+                            </div>
+                          )}
+
+                          <div className="bot-budget">
+                            <div className="bot-budget-row">
+                              <span>Tokens</span>
+                              <span
+                                className="bot-budget-strong"
+                                data-testid={`bot-tokens-${member.name}`}
+                              >
+                                {formatTokens(member.tokensUsed)} /{" "}
+                                {maxTokens > 0
+                                  ? formatTokens(maxTokens)
+                                  : "policy"}
+                              </span>
+                            </div>
+                            <div
+                              className={meterClass}
+                              role="progressbar"
+                              aria-label={`Token budget for @${member.name}`}
+                              aria-valuenow={member.tokensUsed}
+                              aria-valuemin={0}
+                              aria-valuemax={maxTokens || 1}
+                            >
+                              <span style={{ width: `${ratio}%` }} />
+                            </div>
+                            <div className="bot-budget-row">
+                              <span>On limit: {member.budget.onLimit}</span>
+                              <span>{ratio}%</span>
+                            </div>
+                          </div>
+
+                          <div className="bot-model-row">
+                            <label
+                              className="label"
+                              htmlFor={`bot-model-${member.name}`}
+                            >
+                              Model
+                            </label>
+                            <select
+                              id={`bot-model-${member.name}`}
+                              className="input input-sm"
+                              aria-label={`Model for @${member.name}`}
+                              value={resolvedModel}
+                              disabled={isBotBusy}
+                              onChange={(e) =>
+                                handleModelSelection(member, e.target.value)
+                              }
+                            >
+                              {modelOptions.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                  {policy.requireOptInForMetered &&
+                                  isMeteredModel(opt, policy, member)
+                                    ? " (metered)"
+                                    : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {pendingMetered && (
+                            <div
+                              className="bot-metered-confirm"
+                              role="alert"
+                              data-testid={`metered-warning-${member.name}`}
+                            >
+                              <span>
+                                <strong>Metered provider warning:</strong>{" "}
+                                <code>{pendingMetered}</code> requires explicit
+                                metered opt-in under workspace policy.
+                              </span>
+                              <div className="bot-metered-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  disabled={isBotBusy}
+                                  onClick={() =>
+                                    handleConfirmMeteredModel(member)
+                                  }
+                                >
+                                  Confirm metered switch
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={isBotBusy}
+                                  onClick={() =>
+                                    setPendingMeteredModel((prev) => {
+                                      const next = { ...prev };
+                                      delete next[member.name];
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {botError && (
+                            <div className="inline-alert error" role="alert">
+                              {botError}
+                            </div>
+                          )}
+
+                          <div className="bot-actions">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBotBusy || !member.conversation}
+                              aria-label={`Open transcript for @${member.name}`}
+                              title={
+                                member.conversation
+                                  ? `Open transcript ${member.conversation}`
+                                  : "Transcript unavailable until bot starts"
+                              }
+                              onClick={() => handleOpenTranscript(member)}
+                            >
+                              Open transcript
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBotBusy}
+                              aria-busy={
+                                pendingAction === "pause" ||
+                                pendingAction === "resume"
+                              }
+                              aria-label={
+                                member.paused
+                                  ? `Resume @${member.name}`
+                                  : `Pause @${member.name}`
+                              }
+                              onClick={() => handleTogglePause(member)}
+                            >
+                              {pendingAction === "pause"
+                                ? "Pausing…"
+                                : pendingAction === "resume"
+                                  ? "Resuming…"
+                                  : member.paused
+                                    ? "Resume"
+                                    : "Pause"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger-outline"
+                              disabled={isBotBusy}
+                              aria-busy={pendingAction === "archive"}
+                              aria-label={`Archive @${member.name}`}
+                              onClick={() => setArchiveTarget(member)}
+                            >
+                              {pendingAction === "archive"
+                                ? "Archiving…"
+                                : "Archive"}
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Collapsible Archived Agents Disclosure */}
+                <div
+                  className="archived-disclosure"
+                  data-testid="archived-agents-section"
+                >
+                  <button
+                    type="button"
+                    className="archived-toggle"
+                    aria-expanded={archivedOpen}
+                    aria-controls="archived-agents-list"
+                    onClick={() => setArchivedOpen((prev) => !prev)}
+                  >
+                    <span>Archived agents ({archivedMembers.length})</span>
+                    <span aria-hidden="true">{archivedOpen ? "▴" : "▾"}</span>
+                  </button>
+
+                  {archivedOpen && (
+                    <div id="archived-agents-list" className="archived-body">
+                      {archivedMembers.length === 0 ? (
+                        <p className="muted" data-testid="archived-empty">
+                          No archived agents in this swarm.
+                        </p>
+                      ) : (
+                        archivedMembers.map((member) => {
+                          const pendingAction = pendingByBot[member.name];
+                          const isBotBusy = Boolean(pendingAction);
+                          return (
+                            <article
+                              key={member.name}
+                              className="bot-card bot-card-archived"
+                              data-testid={`archived-bot-${member.name}`}
+                            >
+                              <div className="bot-card-top">
+                                <div className="bot-identity">
+                                  <span className="bot-name">
+                                    @{member.name}
+                                  </span>
+                                  <span className="bot-role-title">
+                                    {member.roleTitle}
+                                  </span>
+                                </div>
+                                <span className="stamp stamp-muted">
+                                  ARCHIVED
+                                </span>
+                              </div>
+                              <div className="bot-budget-row">
+                                <span>Tokens used</span>
+                                <span>{formatTokens(member.tokensUsed)}</span>
+                              </div>
+                              <div className="bot-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={isBotBusy}
+                                  aria-busy={pendingAction === "restore"}
+                                  aria-label={`Restore @${member.name}`}
+                                  onClick={() => handleRestoreBot(member)}
+                                >
+                                  {pendingAction === "restore"
+                                    ? "Restoring…"
+                                    : "Restore"}
+                                </button>
+                              </div>
+                            </article>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Confirm Archive <dialog> */}
+      <dialog
+        ref={archiveDialogRef}
+        className="dialog dialog-sm"
+        aria-labelledby={archiveTitleId}
+        onCancel={(event) => {
+          event.preventDefault();
+          setArchiveTarget(null);
+        }}
+        data-testid="archive-dialog"
+      >
+        {archiveTarget && (
+          <div className="dialog-shell">
+            <div className="dialog-head">
+              <h2 id={archiveTitleId}>Archive @{archiveTarget.name}?</h2>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Close archive dialog"
+                onClick={() => setArchiveTarget(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="dialog-body">
+              <p>
+                Archiving <strong>@{archiveTarget.name}</strong> pauses its
+                wakeup loop and moves it to <strong>Archived agents</strong>.
+                Its conversation history and board posts are preserved, and you
+                can restore it at any time.
+              </p>
+            </div>
+            <div className="dialog-foot">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setArchiveTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleConfirmArchive()}
+              >
+                Confirm archive
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
+
+      {/* + Hire Role <dialog> */}
+      <dialog
+        ref={hireDialogRef}
+        className="dialog dialog-md"
+        aria-labelledby={hireTitleId}
+        onCancel={(event) => {
+          event.preventDefault();
+          if (!hireSubmitting) setHireOpen(false);
+        }}
+        data-testid="hire-dialog"
+      >
+        {hireOpen && (
+          <form className="dialog-shell" onSubmit={(e) => void handleHireSubmit(e)}>
+            <div className="dialog-head">
+              <h2 id={hireTitleId}>Hire persistent bot role</h2>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={hireSubmitting}
+                aria-label="Close hire dialog"
+                onClick={() => setHireOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="dialog-body">
+              {hireError && (
+                <div className="inline-alert error" role="alert">
+                  {hireError}
+                </div>
+              )}
+
+              <div className="form-grid-2">
+                <div>
+                  <label className="label" htmlFor="hire-bot-name">
+                    Bot handle
+                  </label>
+                  <input
+                    id="hire-bot-name"
+                    className="input"
+                    type="text"
+                    placeholder="e.g. impl-2"
+                    value={hireName}
+                    onChange={(e) => setHireName(e.target.value)}
+                    required
+                  />
+                  <span className="hint">
+                    Lowercase a-z, 0-9, -, _ (no @ prefix)
+                  </span>
+                </div>
+
+                <div>
+                  <label className="label" htmlFor="hire-bot-role">
+                    Role
+                  </label>
+                  <select
+                    id="hire-bot-role"
+                    className="input"
+                    value={hireRoleId}
+                    onChange={(e) => {
+                      const nextRole = e.target.value;
+                      setHireRoleId(nextRole);
+                      const matched = DEFAULT_ROLES.find(
+                        (r) => r.roleId === nextRole
+                      );
+                      if (matched) {
+                        setHireWorkspaceMode(matched.workspaceMode);
+                      }
+                    }}
+                  >
+                    {DEFAULT_ROLES.map((r) => (
+                      <option key={r.roleId} value={r.roleId}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="form-grid-2">
+                <div>
+                  <label className="label" htmlFor="hire-workspace-mode">
+                    Workspace mode
+                  </label>
+                  <select
+                    id="hire-workspace-mode"
+                    className="input"
+                    value={hireWorkspaceMode}
+                    onChange={(e) =>
+                      setHireWorkspaceMode(e.target.value as WorkspaceMode)
+                    }
+                  >
+                    <option value="inherit">inherit (read-only/shared)</option>
+                    <option value="branch">branch (isolated clone)</option>
+                    <option value="share">share (isolated worktree)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="label" htmlFor="hire-bot-model">
+                    Model
+                  </label>
+                  <select
+                    id="hire-bot-model"
+                    className="input"
+                    value={hireModel}
+                    onChange={(e) => {
+                      setHireModel(e.target.value);
+                      setHireMeteredOptIn(false);
+                    }}
+                  >
+                    {modelOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                        {policy.requireOptInForMetered &&
+                        isMeteredModel(opt, policy)
+                          ? " (metered)"
+                          : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="form-grid-2">
+                <div>
+                  <label className="label" htmlFor="hire-max-tokens">
+                    Max tokens
+                  </label>
+                  <input
+                    id="hire-max-tokens"
+                    className="input tabular"
+                    type="number"
+                    min={0}
+                    step={10000}
+                    value={hireMaxTokens}
+                    onChange={(e) => setHireMaxTokens(e.target.value)}
+                    required
+                  />
+                  <span className="hint">Default: 200,000 tokens</span>
+                </div>
+
+                <div>
+                  <label className="label" htmlFor="hire-on-limit">
+                    On token limit
+                  </label>
+                  <select
+                    id="hire-on-limit"
+                    className="input"
+                    value={hireOnLimit}
+                    onChange={(e) =>
+                      setHireOnLimit(e.target.value as BudgetLimitAction)
+                    }
+                  >
+                    <option value="pause">pause (halt &amp; alert)</option>
+                    <option value="fallback-local">
+                      fallback-local (switch to local default)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              {hireNeedsMeteredOptIn && (
+                <div className="inline-alert warn" role="alert">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={hireMeteredOptIn}
+                      onChange={(e) => setHireMeteredOptIn(e.target.checked)}
+                    />
+                    <span>
+                      I acknowledge that <code>{hireModel}</code> uses a metered
+                      provider and opt in for this bot.
+                    </span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            <div className="dialog-foot">
+              <button
+                type="button"
+                className="btn"
+                disabled={hireSubmitting}
+                onClick={() => setHireOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={hireSubmitting}
+                aria-busy={hireSubmitting}
+              >
+                {hireSubmitting ? "Hiring…" : "Hire bot"}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+    </div>
+  );
+}
+
+export default SwarmBoard;
