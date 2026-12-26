@@ -22,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/fakoli/anvil-bench/internal/config"
 )
@@ -410,9 +411,9 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
+	socketInfo := p.createdSocketInfo
+	p.createdSocketInfo = nil
 	p.mu.Unlock()
-
-	socketInfo := p.takeCreatedSocketInfo()
 
 	srvErr := p.server.Shutdown(ctx)
 	var lnErr error
@@ -459,9 +460,9 @@ func (p *Proxy) Close() error {
 	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
+	socketInfo := p.createdSocketInfo
+	p.createdSocketInfo = nil
 	p.mu.Unlock()
-
-	socketInfo := p.takeCreatedSocketInfo()
 
 	srvErr := p.server.Close()
 	var lnErr error
@@ -481,14 +482,6 @@ func (p *Proxy) Close() error {
 		return srvErr
 	}
 	return lnErr
-}
-
-func (p *Proxy) takeCreatedSocketInfo() os.FileInfo {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	info := p.createdSocketInfo
-	p.createdSocketInfo = nil
-	return info
 }
 
 // tryAcquireTunnelSlot reserves one CONNECT tunnel slot without blocking.
@@ -1250,21 +1243,26 @@ func (p *Proxy) bindUnixSocket(absPath string, mode os.FileMode) (*net.UnixListe
 	stageSock := filepath.Join(stageDir, "s")
 
 	if len(stageSock) <= linuxSunPathMax {
-		return p.bindViaStagingDir(dirFD, leaf, absPath, stageName, stageDir, stageSock, mode, gid)
+		return p.bindViaStagingDir(dirFD, leaf, absPath, stageName, stageSock, mode, gid)
 	}
 	return p.bindWithRestrictiveUmask(absPath, mode, gid)
 }
 
-func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageDir, stageSock string, mode os.FileMode, gid int) (*net.UnixListener, os.FileInfo, error) {
+func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageSock string, mode os.FileMode, gid int) (*net.UnixListener, os.FileInfo, error) {
 	if err := syscall.Mkdirat(dirFD, stageName, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("egress: create 0700 staging dir: %w", err)
 	}
-	stageLinked := true
+	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	stageFD, err := openatNoEINTR(dirFD, stageName, dirFlags)
+	if err != nil {
+		_ = unlinkatFlags(dirFD, stageName, atRemoveDir)
+		return nil, nil, fmt.Errorf("egress: open staging dir: %w", err)
+	}
+	// All staging cleanup is anchored to the verified directory fds.
 	cleanupStage := func() {
-		if stageLinked {
-			_ = os.Remove(stageSock)
-		}
-		_ = os.Remove(stageDir)
+		_ = unlinkatFlags(stageFD, "s", 0)
+		_ = syscall.Close(stageFD)
+		_ = unlinkatFlags(dirFD, stageName, atRemoveDir)
 	}
 	// umask can only narrow Mkdirat's mode; enforce exactly 0700.
 	if err := syscall.Fchmodat(dirFD, stageName, 0o700, 0); err != nil {
@@ -1288,7 +1286,7 @@ func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageDir,
 			return fail("egress: chown staging socket group: %w", err)
 		}
 	}
-	if err := os.Chmod(stageSock, mode); err != nil {
+	if err := syscall.Fchmodat(stageFD, "s", uint32(mode.Perm()), 0); err != nil {
 		return fail("egress: chmod staging socket: %w", err)
 	}
 	stageInfo, err := os.Lstat(stageSock)
@@ -1296,28 +1294,15 @@ func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageDir,
 		return fail("egress: lstat staging socket: %w", err)
 	}
 
-	// Publish without replacing: link(2) fails with EEXIST if anything
-	// appeared at absPath after the stale check.
-	if err := syscall.Link(stageSock, absPath); err != nil {
-		switch {
-		case errors.Is(err, syscall.EEXIST):
+	// Publish atomically without replacing: linkat(2) fails with EEXIST if
+	// anything appeared at the leaf after the stale check. Filesystems that
+	// cannot hard-link sockets fail closed rather than falling back to a
+	// replacing rename.
+	if err := linkatNoReplace(stageFD, "s", dirFD, leaf); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
 			return fail("%w: socket path was created concurrently", ErrSocketInUse)
-		case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS):
-			// Filesystems without hard-link support: re-verify the leaf is
-			// still absent, then rename into place.
-			if again, inspectErr := inspectSocketLeaf(dirFD, leaf, absPath); inspectErr != nil || again != nil {
-				if inspectErr == nil {
-					inspectErr = fmt.Errorf("%w: socket path was created concurrently", ErrSocketInUse)
-				}
-				return fail("%w", inspectErr)
-			}
-			if err := syscall.Renameat(dirFD, stageName+"/s", dirFD, leaf); err != nil {
-				return fail("egress: publish socket: %w", err)
-			}
-			stageLinked = false
-		default:
-			return fail("egress: publish socket: %w", err)
 		}
+		return fail("egress: publish socket (atomic no-replace link): %w", err)
 	}
 	cleanupStage()
 
@@ -1328,6 +1313,52 @@ func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageDir,
 		return nil, nil, err
 	}
 	return ul, info, nil
+}
+
+// atRemoveDir is Linux AT_REMOVEDIR (identical on every Linux architecture).
+const atRemoveDir = 0x200
+
+// linkatNoReplace hard-links olddirfd/oldname to newdirfd/newname without
+// following symlinks; it never replaces an existing newname (EEXIST).
+func linkatNoReplace(olddirfd int, oldname string, newdirfd int, newname string) error {
+	oldp, err := syscall.BytePtrFromString(oldname)
+	if err != nil {
+		return err
+	}
+	newp, err := syscall.BytePtrFromString(newname)
+	if err != nil {
+		return err
+	}
+	for {
+		_, _, errno := syscall.Syscall6(syscall.SYS_LINKAT,
+			uintptr(olddirfd), uintptr(unsafe.Pointer(oldp)),
+			uintptr(newdirfd), uintptr(unsafe.Pointer(newp)), 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+}
+
+// unlinkatFlags wraps unlinkat(2) with flags (0 or atRemoveDir).
+func unlinkatFlags(dirfd int, name string, flags int) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	for {
+		_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags))
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
 }
 
 // bindWithRestrictiveUmask binds directly at absPath under a serialized 0077
@@ -1713,16 +1744,23 @@ func (r *LoopbackUDSRelay) Serve(ctx context.Context) error {
 			}
 			// Transient failures (EMFILE, ENFILE, ECONNABORTED, ...) must not
 			// kill the relay: back off exponentially (5ms..1s) and retry.
+			// Permanent errors stop the relay.
+			if !isTransientAcceptError(err) {
+				r.wg.Wait()
+				return err
+			}
 			backoff = nextAcceptBackoff(backoff)
 			timer := time.NewTimer(backoff)
 			select {
 			case <-timer.C:
+				continue
 			case <-ctx.Done():
-				timer.Stop()
 			case <-r.done:
-				timer.Stop()
 			}
-			continue
+			timer.Stop()
+			_ = r.Close()
+			r.wg.Wait()
+			return nil
 		}
 		backoff = 0
 
@@ -1790,6 +1828,37 @@ func (r *LoopbackUDSRelay) Close() error {
 		_ = c.Close()
 	}
 	return lnErr
+}
+
+// transientAcceptErrnos are accept(2) failures that clear on their own
+// (descriptor or memory pressure, aborted handshakes, interrupts).
+var transientAcceptErrnos = []syscall.Errno{
+	syscall.EMFILE,
+	syscall.ENFILE,
+	syscall.ECONNABORTED,
+	syscall.EAGAIN,
+	syscall.EWOULDBLOCK,
+	syscall.EINTR,
+	syscall.ENOBUFS,
+	syscall.ENOMEM,
+}
+
+// isTransientAcceptError reports whether an Accept error is worth retrying.
+func isTransientAcceptError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, errno := range transientAcceptErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	var temporary interface{ Temporary() bool }
+	return errors.As(err, &temporary) && temporary.Temporary()
 }
 
 // nextAcceptBackoff doubles prev within [acceptBackoffMin, acceptBackoffMax].

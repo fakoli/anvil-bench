@@ -691,6 +691,7 @@ func TestNextAcceptBackoff(t *testing.T) {
 type flakyListener struct {
 	net.Listener
 	failures atomic.Int32 // remaining transient failures; <0 means forever
+	err      error        // injected error (defaults to EMFILE)
 	closed   atomic.Bool
 	mu       sync.Mutex
 	times    []time.Time
@@ -706,6 +707,9 @@ func (f *flakyListener) Accept() (net.Conn, error) {
 	if n := f.failures.Load(); n != 0 {
 		if n > 0 {
 			f.failures.Add(-1)
+		}
+		if f.err != nil {
+			return nil, f.err
 		}
 		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
 	}
@@ -823,5 +827,104 @@ func TestRelayBackoffInterruptedByContextCancel(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("Serve did not stop promptly while backing off")
+	}
+}
+
+func TestRelayReturnsPermanentAcceptErrors(t *testing.T) {
+	echo := startUnixEcho(t)
+	relay, err := NewLoopbackUDSRelay("127.0.0.1:0", echo)
+	if err != nil {
+		t.Fatalf("NewLoopbackUDSRelay: %v", err)
+	}
+	defer relay.Close()
+	permanent := &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EINVAL)}
+	flaky := &flakyListener{Listener: relay.listener, err: permanent}
+	flaky.failures.Store(-1)
+	relay.mu.Lock()
+	relay.listener = flaky
+	relay.mu.Unlock()
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- relay.Serve(context.Background()) }()
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("Serve returned %v, want permanent EINVAL", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve kept retrying a permanent Accept error")
+	}
+}
+
+func TestIsTransientAcceptError(t *testing.T) {
+	wrap := func(errno syscall.Errno) error {
+		return &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", errno)}
+	}
+	for _, errno := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ECONNABORTED, syscall.EAGAIN, syscall.EINTR, syscall.ENOBUFS, syscall.ENOMEM} {
+		if !isTransientAcceptError(wrap(errno)) {
+			t.Errorf("%v: want transient", errno)
+		}
+	}
+	for _, err := range []error{nil, wrap(syscall.EINVAL), wrap(syscall.EBADF), errors.New("boom"), net.ErrClosed} {
+		if isTransientAcceptError(err) {
+			t.Errorf("%v: want permanent", err)
+		}
+	}
+}
+
+func TestStagedPublishNeverReplacesConcurrentlyCreatedPath(t *testing.T) {
+	dir := abTempDir(t)
+	sock := filepath.Join(dir, "egress.sock")
+	p := newUDSProxy(t, Config{BindAddr: sock, SocketGroup: "bench-proxy"})
+	p.lookupGroup = func(string) (int, error) { return os.Getgid(), nil }
+	p.chownFn = func(path string, uid, gid int) error {
+		// Simulate a competing creator winning the race after the stale check.
+		if err := os.WriteFile(sock, []byte("intruder"), 0o600); err != nil {
+			t.Errorf("plant competing file: %v", err)
+		}
+		return os.Lchown(path, uid, gid)
+	}
+	if _, err := p.Listen(); !errors.Is(err, ErrSocketInUse) {
+		t.Fatalf("concurrent creation: want ErrSocketInUse, got %v", err)
+	}
+	data, err := os.ReadFile(sock)
+	if err != nil || string(data) != "intruder" {
+		t.Fatalf("competing file was replaced: %q %v", data, err)
+	}
+	if names := dirEntries(t, dir); len(names) != 1 {
+		t.Fatalf("staging leftovers after failed publish: %v", names)
+	}
+}
+
+func TestLinkatNoReplace(t *testing.T) {
+	dir := abTempDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b"), []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := linkatNoReplace(fd, "a", fd, "b"); !errors.Is(err, syscall.EEXIST) {
+		t.Fatalf("linkat over existing: want EEXIST, got %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "b")); string(data) != "b" {
+		t.Fatalf("existing target replaced: %q", data)
+	}
+	if err := linkatNoReplace(fd, "a", fd, "c"); err != nil {
+		t.Fatalf("linkat new name: %v", err)
+	}
+	if err := unlinkatFlags(fd, "c", 0); err != nil {
+		t.Fatalf("unlinkat: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "d"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unlinkatFlags(fd, "d", atRemoveDir); err != nil {
+		t.Fatalf("unlinkat AT_REMOVEDIR: %v", err)
 	}
 }

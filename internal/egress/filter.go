@@ -130,12 +130,12 @@ var ipv6GlobalUnicastPrefix = netip.MustParsePrefix("2000::/3")
 
 // Non-public / special-purpose / transition IPv6 prefixes carved out of 2000::/3.
 var deniedIPv6Prefixes = mustParsePrefixes(
-	"2001::/23",     // IETF Protocol Assignments (RFC 2928 / RFC 6890), incl. 2001:5::/32 EID
-	"2001::/32",     // Teredo tunneling (RFC 4380)
-	"2001:2::/48",   // Benchmarking (RFC 5180)
-	"2001:10::/28",  // Deprecated ORCHID (RFC 4843)
-	"2001:20::/28",  // ORCHIDv2 (RFC 7343)
-	"2001:30::/28",  // Drone Remote ID (RFC 9374)
+	// IETF Protocol Assignments (RFC 2928 / RFC 6890). Covers Teredo
+	// 2001::/32 (RFC 4380), benchmarking 2001:2::/48 (RFC 5180), LISP EID
+	// 2001:5::/32 (RFC 9299), ORCHID 2001:10::/28 (RFC 4843), ORCHIDv2
+	// 2001:20::/28 (RFC 7343), Drone Remote ID 2001:30::/28 (RFC 9374), and
+	// every unallocated sub-block.
+	"2001::/23",
 	"2001:db8::/32", // Documentation (RFC 3849)
 	"2002::/16",     // 6to4 transition (RFC 3056)
 	"3fff::/20",     // Documentation (RFC 9637)
