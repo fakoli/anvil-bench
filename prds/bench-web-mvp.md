@@ -170,18 +170,34 @@ Implement the default post-login workspace featuring the Architectural Title-Blo
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T504: Build Benches & Invites and tabbed Capabilities workspaces
+### T504: Build Benches & Invites workspace
 
 **Feature:** F002
 **Priority:** medium
-**Likely files:** web/src/views/Benches.tsx, web/src/views/Capabilities.tsx, web/src/views/Benches.test.tsx
+**Likely files:** web/src/views/Benches.tsx, web/src/views/Benches.test.tsx
 **Dependencies:** T502
 
-Implement `16 GiB` volume and `524k`-inode meters, toolchain chips, shared guest bench cards, visual invite link create/copy/revoke (`<dialog>`), and tabbed **Capabilities** (Router API Keys with model search/`Select all / Clear` and `/v1/models` dirty fix, Personal Memory idle blur-lock preserving unsaved edits across tab switches, CLI/SSH, and Account).
+Implement the **Benches & Invites** workspace displaying `16 GiB` volume and `524k`-inode meters, toolchain chips, shared guest bench cards with 1-click switching, and visual invite link create/copy/revoke (`<dialog>`).
 
 **Acceptance criteria:**
 - When an owner creates or revokes an invite link, then the UI updates active links and displays copyable `/_anvil/join/` paths cleanly.
-- When a user edits a Memory Review draft and simulates a tab blur-lock, then resuming restores the exact unsaved text without data loss.
+- When a user has zero invites or switches to an unauthorized bench, then clear empty or `403` error states display.
+
+**Verification:**
+- `npm --prefix web test` (covers 1, 2)
+
+### T510: Build tabbed Capabilities workspace (Router API Keys, Memory blur-lock, CLI/SSH, Account)
+
+**Feature:** F002
+**Priority:** high
+**Likely files:** web/src/views/Capabilities.tsx, web/src/views/Capabilities.test.tsx
+**Dependencies:** T502
+
+Implement the tabbed **Capabilities** workspace covering Router API Keys (model search + `Select all / Clear`, consistent `/v1/models` dirty tracking, one-time masked reveal, `<dialog>` revoke), Personal Memory (idle blur-lock preserving unsaved edits across tab switches), CLI/SSH device login, and Account security links.
+
+**Acceptance criteria:**
+- When a user filters models, toggles `Select all / Clear`, or revokes a key in Router API Keys, then dirty tracking matches `/v1/models` accurately and revocation requires `<dialog>` confirmation.
+- When a user edits a Memory Review draft and triggers tab blur-lock, then resuming restores the exact unsaved text without data loss.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
@@ -202,45 +218,76 @@ Implement the 3-pane `anvil-rs` PRDs/waves + `#seq` Agent Message Board (4 prima
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T506: Build admin-only Operator Console
+### T506: Build Operator Console — Users, Grants, Create User, and Router Approvals
 
 **Feature:** F002
 **Priority:** critical
-**Likely files:** web/src/views/AdminConsole.tsx, web/src/views/AdminConsole.test.tsx
+**Likely files:** web/src/views/AdminUsers.tsx, web/src/views/AdminApprovals.tsx, web/src/views/AdminUsers.test.tsx
 **Dependencies:** T502
 
-Implement the 4-tab Operator Console separated from personal tools: **Users & Grants** (search, `+ Create user` modal, collapsed row drawers, dirty-checked inline Save, 0-service allowed when disabled, typed-username `<dialog>` Delete), **Router Approvals**, **Fleet & Storage** (confirmed Start/Stop/Revoke/Upgrade), and **Edge & Health**.
+Implement the admin-only **Users & Grants** tab (search, `+ Create user` modal with initial grants and password-setup email dispatch, collapsed row drawers, dirty-checked inline Save allowing 0 services when disabled, typed-username `<dialog>` Delete) and the dedicated **Router Approvals** queue separated from personal Router API Keys.
 
 **Acceptance criteria:**
-- When an operator creates a user, approves a router request, or triggers a confirmed sandbox `upgrade`, then `bench-api` receives schema-valid JSON and the UI updates inline state cleanly.
-- When a `403` response is returned for a non-admin session, then the Operator Console displays an access-denied screen without exposing fleet data.
+- When an operator creates a user, saves grants, deletes a user after typing the username, or approves/declines a router request, then `bench-api` receives schema-valid JSON and the UI updates inline state cleanly.
+- When a `403` response is returned for a non-admin session, then an access-denied screen renders without exposing user records.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T507: Build `anvil.bench-shell` reskin plugin and `bench-proxy` HTML interstitials
+### T511: Build Operator Console — Fleet, Storage, and Edge/Cert Health
+
+**Feature:** F002
+**Priority:** high
+**Likely files:** web/src/views/AdminFleet.tsx, web/src/views/AdminHealth.tsx, web/src/views/AdminFleet.test.tsx
+**Dependencies:** T502
+
+Implement the admin-only **Fleet & Storage** tab (`max_sandboxes` and `/data` gauges, guest sandbox table with `<dialog>`-confirmed Start/Stop/Revoke/Upgrade actions) and **Edge & Health** tab (Cloudflare Tunnel, Caddy TLS leaf, Connect 24h cert restart window, daemon liveness, and latest verified backup drill).
+
+**Acceptance criteria:**
+- When an operator views Fleet & Storage or triggers a confirmed sandbox `upgrade`, then gauges, staleness stamps, and action responses update cleanly.
+- When a non-admin caller receives `403` or a health probe fails, then an access-denied or degraded indicator renders cleanly without leaking tenant telemetry.
+
+**Verification:**
+- `npm --prefix web test` (covers 1, 2)
+
+### T507: Build zero-fork `anvil.bench-shell` Pi Roam `1.11.0` reskin and `postMessage` bridge plugin
 
 **Feature:** F003
 **Priority:** high
-**Likely files:** plugins/anvil-bench-shell/web.tsx, plugins/anvil-bench-shell/theme.css, internal/proxy/interstitials.go, internal/proxy/interstitials_test.go
+**Likely files:** plugins/anvil-bench-shell/package.json, plugins/anvil-bench-shell/web.tsx, plugins/anvil-bench-shell/theme.css, plugins/anvil-bench-shell/web.test.ts
 **Dependencies:** T501
 
-Implement the zero-fork root-owned Pi Roam `1.11.0` plugin using `HostKeepsSignIn`, `TitleBarView` (`home: null`, `account: null`), `'self'`-hosted Elanor CSS overrides for Vellum Drafting / Blueprint Night, and origin-pinned `postMessage`, plus content-negotiated `Accept: text/html` Vellum-styled cross-site invite confirmations and plain-language `403`/`503` recovery pages in `bench-proxy`.
+Implement the zero-fork root-owned Pi Roam `1.11.0` plugin using `HostKeepsSignIn`, `TitleBarView` (`home: null`, `account: null`), `'self'`-hosted Elanor CSS overrides for Vellum Drafting / Blueprint Night, and origin-pinned `window.postMessage` using `RuntimeBridgeMessage`.
 
 **Acceptance criteria:**
-- When `anvil.bench-shell` mounts inside `https://bench.example.test`, then duplicate chrome/sign-out are suppressed and mismatched `event.origin` frames are rejected silently.
-- When a browser sends `Accept: text/html` to a cross-site invite or `503` error path on `bench-proxy`, then styled HTML recovery pages render with zero raw JSON.
+- When `anvil.bench-shell` mounts inside `https://bench.example.test`, then duplicate sign-out/chrome are suppressed and Vellum/Night CSS tokens apply without inline `<style>`.
+- When a `postMessage` frame arrives from any origin other than `https://bench.example.test`, then it is dropped silently.
 
 **Verification:**
-- `go test ./internal/proxy/...` (covers 2)
-- `npm --prefix plugins/anvil-bench-shell test` (covers 1)
+- `npm --prefix plugins/anvil-bench-shell test` (covers 1, 2)
+
+### T509: Build `bench-proxy` Vellum-styled HTML interstitials and error recovery pages
+
+**Feature:** F003
+**Priority:** critical
+**Likely files:** internal/proxy/interstitials.go, internal/proxy/interstitials_test.go
+**Dependencies:** T501
+
+Implement content-negotiated `Accept: text/html` Vellum-styled cross-site invite/switch confirmations and plain-language `403`/`404`/`503` recovery pages in `bench-proxy`, preserving structured JSON for non-HTML API callers.
+
+**Acceptance criteria:**
+- When a browser sends `Accept: text/html` to a cross-site `/_anvil/join/` or `/_anvil/switch/` link, then `bench-proxy` returns a nonce-CSP Vellum confirmation page instead of raw `403` JSON.
+- When `403`/`404`/`503` failures occur, then browsers receive plain-language HTML recovery pages while non-HTML clients continue receiving structured JSON.
+
+**Verification:**
+- `go test ./internal/proxy/...` (covers 1, 2)
 
 ### T508: Build First-Customer MVP E2E qualification and viewport suite
 
 **Feature:** F004
 **Priority:** critical
 **Likely files:** tests/qualification/test_mvp_e2e.py, tests/qualification/test_ui_viewports.py
-**Dependencies:** T503, T504, T505, T506, T507
+**Dependencies:** T503, T504, T505, T506, T507, T509, T510, T511
 
 Author automated E2E qualification verifying two-user isolation, SSRF denial matrix, live WebSocket revocation, `16 GiB` persistence across restart/upgrade, live `anvil-rs` + persistent bot swarm board coordination, origin-pinned `postMessage` bridge, crash-consistent backup/restore drill, and `1280×800` / `390×844` browser rendering checks.
 

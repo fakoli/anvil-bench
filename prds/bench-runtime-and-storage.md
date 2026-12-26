@@ -137,18 +137,34 @@ Implement the 60-second grant reconciler, single-flight `provision.sock` handler
 **Verification:**
 - `go test ./internal/provisioner/...` (covers 1, 2)
 
-### T303: Implement `16 GiB` `ext4` volume manager and crash-consistent backups
+### T303: Implement `16 GiB` `ext4` volume manager and `owners.json` custody
 
 **Feature:** F002
 **Priority:** critical
-**Likely files:** internal/storage/volume.go, internal/storage/backup.go, internal/storage/storage_test.go, deploy/systemd/anvil-bench-backup.timer
+**Likely files:** internal/storage/volume.go, internal/storage/volume_test.go
 **Dependencies:** None
 
-Implement idempotent `16 GiB / 524,288`-inode `ext4` creation, `owners.json` custody checks, verified-retired `.mount` pruning, and crash-consistent backup/restore defaulting to mounted-tree `restic` (with optional `fsfreeze -f` + XFS `cp --reflink=always` + guaranteed `fsfreeze -u` supported).
+Implement idempotent `16 GiB / 524,288`-inode `ext4` creation (`nosuid,nodev`), `owners.json` custody checks, `/data` free-space floor enforcement, and verified-retired `.mount` pruning.
 
 **Acceptance criteria:**
-- When a backup runs on a volume fixture, then `fsfreeze` unfreezes even if copying fails, records `backup_snapshots`, and restores cleanly into an isolated verification path.
-- When a raw copy of a live mounted `.ext4` image is requested or `owners.json` belongs to another principal, then the operation fails closed.
+- When a new guest volume is created or reconciled, then `ext4` formatting enforces `16 GiB / 524,288` inodes with `nosuid,nodev` and prunes only verified-retired `.mount` units.
+- When `owners.json` belongs to another principal or `/data` free space falls below threshold, then volume operations fail closed.
+
+**Verification:**
+- `go test ./internal/storage/...` (covers 1, 2)
+
+### T307: Implement crash-consistent mounted-tree `restic` and `fsfreeze`/reflink backup and restore
+
+**Feature:** F002
+**Priority:** critical
+**Likely files:** internal/storage/backup.go, internal/storage/backup_test.go, deploy/systemd/anvil-bench-backup.timer
+**Dependencies:** T303
+
+Implement crash-consistent backup and isolated restore defaulting to mounted-tree `restic` (encrypted, deduplicated, off-host ready) with optional `fsfreeze -f` + XFS `cp --reflink=always` + guaranteed `fsfreeze -u` in `defer`.
+
+**Acceptance criteria:**
+- When a backup runs on a volume fixture, then mounted-tree `restic` (or `fsfreeze` + reflink with guaranteed unfreeze on failure) records `backup_snapshots` and restores cleanly into an isolated verification path.
+- When a raw copy of a live mounted `.ext4` image is requested, then the backup operation fails closed.
 
 **Verification:**
 - `go test ./internal/storage/...` (covers 1, 2)
@@ -172,7 +188,7 @@ Move and parameterize the two-layer guest image stack (Node `v26.15.1`, Rust `1.
 ### T305: Package `anvil.connect` Ed25519 runtime verifier plugin
 
 **Feature:** F003
-**Priority:** high
+**Priority:** critical
 **Likely files:** adapters/pi-roam/plugin/package.json, adapters/pi-roam/plugin/plugin.json, adapters/pi-roam/plugin/plugin.ts, adapters/pi-roam/plugin/server.ts, adapters/pi-roam/plugin/server.test.mjs
 **Dependencies:** None
 
