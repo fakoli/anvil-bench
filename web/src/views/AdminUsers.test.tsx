@@ -752,18 +752,364 @@ describe("403 Access-Denied Guard — zero user or approval records exposed", ()
     expect(screen.queryByText("anvil/llm.primary")).toBeNull();
   });
 
-  it("enforces zero external CDNs and >= 12px typography in AdminUsers.css", () => {
+  it("keeps Access denied latched when a late GET /admin/users resolves after a mutation 403 (F1)", async () => {
+    let getCount = 0;
+    let resolveLateGet: ((res: Response) => void) | null = null;
+    let lateGetSignal: AbortSignal | null | undefined;
+
+    const mockFetch: typeof fetch = vi.fn((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/users") && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return Promise.resolve(jsonResponse({ users: makeUsers() }));
+        }
+        lateGetSignal = init?.signal;
+        return new Promise<Response>((resolveFn) => {
+          resolveLateGet = resolveFn;
+        });
+      }
+      if (url.includes("/admin/users/") && method === "PATCH") {
+        return Promise.resolve(jsonResponse({ error: "admin_required" }, 403));
+      }
+      return Promise.resolve(jsonResponse({ error: "not_found" }, 404));
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminUsers context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("@alice")).toBeTruthy();
+    });
+
+    // Open drawer, make a dirty edit, start Refresh (in-flight GET), then Save (returns 403)
+    fireEvent.click(screen.getByRole("button", { name: "Edit @alice" }));
+    const inDrawer = within(screen.getByLabelText("Edit settings for @alice"));
+    fireEvent.click(inDrawer.getByLabelText("Grant router:inference for @alice"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(resolveLateGet).not.toBeNull();
+    });
+
+    fireEvent.click(
+      inDrawer.getByRole("button", { name: "Save changes for @alice" })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Access denied")).toBeTruthy();
+    });
+    expect(lateGetSignal?.aborted).toBe(true);
+
+    // Even if the late GET ignores AbortSignal and resolves with user records, Access denied stays latched
+    resolveLateGet!(jsonResponse({ users: makeUsers() }));
+    await waitFor(() => {
+      expect(screen.getByText("Access denied")).toBeTruthy();
+    });
+    expect(screen.queryByText("@alice")).toBeNull();
+    expect(screen.queryByText("@operator")).toBeNull();
+  });
+
+  it("keeps Access denied latched when a late GET /admin/approvals resolves after a decision 403 (F2)", async () => {
+    let getCount = 0;
+    let resolveLateGet: ((res: Response) => void) | null = null;
+    let lateGetSignal: AbortSignal | null | undefined;
+
+    const mockFetch: typeof fetch = vi.fn((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/approvals") && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return Promise.resolve(jsonResponse({ approvals: makeApprovals() }));
+        }
+        lateGetSignal = init?.signal;
+        return new Promise<Response>((resolveFn) => {
+          resolveLateGet = resolveFn;
+        });
+      }
+      if (url.endsWith("/admin/approvals/apr-1") && method === "POST") {
+        return Promise.resolve(jsonResponse({ error: "admin_required" }, 403));
+      }
+      return Promise.resolve(jsonResponse({ error: "not_found" }, 404));
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminApprovals context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("apr-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(resolveLateGet).not.toBeNull();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Approve router request apr-1 for @alice",
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Access denied")).toBeTruthy();
+    });
+    expect(lateGetSignal?.aborted).toBe(true);
+
+    resolveLateGet!(jsonResponse({ approvals: makeApprovals() }));
+    await waitFor(() => {
+      expect(screen.getByText("Access denied")).toBeTruthy();
+    });
+    expect(screen.queryByText("apr-1")).toBeNull();
+    expect(screen.queryByText("@alice")).toBeNull();
+  });
+
+  it("does not turn external Refresh changes into dirty drawer drafts or revert untouched fields (F3)", async () => {
+    let getCount = 0;
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/users") && method === "GET") {
+        getCount += 1;
+        const list = makeUsers();
+        if (getCount >= 2) {
+          list[2] = {
+            ...list[2],
+            role: "admin",
+            grants: ["bench:member", "router:inference"],
+          };
+        }
+        return jsonResponse({ users: list });
+      }
+      if (url.includes("/admin/users/") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        patchBodies.push(body);
+        return jsonResponse({
+          ...makeUsers()[2],
+          role: "admin",
+          grants: (body.grants as string[]) ?? [
+            "bench:member",
+            "router:inference",
+          ],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminUsers context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("@alice")).toBeTruthy();
+    });
+
+    // Open @alice drawer without editing anything
+    fireEvent.click(screen.getByRole("button", { name: "Edit @alice" }));
+    const drawer = screen.getByLabelText("Edit settings for @alice");
+    const inDrawer = within(drawer);
+    const saveBtn = inDrawer.getByRole("button", {
+      name: "Save changes for @alice",
+    }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+
+    // Refresh brings external server changes (role -> admin, added router:inference)
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(
+        (inDrawer.getByLabelText("Account role") as HTMLSelectElement).value
+      ).toBe("admin");
+    });
+
+    // Untouched drawer remains pristine (Save still disabled)
+    expect(saveBtn.disabled).toBe(true);
+    expect(
+      (
+        inDrawer.getByLabelText(
+          "Grant router:inference for @alice"
+        ) as HTMLInputElement
+      ).checked
+    ).toBe(true);
+
+    // Editing only grants sends only grants without reverting externally changed role
+    fireEvent.click(
+      inDrawer.getByLabelText("Grant memory:personal for @alice")
+    );
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(1);
+    });
+    expect(patchBodies[0]).toEqual({
+      grants: ["bench:member", "router:inference", "memory:personal"],
+    });
+  });
+
+  it("discards stale Refresh GETs that resolve after Approve/Decline or user mutations (F4)", async () => {
+    let getCount = 0;
+    let resolveStaleGet: ((res: Response) => void) | null = null;
+
+    const mockFetch: typeof fetch = vi.fn((input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/approvals") && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return Promise.resolve(
+            jsonResponse({ approvals: [makeApprovals()[0]] })
+          );
+        }
+        return new Promise<Response>((resolveFn) => {
+          resolveStaleGet = resolveFn;
+        });
+      }
+      if (url.endsWith("/admin/approvals/apr-1") && method === "POST") {
+        return Promise.resolve(
+          jsonResponse({
+            ...makeApprovals()[0],
+            status: "approved",
+            approved_models: ["anvil/llm.primary", "anvil/llm.fast"],
+            decided_at: "2026-12-26T12:25:00Z",
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({ error: "not_found" }, 404));
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminApprovals context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("apr-1")).toBeTruthy();
+    });
+
+    // Start Refresh GET, then approve apr-1 before the GET resolves
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(resolveStaleGet).not.toBeNull();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Approve router request apr-1 for @alice",
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("No pending router approvals")).toBeTruthy();
+    });
+
+    // Late Refresh resolving with stale pending status must be ignored
+    resolveStaleGet!(jsonResponse({ approvals: [makeApprovals()[0]] }));
+    await waitFor(() => {
+      expect(screen.getByText("No pending router approvals")).toBeTruthy();
+    });
+    expect(
+      screen.queryByRole("button", {
+        name: "Approve router request apr-1 for @alice",
+      })
+    ).toBeNull();
+  });
+
+  it("never renders misleading affirmative empty states when initial load fails (F5, F6)", async () => {
+    const mockFetch: typeof fetch = vi.fn(async () =>
+      jsonResponse({ error: "backend_unavailable" }, 503)
+    );
+    const { context } = makeContext(mockFetch);
+
+    const { unmount } = render(<AdminUsers context={context} />);
+    await waitFor(() => {
+      expect(screen.getByText("User directory unavailable")).toBeTruthy();
+    });
+    expect(screen.queryByText("No user accounts found")).toBeNull();
+    unmount();
+
+    render(<AdminApprovals context={context} />);
+    await waitFor(() => {
+      expect(screen.getByText("Approval queue unavailable")).toBeTruthy();
+    });
+    expect(screen.queryByText("No pending router approvals")).toBeNull();
+  });
+
+  it("handles prototype-named approval IDs safely via Map state (F7)", async () => {
+    const protoApproval: RouterApprovalRequest = {
+      approval_id: "constructor",
+      principal: ALICE_PRINCIPAL,
+      username: "alice",
+      requested_models: ["anvil/llm.primary"],
+      status: "pending",
+      created_at: "2026-12-26T09:15:00Z",
+    };
+
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/approvals") && method === "GET") {
+        return jsonResponse({ approvals: [protoApproval] });
+      }
+      if (url.endsWith("/admin/approvals/constructor") && method === "POST") {
+        return jsonResponse({ ...protoApproval, status: "approved" });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminApprovals context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("constructor")).toBeTruthy();
+    });
+
+    const approveBtn = screen.getByRole("button", {
+      name: "Approve router request constructor for @alice",
+    }) as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(false);
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("No pending router approvals")).toBeTruthy();
+    });
+  });
+
+  it("enforces zero external CDNs and >= 12px typography (resolving var(--text-*) tokens) in AdminUsers.css (F8)", () => {
     const css = readFileSync(
       resolve(process.cwd(), "src/views/AdminUsers.css"),
       "utf8"
     );
+    const tokensCss = readFileSync(
+      resolve(process.cwd(), "src/styles/tokens.css"),
+      "utf8"
+    );
     expect(css).not.toMatch(/https?:\/\//i);
     expect(css).not.toMatch(/@import\s+url/i);
-    const pxSizes = [...css.matchAll(/font-size:\s*(\d+)px/gi)].map((m) =>
-      Number.parseInt(m[1], 10)
+
+    const tokenPxMap = new Map<string, number>();
+    for (const match of tokensCss.matchAll(
+      /(--text-[a-z0-9-]+)\s*:\s*(\d+(?:\.\d+)?)px\s*;/gi
+    )) {
+      tokenPxMap.set(match[1], Number.parseFloat(match[2]));
+    }
+    expect(tokenPxMap.size).toBeGreaterThan(0);
+
+    const fontSizeDecls = [...css.matchAll(/font-size:\s*([^;]+);/gi)].map(
+      (m) => m[1].trim()
     );
-    for (const size of pxSizes) {
-      expect(size).toBeGreaterThanOrEqual(12);
+    expect(fontSizeDecls.length).toBeGreaterThan(0);
+
+    for (const decl of fontSizeDecls) {
+      const varMatch = decl.match(/^var\((--text-[a-z0-9-]+)\)$/i);
+      const pxMatch = decl.match(/^(\d+(?:\.\d+)?)px$/i);
+      const resolvedPx = varMatch
+        ? tokenPxMap.get(varMatch[1])
+        : pxMatch
+          ? Number.parseFloat(pxMatch[1])
+          : undefined;
+      expect(resolvedPx).toBeDefined();
+      expect(resolvedPx!).toBeGreaterThanOrEqual(12);
     }
   });
 });

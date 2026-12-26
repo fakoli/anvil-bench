@@ -38,6 +38,13 @@ interface UserDraft {
   disabled: boolean;
 }
 
+/** Stores ONLY fields explicitly modified by the operator in a row drawer. */
+interface UserDraftPatch {
+  role?: UserRole;
+  grants?: string[];
+  disabled?: boolean;
+}
+
 interface CreateFormState {
   username: string;
   email: string;
@@ -169,12 +176,36 @@ function areGrantsEqual(a: readonly string[], b: readonly string[]): boolean {
   return left.every((val, idx) => val === right[idx]);
 }
 
-function isDraftDirty(user: AdminUser, draft: UserDraft): boolean {
-  return (
-    draft.role !== user.role ||
-    draft.disabled !== user.disabled ||
-    !areGrantsEqual(draft.grants, user.grants)
-  );
+function resolveUserDraft(
+  user: AdminUser,
+  patch: UserDraftPatch | undefined
+): UserDraft {
+  return {
+    role: patch?.role ?? user.role,
+    grants: patch?.grants ?? user.grants,
+    disabled: patch?.disabled ?? user.disabled,
+  };
+}
+
+function prunePatchAgainstUser(
+  user: AdminUser,
+  patch: UserDraftPatch
+): UserDraftPatch | null {
+  const next: UserDraftPatch = {};
+  if (patch.role !== undefined && patch.role !== user.role) {
+    next.role = patch.role;
+  }
+  if (patch.grants !== undefined && !areGrantsEqual(patch.grants, user.grants)) {
+    next.grants = [...patch.grants];
+  }
+  if (patch.disabled !== undefined && patch.disabled !== user.disabled) {
+    next.disabled = patch.disabled;
+  }
+  return next.role !== undefined ||
+    next.grants !== undefined ||
+    next.disabled !== undefined
+    ? next
+    : null;
 }
 
 function isProtectedUser(
@@ -240,14 +271,6 @@ function syncDialogOpen(dlg: HTMLDialogElement | null, open: boolean): void {
   }
 }
 
-function buildUserDraft(user: AdminUser): UserDraft {
-  return {
-    role: user.role,
-    grants: Array.isArray(user.grants) ? [...user.grants] : [],
-    disabled: Boolean(user.disabled),
-  };
-}
-
 function normalizeAdminUser(user: AdminUser): AdminUser {
   return {
     ...user,
@@ -259,6 +282,7 @@ function normalizeAdminUser(user: AdminUser): AdminUser {
 export function AdminUsers({ context }: AdminUsersProps) {
   const { api, session, navigate, notify } = context;
   const isAdminSession = session?.role === "admin";
+  const sessionKey = `${session?.principal ?? ""}:${session?.role ?? ""}`;
 
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState<boolean>(isAdminSession);
@@ -272,18 +296,20 @@ export function AdminUsers({ context }: AdminUsersProps) {
   const [expandedPrincipal, setExpandedPrincipal] = useState<string | null>(
     null
   );
-  const [drafts, setDrafts] = useState<Record<string, UserDraft>>({});
-  const [rowCustomGrants, setRowCustomGrants] = useState<
-    Record<string, string>
-  >({});
+  const [draftPatches, setDraftPatches] = useState<Map<string, UserDraftPatch>>(
+    () => new Map()
+  );
+  const [rowCustomGrants, setRowCustomGrants] = useState<Map<string, string>>(
+    () => new Map()
+  );
   const [rowCustomGrantErrors, setRowCustomGrantErrors] = useState<
-    Record<string, string>
-  >({});
-  const [savingPrincipals, setSavingPrincipals] = useState<
-    Record<string, boolean>
-  >({});
-  const [rowFeedback, setRowFeedback] = useState<Record<string, RowFeedback>>(
-    {}
+    Map<string, string>
+  >(() => new Map());
+  const [savingPrincipals, setSavingPrincipals] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [rowFeedback, setRowFeedback] = useState<Map<string, RowFeedback>>(
+    () => new Map()
   );
   const [bannerFeedback, setBannerFeedback] = useState<RowFeedback | null>(
     null
@@ -310,20 +336,34 @@ export function AdminUsers({ context }: AdminUsersProps) {
   const createUsernameInputRef = useRef<HTMLInputElement | null>(null);
   const deleteConfirmInputRef = useRef<HTMLInputElement | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const loadEpochRef = useRef<number>(0);
+  const accessDeniedRef = useRef<boolean>(!isAdminSession);
 
   const idPrefix = useId();
   const searchInputId = `${idPrefix}-search`;
   const createTitleId = `${idPrefix}-create-title`;
   const deleteTitleId = `${idPrefix}-delete-title`;
 
+  const invalidatePendingLoads = useCallback(() => {
+    loadEpochRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    setLoading(false);
+  }, []);
+
   const clearAllSensitiveState = useCallback((message?: string) => {
+    loadEpochRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    accessDeniedRef.current = true;
+
     setUsers([]);
-    setDrafts({});
+    setDraftPatches(new Map());
     setExpandedPrincipal(null);
-    setRowCustomGrants({});
-    setRowCustomGrantErrors({});
-    setSavingPrincipals({});
-    setRowFeedback({});
+    setRowCustomGrants(new Map());
+    setRowCustomGrantErrors(new Map());
+    setSavingPrincipals(new Set());
+    setRowFeedback(new Map());
     setBannerFeedback(null);
     setCreateOpen(false);
     setCreateForm(INITIAL_CREATE_FORM);
@@ -343,7 +383,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
   const loadUsers = useCallback(
     async (externalSignal?: AbortSignal) => {
-      if (session?.role !== "admin") {
+      if (session?.role !== "admin" || accessDeniedRef.current) {
         clearAllSensitiveState();
         return;
       }
@@ -351,6 +391,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
       loadAbortRef.current?.abort();
       const controller = new AbortController();
       loadAbortRef.current = controller;
+      const epoch = ++loadEpochRef.current;
 
       const onExternalAbort = () => controller.abort();
       if (externalSignal) {
@@ -368,28 +409,46 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
       try {
         const res = await api.listAdminUsers(controller.signal);
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          epoch !== loadEpochRef.current ||
+          accessDeniedRef.current
+        ) {
+          return;
+        }
         const list = Array.isArray(res?.users)
           ? res.users.map(normalizeAdminUser)
           : [];
-        const validPrincipals = new Set(list.map((u) => u.principal));
+        const byPrincipal = new Map(list.map((u) => [u.principal, u]));
+
         setAccessDenied(false);
         setUsers(list);
-        setDrafts((prev) => {
-          const next: Record<string, UserDraft> = {};
-          for (const [principal, draft] of Object.entries(prev)) {
-            if (validPrincipals.has(principal)) {
-              next[principal] = draft;
+        setDraftPatches((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Map<string, UserDraftPatch>();
+          for (const [principal, patch] of prev.entries()) {
+            const refreshedUser = byPrincipal.get(principal);
+            if (!refreshedUser) continue;
+            const pruned = prunePatchAgainstUser(refreshedUser, patch);
+            if (pruned) {
+              next.set(principal, pruned);
             }
           }
           return next;
         });
         setExpandedPrincipal((prev) =>
-          prev && validPrincipals.has(prev) ? prev : null
+          prev && byPrincipal.has(prev) ? prev : null
         );
         setLoading(false);
       } catch (err) {
-        if (controller.signal.aborted || isAbortError(err)) return;
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          epoch !== loadEpochRef.current ||
+          accessDeniedRef.current
+        ) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 403) {
           clearAllSensitiveState(err.userMessage);
           return;
@@ -402,6 +461,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
         );
       } finally {
         externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
       }
     },
     [api, session?.role, clearAllSensitiveState]
@@ -409,18 +471,19 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
   useEffect(() => {
     if (!isAdminSession) {
-      loadAbortRef.current?.abort();
       clearAllSensitiveState();
       return;
     }
 
+    accessDeniedRef.current = false;
+    setAccessDenied(false);
     const controller = new AbortController();
     void loadUsers(controller.signal);
     return () => {
       controller.abort();
       loadAbortRef.current?.abort();
     };
-  }, [isAdminSession, loadUsers, clearAllSensitiveState]);
+  }, [isAdminSession, sessionKey, loadUsers, clearAllSensitiveState]);
 
   useEffect(() => {
     syncDialogOpen(createDialogRef.current, createOpen);
@@ -464,126 +527,158 @@ export function AdminUsers({ context }: AdminUsersProps) {
   }, [users, searchQuery]);
 
   const toggleDrawer = (user: AdminUser) => {
-    if (expandedPrincipal === user.principal) {
-      setExpandedPrincipal(null);
-      return;
-    }
-    setDrafts((prev) => ({
-      ...prev,
-      [user.principal]: prev[user.principal] ?? buildUserDraft(user),
-    }));
-    setExpandedPrincipal(user.principal);
+    setExpandedPrincipal((prev) =>
+      prev === user.principal ? null : user.principal
+    );
   };
 
-  const updateDraft = (
+  const applyDraftField = (
     user: AdminUser,
-    updater: (current: UserDraft) => UserDraft
+    updater: (current: UserDraft, existingPatch: UserDraftPatch) => UserDraftPatch
   ) => {
-    setDrafts((prev) => {
-      const current = prev[user.principal] ?? buildUserDraft(user);
-      return {
-        ...prev,
-        [user.principal]: updater(current),
-      };
+    setDraftPatches((prev) => {
+      const existingPatch = prev.get(user.principal) ?? {};
+      const current = resolveUserDraft(user, existingPatch);
+      const updatedPatch = updater(current, existingPatch);
+      const pruned = prunePatchAgainstUser(user, updatedPatch);
+      const next = new Map(prev);
+      if (pruned) {
+        next.set(user.principal, pruned);
+      } else {
+        next.delete(user.principal);
+      }
+      return next;
     });
     setRowFeedback((prev) => {
-      if (!prev[user.principal]) return prev;
-      const next = { ...prev };
-      delete next[user.principal];
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
       return next;
     });
   };
 
   const handleToggleRowGrant = (user: AdminUser, grant: string) => {
-    updateDraft(user, (current) => {
+    applyDraftField(user, (current, existingPatch) => {
       const exists = current.grants.includes(grant);
       const grants = exists
         ? current.grants.filter((g) => g !== grant)
         : [...current.grants, grant];
-      return { ...current, grants };
+      return { ...existingPatch, grants };
     });
   };
 
   const handleAddRowCustomGrant = (user: AdminUser) => {
-    const raw = (rowCustomGrants[user.principal] ?? "").trim();
+    const raw = (rowCustomGrants.get(user.principal) ?? "").trim();
     if (!raw) {
       return;
     }
     if (!GRANT_PATTERN.test(raw)) {
-      setRowCustomGrantErrors((prev) => ({
-        ...prev,
-        [user.principal]:
-          "Grant must start with lowercase letter/digit and use only a-z, 0-9, ., _, :, /, -.",
-      }));
+      setRowCustomGrantErrors((prev) => {
+        const next = new Map(prev);
+        next.set(
+          user.principal,
+          "Grant must start with lowercase letter/digit and use only a-z, 0-9, ., _, :, /, -."
+        );
+        return next;
+      });
       return;
     }
-    updateDraft(user, (current) => {
+    applyDraftField(user, (current, existingPatch) => {
       if (current.grants.includes(raw)) {
-        return current;
+        return existingPatch;
       }
-      return { ...current, grants: [...current.grants, raw] };
+      return { ...existingPatch, grants: [...current.grants, raw] };
     });
-    setRowCustomGrants((prev) => ({ ...prev, [user.principal]: "" }));
+    setRowCustomGrants((prev) => {
+      const next = new Map(prev);
+      next.delete(user.principal);
+      return next;
+    });
     setRowCustomGrantErrors((prev) => {
-      const next = { ...prev };
-      delete next[user.principal];
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
       return next;
     });
   };
 
   const handleResetRow = (user: AdminUser) => {
-    setDrafts((prev) => ({
-      ...prev,
-      [user.principal]: buildUserDraft(user),
-    }));
-    setRowCustomGrants((prev) => ({ ...prev, [user.principal]: "" }));
+    setDraftPatches((prev) => {
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
+      return next;
+    });
+    setRowCustomGrants((prev) => {
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
+      return next;
+    });
     setRowCustomGrantErrors((prev) => {
-      const next = { ...prev };
-      delete next[user.principal];
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
       return next;
     });
     setRowFeedback((prev) => {
-      const next = { ...prev };
-      delete next[user.principal];
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
       return next;
     });
   };
 
   const handleSaveRow = async (user: AdminUser) => {
-    const draft = drafts[user.principal] ?? buildUserDraft(user);
-    if (!isDraftDirty(user, draft)) {
+    const patch = draftPatches.get(user.principal);
+    if (!patch) {
       return;
     }
+    const draft = resolveUserDraft(user, patch);
     if (!draft.disabled && draft.grants.length === 0) {
-      setRowFeedback((prev) => ({
-        ...prev,
-        [user.principal]: {
+      setRowFeedback((prev) => {
+        const next = new Map(prev);
+        next.set(user.principal, {
           kind: "error",
           message:
             "Active users must have at least 1 service grant. Disable the account to save with 0 grants.",
-        },
-      }));
+        });
+        return next;
+      });
       return;
     }
 
     const payload: UpdateUserRequest = {};
-    if (draft.role !== user.role) {
-      payload.role = draft.role;
+    if (patch.role !== undefined && patch.role !== user.role) {
+      payload.role = patch.role;
     }
-    if (!areGrantsEqual(draft.grants, user.grants)) {
-      payload.grants = [...draft.grants];
+    if (patch.grants !== undefined && !areGrantsEqual(patch.grants, user.grants)) {
+      payload.grants = [...patch.grants];
     }
     if (
-      draft.disabled !== user.disabled ||
+      (patch.disabled !== undefined && patch.disabled !== user.disabled) ||
       (draft.disabled && draft.grants.length === 0)
     ) {
       payload.disabled = draft.disabled;
     }
+    if (
+      payload.role === undefined &&
+      payload.grants === undefined &&
+      payload.disabled === undefined
+    ) {
+      return;
+    }
 
-    setSavingPrincipals((prev) => ({ ...prev, [user.principal]: true }));
+    invalidatePendingLoads();
+    setSavingPrincipals((prev) => {
+      const next = new Set(prev);
+      next.add(user.principal);
+      return next;
+    });
     setRowFeedback((prev) => {
-      const next = { ...prev };
-      delete next[user.principal];
+      if (!prev.has(user.principal)) return prev;
+      const next = new Map(prev);
+      next.delete(user.principal);
       return next;
     });
 
@@ -591,40 +686,51 @@ export function AdminUsers({ context }: AdminUsersProps) {
       const updated = normalizeAdminUser(
         await api.updateAdminUser(user.principal, payload)
       );
+      if (accessDeniedRef.current) {
+        return;
+      }
+      invalidatePendingLoads();
       setUsers((prev) =>
         prev.map((item) =>
           item.principal === updated.principal ? updated : item
         )
       );
-      setDrafts((prev) => ({
-        ...prev,
-        [updated.principal]: buildUserDraft(updated),
-      }));
-      setRowFeedback((prev) => ({
-        ...prev,
-        [updated.principal]: {
+      setDraftPatches((prev) => {
+        const next = new Map(prev);
+        next.delete(updated.principal);
+        return next;
+      });
+      setRowFeedback((prev) => {
+        const next = new Map(prev);
+        next.set(updated.principal, {
           kind: "ok",
           message: `Saved updates for @${updated.username}.`,
-        },
-      }));
+        });
+        return next;
+      });
       notify(`Updated @${updated.username}.`, "ok");
     } catch (err) {
       if (err instanceof ApiError && isSessionAuthzFailure(err)) {
         clearAllSensitiveState(err.userMessage);
         return;
       }
+      if (accessDeniedRef.current) {
+        return;
+      }
       const message =
         err instanceof ApiError
           ? err.userMessage
           : "Unable to save user changes. Try again.";
-      setRowFeedback((prev) => ({
-        ...prev,
-        [user.principal]: { kind: "error", message },
-      }));
+      setRowFeedback((prev) => {
+        const next = new Map(prev);
+        next.set(user.principal, { kind: "error", message });
+        return next;
+      });
     } finally {
       setSavingPrincipals((prev) => {
-        const next = { ...prev };
-        delete next[user.principal];
+        if (!prev.has(user.principal)) return prev;
+        const next = new Set(prev);
+        next.delete(user.principal);
         return next;
       });
     }
@@ -695,10 +801,16 @@ export function AdminUsers({ context }: AdminUsersProps) {
       send_password_setup_email: createForm.sendPasswordSetupEmail,
     };
 
+    invalidatePendingLoads();
     setCreating(true);
     try {
       const created = normalizeAdminUser(await api.createAdminUser(payload));
+      if (accessDeniedRef.current) {
+        return;
+      }
+      invalidatePendingLoads();
       setUsers((prev) => [...prev, created]);
+      setLoadError(null);
       setCreateOpen(false);
       setCreateForm(INITIAL_CREATE_FORM);
       setCreateErrors({});
@@ -710,6 +822,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
     } catch (err) {
       if (err instanceof ApiError && isSessionAuthzFailure(err)) {
         clearAllSensitiveState(err.userMessage);
+        return;
+      }
+      if (accessDeniedRef.current) {
         return;
       }
       setCreateSubmitError(
@@ -754,6 +869,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
       return;
     }
 
+    invalidatePendingLoads();
     setDeleting(true);
     setDeleteError(null);
 
@@ -762,19 +878,25 @@ export function AdminUsers({ context }: AdminUsersProps) {
         confirm_username: deleteConfirmInput,
         confirm: true,
       });
+      if (accessDeniedRef.current) {
+        return;
+      }
+      invalidatePendingLoads();
       const deletedUsername = deleteTarget.username;
       const deletedPrincipal = deleteTarget.principal;
       setUsers((prev) =>
         prev.filter((item) => item.principal !== deletedPrincipal)
       );
-      setDrafts((prev) => {
-        const next = { ...prev };
-        delete next[deletedPrincipal];
+      setDraftPatches((prev) => {
+        if (!prev.has(deletedPrincipal)) return prev;
+        const next = new Map(prev);
+        next.delete(deletedPrincipal);
         return next;
       });
       setRowFeedback((prev) => {
-        const next = { ...prev };
-        delete next[deletedPrincipal];
+        if (!prev.has(deletedPrincipal)) return prev;
+        const next = new Map(prev);
+        next.delete(deletedPrincipal);
         return next;
       });
       if (expandedPrincipal === deletedPrincipal) {
@@ -788,6 +910,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
     } catch (err) {
       if (err instanceof ApiError && isSessionAuthzFailure(err)) {
         clearAllSensitiveState(err.userMessage);
+        return;
+      }
+      if (accessDeniedRef.current) {
         return;
       }
       setDeleteError(
@@ -914,7 +1039,22 @@ export function AdminUsers({ context }: AdminUsersProps) {
           <div className="card" role="status" aria-live="polite">
             <p className="muted">Loading user directory…</p>
           </div>
-        ) : users.length === 0 ? (
+        ) : loadError && users.length === 0 ? (
+          <div className="admin-empty-state">
+            <h2>User directory unavailable</h2>
+            <p>
+              Retry loading user accounts after verifying Control API
+              availability.
+            </p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void loadUsers()}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !loadError && !loading && users.length === 0 ? (
           <div className="admin-empty-state">
             <h2>No user accounts found</h2>
             <p>
@@ -959,9 +1099,10 @@ export function AdminUsers({ context }: AdminUsersProps) {
               <tbody>
                 {filteredUsers.map((user) => {
                   const isExpanded = expandedPrincipal === user.principal;
-                  const draft = drafts[user.principal] ?? buildUserDraft(user);
-                  const dirty = isDraftDirty(user, draft);
-                  const isSaving = Boolean(savingPrincipals[user.principal]);
+                  const patch = draftPatches.get(user.principal);
+                  const draft = resolveUserDraft(user, patch);
+                  const dirty = patch !== undefined;
+                  const isSaving = savingPrincipals.has(user.principal);
                   const { isSelf, isProtectedOperator } = isProtectedUser(
                     user,
                     session?.principal
@@ -971,10 +1112,10 @@ export function AdminUsers({ context }: AdminUsersProps) {
                     !draft.disabled && draft.grants.length === 0;
                   const drawerId = `${idPrefix}-drawer-${user.username}`;
                   const roleSelectId = `${idPrefix}-role-${user.username}`;
-                  const feedback = rowFeedback[user.principal];
-                  const rowGrantOptions = [
-                    ...new Set([...grantCatalog, ...draft.grants]),
-                  ];
+                  const feedback = rowFeedback.get(user.principal);
+                  const rowGrantOptions = isExpanded
+                    ? [...new Set([...grantCatalog, ...draft.grants])]
+                    : [];
 
                   return (
                     <Fragment key={user.principal}>
@@ -1112,10 +1253,14 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                       value={draft.role}
                                       disabled={isSaving || lockPrivilegeFields}
                                       onChange={(event) =>
-                                        updateDraft(user, (cur) => ({
-                                          ...cur,
-                                          role: event.target.value as UserRole,
-                                        }))
+                                        applyDraftField(
+                                          user,
+                                          (_cur, existingPatch) => ({
+                                            ...existingPatch,
+                                            role: event.target
+                                              .value as UserRole,
+                                          })
+                                        )
                                       }
                                     >
                                       <option value="member">Member</option>
@@ -1143,10 +1288,13 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                       disabled={isSaving || lockPrivilegeFields}
                                       aria-label={`Disable @${user.username}`}
                                       onChange={(event) =>
-                                        updateDraft(user, (cur) => ({
-                                          ...cur,
-                                          disabled: event.target.checked,
-                                        }))
+                                        applyDraftField(
+                                          user,
+                                          (_cur, existingPatch) => ({
+                                            ...existingPatch,
+                                            disabled: event.target.checked,
+                                          })
+                                        )
                                       }
                                     />
                                     <span className="admin-checkbox-copy">
@@ -1192,22 +1340,24 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                       type="text"
                                       className="input input-sm"
                                       value={
-                                        rowCustomGrants[user.principal] ?? ""
+                                        rowCustomGrants.get(user.principal) ??
+                                        ""
                                       }
                                       disabled={isSaving}
                                       placeholder="Add custom grant (e.g. swarm:board)"
                                       aria-label={`Custom grant for @${user.username}`}
                                       onChange={(event) => {
                                         const val = event.target.value;
-                                        setRowCustomGrants((prev) => ({
-                                          ...prev,
-                                          [user.principal]: val,
-                                        }));
+                                        setRowCustomGrants((prev) => {
+                                          const next = new Map(prev);
+                                          next.set(user.principal, val);
+                                          return next;
+                                        });
                                         setRowCustomGrantErrors((prev) => {
-                                          if (!prev[user.principal])
+                                          if (!prev.has(user.principal))
                                             return prev;
-                                          const next = { ...prev };
-                                          delete next[user.principal];
+                                          const next = new Map(prev);
+                                          next.delete(user.principal);
                                           return next;
                                         });
                                       }}
@@ -1224,12 +1374,12 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                     </button>
                                   </div>
 
-                                  {rowCustomGrantErrors[user.principal] && (
+                                  {rowCustomGrantErrors.get(user.principal) && (
                                     <p
                                       className="admin-field-error"
                                       role="alert"
                                     >
-                                      {rowCustomGrantErrors[user.principal]}
+                                      {rowCustomGrantErrors.get(user.principal)}
                                     </p>
                                   )}
 

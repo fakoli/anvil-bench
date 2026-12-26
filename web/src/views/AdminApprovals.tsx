@@ -77,6 +77,7 @@ export function AdminApprovals({
 }: AdminApprovalsProps) {
   const { api, session, navigate, notify } = context;
   const isAdminSession = session?.role === "admin";
+  const sessionKey = `${session?.principal ?? ""}:${session?.role ?? ""}`;
 
   const [approvals, setApprovals] = useState<RouterApprovalRequest[]>([]);
   const [loading, setLoading] = useState<boolean>(isAdminSession);
@@ -86,25 +87,42 @@ export function AdminApprovals({
     "Administrator privileges are required to review router API key approvals."
   );
 
-  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [notes, setNotes] = useState<Map<string, string>>(() => new Map());
   const [pendingDecisions, setPendingDecisions] = useState<
-    Record<string, "approve" | "decline">
-  >({});
-  const [rowFeedback, setRowFeedback] = useState<Record<string, RowFeedback>>(
-    {}
+    Map<string, "approve" | "decline">
+  >(() => new Map());
+  const [rowFeedback, setRowFeedback] = useState<Map<string, RowFeedback>>(
+    () => new Map()
   );
   const [bannerFeedback, setBannerFeedback] = useState<RowFeedback | null>(
     null
   );
+
   const loadAbortRef = useRef<AbortController | null>(null);
+  const loadEpochRef = useRef<number>(0);
+  const accessDeniedRef = useRef<boolean>(!isAdminSession);
+  const onPendingCountChangeRef = useRef(onPendingCountChange);
+  onPendingCountChangeRef.current = onPendingCountChange;
   const idPrefix = useId();
+
+  const invalidatePendingLoads = useCallback(() => {
+    loadEpochRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    setLoading(false);
+  }, []);
 
   const clearAllSensitiveState = useCallback(
     (message?: string) => {
+      loadEpochRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      accessDeniedRef.current = true;
+
       setApprovals([]);
-      setNotes({});
-      setPendingDecisions({});
-      setRowFeedback({});
+      setNotes(new Map());
+      setPendingDecisions(new Map());
+      setRowFeedback(new Map());
       setBannerFeedback(null);
       setLoadError(null);
       setLoading(false);
@@ -113,14 +131,14 @@ export function AdminApprovals({
         message ??
           "Administrator privileges are required to review router API key approvals."
       );
-      onPendingCountChange?.(0);
+      onPendingCountChangeRef.current?.(0);
     },
-    [onPendingCountChange]
+    []
   );
 
   const loadApprovals = useCallback(
     async (externalSignal?: AbortSignal) => {
-      if (session?.role !== "admin") {
+      if (session?.role !== "admin" || accessDeniedRef.current) {
         clearAllSensitiveState();
         return;
       }
@@ -128,6 +146,7 @@ export function AdminApprovals({
       loadAbortRef.current?.abort();
       const controller = new AbortController();
       loadAbortRef.current = controller;
+      const epoch = ++loadEpochRef.current;
 
       const onExternalAbort = () => controller.abort();
       if (externalSignal) {
@@ -145,7 +164,13 @@ export function AdminApprovals({
 
       try {
         const res = await api.listAdminApprovals(controller.signal);
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          epoch !== loadEpochRef.current ||
+          accessDeniedRef.current
+        ) {
+          return;
+        }
         const list = Array.isArray(res?.approvals)
           ? res.approvals.map(normalizeApproval)
           : [];
@@ -153,7 +178,14 @@ export function AdminApprovals({
         setApprovals(list);
         setLoading(false);
       } catch (err) {
-        if (controller.signal.aborted || isAbortError(err)) return;
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          epoch !== loadEpochRef.current ||
+          accessDeniedRef.current
+        ) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 403) {
           clearAllSensitiveState(err.userMessage);
           return;
@@ -166,6 +198,9 @@ export function AdminApprovals({
         );
       } finally {
         externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
       }
     },
     [api, session?.role, clearAllSensitiveState]
@@ -173,18 +208,19 @@ export function AdminApprovals({
 
   useEffect(() => {
     if (!isAdminSession) {
-      loadAbortRef.current?.abort();
       clearAllSensitiveState();
       return;
     }
 
+    accessDeniedRef.current = false;
+    setAccessDenied(false);
     const controller = new AbortController();
     void loadApprovals(controller.signal);
     return () => {
       controller.abort();
       loadAbortRef.current?.abort();
     };
-  }, [isAdminSession, loadApprovals, clearAllSensitiveState]);
+  }, [isAdminSession, sessionKey, loadApprovals, clearAllSensitiveState]);
 
   const pendingApprovals = useMemo(
     () =>
@@ -203,23 +239,23 @@ export function AdminApprovals({
   );
 
   useEffect(() => {
-    onPendingCountChange?.(pendingApprovals.length);
-  }, [pendingApprovals.length, onPendingCountChange]);
+    onPendingCountChangeRef.current?.(pendingApprovals.length);
+  }, [pendingApprovals.length]);
 
   const handleDecision = async (
     approval: RouterApprovalRequest,
     decision: "approve" | "decline"
   ) => {
-    const note = (notes[approval.approval_id] ?? "").trim();
+    const note = (notes.get(approval.approval_id) ?? "").trim();
     if (note.length > 512 || hasControlChars(note)) {
-      setRowFeedback((prev) => ({
-        ...prev,
-        [approval.approval_id]: {
+      setRowFeedback((prev) => {
+        const next = new Map(prev);
+        next.set(approval.approval_id, {
           kind: "error",
-          message:
-            "Operator note must be 512 printable characters or fewer.",
-        },
-      }));
+          message: "Operator note must be 512 printable characters or fewer.",
+        });
+        return next;
+      });
       return;
     }
 
@@ -233,13 +269,16 @@ export function AdminApprovals({
       payload.approved_models = [...approval.requested_models];
     }
 
-    setPendingDecisions((prev) => ({
-      ...prev,
-      [approval.approval_id]: decision,
-    }));
+    invalidatePendingLoads();
+    setPendingDecisions((prev) => {
+      const next = new Map(prev);
+      next.set(approval.approval_id, decision);
+      return next;
+    });
     setRowFeedback((prev) => {
-      const next = { ...prev };
-      delete next[approval.approval_id];
+      if (!prev.has(approval.approval_id)) return prev;
+      const next = new Map(prev);
+      next.delete(approval.approval_id);
       return next;
     });
 
@@ -247,14 +286,19 @@ export function AdminApprovals({
       const updated = normalizeApproval(
         await api.decideAdminApproval(approval.approval_id, payload)
       );
+      if (accessDeniedRef.current) {
+        return;
+      }
+      invalidatePendingLoads();
       setApprovals((prev) =>
         prev.map((item) =>
           item.approval_id === updated.approval_id ? updated : item
         )
       );
       setNotes((prev) => {
-        const next = { ...prev };
-        delete next[approval.approval_id];
+        if (!prev.has(approval.approval_id)) return prev;
+        const next = new Map(prev);
+        next.delete(approval.approval_id);
         return next;
       });
       const verb = decision === "approve" ? "Approved" : "Declined";
@@ -266,18 +310,23 @@ export function AdminApprovals({
         clearAllSensitiveState(err.userMessage);
         return;
       }
+      if (accessDeniedRef.current) {
+        return;
+      }
       const message =
         err instanceof ApiError
           ? err.userMessage
           : "Unable to submit approval decision. Try again.";
-      setRowFeedback((prev) => ({
-        ...prev,
-        [approval.approval_id]: { kind: "error", message },
-      }));
+      setRowFeedback((prev) => {
+        const next = new Map(prev);
+        next.set(approval.approval_id, { kind: "error", message });
+        return next;
+      });
     } finally {
       setPendingDecisions((prev) => {
-        const next = { ...prev };
-        delete next[approval.approval_id];
+        if (!prev.has(approval.approval_id)) return prev;
+        const next = new Map(prev);
+        next.delete(approval.approval_id);
         return next;
       });
     }
@@ -363,7 +412,22 @@ export function AdminApprovals({
           <div className="card" role="status" aria-live="polite">
             <p className="muted">Loading router approval queue…</p>
           </div>
-        ) : pendingApprovals.length === 0 ? (
+        ) : loadError && approvals.length === 0 ? (
+          <div className="admin-empty-state">
+            <h2>Approval queue unavailable</h2>
+            <p>
+              Retry loading router approvals after verifying Control API
+              availability.
+            </p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void loadApprovals()}
+            >
+              Retry
+            </button>
+          </div>
+        ) : !loadError && !loading && pendingApprovals.length === 0 ? (
           <div className="admin-empty-state">
             <h2>No pending router approvals</h2>
             <p>
@@ -371,12 +435,12 @@ export function AdminApprovals({
               requests will appear here for operator decision.
             </p>
           </div>
-        ) : (
+        ) : pendingApprovals.length > 0 ? (
           <div className="approvals-list" aria-label="Pending router approvals">
             {pendingApprovals.map((approval) => {
-              const activeDecision = pendingDecisions[approval.approval_id];
-              const isBusy = Boolean(activeDecision);
-              const feedback = rowFeedback[approval.approval_id];
+              const activeDecision = pendingDecisions.get(approval.approval_id);
+              const isBusy = activeDecision !== undefined;
+              const feedback = rowFeedback.get(approval.approval_id);
               const noteInputId = `${idPrefix}-note-${approval.approval_id}`;
 
               return (
@@ -442,16 +506,18 @@ export function AdminApprovals({
                         type="text"
                         className="input input-sm"
                         maxLength={512}
-                        value={notes[approval.approval_id] ?? ""}
+                        value={notes.get(approval.approval_id) ?? ""}
                         disabled={isBusy}
                         placeholder="Optional decision note…"
                         aria-label={`Operator note for ${approval.approval_id}`}
-                        onChange={(event) =>
-                          setNotes((prev) => ({
-                            ...prev,
-                            [approval.approval_id]: event.target.value,
-                          }))
-                        }
+                        onChange={(event) => {
+                          const val = event.target.value;
+                          setNotes((prev) => {
+                            const next = new Map(prev);
+                            next.set(approval.approval_id, val);
+                            return next;
+                          });
+                        }}
                       />
                     </div>
 
@@ -486,7 +552,7 @@ export function AdminApprovals({
               );
             })}
           </div>
-        )}
+        ) : null}
 
         {resolvedApprovals.length > 0 && (
           <section className="card" aria-label="Recent approval decisions">
