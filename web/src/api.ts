@@ -466,14 +466,42 @@ export class AnvilApiClient {
     const session = await this.request<SessionResponse>("GET", "/me/session", {
       signal,
     });
+    if (
+      !session ||
+      typeof session !== "object" ||
+      typeof session.principal !== "string" ||
+      typeof session.username !== "string" ||
+      (session.role !== "member" && session.role !== "admin")
+    ) {
+      throw new ApiError(
+        200,
+        "invalid_response",
+        "Anvil Bench returned an invalid session payload. Refresh the page and try again."
+      );
+    }
     if (session.csrf_token) {
       this.setCsrfToken(session.csrf_token);
     }
     return session;
   }
 
-  getMyBench(signal?: AbortSignal): Promise<BenchResponse> {
-    return this.request<BenchResponse>("GET", "/me/bench", { signal });
+  async getMyBench(signal?: AbortSignal): Promise<BenchResponse> {
+    const bench = await this.request<BenchResponse>("GET", "/me/bench", {
+      signal,
+    });
+    if (
+      !bench ||
+      typeof bench !== "object" ||
+      typeof bench.sandbox_id !== "string" ||
+      typeof bench.status !== "string"
+    ) {
+      throw new ApiError(
+        200,
+        "invalid_response",
+        "Anvil Bench returned an invalid bench payload. Refresh the page and try again."
+      );
+    }
+    return bench;
   }
 
   listMyBenches(signal?: AbortSignal): Promise<BenchesResponse> {
@@ -491,7 +519,7 @@ export class AnvilApiClient {
     return this.request<void>(
       "DELETE",
       `/me/invites/${encodeURIComponent(inviteId)}`,
-      { signal }
+      { signal, expectBody: false }
     );
   }
 
@@ -577,7 +605,7 @@ export class AnvilApiClient {
     return this.request<void>(
       "DELETE",
       `/admin/users/${encodeURIComponent(principal)}`,
-      { body, signal }
+      { body, signal, expectBody: false }
     );
   }
 
@@ -624,10 +652,11 @@ export class AnvilApiClient {
   async request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; signal?: AbortSignal } = {}
+    options: { body?: unknown; signal?: AbortSignal; expectBody?: boolean } = {}
   ): Promise<T> {
     const upperMethod = method.toUpperCase();
     const mutating = isMutatingMethod(upperMethod);
+    const expectBody = options.expectBody ?? true;
 
     if (mutating && !this.getCsrfToken()) {
       await this.bootstrapSession(options.signal);
@@ -660,7 +689,13 @@ export class AnvilApiClient {
         cache: "no-store",
         signal: options.signal,
       });
-    } catch {
+    } catch (err) {
+      if (
+        options.signal?.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        throw options.signal?.reason ?? err;
+      }
       throw new ApiError(
         0,
         "network_error",
@@ -704,15 +739,28 @@ export class AnvilApiClient {
       );
     }
 
-    if (response.status === 204) {
+    if (response.status === 204 || !expectBody) {
       return undefined as T;
     }
 
     const text = await response.text();
     if (!text.trim()) {
-      return undefined as T;
+      throw new ApiError(
+        response.status,
+        "empty_response",
+        "Anvil Bench returned an empty response. Refresh the page and try again."
+      );
     }
-    return JSON.parse(text) as T;
+
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new ApiError(
+        response.status,
+        "invalid_json",
+        "Anvil Bench returned an unexpected response format. Refresh the page and try again."
+      );
+    }
   }
 }
 

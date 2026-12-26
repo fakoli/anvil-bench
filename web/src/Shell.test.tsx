@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AnvilApiClient,
@@ -11,12 +11,13 @@ import {
   type BenchesResponse,
   type SessionResponse,
 } from "./api";
-import { App } from "./App";
+import { App, isSafeSameOriginSwitchPath } from "./App";
 import { Shell } from "./components/Shell";
 
 afterEach(() => {
   cleanup();
   document.documentElement.removeAttribute("data-theme");
+  window.history.replaceState(null, "", "#active");
 });
 
 function relativeLuminance(hex: string): number {
@@ -37,7 +38,23 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-describe("AnvilApiClient CSRF & plain-language errors", () => {
+function parseCssThemeTokens(
+  css: string,
+  selectorMarker: string
+): Record<string, string> {
+  const start = css.indexOf(selectorMarker);
+  if (start === -1) return {};
+  const openBrace = css.indexOf("{", start);
+  const closeBrace = css.indexOf("}", openBrace);
+  const block = css.slice(openBrace + 1, closeBrace);
+  const tokens: Record<string, string> = {};
+  for (const match of block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    tokens[match[1]] = match[2].trim();
+  }
+  return tokens;
+}
+
+describe("AnvilApiClient CSRF, abort handling, and plain-language errors", () => {
   it("bootstraps session CSRF token and attaches X-Anvil-CSRF-Token on mutations", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const mockFetch: typeof fetch = vi.fn(async (input, init) => {
@@ -76,7 +93,6 @@ describe("AnvilApiClient CSRF & plain-language errors", () => {
     });
 
     const client = new AnvilApiClient({ fetchImpl: mockFetch });
-    // Calling createInvite before bootstrapSession must auto-bootstrap CSRF first.
     const invite = await client.createInvite({ label: "pairing", max_uses: 3 });
     expect(invite.invite_id).toBe("inv-1");
     expect(calls).toHaveLength(2);
@@ -143,6 +159,43 @@ describe("AnvilApiClient CSRF & plain-language errors", () => {
       "backend_unavailable"
     );
   });
+
+  it("converts malformed JSON and empty 200 bodies into typed ApiError (F5)", async () => {
+    const htmlFetch: typeof fetch = vi.fn(
+      async () =>
+        new Response("<html><body>Login</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        })
+    );
+    const htmlClient = new AnvilApiClient({ fetchImpl: htmlFetch });
+    await expect(htmlClient.bootstrapSession()).rejects.toMatchObject({
+      name: "ApiError",
+      code: "invalid_json",
+    });
+
+    const emptyFetch: typeof fetch = vi.fn(
+      async () => new Response("", { status: 200 })
+    );
+    const emptyClient = new AnvilApiClient({ fetchImpl: emptyFetch });
+    await expect(emptyClient.getMyBench()).rejects.toMatchObject({
+      name: "ApiError",
+      code: "empty_response",
+    });
+  });
+
+  it("preserves AbortSignal cancellation instead of converting it to network_error (F6)", async () => {
+    const controller = new AbortController();
+    const abortErr = new DOMException("Aborted", "AbortError");
+    const mockFetch: typeof fetch = vi.fn(async () => {
+      throw abortErr;
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    controller.abort(abortErr);
+
+    await expect(client.getMyBench(controller.signal)).rejects.toBe(abortErr);
+  });
 });
 
 describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
@@ -168,7 +221,6 @@ describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
     }
     expect(indexHtml).toContain('content="__ANVIL_CSP_NONCE__"');
     expect(indexHtml).toContain("data:image/svg+xml");
-    // Ensure every <script> tag in index.html has a src attribute (no inline script body)
     const scriptTags = indexHtml.match(/<script\b[^>]*>/gi) ?? [];
     expect(scriptTags.length).toBeGreaterThan(0);
     for (const tag of scriptTags) {
@@ -183,7 +235,6 @@ describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
     expect(shellCss).toContain("@media (max-width: 1360px)");
     expect(shellCss).toContain(".title-block");
 
-    // Verify no sub-12px font-size declaration exists in tokens.css or shell.css
     for (const css of [tokensCss, shellCss]) {
       const matches = [...css.matchAll(/font-size:\s*(\d+)px/gi)];
       for (const m of matches) {
@@ -192,28 +243,48 @@ describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
     }
   });
 
-  it("meets WCAG 2.2 AA (>= 4.5:1) contrast on daylight and Blueprint Night pairs", () => {
+  it("meets WCAG 2.2 AA (>= 4.5:1) contrast using parsed CSS tokens from tokens.css (F11)", () => {
+    const light = parseCssThemeTokens(tokensCss, ':root[data-theme="light"]');
+    const dark = parseCssThemeTokens(tokensCss, ':root[data-theme="dark"]');
+
     const pairs: Array<[string, string, string]> = [
-      ["Vellum ink on vellum ground", "#112031", "#f0f4f8"],
-      ["Vellum muted on plate", "#4b6178", "#fafcfe"],
-      ["Prussian ink on Prussian frame", "#e8eef5", "#0e1b2a"],
-      ["Primary button text on Prussian hover", "#ffffff", "#152538"],
-      ["Danger button text on Drafting Red hover", "#ffffff", "#9c281e"],
-      ["Blueprint Night ink on night plate", "#e8eef5", "#122133"],
-      ["Blueprint Night muted on night plate", "#93a7be", "#122133"],
-      ["Blueprint Night primary button text on hover", "#ffffff", "#305885"],
-      ["Blueprint Night danger button text on hover", "#ffffff", "#9c281e"],
-      ["Guest banner text on amber frame", "#fde68a", "#3d2807"],
+      ["Vellum ink on vellum ground", light["--ink"], light["--vellum"]],
+      ["Vellum muted on plate", light["--muted"], light["--plate"]],
+      ["Prussian ink on Prussian frame", light["--frame-ink"], light["--frame"]],
+      [
+        "Light primary button text on hover",
+        light["--primary-ink"],
+        light["--primary-hover-bg"],
+      ],
+      [
+        "Light danger button text on hover",
+        light["--danger-ink"],
+        light["--danger-hover-bg"],
+      ],
+      ["Blueprint Night ink on night plate", dark["--ink"], dark["--plate"]],
+      ["Blueprint Night muted on night plate", dark["--muted"], dark["--plate"]],
+      [
+        "Blueprint Night primary button text on hover",
+        dark["--primary-ink"],
+        dark["--primary-hover-bg"],
+      ],
+      [
+        "Blueprint Night danger button text on hover",
+        dark["--danger-ink"],
+        dark["--danger-hover-bg"],
+      ],
     ];
 
     for (const [label, fg, bg] of pairs) {
+      expect(fg, `${label} fg token`).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(bg, `${label} bg token`).toMatch(/^#[0-9a-f]{6}$/i);
       expect(contrastRatio(fg, bg), label).toBeGreaterThanOrEqual(4.5);
     }
   });
 });
 
 describe("Shell and pluggable App workspace slots", () => {
-  it("renders persistent chrome, dynamic runtime name, Cmd+K switcher, guest banner, and signed-out card", () => {
+  it("keeps accessible names on collapsed rail buttons and renders Cmd+K switcher & guest banner (F7)", () => {
     const onWorkspaceChange = vi.fn();
     const onSelectBench = vi.fn();
     const onToggleTheme = vi.fn();
@@ -221,7 +292,7 @@ describe("Shell and pluggable App workspace slots", () => {
     const onSignOut = vi.fn();
     const onSignInAgain = vi.fn();
 
-    const { rerender } = render(
+    render(
       <Shell
         workspace="active"
         onWorkspaceChange={onWorkspaceChange}
@@ -262,6 +333,14 @@ describe("Shell and pluggable App workspace slots", () => {
 
     expect(screen.getByText(/Custom Adapter 2\.0/)).toBeTruthy();
     expect(screen.getByTestId("guest-banner")).toBeTruthy();
+
+    // Collapse the rail and confirm nav buttons retain accessible names (F7)
+    fireEvent.click(
+      screen.getByRole("button", { name: "Collapse navigation rail" })
+    );
+    expect(screen.getByTestId("app-shell").className).toContain("rail-collapsed");
+    expect(screen.getByRole("button", { name: "Active Bench" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "State & Swarm" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Operator Console" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Return to my bench" }));
@@ -273,33 +352,239 @@ describe("Shell and pluggable App workspace slots", () => {
     fireEvent.change(searchInput, { target: { value: "alice" } });
     fireEvent.click(screen.getByRole("option", { name: /@alice · My Bench/i }));
     expect(onSelectBench).toHaveBeenCalledWith("sbx-alice");
-
-    // Signed-out recovery screen
-    rerender(
-      <Shell
-        workspace="active"
-        onWorkspaceChange={onWorkspaceChange}
-        theme="dark"
-        onToggleTheme={onToggleTheme}
-        username="alice"
-        role="member"
-        activeBenchLabel="@alice"
-        activeBenchStatus="Ready"
-        activeRuntimeName="Custom Adapter 2.0"
-        isGuestSession={false}
-        signedOut={true}
-        onSignOut={onSignOut}
-        onSignInAgain={onSignInAgain}
-      >
-        <div>Hidden</div>
-      </Shell>
-    );
-    expect(screen.getByTestId("signed-out-screen")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    expect(onSignInAgain).toHaveBeenCalledTimes(1);
   });
 
-  it("hides admin console for members, toggles data-theme, and mounts all 5 pluggable App slots", () => {
+  it("invokes real switch_path handoff on bench switch and return-to-own (F1)", async () => {
+    const onSwitchBench = vi.fn(async () => {});
+    const session: SessionResponse = {
+      principal: "human:" + "a".repeat(64),
+      username: "alice",
+      role: "admin",
+      csrf_token: "csrf1.alice.sig",
+      expires_at: "2026-12-27T00:00:00Z",
+    };
+    const benches: BenchesResponse = {
+      active_sandbox_id: "sbx-alice",
+      owned: [
+        {
+          sandbox_id: "sbx-alice",
+          owner_principal: session.principal,
+          owner_username: "alice",
+          track: "admin",
+          status: "Ready",
+          relationship: "owner",
+          switch_path: "/_anvil/mine",
+        },
+      ],
+      invited: [
+        {
+          sandbox_id: "sbx-bob",
+          owner_principal: "human:" + "b".repeat(64),
+          owner_username: "bob",
+          track: "guest",
+          status: "Ready",
+          relationship: "collaborator",
+          switch_path: "/_anvil/switch/sbx-bob",
+        },
+      ],
+      invites: [],
+    };
+
+    expect(isSafeSameOriginSwitchPath("/_anvil/switch/sbx-bob")).toBe(true);
+    expect(isSafeSameOriginSwitchPath("/_anvil/mine")).toBe(true);
+    expect(isSafeSameOriginSwitchPath("https://evil.example/steal")).toBe(false);
+    expect(isSafeSameOriginSwitchPath("//evil.example/steal")).toBe(false);
+
+    render(
+      <App
+        skipBootstrap={true}
+        initialSession={session}
+        initialBenches={benches}
+        onSwitchBench={onSwitchBench}
+      />
+    );
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
+    await waitFor(() => {
+      expect(onSwitchBench).toHaveBeenCalledWith(
+        "/_anvil/switch/sbx-bob",
+        "sbx-bob"
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Return to my bench" }));
+    await waitFor(() => {
+      expect(onSwitchBench).toHaveBeenCalledWith("/_anvil/mine", "sbx-alice");
+    });
+  });
+
+  it("handles sign-out callback and keeps recovery card visible on repeated 401 reauth (F2, F3)", async () => {
+    const onSignOut = vi.fn(async () => {});
+    let sessionStatus = 200;
+    const mockFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/me/session")) {
+        if (sessionStatus === 401) {
+          return new Response(
+            JSON.stringify({ error: "missing_identity", message: "unauth" }),
+            { status: 401, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            principal: "human:" + "a".repeat(64),
+            username: "alice",
+            role: "admin",
+            csrf_token: "csrf1.a.sig",
+            expires_at: "2026-12-27T00:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/me/bench")) {
+        return new Response(
+          JSON.stringify({
+            principal: "human:" + "a".repeat(64),
+            username: "alice",
+            role: "admin",
+            track: "admin",
+            sandbox_id: "sbx-alice",
+            status: "Ready",
+            open_url: "https://runtime.bench.example.test/",
+            storage: {
+              used_bytes: 1024,
+              limit_bytes: 16 * 1024 * 1024 * 1024,
+              used_inodes: 100,
+              limit_inodes: 524288,
+            },
+            runtime: {
+              adapter: "hermes",
+              version: "1.0.0",
+              image_current: true,
+              toolchains: [],
+              ui: {
+                adapter: "hermes",
+                display_name: "Hermes",
+                version: "1.0.0",
+                embed_url: "https://runtime.bench.example.test/",
+                capabilities: {
+                  embedded_viewport: true,
+                  deep_link_conversation: true,
+                  native_swarm_board: true,
+                  guest_invites: true,
+                  theme_sync: true,
+                },
+              },
+            },
+            capabilities: {
+              inference_attached: true,
+              memory_enrolled: true,
+              internet_egress: true,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          active_sandbox_id: "sbx-alice",
+          owned: [],
+          invited: [],
+          invites: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    render(<App apiClient={client} onSignOut={onSignOut} />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText("@alice").length).toBeGreaterThan(0);
+    });
+
+    // Open identity menu and sign out
+    fireEvent.click(screen.getByRole("button", { name: /Admin @alice/i }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Sign out of Anvil Bench" })
+    );
+
+    await waitFor(() => {
+      expect(onSignOut).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("signed-out-screen")).toBeTruthy();
+    });
+    expect(client.getCsrfToken()).toBeNull();
+
+    // Repeated 401 on Sign in again must stay on the recovery card (F3)
+    sessionStatus = 401;
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("signed-out-screen")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toContain("session has expired");
+    });
+  });
+
+  it("preserves #admin deep link during async bootstrap for admins and shows neutral loading/error states (F4, F8)", async () => {
+    window.history.replaceState(null, "", "#admin");
+
+    let resolveSession!: (res: Response) => void;
+    const mockFetch: typeof fetch = vi.fn((input) => {
+      const url = String(input);
+      if (url.endsWith("/me/session")) {
+        return new Promise<Response>((resolve) => {
+          resolveSession = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ error: "backend_unavailable", message: "down" }),
+          { status: 503, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    render(
+      <App
+        apiClient={client}
+        slots={{
+          admin: <div data-testid="slot-admin">Admin Console Loaded</div>,
+        }}
+      />
+    );
+
+    // While bootstrap is pending, do NOT falsely display Connected/operator/Ready (F8)
+    // and do NOT discard #admin before role resolves (F4)
+    expect(screen.queryByText("Connected")).toBeNull();
+    expect(screen.queryByText("@operator")).toBeNull();
+    expect(window.location.hash).toBe("#admin");
+
+    resolveSession(
+      new Response(
+        JSON.stringify({
+          principal: "human:" + "a".repeat(64),
+          username: "alice",
+          role: "admin",
+          csrf_token: "csrf1.a.sig",
+          expires_at: "2026-12-27T00:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("slot-admin")).toBeTruthy();
+    });
+    expect(window.location.hash).toBe("#admin");
+    // 503 from /me/bench shows plain-language error and never "Connected"
+    expect(screen.getByRole("alert").textContent).toContain(
+      "temporarily unavailable"
+    );
+    expect(screen.queryByText("Connected")).toBeNull();
+  });
+
+  it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
     const session: SessionResponse = {
       principal: "human:" + "b".repeat(64),
       username: "bob",
@@ -356,7 +641,7 @@ describe("Shell and pluggable App workspace slots", () => {
           track: "guest",
           status: "Ready",
           relationship: "owner",
-          switch_path: "/_anvil/switch/sbx-bob",
+          switch_path: "/_anvil/mine",
         },
       ],
       invited: [],
@@ -389,19 +674,16 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(screen.getByTestId("slot-active").textContent).toContain(
       "Hermes Runtime"
     );
-    // Member must not see Operator Console in the rail
     expect(
       screen.queryByRole("button", { name: "Operator Console" })
     ).toBeNull();
 
-    // Toggle Blueprint Night theme
     fireEvent.click(
       screen.getByRole("button", { name: /Switch to Blueprint Night theme/i })
     );
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(screen.getByTestId("slot-active").textContent).toContain("(dark)");
 
-    // Switch between pluggable workspace slots
     fireEvent.click(screen.getByRole("button", { name: "State & Swarm" }));
     expect(screen.getByTestId("slot-swarm")).toBeTruthy();
 

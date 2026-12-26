@@ -14,7 +14,18 @@
   grid-template-columns: var(--rail-w-collapsed) minmax(0, 1fr);
 }
 
-.shell.rail-collapsed .nav-text,
+.shell.rail-collapsed .nav-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .shell.rail-collapsed .nav-section-label,
 .shell.rail-collapsed .nav-badge,
 .shell.rail-collapsed .rail-footer,
@@ -1039,15 +1050,6 @@ tr:last-child td {
   display: flex;
   flex-direction: column;
   gap: 3px;
-}
-
-.palette-group-label {
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-  padding: 8px 10px 4px;
 }
 
 .palette-item {

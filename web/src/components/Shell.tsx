@@ -25,6 +25,7 @@ export interface SwitcherBenchItem {
   label: string;
   status: string;
   runtimeName?: string;
+  switchPath?: string;
   isOwn: boolean;
 }
 
@@ -46,8 +47,8 @@ export interface ShellProps {
   onWorkspaceChange: (workspace: WorkspaceId) => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  username: string;
-  role: UserRole;
+  username: string | null;
+  role: UserRole | null;
   activeBenchLabel: string;
   activeBenchStatus: string;
   activeRuntimeName: string;
@@ -61,6 +62,9 @@ export interface ShellProps {
   swarmBadgeCount?: number;
   adminBadgeCount?: number;
   signedOut: boolean;
+  signedOutError?: string | null;
+  signedOutMessage?: string;
+  signingIn?: boolean;
   onSignOut: () => void;
   onSignInAgain: () => void;
   originHost?: string;
@@ -70,7 +74,6 @@ export interface ShellProps {
 
 interface PaletteEntry {
   id: string;
-  group: "Benches" | "Workspaces" | "Actions";
   title: string;
   meta: string;
   keywords: string;
@@ -217,6 +220,9 @@ export function Shell({
   swarmBadgeCount = 0,
   adminBadgeCount = 0,
   signedOut,
+  signedOutError = null,
+  signedOutMessage = "Your Anvil Bench session has ended. Your identity provider session may still be active on this browser.",
+  signingIn = false,
   onSignOut,
   onSignInAgain,
   originHost = "bench.example.test",
@@ -286,14 +292,11 @@ export function Shell({
         event.key.toLowerCase() === "k"
       ) {
         event.preventDefault();
-        setPaletteOpen((prev) => {
-          if (!prev) {
-            setPaletteQuery("");
-            setPaletteIndex(0);
-            setIdentityMenuOpen(false);
-          }
-          return !prev;
-        });
+        if (paletteOpen) {
+          closePalette();
+        } else {
+          openPalette();
+        }
       } else if (event.key === "Escape") {
         setIdentityMenuOpen(false);
         setMobileNavOpen(false);
@@ -301,7 +304,7 @@ export function Shell({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [signedOut]);
+  }, [signedOut, paletteOpen]);
 
   // Close identity menu on outside pointer click
   useEffect(() => {
@@ -331,7 +334,6 @@ export function Shell({
     for (const bench of benches) {
       entries.push({
         id: `bench:${bench.sandboxId}`,
-        group: "Benches",
         title: `${bench.ownerLabel} · ${bench.label}`,
         meta: `${bench.status}${bench.runtimeName ? ` · ${bench.runtimeName}` : ""}`,
         keywords:
@@ -347,7 +349,6 @@ export function Shell({
     for (const item of visibleNav) {
       entries.push({
         id: `ws:${item.id}`,
-        group: "Workspaces",
         title: item.label,
         meta: workspace === item.id ? "Current workspace" : "Jump to workspace",
         keywords: `${item.label} ${item.id} workspace`.toLowerCase(),
@@ -360,7 +361,6 @@ export function Shell({
 
     entries.push({
       id: "action:theme",
-      group: "Actions",
       title: isDark
         ? "Switch to Vellum Drafting (light)"
         : "Switch to Blueprint Night (dark)",
@@ -375,7 +375,6 @@ export function Shell({
     if (onShareBench) {
       entries.push({
         id: "action:share",
-        group: "Actions",
         title: "Share active bench invite link",
         meta: "Collaboration",
         keywords: "share invite link collaborator bench",
@@ -388,7 +387,6 @@ export function Shell({
 
     entries.push({
       id: "action:signout",
-      group: "Actions",
       title: "Sign out of Anvil Bench",
       meta: "Session",
       keywords: "sign out logout session",
@@ -449,17 +447,21 @@ export function Shell({
             <span>Anvil Bench</span>
           </div>
           <h1 id={signedOutTitleId}>You are signed out</h1>
-          <p>
-            Your Anvil Bench session has ended. Your identity provider session
-            may still be active on this browser.
-          </p>
+          <p>{signedOutMessage}</p>
+          {signedOutError && (
+            <div className="inline-alert error" role="alert">
+              {signedOutError}
+            </div>
+          )}
           <div>
             <button
               type="button"
               className="btn btn-primary btn-lg"
+              disabled={signingIn}
+              aria-busy={signingIn}
               onClick={onSignInAgain}
             >
-              Sign in again
+              {signingIn ? "Checking session…" : "Sign in again"}
             </button>
           </div>
           <p className="signed-out-meta">{originHost}</p>
@@ -614,9 +616,15 @@ export function Shell({
                     role === "admin" ? "role-chip" : "role-chip member"
                   }
                 >
-                  {role === "admin" ? "Admin" : "Member"}
+                  {role === "admin"
+                    ? "Admin"
+                    : role === "member"
+                      ? "Member"
+                      : "Session"}
                 </span>
-                <span className="desktop-sm-hide">@{username}</span>
+                <span className="desktop-sm-hide">
+                  {username ? `@${username}` : "Connecting…"}
+                </span>
               </button>
 
               {identityMenuOpen && (
@@ -627,9 +635,14 @@ export function Shell({
                   aria-label="Account menu"
                 >
                   <div className="menu-header">
-                    <strong>@{username}</strong>
+                    <strong>{username ? `@${username}` : "Unverified session"}</strong>
                     <span className="mono-muted">
-                      {role === "admin" ? "Operator" : "Member"} · {originHost}
+                      {role === "admin"
+                        ? "Operator"
+                        : role === "member"
+                          ? "Member"
+                          : "Pending"}{" "}
+                      · {originHost}
                     </span>
                   </div>
                   <button
@@ -712,6 +725,8 @@ export function Shell({
                     key={item.id}
                     type="button"
                     className={`nav-item${isActive ? " active" : ""}`}
+                    aria-label={item.label}
+                    title={railCollapsed ? item.label : undefined}
                     aria-current={isActive ? "page" : undefined}
                     onClick={() => navigate(item.id)}
                   >
@@ -742,6 +757,8 @@ export function Shell({
                       key={item.id}
                       type="button"
                       className={`nav-item${isActive ? " active" : ""}`}
+                      aria-label={item.label}
+                      title={railCollapsed ? item.label : undefined}
                       aria-current={isActive ? "page" : undefined}
                       onClick={() => navigate(item.id)}
                     >

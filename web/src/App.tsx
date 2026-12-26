@@ -61,6 +61,30 @@ export interface AppProps {
   initialBench?: BenchResponse | null;
   initialBenches?: BenchesResponse | null;
   skipBootstrap?: boolean;
+  onSwitchBench?: (targetPath: string, sandboxId: string) => void | Promise<void>;
+  onSignOut?: () => void | Promise<void>;
+  signOutUrl?: string;
+}
+
+const SAFE_SWITCH_PATH_RE = /^\/_anvil\/(?:mine|switch\/[a-zA-Z0-9._-]+)$/;
+
+export function isSafeSameOriginSwitchPath(path: string): boolean {
+  return SAFE_SWITCH_PATH_RE.test(path);
+}
+
+export function isSafeSameOriginPath(path: string): boolean {
+  return path.startsWith("/") && !path.startsWith("//") && !path.includes("\\");
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function toUserErrorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    return err.userMessage;
+  }
+  return "Unable to load Anvil Bench session data. Refresh the page and try again.";
 }
 
 function parseWorkspaceHash(hash: string): WorkspaceId | null {
@@ -83,7 +107,9 @@ function parseWorkspaceHash(hash: string): WorkspaceId | null {
   }
 }
 
-function formatStorageSummary(storage?: StorageMetrics): StorageSummary | undefined {
+function formatStorageSummary(
+  storage?: StorageMetrics
+): StorageSummary | undefined {
   if (!storage || storage.limit_bytes <= 0) {
     return undefined;
   }
@@ -100,7 +126,9 @@ function renderSlot(
   slot: WorkspaceSlot | undefined,
   context: WorkspaceSlotContext,
   fallbackTitle: string,
-  fallbackDescription: string
+  fallbackDescription: string,
+  loadState: "loading" | "ready" | "error",
+  bootstrapError: string | null
 ): ReactNode {
   if (typeof slot === "function") {
     return slot(context);
@@ -108,6 +136,32 @@ function renderSlot(
   if (slot !== undefined) {
     return slot;
   }
+
+  const stampClass =
+    loadState === "error"
+      ? "stamp stamp-red"
+      : loadState === "ready" && context.bench
+        ? "stamp"
+        : "stamp stamp-amber";
+  const stampLabel =
+    loadState === "error"
+      ? "Unavailable"
+      : loadState === "ready" && context.bench
+        ? "Connected"
+        : "Loading";
+  const cardHeading =
+    loadState === "error"
+      ? "Control API unavailable"
+      : loadState === "ready" && context.bench
+        ? "Workspace ready"
+        : "Connecting to bench…";
+  const cardCopy =
+    loadState === "error"
+      ? (bootstrapError ?? "Bench telemetry could not be loaded.")
+      : context.bench
+        ? `Active bench ${context.bench.sandbox_id} (${context.bench.status}).`
+        : "Loading session and bench telemetry from the Control API.";
+
   return (
     <>
       <div className="ws-head">
@@ -119,14 +173,10 @@ function renderSlot(
       <div className="ws-body">
         <section className="card">
           <div className="card-head">
-            <h2>Workspace ready</h2>
-            <span className="stamp">Connected</span>
+            <h2>{cardHeading}</h2>
+            <span className={stampClass}>{stampLabel}</span>
           </div>
-          <p className="muted">
-            {context.bench
-              ? `Active bench ${context.bench.sandbox_id} (${context.bench.status}).`
-              : "Waiting for bench telemetry from the Control API."}
-          </p>
+          <p className="muted">{cardCopy}</p>
         </section>
       </div>
     </>
@@ -142,6 +192,9 @@ export function App({
   initialBench = null,
   initialBenches = null,
   skipBootstrap = false,
+  onSwitchBench,
+  onSignOut,
+  signOutUrl = "/logout",
 }: AppProps) {
   const [workspace, setWorkspace] = useState<WorkspaceId>(() => {
     if (initialWorkspace) return initialWorkspace;
@@ -157,9 +210,29 @@ export function App({
   const [activeBenchId, setActiveBenchId] = useState<string | null>(
     initialBenches?.active_sandbox_id ?? initialBench?.sandbox_id ?? null
   );
+  const [authResolved, setAuthResolved] = useState<boolean>(
+    Boolean(initialSession || initialBench || skipBootstrap)
+  );
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">(
+    initialBench || initialSession ? "ready" : skipBootstrap ? "ready" : "loading"
+  );
   const [signedOut, setSignedOut] = useState(false);
+  const [signedOutError, setSignedOutError] = useState<string | null>(null);
+  const [signedOutMessage, setSignedOutMessage] = useState<string>(
+    "Your Anvil Bench session has ended. Your identity provider session may still be active on this browser."
+  );
+  const [signingIn, setSigningIn] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ShellToast[]>([]);
+
+  const clearSessionState = useCallback(() => {
+    apiClient.clearCsrfToken();
+    setSession(null);
+    setBench(null);
+    setBenches(null);
+    setActiveBenchId(null);
+    setAuthResolved(true);
+  }, [apiClient]);
 
   const notify = useCallback((message: string, kind: ToastKind = "ok") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -209,16 +282,19 @@ export function App({
         benchesRes.active_sandbox_id ?? benchRes.sandbox_id ?? null
       );
       setBootstrapError(null);
+      setLoadState("ready");
     } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.status === 401) {
-          setSignedOut(true);
-          return;
-        }
-        setBootstrapError(err.userMessage);
+      if (isAbortError(err)) return;
+      if (err instanceof ApiError && err.status === 401) {
+        clearSessionState();
+        setSignedOutError(err.userMessage);
+        setSignedOut(true);
+        return;
       }
+      setBootstrapError(toUserErrorMessage(err));
+      setLoadState("error");
     }
-  }, [apiClient]);
+  }, [apiClient, clearSessionState]);
 
   useEffect(() => {
     if (skipBootstrap) return;
@@ -226,22 +302,27 @@ export function App({
     let cancelled = false;
 
     const load = async () => {
+      setLoadState("loading");
       try {
         const sess = await apiClient.bootstrapSession(controller.signal);
         if (cancelled) return;
         setSession(sess);
+        setAuthResolved(true);
         setSignedOut(false);
+        setSignedOutError(null);
         setBootstrapError(null);
         await refreshBench();
       } catch (err) {
-        if (cancelled) return;
-        if (err instanceof ApiError) {
-          if (err.status === 401) {
-            setSignedOut(true);
-            return;
-          }
-          setBootstrapError(err.userMessage);
+        if (cancelled || isAbortError(err)) return;
+        if (err instanceof ApiError && err.status === 401) {
+          clearSessionState();
+          setSignedOutError(err.userMessage);
+          setSignedOut(true);
+          return;
         }
+        setAuthResolved(true);
+        setBootstrapError(toUserErrorMessage(err));
+        setLoadState("error");
       }
     };
 
@@ -250,17 +331,18 @@ export function App({
       cancelled = true;
       controller.abort();
     };
-  }, [apiClient, refreshBench, skipBootstrap]);
+  }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
-  const role: UserRole = session?.role ?? bench?.role ?? "member";
-  const username = session?.username ?? bench?.username ?? "operator";
+  const role: UserRole | null =
+    session?.role ?? bench?.role ?? (authResolved ? "member" : null);
+  const username: string | null = session?.username ?? bench?.username ?? null;
 
-  // Ensure non-admins cannot remain on the admin workspace tab
+  // Enforce admin-only workspace only AFTER session role has resolved
   useEffect(() => {
-    if (workspace === "admin" && role !== "admin") {
-      setWorkspace("active");
+    if (authResolved && workspace === "admin" && role !== "admin") {
+      navigate("active");
     }
-  }, [workspace, role]);
+  }, [authResolved, workspace, role, navigate]);
 
   const switcherBenches = useMemo<SwitcherBenchItem[]>(() => {
     const items: SwitcherBenchItem[] = [];
@@ -272,6 +354,7 @@ export function App({
           label: "My Bench",
           status: owned.status,
           runtimeName: bench?.runtime.ui.display_name,
+          switchPath: "/_anvil/mine",
           isOwn: true,
         });
       }
@@ -281,6 +364,7 @@ export function App({
           ownerLabel: `@${invited.owner_username}`,
           label: `${invited.owner_username}'s Bench`,
           status: invited.status,
+          switchPath: invited.switch_path,
           isOwn: false,
         });
       }
@@ -291,6 +375,7 @@ export function App({
         label: "My Bench",
         status: bench.status,
         runtimeName: `${bench.runtime.ui.display_name} ${bench.runtime.ui.version}`.trim(),
+        switchPath: "/_anvil/mine",
         isOwn: true,
       });
     }
@@ -317,18 +402,45 @@ export function App({
         ? `${bench.runtime.adapter} ${bench.runtime.version}`
         : bench.runtime.adapter;
     }
-    return "Runtime";
-  }, [bench]);
+    return loadState === "error" ? "Unavailable" : "Connecting";
+  }, [bench, loadState]);
 
   const selectBench = useCallback(
     (sandboxId: string) => {
-      setActiveBenchId(sandboxId);
-      const chosen = switcherBenches.find((item) => item.sandboxId === sandboxId);
-      if (chosen) {
-        notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
+      const chosen = switcherBenches.find(
+        (item) => item.sandboxId === sandboxId
+      );
+      if (!chosen) {
+        notify("Unable to switch bench: target bench was not found.", "error");
+        return;
+      }
+
+      const targetPath = chosen.isOwn ? "/_anvil/mine" : (chosen.switchPath ?? "");
+      if (!isSafeSameOriginSwitchPath(targetPath)) {
+        notify(
+          "Unable to switch bench: invalid same-origin switch path.",
+          "error"
+        );
+        return;
+      }
+
+      if (onSwitchBench) {
+        void Promise.resolve(onSwitchBench(targetPath, sandboxId))
+          .then(() => {
+            setActiveBenchId(sandboxId);
+            notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
+          })
+          .catch((err) => {
+            notify(toUserErrorMessage(err), "error");
+          });
+        return;
+      }
+
+      if (typeof window !== "undefined") {
+        window.location.assign(targetPath);
       }
     },
-    [switcherBenches, notify]
+    [switcherBenches, onSwitchBench, notify]
   );
 
   const handleReturnOwnBench = useCallback(() => {
@@ -339,26 +451,65 @@ export function App({
   }, [switcherBenches, selectBench]);
 
   const handleSignOut = useCallback(() => {
-    apiClient.clearCsrfToken();
-    setSignedOut(true);
-  }, [apiClient]);
+    clearSessionState();
+    setBootstrapError(null);
+    setSignedOutError(null);
 
-  const handleSignInAgain = useCallback(() => {
-    setSignedOut(false);
-    if (!skipBootstrap) {
-      void apiClient
-        .bootstrapSession()
-        .then((sess) => {
-          setSession(sess);
-          return refreshBench();
+    if (onSignOut) {
+      void Promise.resolve(onSignOut())
+        .then(() => {
+          setSignedOutMessage(
+            "Your Anvil Bench session has ended. Your identity provider session may still be active on this browser."
+          );
+          setSignedOut(true);
         })
         .catch((err) => {
-          if (err instanceof ApiError) {
-            setBootstrapError(err.userMessage);
-          }
+          setSignedOutError(toUserErrorMessage(err));
+          setSignedOut(true);
         });
+      return;
     }
-  }, [apiClient, refreshBench, skipBootstrap]);
+
+    if (typeof window !== "undefined" && isSafeSameOriginPath(signOutUrl)) {
+      window.location.assign(signOutUrl);
+      return;
+    }
+
+    setSignedOutMessage(
+      "Local bench view cleared. Sign out through your identity provider to terminate your browser session."
+    );
+    setSignedOut(true);
+  }, [clearSessionState, onSignOut, signOutUrl]);
+
+  const handleSignInAgain = useCallback(() => {
+    if (skipBootstrap) {
+      setSignedOutError(null);
+      setSignedOut(false);
+      return;
+    }
+
+    setSigningIn(true);
+    setSignedOutError(null);
+
+    void apiClient
+      .bootstrapSession()
+      .then(async (sess) => {
+        setSession(sess);
+        setAuthResolved(true);
+        setSignedOut(false);
+        setSignedOutError(null);
+        await refreshBench();
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
+        clearSessionState();
+        setSignedOutError(toUserErrorMessage(err));
+        setSignedOut(true);
+      })
+      .finally(() => {
+        setSigningIn(false);
+      });
+  }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
   const slotContext: WorkspaceSlotContext = {
     api: apiClient,
@@ -380,7 +531,9 @@ export function App({
         slots.active,
         slotContext,
         "Active Bench",
-        "Origin-isolated runtime viewport, Architectural Title-Block Strip, and live SSE provisioning."
+        "Origin-isolated runtime viewport, Architectural Title-Block Strip, and live SSE provisioning.",
+        loadState,
+        bootstrapError
       );
       break;
     case "benches":
@@ -388,7 +541,9 @@ export function App({
         slots.benches,
         slotContext,
         "Benches & Invites",
-        "Manage your persistent 16 GiB workspace volume, collaborator benches, and single-origin invite links."
+        "Manage your persistent 16 GiB workspace volume, collaborator benches, and single-origin invite links.",
+        loadState,
+        bootstrapError
       );
       break;
     case "capabilities":
@@ -396,7 +551,9 @@ export function App({
         slots.capabilities,
         slotContext,
         "Capabilities",
-        "Scoped Router API keys, personal memory review, CLI device login, and account security."
+        "Scoped Router API keys, personal memory review, CLI device login, and account security.",
+        loadState,
+        bootstrapError
       );
       break;
     case "swarm":
@@ -404,18 +561,45 @@ export function App({
         slots.swarm,
         slotContext,
         "State & Swarm Control Room",
-        "Direct anvil-rs PRDs, task waves, persistent bots, and live Agent Message Board."
+        "Direct anvil-rs PRDs, task waves, persistent bots, and live Agent Message Board.",
+        loadState,
+        bootstrapError
       );
       break;
     case "admin":
-      content = renderSlot(
-        slots.admin,
-        slotContext,
-        "Operator Console",
-        "User creation, grants, router approvals, fleet storage, and edge certificate health."
-      );
+      if (!authResolved) {
+        content = renderSlot(
+          undefined,
+          slotContext,
+          "Operator Console",
+          "Verifying administrator session before opening Operator Console.",
+          "loading",
+          null
+        );
+      } else {
+        content = renderSlot(
+          slots.admin,
+          slotContext,
+          "Operator Console",
+          "User creation, grants, router approvals, fleet storage, and edge certificate health.",
+          loadState,
+          bootstrapError
+        );
+      }
       break;
   }
+
+  const activeBenchLabel =
+    selectedBenchItem?.ownerLabel ??
+    (username
+      ? `@${username}`
+      : loadState === "error"
+        ? "Bench unavailable"
+        : "Loading bench…");
+  const activeBenchStatus =
+    selectedBenchItem?.status ??
+    bench?.status ??
+    (loadState === "error" ? "Unavailable" : "Connecting");
 
   return (
     <Shell
@@ -427,10 +611,8 @@ export function App({
       }
       username={username}
       role={role}
-      activeBenchLabel={selectedBenchItem?.ownerLabel ?? `@${username}`}
-      activeBenchStatus={
-        selectedBenchItem?.status ?? bench?.status ?? "Ready"
-      }
+      activeBenchLabel={activeBenchLabel}
+      activeBenchStatus={activeBenchStatus}
       activeRuntimeName={activeRuntimeName}
       isGuestSession={isGuestSession}
       guestOwnerLabel={selectedBenchItem?.ownerLabel}
@@ -440,6 +622,9 @@ export function App({
       onShareBench={() => navigate("benches")}
       storageSummary={formatStorageSummary(bench?.storage)}
       signedOut={signedOut}
+      signedOutError={signedOutError}
+      signedOutMessage={signedOutMessage}
+      signingIn={signingIn}
       onSignOut={handleSignOut}
       onSignInAgain={handleSignInAgain}
       originHost={
