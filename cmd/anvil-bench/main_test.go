@@ -327,6 +327,34 @@ func TestJSONErrorsForInvalidInput(t *testing.T) {
 			wantCode:    "invalid_flag",
 			wantCommand: "",
 		},
+		{
+			name:        "trailing --json overrides leading --json=false on root unknown flag",
+			args:        []string{"--json=false", "--bogus", "--json"},
+			wantExit:    exitUsageError,
+			wantCode:    "unknown_flag",
+			wantCommand: "",
+		},
+		{
+			name:        "trailing --json overrides leading --json=false on help unknown flag",
+			args:        []string{"help", "--json=false", "--bogus", "--json"},
+			wantExit:    exitUsageError,
+			wantCode:    "unknown_flag",
+			wantCommand: "help",
+		},
+		{
+			name:        "triple-dash flag fails with invalid_flag",
+			args:        []string{"proxy", "---config", "--json"},
+			wantExit:    exitUsageError,
+			wantCode:    "invalid_flag",
+			wantCommand: "proxy",
+		},
+		{
+			name:        "triple-dash flag before --help fails closed with invalid_flag",
+			args:        []string{"proxy", "---config", "--help", "--json"},
+			wantExit:    exitUsageError,
+			wantCode:    "invalid_flag",
+			wantCommand: "proxy",
+		},
 	}
 
 	for _, tc := range tests {
@@ -511,6 +539,40 @@ func TestPlainTextErrorsAndNilWritersNeverPanic(t *testing.T) {
 		}
 		if strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
 			t.Fatalf("expected plain text error when --json=false overrides --json, got %q", stderr.String())
+		}
+	})
+
+	t.Run("trailing --json=false overrides leading --json on root and help errors", func(t *testing.T) {
+		t.Parallel()
+		for _, args := range [][]string{
+			{"--json", "--bogus", "--json=false"},
+			{"help", "--json", "--bogus", "--json=false"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := run(args, &stdout, &stderr)
+			if code != exitUsageError {
+				t.Fatalf("args=%v: expected exit %d, got %d", args, exitUsageError, code)
+			}
+			if strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
+				t.Fatalf("args=%v: expected plain text error, got %q", args, stderr.String())
+			}
+		}
+	})
+
+	t.Run("triple-dash flag fails with invalid_flag in plain text", func(t *testing.T) {
+		t.Parallel()
+		for _, args := range [][]string{
+			{"proxy", "---config"},
+			{"proxy", "---config", "--help"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := run(args, &stdout, &stderr)
+			if code != exitUsageError {
+				t.Fatalf("args=%v: expected exit %d, got %d (stdout=%q stderr=%q)", args, exitUsageError, code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "[invalid_flag]") {
+				t.Fatalf("args=%v: expected [invalid_flag] in stderr, got %q", args, stderr.String())
+			}
 		}
 	})
 

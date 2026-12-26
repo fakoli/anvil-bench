@@ -353,11 +353,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		case arg == "-h" || arg == "--help" || arg == "-help":
 			showRootHelp = true
 		case arg == "--json" || arg == "-json":
-			jsonMode = true
+			// Valid flag; effective jsonMode was already resolved by detectJSONPreference.
 		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
 			valStr := arg[strings.IndexByte(arg, '=')+1:]
-			val, err := strconv.ParseBool(valStr)
-			if err != nil {
+			if _, err := strconv.ParseBool(valStr); err != nil {
 				writeError(stderr, jsonMode, "", &cliError{
 					Code:    "invalid_flag",
 					Message: fmt.Sprintf("invalid boolean value %q for --json", valStr),
@@ -365,7 +364,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 				})
 				return exitUsageError
 			}
-			jsonMode = val
 		default:
 			writeError(stderr, jsonMode, "", &cliError{
 				Code:    "unknown_flag",
@@ -422,11 +420,10 @@ func runHelpCommand(args []string, jsonMode bool, commands []subcommand, byName 
 		case arg == "-h" || arg == "--help" || arg == "-help":
 			continue
 		case arg == "--json" || arg == "-json":
-			jsonMode = true
+			// Valid flag; effective jsonMode was already resolved by detectJSONPreference.
 		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
 			valStr := arg[strings.IndexByte(arg, '=')+1:]
-			val, err := strconv.ParseBool(valStr)
-			if err != nil {
+			if _, err := strconv.ParseBool(valStr); err != nil {
 				writeError(stderr, jsonMode, "help", &cliError{
 					Code:    "invalid_flag",
 					Message: fmt.Sprintf("invalid boolean value %q for --json", valStr),
@@ -434,7 +431,6 @@ func runHelpCommand(args []string, jsonMode bool, commands []subcommand, byName 
 				})
 				return exitUsageError
 			}
-			jsonMode = val
 		case strings.HasPrefix(arg, "-") && arg != "-":
 			writeError(stderr, jsonMode, "help", &cliError{
 				Code:    "unknown_flag",
@@ -478,15 +474,15 @@ func dispatchSubcommand(cmd subcommand, rawArgs []string, inheritedJSON bool, st
 	}
 	fs := newSubcommandFlagSet(cmd, &opts)
 
-	normalized, detectedJSON, missingValFlag := normalizeSubcommandArgs(fs, rawArgs, inheritedJSON)
+	normalized, missingValFlag := normalizeSubcommandArgs(fs, rawArgs)
 	parseErr := fs.Parse(normalized)
 	if parseErr != nil {
 		if errors.Is(parseErr, flag.ErrHelp) {
-			writeSubcommandHelp(stdout, opts.jsonOutput || detectedJSON, cmd)
+			writeSubcommandHelp(stdout, opts.jsonOutput, cmd)
 			return exitOK
 		}
 		code := classifyFlagError(parseErr)
-		writeError(stderr, opts.jsonOutput || detectedJSON, cmd.Name, &cliError{
+		writeError(stderr, opts.jsonOutput, cmd.Name, &cliError{
 			Code:    code,
 			Message: parseErr.Error(),
 			Hint:    fmt.Sprintf(`run "anvil-bench %s --help" for usage`, cmd.Name),
@@ -526,8 +522,7 @@ func newSubcommandFlagSet(cmd subcommand, opts *cmdOptions) *flag.FlagSet {
 // --json or --help work both before and after positional arguments, while preserving
 // "--" termination and preventing reserved global flags (--json, --help) from being
 // silently swallowed as missing values for value-taking flags.
-func normalizeSubcommandArgs(fs *flag.FlagSet, args []string, inheritedJSON bool) ([]string, bool, string) {
-	jsonMode := inheritedJSON
+func normalizeSubcommandArgs(fs *flag.FlagSet, args []string) ([]string, string) {
 	var (
 		flagArgs       []string
 		positionals    []string
@@ -548,16 +543,15 @@ func normalizeSubcommandArgs(fs *flag.FlagSet, args []string, inheritedJSON bool
 			continue
 		}
 
-		if val, ok := parseJSONFlagToken(arg); ok {
-			jsonMode = val
-		}
-
-		if strings.ContainsRune(arg, '=') {
+		if strings.ContainsRune(arg, '=') || strings.HasPrefix(arg, "---") {
 			flagArgs = append(flagArgs, arg)
 			continue
 		}
 
-		name := strings.TrimLeft(arg, "-")
+		name := strings.TrimPrefix(arg, "--")
+		if name == arg {
+			name = strings.TrimPrefix(arg, "-")
+		}
 		if name == "h" || name == "help" {
 			flagArgs = append(flagArgs, arg)
 			continue
@@ -606,7 +600,7 @@ func normalizeSubcommandArgs(fs *flag.FlagSet, args []string, inheritedJSON bool
 	} else {
 		out = append(out, positionals...)
 	}
-	return out, jsonMode, missingValFlag
+	return out, missingValFlag
 }
 
 func detectJSONPreference(args []string) bool {
