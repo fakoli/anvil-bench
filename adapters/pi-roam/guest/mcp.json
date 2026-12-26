@@ -15,7 +15,7 @@
         "--harness",
         "pi"
       ],
-      "cwd": "/sandbox/data",
+      "cwd": "/sandbox/data/workspace",
       "env": {
         "ANVIL_RS_HOME": "/sandbox/data/d/anvil-rs"
       },

@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# PiRoamRuntime guest bench entrypoint (R001 / T401).
+# PiRoamRuntime guest bench entrypoint (R001 / T401 / R008 / T711).
 #
 # Invariants:
 # - Exports ANVIL_RS_HOME=/sandbox/data/d/anvil-rs (created 0700 under /sandbox/data,
 #   refusing symlinks on every path component).
 # - Enforces PI_ROAM_MODEL_CATALOG=disabled (never empty string).
-# - Starts loopback-only `anvil-rs web` strictly on 127.0.0.1 with bounded startup
-#   health check (http://127.0.0.1:<port>/api/v2/healthz) and clean SIGTERM/SIGINT
-#   teardown of all child processes.
-# - Starts the in-container loopback-to-UDS egress relay on 127.0.0.1:18469 when
-#   the host-mounted egress socket is present and not a symlink.
+# - Starts loopback-only `anvil-rs web` strictly on 127.0.0.1 (default port 18472)
+#   with bounded startup health check (http://127.0.0.1:<port>/api/v2/healthz) and
+#   bridges it via `socat` to `/.openshell/run/state.sock` (`0660`, group-accessible
+#   via the `02770` setgid bind mount) when the runtime socket directory is present.
+# - Starts the in-container loopback-to-UDS egress relay on 127.0.0.1:18469 ->
+#   `/.openshell/egress.sock` when the host-mounted egress socket is present and
+#   not a symlink.
+# - Supervises all child processes with `wait -n` and clean SIGTERM/SIGINT teardown
+#   so any sidecar crash exits the container promptly instead of silently zombieing.
 # - Never reads, writes, or locks legacy Python state directories.
 
 export PI_ROAM_MODEL_CATALOG="disabled"
@@ -153,8 +157,49 @@ if [[ ! -f "${ANVIL_RS_BIN}" || ! -x "${ANVIL_RS_BIN}" ]]; then
     exit 1
 fi
 
+refuse_symlink_ancestors() {
+    local dir="$1"
+    local cur=""
+    local IFS='/'
+    read -r -a parts <<< "${dir#/}"
+    for part in "${parts[@]}"; do
+        [[ -z "${part}" ]] && continue
+        cur="${cur}/${part}"
+        if [[ -L "${cur}" ]]; then
+            echo "error: refusing symlink ancestor '${cur}' for '${dir}'" >&2
+            exit 1
+        fi
+    done
+}
+
+ANVIL_STATE_SOCKET="${ANVIL_STATE_SOCKET:-/.openshell/run/state.sock}"
+if [[ ! "${ANVIL_STATE_SOCKET}" =~ ^/[A-Za-z0-9._/-]+$ || "/${ANVIL_STATE_SOCKET}/" == *"/../"* || "${ANVIL_STATE_SOCKET}" == *"//"* || "${ANVIL_STATE_SOCKET}" == */ ]]; then
+    echo "error: invalid ANVIL_STATE_SOCKET path (${ANVIL_STATE_SOCKET})" >&2
+    exit 1
+fi
+if (( ${#ANVIL_STATE_SOCKET} > 104 )); then
+    echo "error: ANVIL_STATE_SOCKET path exceeds 104-byte AF_UNIX limit (${ANVIL_STATE_SOCKET})" >&2
+    exit 1
+fi
+if [[ -L "${ANVIL_STATE_SOCKET}" ]]; then
+    echo "error: refusing symlink for ANVIL_STATE_SOCKET (${ANVIL_STATE_SOCKET})" >&2
+    exit 1
+fi
+STATE_SOCKET_DIR="$(dirname "${ANVIL_STATE_SOCKET}")"
+refuse_symlink_ancestors "${STATE_SOCKET_DIR}"
+if [[ -e "${STATE_SOCKET_DIR}" && ! -d "${STATE_SOCKET_DIR}" ]]; then
+    echo "error: ANVIL_STATE_SOCKET parent is not a directory (${STATE_SOCKET_DIR})" >&2
+    exit 1
+fi
+if [[ -e "${ANVIL_STATE_SOCKET}" && ! -S "${ANVIL_STATE_SOCKET}" ]]; then
+    echo "error: refusing non-socket at ANVIL_STATE_SOCKET (${ANVIL_STATE_SOCKET})" >&2
+    exit 1
+fi
+
 EGRESS_PID=""
 ANVIL_WEB_PID=""
+STATE_BRIDGE_PID=""
+STATE_SOCKET_CREATED=0
 MAIN_PID=""
 CLEANED_UP=0
 
@@ -204,11 +249,16 @@ cleanup() {
     fi
     CLEANED_UP=1
     stop_pid "${MAIN_PID}" "TERM"
+    stop_pid "${STATE_BRIDGE_PID}" "TERM"
     stop_pid "${ANVIL_WEB_PID}" "TERM"
     stop_pid "${EGRESS_PID}" "TERM"
     wait_for_exit "${MAIN_PID}"
+    wait_for_exit "${STATE_BRIDGE_PID}"
     wait_for_exit "${ANVIL_WEB_PID}"
     wait_for_exit "${EGRESS_PID}"
+    if (( STATE_SOCKET_CREATED == 1 )) && [[ ! -L "${ANVIL_STATE_SOCKET}" && -S "${ANVIL_STATE_SOCKET}" ]]; then
+        rm -f -- "${ANVIL_STATE_SOCKET}" 2>/dev/null || true
+    fi
 }
 
 on_signal() {
@@ -249,7 +299,7 @@ except OSError:
     return 1
 }
 
-ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/run/anvil-bench/egress.sock}"
+ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/.openshell/egress.sock}"
 if [[ ! "${ANVIL_EGRESS_SOCKET}" =~ ^/[A-Za-z0-9._/-]+$ || "/${ANVIL_EGRESS_SOCKET}/" == *"/../"* ]]; then
     echo "error: invalid ANVIL_EGRESS_SOCKET path (${ANVIL_EGRESS_SOCKET})" >&2
     exit 1
@@ -329,15 +379,95 @@ if (( healthy != 1 )); then
     exit 1
 fi
 
+if [[ -d "${STATE_SOCKET_DIR}" ]]; then
+    if ! command -v socat >/dev/null 2>&1; then
+        echo "error: socat is required when ANVIL_STATE_SOCKET directory is present" >&2
+        exit 1
+    fi
+    if [[ -L "${ANVIL_STATE_SOCKET}" ]]; then
+        echo "error: refusing symlink for ANVIL_STATE_SOCKET (${ANVIL_STATE_SOCKET})" >&2
+        exit 1
+    fi
+    if [[ -e "${ANVIL_STATE_SOCKET}" && ! -S "${ANVIL_STATE_SOCKET}" ]]; then
+        echo "error: refusing non-socket at ANVIL_STATE_SOCKET (${ANVIL_STATE_SOCKET})" >&2
+        exit 1
+    fi
+    if [[ -S "${ANVIL_STATE_SOCKET}" ]]; then
+        rm -f -- "${ANVIL_STATE_SOCKET}"
+    fi
+    (
+        umask 0007
+        exec socat "UNIX-LISTEN:${ANVIL_STATE_SOCKET},mode=0660,reuseaddr,fork" \
+            "TCP:127.0.0.1:${ANVIL_RS_WEB_PORT}"
+    ) &
+    STATE_BRIDGE_PID=$!
+    STATE_SOCKET_CREATED=1
+
+    state_bridge_ready=0
+    for (( attempt = 1; attempt <= 20; attempt++ )); do
+        if ! pid_is_alive "${STATE_BRIDGE_PID}"; then
+            echo "error: state.sock bridge (socat) exited prematurely; failed to bind ${ANVIL_STATE_SOCKET}" >&2
+            exit 1
+        fi
+        if [[ -S "${ANVIL_STATE_SOCKET}" && ! -L "${ANVIL_STATE_SOCKET}" ]]; then
+            state_bridge_ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if (( state_bridge_ready != 1 )) || ! pid_is_alive "${STATE_BRIDGE_PID}"; then
+        echo "error: state.sock bridge (socat) failed readiness check on ${ANVIL_STATE_SOCKET}" >&2
+        exit 1
+    fi
+fi
+
 if [[ -n "${EGRESS_PID}" ]] && ! pid_is_alive "${EGRESS_PID}"; then
     echo "error: egress relay (socat) exited before launching command" >&2
+    exit 1
+fi
+if ! pid_is_alive "${ANVIL_WEB_PID}"; then
+    echo "error: anvil-rs web exited before launching command" >&2
+    exit 1
+fi
+if [[ -n "${STATE_BRIDGE_PID}" ]] && ! pid_is_alive "${STATE_BRIDGE_PID}"; then
+    echo "error: state.sock bridge (socat) exited before launching command" >&2
     exit 1
 fi
 
 "$@" &
 MAIN_PID=$!
 
-main_rc=0
-wait "${MAIN_PID}" || main_rc=$?
-MAIN_PID=""
-exit "${main_rc}"
+SUPERVISED_PIDS=("${MAIN_PID}" "${ANVIL_WEB_PID}")
+if [[ -n "${EGRESS_PID}" ]]; then
+    SUPERVISED_PIDS+=("${EGRESS_PID}")
+fi
+if [[ -n "${STATE_BRIDGE_PID}" ]]; then
+    SUPERVISED_PIDS+=("${STATE_BRIDGE_PID}")
+fi
+
+exit_rc=0
+exited_pid=""
+wait -n -p exited_pid "${SUPERVISED_PIDS[@]}" || exit_rc=$?
+
+if [[ "${exited_pid}" == "${MAIN_PID}" ]]; then
+    MAIN_PID=""
+    exit "${exit_rc}"
+fi
+
+if [[ "${exited_pid}" == "${ANVIL_WEB_PID}" ]]; then
+    echo "error: supervised anvil-rs web process exited unexpectedly (code=${exit_rc})" >&2
+    ANVIL_WEB_PID=""
+elif [[ -n "${EGRESS_PID}" && "${exited_pid}" == "${EGRESS_PID}" ]]; then
+    echo "error: supervised egress relay exited unexpectedly (code=${exit_rc})" >&2
+    EGRESS_PID=""
+elif [[ -n "${STATE_BRIDGE_PID}" && "${exited_pid}" == "${STATE_BRIDGE_PID}" ]]; then
+    echo "error: supervised state.sock bridge exited unexpectedly (code=${exit_rc})" >&2
+    STATE_BRIDGE_PID=""
+else
+    echo "error: supervised child process (pid=${exited_pid:-unknown}) exited unexpectedly (code=${exit_rc})" >&2
+fi
+
+if (( exit_rc == 0 )); then
+    exit_rc=1
+fi
+exit "${exit_rc}"

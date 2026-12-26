@@ -222,7 +222,7 @@ class TestStateWiringStaticContract(unittest.TestCase):
         self.assertEqual(anvil["transport"], "stdio")
         self.assertEqual(anvil["command"], EXPECTED_ANVIL_RS_BIN)
         self.assertEqual(anvil["args"][:1], ["mcp"])
-        self.assertEqual(anvil["cwd"], "/sandbox/data")
+        self.assertEqual(anvil["cwd"], "/sandbox/data/workspace")
         self.assertEqual(anvil["env"]["ANVIL_RS_HOME"], EXPECTED_ANVIL_RS_HOME)
 
         tools = anvil.get("tools")

@@ -3,7 +3,7 @@
   "providers": {
     "anvil-router": {
       "type": "openai-compatible",
-      "baseUrl": "${ANVIL_ROUTER_BASE_URL}",
+      "baseUrl": "http://127.0.0.1:8000/v1",
       "apiKey": "${ANVIL_ROUTER_KEY}"
     }
   }

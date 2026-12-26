@@ -1,18 +1,28 @@
-"""Static qualification tests for PiRoamRuntime two-layer guest images (T304)."""
+"""Static and runtime qualification tests for PiRoamRuntime guest images (T304 / T711)."""
 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
+import signal
+import socket
+import stat
 import subprocess
+import tempfile
+import textwrap
+import time
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "adapters" / "pi-roam" / "guest"
+PLUGIN_DIR = REPO_ROOT / "adapters" / "pi-roam" / "plugin"
 
 DOCKERFILE_TOOLCHAIN = GUEST_DIR / "Dockerfile.toolchain"
 DOCKERFILE_RUNTIME = GUEST_DIR / "Dockerfile"
+ENTRYPOINT_SH = GUEST_DIR / "entrypoint.sh"
 POLICY_YAML = GUEST_DIR / "policy.yaml"
 PI_JSON = GUEST_DIR / "pi.json"
 MODELS_JSON = GUEST_DIR / "models.json"
@@ -21,14 +31,38 @@ MCP_JSON = GUEST_DIR / "mcp.json"
 ALL_GUEST_FILES = (
     DOCKERFILE_TOOLCHAIN,
     DOCKERFILE_RUNTIME,
+    ENTRYPOINT_SH,
     POLICY_YAML,
     PI_JSON,
     MODELS_JSON,
     MCP_JSON,
 )
 
+ANVIL_CONNECT_PLUGIN_FILES = (
+    "package.json",
+    "plugin.json",
+    "plugin.ts",
+    "server.ts",
+)
+
+EXPECTED_MCP_TOOLS = (
+    "add_task",
+    "apply",
+    "ask",
+    "claim",
+    "get_packet",
+    "get_task",
+    "list_tasks",
+    "parse_prd",
+    "release",
+    "show_prd",
+    "status",
+    "submit",
+)
+
 PLACEHOLDER_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]*\}$")
 REPEATED_HEX_64_RE = re.compile(r"(?<![0-9a-f])([0-9a-f])\1{63}(?![0-9a-f])")
+VALID_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 VALID_DOCKERFILE_INSTRUCTIONS = frozenset(
     {
@@ -116,17 +150,198 @@ def _validate_dockerfile_syntax(path: pathlib.Path) -> list[str]:
     return errors
 
 
+def _extract_copy_sources(text: str) -> list[str]:
+    """Extract source paths from COPY instructions (handling line continuations and flags)."""
+    logical_lines: list[str] = []
+    buf = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+        else:
+            buf += stripped
+            logical_lines.append(buf)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    sources: list[str] = []
+    for line in logical_lines:
+        parts = line.split()
+        if not parts or parts[0].upper() != "COPY":
+            continue
+        args = [p for p in parts[1:] if not p.startswith("--")]
+        if len(args) >= 2:
+            sources.extend(args[:-1])
+    return sources
+
+
+def _validate_runtime_dockerfile_contract(text: str) -> list[str]:
+    """Fail-closed static contract validator for Layer 2 guest Dockerfile."""
+    errors: list[str] = []
+    non_comment = _strip_comments(text)
+    args = _extract_args(text)
+
+    if REPEATED_HEX_64_RE.search(text):
+        errors.append("Dockerfile must not contain synthetic repeated-hex placeholder digests")
+
+    if not re.search(r"(?m)^ENV\s+PI_ROAM_MODEL_CATALOG=disabled\s*$", non_comment):
+        errors.append("Dockerfile must set ENV PI_ROAM_MODEL_CATALOG=disabled")
+    if re.search(r'PI_ROAM_MODEL_CATALOG=(""|\'\'|\s*$)', non_comment):
+        errors.append("PI_ROAM_MODEL_CATALOG must never be empty")
+
+    required_sha_args = (
+        "LIBATOMIC_SHA256",
+        "NODE_SHA256",
+        "PI_ROAM_SHA256",
+        "UV_SHA256",
+        "GH_SHA256",
+        "ANVIL_RS_SHA256",
+    )
+    for key in required_sha_args:
+        if key not in args:
+            errors.append(f"missing required ARG {key}")
+            continue
+        val = args[key]
+        if val != "":
+            if not VALID_SHA256_RE.match(val) or REPEATED_HEX_64_RE.match(val):
+                errors.append(f"invalid or placeholder default digest for {key}: {val!r}")
+            else:
+                errors.append(f"{key} must default to empty string (supplied via --build-arg)")
+        if f': "${{{key}:?' not in non_comment:
+            errors.append(f"{key} must fail closed when unset")
+        if f"validate_sha256 {key}" not in non_comment:
+            errors.append(f"{key} must be validated by validate_sha256")
+        if f'echo "${{{key}}}' not in non_comment:
+            errors.append(f"{key} must be verified with sha256sum --strict -c -")
+
+    if re.search(r">\s*/opt/pi-roam/entrypoint\.sh\b", non_comment):
+        errors.append("Dockerfile must copy real entrypoint.sh, never overwrite it with inline stub")
+    if not re.search(
+        r"COPY\s+--chown=root:root\s+--chmod=0555\s+adapters/pi-roam/guest/entrypoint\.sh\s+/opt/pi-roam/entrypoint\.sh",
+        non_comment,
+    ):
+        errors.append("Dockerfile must COPY canonical adapters/pi-roam/guest/entrypoint.sh to /opt/pi-roam/entrypoint.sh")
+
+    if "ANVIL_EGRESS_SOCKET=/.openshell/egress.sock" not in non_comment:
+        errors.append("Dockerfile must set ANVIL_EGRESS_SOCKET=/.openshell/egress.sock")
+
+    return errors
+
+
+def _pick_free_port() -> int:
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if 1024 <= port <= 65535 and port != 18469:
+            return port
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _write_fake_anvil_rs(path: pathlib.Path, *, pid_file: pathlib.Path | None = None) -> None:
+    pid_file_literal = repr(str(pid_file)) if pid_file is not None else "None"
+    script = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env python3
+        import http.server
+        import os
+        import signal
+        import sys
+
+        pid_file = {pid_file_literal}
+        if len(sys.argv) < 2 or sys.argv[1] != "web":
+            sys.exit(2)
+        if len(sys.argv) >= 3 and sys.argv[2] == "healthcheck":
+            sys.exit(0)
+        if pid_file:
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+
+        host = "127.0.0.1"
+        port = 18472
+        i = 2
+        while i < len(sys.argv):
+            if sys.argv[i] == "--host" and i + 1 < len(sys.argv):
+                host = sys.argv[i + 1]
+                i += 2
+            elif sys.argv[i] == "--port" and i + 1 < len(sys.argv):
+                port = int(sys.argv[i + 1])
+                i += 2
+            else:
+                i += 1
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v2/healthz":
+                    body = b'{{"status":"ok"}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, fmt, *args):
+                return
+
+        class ReuseServer(http.server.HTTPServer):
+            allow_reuse_address = True
+
+        server = ReuseServer((host, port), Handler)
+
+        def _stop(signum, frame):
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        server.serve_forever()
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
 class TestGuestImagesContract(unittest.TestCase):
-    """Validates R005/T304 static invariants for PiRoamRuntime guest artifacts."""
+    """Validates R005/T304 and R008/T711 invariants for PiRoamRuntime guest artifacts."""
 
     def test_all_guest_files_exist(self) -> None:
         for path in ALL_GUEST_FILES:
             self.assertTrue(path.is_file(), f"missing guest artifact: {path}")
+        for filename in ANVIL_CONNECT_PLUGIN_FILES:
+            self.assertTrue(
+                (PLUGIN_DIR / filename).is_file(),
+                f"missing anvil.connect plugin runtime file: {PLUGIN_DIR / filename}",
+            )
 
     def test_dockerfiles_have_valid_instruction_syntax(self) -> None:
         for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
             errors = _validate_dockerfile_syntax(dockerfile)
             self.assertEqual(errors, [], f"Dockerfile syntax errors: {errors}")
+
+    def test_dockerfile_copy_sources_exist_from_repo_root(self) -> None:
+        text = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
+        sources = _extract_copy_sources(text)
+        self.assertGreater(len(sources), 0, "Dockerfile must contain COPY instructions")
+        for src in sources:
+            resolved = REPO_ROOT / src
+            self.assertTrue(
+                resolved.exists(),
+                f"Dockerfile COPY source {src!r} does not exist relative to repo root {REPO_ROOT}",
+            )
 
     def test_no_synthetic_repeated_hex_placeholder_digests(self) -> None:
         for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
@@ -206,7 +421,7 @@ class TestGuestImagesContract(unittest.TestCase):
 
         # Exact-length, single-line hex, and non-placeholder guards
         self.assertEqual(non_comment.count('[ "${#val}" -eq 64 ]'), 4)
-        self.assertEqual(non_comment.count("case \"${val}\" in *[!0-9a-f]*)"), 4)
+        self.assertEqual(non_comment.count('case "${val}" in *[!0-9a-f]*)'), 4)
         self.assertIn(r"^(.)\1{63}$", non_comment)
 
         # Every curl download must have a corresponding sha256sum --strict -c - check
@@ -238,13 +453,15 @@ class TestGuestImagesContract(unittest.TestCase):
             self.assertIn(flag, text, f"Chrome wrapper missing {flag}")
         self.assertIn("Firecracker", text, "Chrome wrapper must document v2 Firecracker hardening")
 
-        # C/C++/Python/CLI tools
-        for pkg in ("build-essential", "cmake", "python3", "git", "jq", "ripgrep"):
+        # C/C++/Python/CLI tools and socat (for Layer 2 egress + state.sock relays)
+        for pkg in ("build-essential", "cmake", "python3", "git", "jq", "ripgrep", "socat"):
             self.assertIn(pkg, non_comment, f"Layer 1 missing base tool {pkg}")
 
     def test_layer2_runtime_offline_and_env_contract(self) -> None:
         text = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
         non_comment = _strip_comments(text)
+
+        self.assertEqual(_validate_runtime_dockerfile_contract(text), [])
 
         # Base image digest must be a required ARG before FROM (no synthetic default)
         arg_pos = non_comment.find('ARG TOOLCHAIN_IMAGE_DIGEST=""')
@@ -253,6 +470,8 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertNotEqual(from_pos, -1, "Layer 2 must use FROM ${TOOLCHAIN_IMAGE_REPO}@${TOOLCHAIN_IMAGE_DIGEST}")
         self.assertLess(arg_pos, from_pos)
         self.assertIn("--build-arg TOOLCHAIN_IMAGE_DIGEST=", text)
+        self.assertIn("--build-arg ANVIL_RS_SHA256=", text)
+        self.assertIn("-t anvil-bench-runtime:v1 .", text)
 
         # Documented --network=none build layer and zero online fetch commands
         self.assertIn("--network=none", text, "Layer 2 must document --network=none build")
@@ -269,55 +488,55 @@ class TestGuestImagesContract(unittest.TestCase):
             "PI_ROAM_VERSION": "1.11.0",
             "UV_VERSION": "0.12.10",
             "GH_VERSION": "2.100.0",
+            "ANVIL_RS_VERSION": "0.1.0",
         }
         for key, expected in expected_versions.items():
             self.assertEqual(args.get(key), expected, f"{key} must be {expected}")
-
-        for key in (
-            "LIBATOMIC_SHA256",
-            "NODE_SHA256",
-            "PI_ROAM_SHA256",
-            "UV_SHA256",
-            "GH_SHA256",
-        ):
-            self.assertIn(key, args, f"Layer 2 missing required ARG {key}")
-            self.assertEqual(
-                args[key],
-                "",
-                f"Layer 2 {key} must default to empty string (supplied via --build-arg)",
-            )
-            self.assertIn(f': "${{{key}:?', non_comment)
-            self.assertIn(f"validate_sha256 {key}", non_comment)
-            self.assertIn(f'echo "${{{key}}}', non_comment)
 
         # Exact-length, single-line hex, non-placeholder, and no unreachable empty check
         self.assertIn('[ "${#val}" -eq 64 ]', non_comment)
         self.assertIn('case "${val}" in *[!0-9a-f]*)', non_comment)
         self.assertIn(r"^(.)\1{63}$", non_comment)
         self.assertNotIn('[ -z "${val}" ]', non_comment)
+        self.assertIn("command -v socat >/dev/null 2>&1", non_comment)
 
         self.assertEqual(
             len(re.findall(r"\bsha256sum\s+--strict\s+-c\s+-", non_comment)),
-            5,
-            "all 5 Layer 2 staged artifacts (including libatomic.so.1) must be verified with sha256sum --strict -c -",
+            6,
+            "all 6 Layer 2 staged artifacts (libatomic, node, pi-roam, uv, gh, anvil-rs) must be verified with sha256sum --strict -c -",
         )
         self.assertIn(
             'test "$(/opt/node/bin/node --version)" = "${NODE_VERSION}"',
             non_comment,
             "Layer 2 build must verify node --version succeeds and matches NODE_VERSION",
         )
+        self.assertIn("install -m 0755 \"${anvil_bin}\" /opt/anvil-rs/bin/anvil-rs", non_comment)
+        self.assertIn("test -x /opt/anvil-rs/bin/anvil-rs", non_comment)
+        self.assertIn("/opt/anvil-rs/bin", non_comment)
 
-        # Mandatory PI_ROAM_MODEL_CATALOG=disabled (NEVER empty string)
-        self.assertRegex(
+        # Real canonical entrypoint.sh must be copied (never overwritten by inline stub)
+        self.assertIn(
+            "COPY --chown=root:root --chmod=0555 adapters/pi-roam/guest/entrypoint.sh /opt/pi-roam/entrypoint.sh",
             non_comment,
-            r"(?m)^ENV\s+PI_ROAM_MODEL_CATALOG=disabled\s*$",
-            "Dockerfile must set ENV PI_ROAM_MODEL_CATALOG=disabled",
         )
-        self.assertNotRegex(
-            non_comment,
-            r'PI_ROAM_MODEL_CATALOG=(""|\'\'|\s*$)',
-            "PI_ROAM_MODEL_CATALOG must never be empty",
-        )
+        self.assertNotIn("> /opt/pi-roam/entrypoint.sh", non_comment)
+        self.assertIn('ENTRYPOINT ["/opt/pi-roam/entrypoint.sh"]', non_comment)
+
+        # anvil.connect plugin copied into /etc/pi/plugins/anvil.connect with root-owned immutable perms
+        for plugin_file in ANVIL_CONNECT_PLUGIN_FILES:
+            self.assertIn(f"adapters/pi-roam/plugin/{plugin_file}", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.connect/", non_comment)
+        self.assertIn("chown -R root:root /etc/pi", non_comment)
+        self.assertIn("chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect", non_comment)
+        self.assertIn("chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json", non_comment)
+
+        # UID 1000 passwd pw_dir must be /sandbox/data/h in both existing-user and new-user branches
+        self.assertIn("usermod -g 1000 -d /sandbox/data/h", non_comment)
+        self.assertIn("useradd -M -d /sandbox/data/h -u 1000 -g 1000", non_comment)
+        self.assertIn('test "$(getent passwd 1000 | cut -d: -f4)" = "1000"', non_comment)
+        self.assertIn('test "$(getent passwd 1000 | cut -d: -f6)" = "/sandbox/data/h"', non_comment)
+        self.assertRegex(non_comment, r"(?m)^USER\s+1000:1000\s*$")
+        self.assertRegex(non_comment, r"(?m)^WORKDIR\s+/sandbox/data/workspace\s*$")
 
         # Short XDG paths and persistent /sandbox/data env vars
         required_envs = (
@@ -335,30 +554,82 @@ class TestGuestImagesContract(unittest.TestCase):
             "PIXI_HOME=/sandbox/data/h/.pixi",
             "ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig",
             "GOPATH=/sandbox/data/d/go",
+            "ANVIL_RS_HOME=/sandbox/data/d/anvil-rs",
+            "ANVIL_STATE_SOCKET=/.openshell/run/state.sock",
+            "ANVIL_MEMORY_BASE_URL=http://127.0.0.1:8888/v1/memory/mcp",
         )
         for env_pair in required_envs:
             self.assertIn(env_pair, non_comment, f"missing persistent env {env_pair}")
 
-        # Egress relay port pinned to 18469 matching policy.yaml (no divergent ARG/ENV override)
+        # Egress relay env pinned to 127.0.0.1:18469 -> /.openshell/egress.sock matching policy.yaml
         self.assertNotIn("ANVIL_EGRESS_PORT", non_comment)
         for proxy_setting in (
-            "ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock",
+            "ANVIL_EGRESS_SOCKET=/.openshell/egress.sock",
             "ANVIL_EGRESS_LISTEN=127.0.0.1:18469",
             "ANVIL_ALLOW_DIRECT_REGISTRIES=false",
             "HTTP_PROXY=http://127.0.0.1:18469",
             "HTTPS_PROXY=http://127.0.0.1:18469",
             "ALL_PROXY=http://127.0.0.1:18469",
             "NODE_USE_ENV_PROXY=1",
+            "NO_PROXY=127.0.0.1,::1",
         ):
             self.assertIn(proxy_setting, non_comment, f"missing egress env {proxy_setting}")
-        self.assertIn("TCP-LISTEN:18469,bind=127.0.0.1", non_comment)
-        self.assertIn("UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}", non_comment)
 
-        # Immutable /etc/pi/ ownership & permissions and non-root runtime user
-        self.assertIn("chown -R root:root /etc/pi", non_comment)
-        self.assertIn("chmod 0555 /etc/pi /etc/pi/plugins", non_comment)
-        self.assertIn("chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json", non_comment)
-        self.assertRegex(non_comment, r"(?m)^USER\s+1000:1000\s*$")
+    def test_runtime_dockerfile_validator_fails_closed_on_mutations(self) -> None:
+        """Fail closed when PI_ROAM_MODEL_CATALOG is unset/empty or digests are placeholder/invalid."""
+        base = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
+        self.assertEqual(_validate_runtime_dockerfile_contract(base), [])
+
+        # 1. Unset PI_ROAM_MODEL_CATALOG
+        mutated_unset = base.replace("ENV PI_ROAM_MODEL_CATALOG=disabled\n", "")
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_unset),
+            "unset PI_ROAM_MODEL_CATALOG must fail closed",
+        )
+
+        # 2. Empty PI_ROAM_MODEL_CATALOG=""
+        mutated_empty = base.replace(
+            "ENV PI_ROAM_MODEL_CATALOG=disabled",
+            'ENV PI_ROAM_MODEL_CATALOG=""',
+        )
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_empty),
+            "empty PI_ROAM_MODEL_CATALOG must fail closed",
+        )
+
+        # 3. Repeated-digit placeholder digest
+        mutated_placeholder = base.replace(
+            'ARG ANVIL_RS_SHA256=""',
+            f'ARG ANVIL_RS_SHA256="{"0" * 64}"',
+        )
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_placeholder),
+            "placeholder repeated-hex digest must fail closed",
+        )
+
+        # 4. Invalid short/uppercase digest
+        mutated_invalid = base.replace(
+            'ARG NODE_SHA256=""',
+            'ARG NODE_SHA256="DEADBEEF"',
+        )
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_invalid),
+            "malformed uppercase/short digest must fail closed",
+        )
+
+        # 5. Missing ANVIL_RS_SHA256 ARG
+        mutated_missing_anvil = base.replace('ARG ANVIL_RS_SHA256=""\n', "")
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_missing_anvil),
+            "missing ANVIL_RS_SHA256 must fail closed",
+        )
+
+        # 6. Reintroduced inline entrypoint stub overwrite
+        mutated_stub = base + "\nRUN printf '#!/bin/sh\\n' > /opt/pi-roam/entrypoint.sh\n"
+        self.assertTrue(
+            _validate_runtime_dockerfile_contract(mutated_stub),
+            "inline stub overwriting /opt/pi-roam/entrypoint.sh must fail closed",
+        )
 
     def test_policy_yaml_enforcement_and_ssrf_denies(self) -> None:
         text = POLICY_YAML.read_text(encoding="utf-8")
@@ -366,42 +637,56 @@ class TestGuestImagesContract(unittest.TestCase):
 
         self.assertIn("allow_direct_registries: false", non_comment)
         self.assertIn("default_action: deny", non_comment)
+        # Never point L7 inference/memory at bench-proxy port 18470
+        self.assertNotIn("port: 18470", non_comment)
 
-        # anvil_router block invariants
-        self.assertIn("anvil_router:", non_comment)
-        self.assertRegex(
-            non_comment,
-            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+host:\s*\"127\.0\.0\.1\"",
-            "anvil_router must target host-local 127.0.0.1",
-        )
-        self.assertRegex(
-            non_comment,
-            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+protocol:\s*rest\b",
-            "anvil_router must set protocol: rest",
-        )
-        self.assertRegex(
-            non_comment,
-            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+enforcement:\s*enforce\b",
-            "anvil_router must set enforcement: enforce",
-        )
-        self.assertIn('"/opt/node/bin/node"', non_comment)
-
-        # Inference and personal memory credentials must be strictly separated by route
-        inference_match = re.search(
-            r"- name: inference\n(.*?)(?=- name: memory_user)", non_comment, re.DOTALL
+        # Separate L7 endpoints aligned with internal/provisioner/provisioner.go
+        router_match = re.search(
+            r"anvil-router:\n(.*?)(?=anvil-pi-roam-memory:)", non_comment, re.DOTALL
         )
         memory_match = re.search(
-            r"- name: memory_user\n(.*?)(?=guest_egress_proxy:)", non_comment, re.DOTALL
+            r"anvil-pi-roam-memory:\n(.*?)(?=guest_egress_proxy:)", non_comment, re.DOTALL
         )
-        self.assertIsNotNone(inference_match, "policy.yaml must define inference route")
-        self.assertIsNotNone(memory_match, "policy.yaml must define memory_user route")
-        inference_block = inference_match.group(1)
-        memory_block = memory_match.group(1)
+        egress_match = re.search(
+            r"guest_egress_proxy:\n(.*)\Z", non_comment, re.DOTALL
+        )
+        self.assertIsNotNone(router_match, "policy.yaml must define anvil-router endpoint")
+        self.assertIsNotNone(memory_match, "policy.yaml must define anvil-pi-roam-memory endpoint")
+        self.assertIsNotNone(egress_match, "policy.yaml must define guest_egress_proxy endpoint")
 
-        self.assertIn("${ANVIL_ROUTER_KEY}", inference_block)
-        self.assertNotIn("${ANVIL_MEMORY_KEY}", inference_block)
-        self.assertIn("${ANVIL_MEMORY_KEY}", memory_block)
+        router_block = router_match.group(1)
+        memory_block = memory_match.group(1)
+        egress_block = egress_match.group(1)
+
+        # anvil-router invariants (127.0.0.1:8000, rest, enforce, node binary, ANVIL_ROUTER_KEY only)
+        self.assertIn('host: "127.0.0.1"', router_block)
+        self.assertIn("port: 8000", router_block)
+        self.assertIn("protocol: rest", router_block)
+        self.assertIn("enforcement: enforce", router_block)
+        self.assertIn('"/opt/node/bin/node"', router_block)
+        self.assertIn("- name: inference", router_block)
+        for path in ("/v1/models", "/v1/chat/completions", "/v1/responses"):
+            self.assertIn(f'"{path}"', router_block)
+        self.assertIn('Authorization: "Bearer ${ANVIL_ROUTER_KEY}"', router_block)
+        self.assertNotIn("${ANVIL_MEMORY_KEY}", router_block)
+
+        # anvil-pi-roam-memory invariants (127.0.0.1:8888, rest, enforce, node binary, ANVIL_MEMORY_KEY only)
+        self.assertIn('host: "127.0.0.1"', memory_block)
+        self.assertIn("port: 8888", memory_block)
+        self.assertIn("protocol: rest", memory_block)
+        self.assertIn("enforcement: enforce", memory_block)
+        self.assertIn('"/opt/node/bin/node"', memory_block)
+        self.assertIn("- name: memory_user", memory_block)
+        for path in ("/v1/memory", "/v1/memory/mcp"):
+            self.assertIn(f'"{path}"', memory_block)
+        self.assertIn('Authorization: "Bearer ${ANVIL_MEMORY_KEY}"', memory_block)
         self.assertNotIn("${ANVIL_ROUTER_KEY}", memory_block)
+
+        # guest_egress_proxy invariants (127.0.0.1:18469, tls: skip, /.openshell/egress.sock)
+        self.assertIn('host: "127.0.0.1"', egress_block)
+        self.assertIn("port: 18469", egress_block)
+        self.assertIn("tls: skip", egress_block)
+        self.assertIn('uds_target: "/.openshell/egress.sock"', egress_block)
 
         # Strict deny on RFC1918, metadata/link-local, CGNAT, ULA, IPv4-mapped IPv6
         for cidr in (
@@ -417,25 +702,265 @@ class TestGuestImagesContract(unittest.TestCase):
         ):
             self.assertIn(cidr, non_comment, f"policy.yaml must deny {cidr}")
 
-    def test_pi_models_and_mcp_json_placeholders_only(self) -> None:
+    def test_pi_models_and_mcp_json_contract(self) -> None:
         pi_cfg = json.loads(PI_JSON.read_text(encoding="utf-8"))
         self.assertFalse(pi_cfg.get("ownFolder"))
         self.assertEqual(pi_cfg.get("modelCatalog"), "disabled")
         self.assertEqual(pi_cfg["plugins"]["allowDir"], "/etc/pi/plugins")
+        # T711 phasing: only anvil.connect is installed in the image; T805/T907 append swarm & bench-shell
+        self.assertEqual(pi_cfg["plugins"]["required"], ["anvil.connect"])
         self.assertEqual(pi_cfg["providers"]["pi.providers.model-provider"], "none")
+        self.assertEqual(pi_cfg["workspace"]["root"], "/sandbox/data/workspace")
         for disabled_plugin in ("pi.radius", "pi.ssh", "pi.html-widgets"):
             self.assertIn(disabled_plugin, pi_cfg["plugins"]["disabled"])
 
         models_cfg = json.loads(MODELS_JSON.read_text(encoding="utf-8"))
         self.assertRegex(models_cfg["defaultModel"], PLACEHOLDER_RE)
         router = models_cfg["providers"]["anvil-router"]
-        self.assertRegex(router["baseUrl"], PLACEHOLDER_RE)
+        self.assertEqual(router["type"], "openai-compatible")
+        self.assertEqual(router["baseUrl"], "http://127.0.0.1:8000/v1")
         self.assertEqual(router["apiKey"], "${ANVIL_ROUTER_KEY}")
 
         mcp_cfg = json.loads(MCP_JSON.read_text(encoding="utf-8"))
         memory = mcp_cfg["mcpServers"]["memory_user"]
+        self.assertEqual(memory["transport"], "streamable-http")
         self.assertRegex(memory["url"], PLACEHOLDER_RE)
         self.assertEqual(memory["headers"]["Authorization"], "Bearer ${ANVIL_MEMORY_KEY}")
+
+        anvil_rs = mcp_cfg["mcpServers"]["anvil-rs"]
+        self.assertEqual(anvil_rs["transport"], "stdio")
+        self.assertEqual(anvil_rs["command"], "/opt/anvil-rs/bin/anvil-rs")
+        self.assertEqual(anvil_rs["cwd"], "/sandbox/data/workspace")
+        self.assertEqual(anvil_rs["env"]["ANVIL_RS_HOME"], "/sandbox/data/d/anvil-rs")
+        self.assertEqual(sorted(anvil_rs["tools"]), sorted(EXPECTED_MCP_TOOLS))
+
+    def test_entrypoint_static_uds_and_supervision_contract(self) -> None:
+        text = ENTRYPOINT_SH.read_text(encoding="utf-8")
+        non_comment = _strip_comments(text)
+
+        self.assertTrue(os.access(ENTRYPOINT_SH, os.X_OK), "entrypoint.sh must be executable")
+        proc = subprocess.run(["bash", "-n", str(ENTRYPOINT_SH)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"bash -n failed: {proc.stderr}")
+
+        self.assertIn('ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/.openshell/egress.sock}"', non_comment)
+        self.assertIn('ANVIL_STATE_SOCKET="${ANVIL_STATE_SOCKET:-/.openshell/run/state.sock}"', non_comment)
+        self.assertIn("umask 0007", non_comment)
+        self.assertIn('UNIX-LISTEN:${ANVIL_STATE_SOCKET},mode=0660,reuseaddr,fork', non_comment)
+        self.assertIn('TCP:127.0.0.1:${ANVIL_RS_WEB_PORT}', non_comment)
+        self.assertIn("wait -n", non_comment)
+        self.assertIn("trap 'on_signal TERM' SIGTERM", non_comment)
+        self.assertIn("trap 'on_signal INT' SIGINT", non_comment)
+
+    def test_entrypoint_bridges_state_sock_0660_and_rejects_symlinks_and_non_sockets(self) -> None:
+        if shutil.which("socat") is None:
+            self.skipTest("socat not installed on test host")
+
+        short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-t711-", dir="/tmp"))
+        try:
+            data_root = short_tmp / "data"
+            run_dir = short_tmp / "run"
+            run_dir.mkdir(mode=0o770)
+            fake_bin = short_tmp / "anvil-rs"
+            web_pid_file = short_tmp / "web.pid"
+            _write_fake_anvil_rs(fake_bin, pid_file=web_pid_file)
+
+            state_sock = run_dir / "state.sock"
+            # Pre-create a stale socket to verify safe unlink before bind
+            stale_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale_srv.bind(str(state_sock))
+            stale_srv.close()
+            self.assertTrue(stat.S_ISSOCK(state_sock.lstat().st_mode))
+
+            probe_result = short_tmp / "uds-probe.json"
+            port = _pick_free_port()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LC_ALL": "C",
+                "ANVIL_BENCH_DATA_ROOT": str(data_root),
+                "ANVIL_RS_BIN": str(fake_bin),
+                "ANVIL_RS_WEB_PORT": str(port),
+                "ANVIL_EGRESS_SOCKET": str(short_tmp / "missing-egress.sock"),
+                "ANVIL_STATE_SOCKET": str(state_sock),
+            }
+            probe_cmd = [
+                "python3",
+                "-c",
+                (
+                    "import json, os, socket, stat, sys\n"
+                    "sock_path, out_path = sys.argv[1], sys.argv[2]\n"
+                    "st = os.lstat(sock_path)\n"
+                    "mode = stat.S_IMODE(st.st_mode)\n"
+                    "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+                    "    s.settimeout(3.0)\n"
+                    "    s.connect(sock_path)\n"
+                    "    s.sendall(b'GET /api/v2/healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n')\n"
+                    "    chunks = []\n"
+                    "    while True:\n"
+                    "        data = s.recv(4096)\n"
+                    "        if not data:\n"
+                    "            break\n"
+                    "        chunks.append(data)\n"
+                    "resp = b''.join(chunks).decode('utf-8', 'replace')\n"
+                    "with open(out_path, 'w', encoding='utf-8') as fh:\n"
+                    "    json.dump({'is_sock': stat.S_ISSOCK(st.st_mode), 'mode': mode, 'resp': resp}, fh)\n"
+                ),
+                str(state_sock),
+                str(probe_result),
+            ]
+            proc = subprocess.run(
+                [str(ENTRYPOINT_SH), *probe_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+            res = json.loads(probe_result.read_text(encoding="utf-8"))
+            self.assertTrue(res["is_sock"], "state.sock must be a Unix domain socket")
+            self.assertEqual(res["mode"], 0o660, f"state.sock must be 0660, got {oct(res['mode'])}")
+            self.assertIn("200 OK", res["resp"])
+            self.assertIn('{"status":"ok"}', res["resp"])
+            self.assertFalse(state_sock.exists(), "state.sock must be cleaned up on exit")
+            web_pid = int(web_pid_file.read_text(encoding="utf-8").strip())
+            self.assertFalse(_pid_exists(web_pid), "anvil-rs web PID leaked after exit")
+
+            # Negative 1: symlink at ANVIL_STATE_SOCKET fails closed
+            outside = short_tmp / "outside.txt"
+            outside.write_text("keep", encoding="utf-8")
+            sym_sock = run_dir / "sym.sock"
+            sym_sock.symlink_to(outside)
+            p_sym = subprocess.run(
+                [str(ENTRYPOINT_SH), "true"],
+                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(sym_sock)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(p_sym.returncode, 0, "symlink ANVIL_STATE_SOCKET must fail closed")
+            self.assertTrue(outside.is_file(), "symlink target must not be unlinked")
+
+            # Negative 2: symlink parent or ancestor dir fails closed
+            sym_dir = short_tmp / "sym-dir"
+            sym_dir.symlink_to(run_dir)
+            nested_under_run = run_dir / "nested"
+            nested_under_run.mkdir(mode=0o770)
+            for bad_sock in (sym_dir / "state.sock", sym_dir / "nested" / "state.sock"):
+                p_sdir = subprocess.run(
+                    [str(ENTRYPOINT_SH), "true"],
+                    env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(bad_sock)),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(
+                    p_sdir.returncode,
+                    0,
+                    f"symlink ancestor for ANVIL_STATE_SOCKET ({bad_sock}) must fail closed",
+                )
+
+            # Negative 3: regular file at ANVIL_STATE_SOCKET fails closed without deleting it
+            reg_file = run_dir / "not-a-sock"
+            reg_file.write_text("do-not-delete", encoding="utf-8")
+            p_reg = subprocess.run(
+                [str(ENTRYPOINT_SH), "true"],
+                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(reg_file)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(p_reg.returncode, 0, "non-socket ANVIL_STATE_SOCKET must fail closed")
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "do-not-delete")
+
+            # Negative 4: >104-byte socket path fails closed
+            long_sock = "/" + ("a" * 105)
+            p_long = subprocess.run(
+                [str(ENTRYPOINT_SH), "true"],
+                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=long_sock),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(p_long.returncode, 0, "overlong ANVIL_STATE_SOCKET must fail closed")
+        finally:
+            shutil.rmtree(short_tmp, ignore_errors=True)
+
+    def test_entrypoint_supervises_background_children_with_wait_n(self) -> None:
+        if shutil.which("socat") is None:
+            self.skipTest("socat not installed on test host")
+
+        short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-sup-", dir="/tmp"))
+        try:
+            data_root = short_tmp / "data"
+            run_dir = short_tmp / "run"
+            run_dir.mkdir(mode=0o770)
+            fake_bin = short_tmp / "anvil-rs"
+            web_pid_file = short_tmp / "web.pid"
+            main_pid_file = short_tmp / "main.pid"
+            _write_fake_anvil_rs(fake_bin, pid_file=web_pid_file)
+
+            state_sock = run_dir / "state.sock"
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LC_ALL": "C",
+                "ANVIL_BENCH_DATA_ROOT": str(data_root),
+                "ANVIL_RS_BIN": str(fake_bin),
+                "ANVIL_RS_WEB_PORT": str(_pick_free_port()),
+                "ANVIL_EGRESS_SOCKET": str(short_tmp / "missing-egress.sock"),
+                "ANVIL_STATE_SOCKET": str(state_sock),
+            }
+            main_cmd = [
+                "python3",
+                "-c",
+                (
+                    "import os, sys, time\n"
+                    "with open(sys.argv[1], 'w', encoding='utf-8') as fh:\n"
+                    "    fh.write(str(os.getpid()))\n"
+                    "time.sleep(60)\n"
+                ),
+                str(main_pid_file),
+            ]
+            proc = subprocess.Popen(
+                [str(ENTRYPOINT_SH), *main_cmd],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if web_pid_file.is_file() and main_pid_file.is_file() and state_sock.exists():
+                        break
+                    if proc.poll() is not None:
+                        _, err = proc.communicate()
+                        self.fail(f"entrypoint exited before children started ({proc.returncode}): {err}")
+                    time.sleep(0.05)
+                self.assertTrue(web_pid_file.is_file(), "anvil-rs web did not start")
+                self.assertTrue(main_pid_file.is_file(), "main command did not start")
+
+                web_pid = int(web_pid_file.read_text(encoding="utf-8").strip())
+                main_pid = int(main_pid_file.read_text(encoding="utf-8").strip())
+
+                t0 = time.monotonic()
+                os.kill(web_pid, signal.SIGKILL)
+                _, err = proc.communicate(timeout=10)
+                elapsed = time.monotonic() - t0
+
+                self.assertNotEqual(proc.returncode, 0, "sidecar crash must exit container non-zero")
+                self.assertLess(
+                    elapsed,
+                    4.0,
+                    f"entrypoint did not wake promptly via wait -n after sidecar crash ({elapsed:.2f}s)",
+                )
+                self.assertIn("anvil-rs web", err.lower())
+                self.assertFalse(_pid_exists(main_pid), f"main PID {main_pid} leaked after sidecar crash")
+                self.assertFalse(state_sock.exists(), "state.sock must be cleaned up after sidecar crash")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            shutil.rmtree(short_tmp, ignore_errors=True)
 
     def test_zero_secrets_tailnet_localhost_or_legacy_anvil_paths(self) -> None:
         forbidden_patterns = (
