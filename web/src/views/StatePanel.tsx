@@ -86,6 +86,16 @@ function readStringArray(obj: Record<string, unknown>, ...keys: string[]): strin
   return [];
 }
 
+function parseStrictFlag(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) && value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "true" || normalized === "1";
+  }
+  return false;
+}
+
 function normalizePrds(raw: unknown): StatePrdSummary[] {
   let list: unknown[] = [];
   if (Array.isArray(raw)) {
@@ -185,8 +195,16 @@ function normalizeTasks(raw: unknown): {
 
     const conflictFiles = readStringArray(rec, "conflict_files", "conflictFiles");
     const conflictReason = readString(rec, "conflict_reason", "conflictReason");
-    const rawConflict = rec.conflict ?? rec.conflict_flag ?? rec.conflictFlag ?? rec.has_conflict ?? rec.hasConflict;
-    const conflict = Boolean(rawConflict) || Boolean(conflictReason) || conflictFiles.length > 0;
+    const rawConflict =
+      rec.conflict ??
+      rec.conflict_flag ??
+      rec.conflictFlag ??
+      rec.has_conflict ??
+      rec.hasConflict;
+    const conflict =
+      parseStrictFlag(rawConflict) ||
+      Boolean(conflictReason) ||
+      conflictFiles.length > 0;
 
     const holder =
       readString(rec, "holder", "claimed_by", "claimedBy", "assignee") ?? null;
@@ -274,7 +292,7 @@ function computeStatusCounts(
         blocked += 1;
         break;
       default:
-        ready += 1;
+        // Ignore unrecognized statuses (e.g. "cancelled", "archived") instead of inflating Ready.
         break;
     }
   }
@@ -328,6 +346,7 @@ export function StatePanel({
     selectedPrdId ?? null
   );
   const [tasks, setTasks] = useState<StateTaskItem[]>([]);
+  const [tasksForPrdId, setTasksForPrdId] = useState<string | null>(null);
   const [serverCounts, setServerCounts] = useState<Partial<StateStatusCounts>>({});
 
   const [loadingPrds, setLoadingPrds] = useState(true);
@@ -385,6 +404,7 @@ export function StatePanel({
   useEffect(() => {
     if (!activePrdId) {
       setTasks([]);
+      setTasksForPrdId(null);
       setServerCounts({});
       setTaskError(null);
       setLoadingTasks(false);
@@ -392,6 +412,11 @@ export function StatePanel({
     }
 
     const controller = new AbortController();
+    // Clear prior PRD's task list and status counts immediately on switch so
+    // stale counts never linger while loading or after a failed switch.
+    setTasks([]);
+    setTasksForPrdId(null);
+    setServerCounts({});
     setLoadingTasks(true);
     setTaskError(null);
 
@@ -401,10 +426,14 @@ export function StatePanel({
         if (controller.signal.aborted) return;
         const parsed = normalizeTasks(raw);
         setTasks(parsed.tasks);
+        setTasksForPrdId(activePrdId);
         setServerCounts(parsed.serverCounts);
       })
       .catch((err) => {
         if (isAbortError(err) || controller.signal.aborted) return;
+        setTasks([]);
+        setTasksForPrdId(null);
+        setServerCounts({});
         if (err instanceof ApiError) {
           setTaskError({ status: err.status, message: err.userMessage });
         } else {
@@ -424,9 +453,19 @@ export function StatePanel({
     return () => controller.abort();
   }, [api, activePrdId, refreshTick]);
 
+  const activeTasks = useMemo(
+    () => (tasksForPrdId === activePrdId && !taskError ? tasks : []),
+    [tasks, tasksForPrdId, activePrdId, taskError]
+  );
+
+  const activeServerCounts = useMemo(
+    () => (tasksForPrdId === activePrdId && !taskError ? serverCounts : {}),
+    [serverCounts, tasksForPrdId, activePrdId, taskError]
+  );
+
   const counts = useMemo(
-    () => computeStatusCounts(tasks, serverCounts),
-    [tasks, serverCounts]
+    () => computeStatusCounts(activeTasks, activeServerCounts),
+    [activeTasks, activeServerCounts]
   );
 
   useEffect(() => {
@@ -438,13 +477,13 @@ export function StatePanel({
 
   const waves = useMemo(() => {
     const byWave = new Map<number, StateTaskItem[]>();
-    for (const task of tasks) {
+    for (const task of activeTasks) {
       const bucket = byWave.get(task.wave) ?? [];
       bucket.push(task);
       byWave.set(task.wave, bucket);
     }
     return Array.from(byWave.entries()).sort((a, b) => a[0] - b[0]);
-  }, [tasks]);
+  }, [activeTasks]);
 
   const handleSelectPrd = (prdId: string) => {
     setInternalPrdId(prdId);

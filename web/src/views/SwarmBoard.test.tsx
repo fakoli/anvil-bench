@@ -965,3 +965,524 @@ describe("StatePanel & recovery/empty states", () => {
     expect(tsx).not.toMatch(/window\.confirm|window\.alert/);
   });
 });
+
+describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)", () => {
+  it("F001: keeps default globalThis.fetch SSE connection alive across live state and filter re-renders", async () => {
+    const sse = createSseStream();
+    let sseConnectCount = 0;
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: () => {
+        sseConnectCount += 1;
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    try {
+      // Omit fetchImpl deliberately to exercise the defaultSseFetch code path.
+      render(<SwarmBoard api={api} batchWindowMs={5} />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("sse-status").textContent).toContain("Live SSE");
+      });
+
+      // Trigger multiple re-renders via UI filters
+      fireEvent.click(screen.getByRole("tab", { name: /^Messages/i }));
+      fireEvent.click(screen.getByRole("tab", { name: /^All/i }));
+
+      expect(sseConnectCount).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("F002: discards truncated EOF SSE frames without advancing Last-Event-ID or since cursor", async () => {
+    const sseCalls: Array<{ url: string; lastEventId: string | null }> = [];
+    let attempt = 0;
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: (url, init) => {
+        attempt += 1;
+        const headers = new Headers(init?.headers);
+        sseCalls.push({ url, lastEventId: headers.get("Last-Event-ID") });
+
+        const sse = createSseStream();
+        if (attempt === 1) {
+          sse.push(
+            `id: 5\nevent: board.post\ndata: ${JSON.stringify({
+              seq: 5,
+              at: 1735200050000,
+              from: "prd-lead",
+              kind: "message",
+              body: "Complete post 5",
+              mentions: [],
+              requestId: "r-5",
+            })}\n\n`
+          );
+          // Truncated frame at EOF (missing closing \n\n and cut JSON)
+          sse.push(`id: 6\nevent: board.post\ndata: {"seq":6,"body":"cut`);
+          sse.close();
+        }
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    render(
+      <SwarmBoard
+        api={api}
+        fetchImpl={mockFetch}
+        batchWindowMs={5}
+        reconnectBaseMs={20}
+        reconnectMaxMs={40}
+      />
+    );
+
+    await waitFor(() => {
+      expect(sseCalls.length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByTestId("board-post-5")).toBeTruthy();
+    });
+
+    expect(screen.queryByTestId("board-post-6")).toBeNull();
+    // Cursor MUST resume from 5, NOT 6!
+    expect(sseCalls[1].url).toContain("since=5");
+    expect(sseCalls[1].lastEventId).toBe("5");
+  });
+
+  it("F003: local composer POST does not advance SSE resume cursor past intervening posts", async () => {
+    const sseCalls: Array<{ url: string; lastEventId: string | null }> = [];
+    const sseStreams: Array<ReturnType<typeof createSseStream>> = [];
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: (url, init) => {
+        const headers = new Headers(init?.headers);
+        sseCalls.push({ url, lastEventId: headers.get("Last-Event-ID") });
+
+        const sse = createSseStream();
+        sseStreams.push(sse);
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+      onPostMessage: (body) =>
+        new Response(
+          JSON.stringify({
+            seq: 6,
+            at: 1735200060000,
+            from: "alice",
+            kind: body.kind ?? "message",
+            body: body.body,
+            mentions: [],
+            requestId: body.request_id,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        ),
+    });
+
+    render(
+      <SwarmBoard
+        api={api}
+        fetchImpl={mockFetch}
+        batchWindowMs={5}
+        reconnectBaseMs={60}
+        reconnectMaxMs={120}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("sse-status").textContent).toContain("Live SSE");
+    });
+
+    // Drop SSE while at seq=4
+    sseStreams[0]?.close();
+
+    // Post locally during backoff; server returns seq=6 because another bot posted seq=5
+    const textarea = screen.getByLabelText("Board message");
+    fireEvent.change(textarea, { target: { value: "My post during reconnect" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-6")).toBeTruthy();
+      expect(sseCalls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    // SSE reconnect MUST resume from 4 (NOT 6) so seq=5 is never skipped
+    expect(sseCalls[1].url).toContain("since=4");
+    expect(sseCalls[1].lastEventId).toBe("4");
+
+    // Replay seq=5 and duplicate seq=6 over SSE
+    sseStreams[1]?.push(
+      `id: 5\nevent: board.post\ndata: ${JSON.stringify({
+        seq: 5,
+        at: 1735200050000,
+        from: "impl-1",
+        kind: "message",
+        body: "Intervening post 5",
+        mentions: [],
+        requestId: "other-5",
+      })}\n\n`
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-5")).toBeTruthy();
+    });
+  });
+
+  it("F004 & F005: resets transient state across swarm switches and mints fresh request_id when editing a failed post", async () => {
+    const submittedPayloads: Array<Record<string, unknown>> = [];
+    let failCount = 2;
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      swarmsResponse: () =>
+        new Response(
+          JSON.stringify({
+            swarms: [
+              {
+                id: "sw-alpha",
+                goal: "Alpha goal",
+                status: "active",
+                policy: {
+                  defaultModel: "anvil/llm.primary",
+                  allowedProviders: ["anvil"],
+                  meteredProviders: ["external"],
+                  requireOptInForMetered: true,
+                  maxWorkers: 4,
+                  defaultOnLimit: "pause",
+                },
+                availableModels: ["anvil/llm.primary", "external/metered-pro"],
+                members: makeSampleMembers(),
+                posts: makeSamplePosts(),
+              },
+              {
+                id: "sw-beta",
+                goal: "Beta goal",
+                status: "active",
+                policy: {
+                  defaultModel: "anvil/llm.primary",
+                  allowedProviders: ["anvil"],
+                  meteredProviders: ["external"],
+                  requireOptInForMetered: true,
+                  maxWorkers: 4,
+                  defaultOnLimit: "pause",
+                },
+                availableModels: ["anvil/llm.primary", "external/metered-pro"],
+                members: makeSampleMembers(),
+                posts: [],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+      onPostMessage: (body) => {
+        submittedPayloads.push(body);
+        if (failCount > 0) {
+          failCount -= 1;
+          return new Response(JSON.stringify({ error: "backend_unavailable" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            seq: 9,
+            at: 1735200090000,
+            from: "alice",
+            kind: body.kind ?? "message",
+            body: body.body,
+            mentions: [],
+            requestId: body.request_id,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
+    });
+
+    // Trigger metered warning on sw-alpha and a failed composer post
+    fireEvent.change(screen.getByLabelText("Model for @impl-1"), {
+      target: { value: "external/metered-pro" },
+    });
+    expect(screen.getByTestId("metered-warning-impl-1")).toBeTruthy();
+
+    const textarea = screen.getByLabelText("Board message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Original failed draft" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(submittedPayloads).toHaveLength(1);
+    });
+
+    // F005: retry identical draft -> MUST reuse exact request_id
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    await waitFor(() => {
+      expect(submittedPayloads).toHaveLength(2);
+    });
+    expect(submittedPayloads[1].request_id).toBe(submittedPayloads[0].request_id);
+
+    // F005: edit draft body -> MUST mint a NEW request_id
+    fireEvent.change(textarea, { target: { value: "Edited draft body" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    await waitFor(() => {
+      expect(submittedPayloads).toHaveLength(3);
+    });
+    expect(submittedPayloads[2].request_id).not.toBe(submittedPayloads[0].request_id);
+
+    // Put draft text + metered warning back before switching swarms
+    fireEvent.change(textarea, { target: { value: "Unsent alpha draft" } });
+
+    // F004: switch to sw-beta -> draft & metered warning MUST reset cleanly
+    fireEvent.change(screen.getByLabelText("Select swarm board"), {
+      target: { value: "sw-beta" },
+    });
+    await waitFor(() => {
+      expect((screen.getByLabelText("Board message") as HTMLTextAreaElement).value).toBe("");
+      expect(screen.queryByTestId("metered-warning-impl-1")).toBeNull();
+    });
+  });
+
+  it("F006 & F010: supports bot named 'constructor' cleanly and rejects reserved handle 'all' in Hire modal", async () => {
+    const mutations: Array<Record<string, unknown>> = [];
+    const members: SwarmMember[] = [
+      {
+        ...makeSampleMembers()[0],
+        name: "constructor",
+        roleTitle: "Constructor Bot",
+      },
+    ];
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      members,
+      onMemberMutation: (body) => {
+        mutations.push(body);
+        return new Response(JSON.stringify({ name: body.name, paused: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-card-constructor")).toBeTruthy();
+    });
+
+    // F006: bot named "constructor" MUST NOT be stuck busy/disabled
+    const pauseBtn = screen.getByRole("button", { name: "Pause @constructor" });
+    expect(pauseBtn.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(pauseBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Resume @constructor" })
+      ).toBeTruthy();
+    });
+
+    // F010: Hire modal rejects reserved handle "all" without calling /members
+    fireEvent.click(screen.getByRole("button", { name: "+ Hire role" }));
+    const hireDialog = screen.getByTestId("hire-dialog");
+    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+      target: { value: "all" },
+    });
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+
+    expect(within(hireDialog).getByRole("alert").textContent).toMatch(/reserved/i);
+    expect(mutations.filter((m) => m.action === "hire")).toHaveLength(0);
+  });
+
+  it("F007: preserves arrival order when members.snapshot follows an older member.update in the same SSE batch", async () => {
+    const sse = createSseStream();
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: () =>
+        new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} batchWindowMs={10} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-tokens-impl-1")).toBeTruthy();
+    });
+
+    const snapshotMembers = makeSampleMembers().map((m) =>
+      m.name === "impl-1" ? { ...m, tokensUsed: 50000 } : m
+    );
+
+    // Push older patch BEFORE newer members.snapshot in the same batch
+    sse.push(
+      `event: member.update\ndata: ${JSON.stringify({ name: "impl-1", tokensUsed: 111 })}\n\n` +
+        `event: members.snapshot\ndata: ${JSON.stringify({ members: snapshotMembers })}\n\n`
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-tokens-impl-1").textContent).toContain(
+        "50,000 / 120,000"
+      );
+    });
+  });
+
+  it("F008: exports 1-record, empty, and multi-record NDJSON replay with a single fetch and zero reformatting", async () => {
+    const exportedBlobs: Array<{ text: string; type: string }> = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      if (blob instanceof Blob) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          exportedBlobs.push({
+            text: typeof reader.result === "string" ? reader.result : "",
+            type: blob.type,
+          });
+        };
+        reader.readAsText(blob);
+      }
+      return "blob:test-replay";
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const scenarios = [
+        '{"seq":1,"from":"prd-lead","body":"single-line"}\n',
+        "",
+        '{"seq":1,"from":"prd-lead","body":"line-1"}\n{"seq":2,"from":"impl-1","body":"line-2"}\n',
+      ];
+
+      for (const ndjson of scenarios) {
+        let replayFetches = 0;
+        const notify = vi.fn();
+        const { api, mockFetch } = createApiAndFetchFixture({
+          onReplay: () => {
+            replayFetches += 1;
+            return new Response(ndjson, {
+              status: 200,
+              headers: { "Content-Type": "application/x-ndjson" },
+            });
+          },
+        });
+
+        render(<SwarmBoard api={api} fetchImpl={mockFetch} notify={notify} />);
+        await waitFor(() => {
+          expect(
+            screen
+              .getByRole("button", { name: "Export replay" })
+              .hasAttribute("disabled")
+          ).toBe(false);
+        });
+
+        fireEvent.click(screen.getByRole("button", { name: "Export replay" }));
+        await waitFor(() => {
+          expect(notify).toHaveBeenCalledWith(
+            expect.stringContaining("board.jsonl"),
+            "ok"
+          );
+        });
+        expect(replayFetches).toBe(1);
+        cleanup();
+      }
+
+      await waitFor(() => {
+        expect(exportedBlobs).toHaveLength(3);
+      });
+      expect(exportedBlobs[0]).toEqual({
+        text: '{"seq":1,"from":"prd-lead","body":"single-line"}\n',
+        type: "application/x-ndjson",
+      });
+      expect(exportedBlobs[1]).toEqual({
+        text: "",
+        type: "application/x-ndjson",
+      });
+      expect(exportedBlobs[2]).toEqual({
+        text: '{"seq":1,"from":"prd-lead","body":"line-1"}\n{"seq":2,"from":"impl-1","body":"line-2"}\n',
+        type: "application/x-ndjson",
+      });
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("F009, F011, F012: StatePanel clears stale counts on failed switch, parses string conflict flags strictly, and ignores unknown task statuses", async () => {
+    const { api } = createApiAndFetchFixture({
+      tasksResponse: (prd) => {
+        if (prd === "PRD-bench-runtime") {
+          return new Response(JSON.stringify({ error: "backend_unavailable" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            prd,
+            tasks: [
+              {
+                id: "T601",
+                title: "False string conflict should not flag",
+                status: "cancelled",
+                wave: 1,
+                conflict: "false",
+              },
+              {
+                id: "T602",
+                title: "Zero string conflict should not flag",
+                status: "archived",
+                wave: 1,
+                conflict_flag: "0",
+              },
+              {
+                id: "T603",
+                title: "True conflict task",
+                status: "blocked",
+                wave: 1,
+                conflict: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    render(<StatePanel api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("state-task-T601")).toBeTruthy();
+    });
+
+    // F011: string "false" and "0" MUST NOT produce conflict flags
+    expect(screen.queryByTestId("conflict-flag-T601")).toBeNull();
+    expect(screen.queryByTestId("conflict-flag-T602")).toBeNull();
+    expect(screen.getByTestId("conflict-flag-T603")).toBeTruthy();
+
+    // F012: unknown statuses ("cancelled", "archived") MUST NOT inflate Ready count
+    const countsRegion = screen.getByLabelText("Task status counts");
+    const readyCell = within(countsRegion).getByText("Ready").closest(".state-count-cell");
+    expect(readyCell?.textContent).toContain("0");
+    expect(within(countsRegion).getByText("Conflicts")).toBeTruthy();
+
+    // F009: switch to PRD-bench-runtime (503) -> stale Conflicts count & prior tasks MUST clear
+    fireEvent.click(screen.getByText("PRD-bench-runtime"));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("state-task-T603")).toBeNull();
+    expect(within(countsRegion).queryByText("Conflicts")).toBeNull();
+  });
+});

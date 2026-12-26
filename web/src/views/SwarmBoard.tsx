@@ -143,8 +143,12 @@ const DEFAULT_ROLES: Array<{
 ];
 
 const SAFE_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RESERVED_BOT_HANDLES = new Set(["all", "coordinator"]);
 const MENTION_TOKEN_RE = /(^|[^a-zA-Z0-9_])(@[a-z0-9][a-z0-9_-]{0,31})/gi;
 const ACTIVE_MENTION_QUERY_RE = /(?:^|[\s(])@([a-z0-9_-]{0,32})$/i;
+
+// Module-level stable default fetch wrapper so SSE useEffect never tears down on re-render.
+const defaultSseFetch: typeof fetch = (...args) => globalThis.fetch(...args);
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
@@ -710,7 +714,7 @@ export function SwarmBoard({
   const resolvedRuntimeOrigin = parseOrigin(
     runtimeOriginProp ?? bench?.runtime?.ui?.embed_url
   );
-  const sseFetch: typeof fetch = fetchImpl ?? ((...args) => fetch(...args));
+  const sseFetch: typeof fetch = fetchImpl ?? defaultSseFetch;
 
   // Core swarm state
   const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
@@ -738,12 +742,17 @@ export function SwarmBoard({
   const [visibleLimit, setVisibleLimit] = useState(windowSize);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // Composer state + deterministic idempotency key per draft
+  // Composer state + deterministic idempotency key bound to (swarmId, body, kind)
   const [draft, setDraft] = useState("");
   const [postKind, setPostKind] = useState<BoardPostKind>("message");
   const [submittingPost, setSubmittingPost] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const draftRequestIdRef = useRef<string | null>(null);
+  const draftRequestMetaRef = useRef<{
+    swarmId: string;
+    body: string;
+    kind: BoardPostKind;
+    requestId: string;
+  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Inline @mention autocomplete
@@ -751,12 +760,16 @@ export function SwarmBoard({
   const [mentionStartIndex, setMentionStartIndex] = useState<number>(-1);
   const [mentionIndex, setMentionIndex] = useState(0);
 
-  // Scoped per-bot pending actions (bot A never blocks bot B)
-  const [pendingByBot, setPendingByBot] = useState<Record<string, string | undefined>>({});
-  const [botErrorByName, setBotErrorByName] = useState<Record<string, string | undefined>>({});
+  // Scoped per-bot pending/error/metered state using Map (avoids prototype collisions like "constructor")
+  const [pendingByBot, setPendingByBot] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [botErrorByName, setBotErrorByName] = useState<Map<string, string>>(
+    () => new Map()
+  );
   const [pendingMeteredModel, setPendingMeteredModel] = useState<
-    Record<string, string | undefined>
-  >({});
+    Map<string, string>
+  >(() => new Map());
 
   // Archived disclosure & confirm dialog
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -836,8 +849,30 @@ export function SwarmBoard({
     [swarms, selectedSwarmId]
   );
 
-  // Seed board & roster state when selected swarm changes
+  // Seed board & roster state and reset swarm-scoped transient UI state when selected swarm changes
   useEffect(() => {
+    // Always reset transient composer/roster/dialog state across swarm switches.
+    setDraft("");
+    setPostKind("message");
+    setSubmittingPost(false);
+    setComposerError(null);
+    draftRequestMetaRef.current = null;
+    setMentionQuery(null);
+    setMentionStartIndex(-1);
+    setMentionIndex(0);
+    setPendingByBot(new Map());
+    setBotErrorByName(new Map());
+    setPendingMeteredModel(new Map());
+    setArchiveTarget(null);
+    setArchivedOpen(false);
+    setHireOpen(false);
+    setHireSubmitting(false);
+    setHireError(null);
+    hireRequestIdRef.current = null;
+    setFilterKind("all");
+    setMoreOpen(false);
+    setSseBanner(null);
+
     if (!activeSwarm) {
       setPosts([]);
       setMembers([]);
@@ -864,28 +899,49 @@ export function SwarmBoard({
     lastEventIdRef.current = maxSeq > 0 ? String(maxSeq) : null;
   }, [activeSwarm, windowSize]);
 
-  // Apply batched SSE frames into React state in a single pass
+  // Monotonically advance the SSE delivery cursor ONLY after an event parses and is accepted.
+  const advanceSseCursor = useCallback((evtId?: string, seq?: number) => {
+    if (typeof seq === "number" && Number.isFinite(seq) && seq > lastSeqRef.current) {
+      lastSeqRef.current = Math.trunc(seq);
+      lastEventIdRef.current = String(Math.trunc(seq));
+    }
+    const cleanId = evtId?.trim();
+    if (!cleanId) return;
+    if (/^\d+$/.test(cleanId)) {
+      const parsedId = Number.parseInt(cleanId, 10);
+      if (Number.isFinite(parsedId) && parsedId >= lastSeqRef.current) {
+        lastSeqRef.current = parsedId;
+        lastEventIdRef.current = cleanId;
+      }
+      return;
+    }
+    lastEventIdRef.current = cleanId;
+  }, []);
+
+  // Apply batched SSE frames into React state in a single pass, preserving arrival order
   const flushQueuedSseEvents = useCallback(() => {
     flushTimerRef.current = null;
     const queued = pendingSseEventsRef.current;
     if (queued.length === 0) return;
     pendingSseEventsRef.current = [];
 
+    type RosterOp =
+      | { kind: "snapshot"; members: SwarmMember[] }
+      | { kind: "patch"; patch: Record<string, unknown>; policy: PolicyConfig };
+
     const incomingPosts: BoardPost[] = [];
-    const memberPatches: Record<string, unknown>[] = [];
-    let replacementMembers: SwarmMember[] | null = null;
+    const rosterOps: RosterOp[] = [];
     let nextGoal: string | null = null;
     let nextStatus: SwarmStatus | null = null;
     let nextPolicy: PolicyConfig | null = null;
+    let effectivePolicy = policyRef.current;
 
     for (const evt of queued) {
-      if (evt.id && evt.id.trim()) {
-        lastEventIdRef.current = evt.id.trim();
-      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(evt.data);
       } catch {
+        // Malformed/truncated JSON: discard without advancing SSE cursor.
         continue;
       }
 
@@ -894,28 +950,42 @@ export function SwarmBoard({
 
       if (evtType === "board.snapshot" || evtType === "snapshot") {
         if (!rec) continue;
-        const snapPolicy = rec.policy ? normalizePolicy(rec.policy) : policyRef.current;
-        if (rec.policy) nextPolicy = snapPolicy;
-        if (typeof rec.goal === "string") nextGoal = rec.goal;
+        let acceptedAny = false;
+        let maxAcceptedSeq: number | undefined;
+        if (rec.policy) {
+          effectivePolicy = normalizePolicy(rec.policy);
+          nextPolicy = effectivePolicy;
+          acceptedAny = true;
+        }
+        if (typeof rec.goal === "string") {
+          nextGoal = rec.goal;
+          acceptedAny = true;
+        }
         if (rec.status === "active" || rec.status === "paused" || rec.status === "completed") {
           nextStatus = rec.status;
+          acceptedAny = true;
         }
         if (Array.isArray(rec.members)) {
-          replacementMembers = rec.members
-            .map((m) => normalizeMember(m, snapPolicy))
+          const snapshotMembers = rec.members
+            .map((m) => normalizeMember(m, effectivePolicy))
             .filter((m): m is SwarmMember => m !== null);
+          rosterOps.length = 0;
+          rosterOps.push({ kind: "snapshot", members: snapshotMembers });
+          acceptedAny = true;
         }
         if (Array.isArray(rec.posts)) {
           for (const p of rec.posts) {
             const np = normalizePost(p);
             if (np) {
               incomingPosts.push(np);
-              if (np.seq > lastSeqRef.current) {
-                lastSeqRef.current = np.seq;
-                lastEventIdRef.current = String(np.seq);
-              }
+              maxAcceptedSeq =
+                maxAcceptedSeq === undefined ? np.seq : Math.max(maxAcceptedSeq, np.seq);
+              acceptedAny = true;
             }
           }
+        }
+        if (acceptedAny) {
+          advanceSseCursor(evt.id, maxAcceptedSeq);
         }
         continue;
       }
@@ -926,24 +996,29 @@ export function SwarmBoard({
         evtType === "member" ||
         evtType === "budget"
       ) {
-        if (rec) {
-          const innerMember = asRecord(rec.member);
-          if (innerMember) {
-            memberPatches.push(innerMember);
-          } else if (typeof rec.name === "string") {
-            memberPatches.push(rec);
+        if (!rec) continue;
+        let accepted = false;
+        let acceptedSeq: number | undefined;
+
+        const innerMember = asRecord(rec.member);
+        if (innerMember && typeof innerMember.name === "string" && innerMember.name.trim()) {
+          rosterOps.push({ kind: "patch", patch: innerMember, policy: effectivePolicy });
+          accepted = true;
+        } else if (typeof rec.name === "string" && rec.name.trim()) {
+          rosterOps.push({ kind: "patch", patch: rec, policy: effectivePolicy });
+          accepted = true;
+        }
+        const innerPost = asRecord(rec.post);
+        if (innerPost) {
+          const np = normalizePost(innerPost);
+          if (np) {
+            incomingPosts.push(np);
+            acceptedSeq = np.seq;
+            accepted = true;
           }
-          const innerPost = asRecord(rec.post);
-          if (innerPost) {
-            const np = normalizePost(innerPost);
-            if (np) {
-              incomingPosts.push(np);
-              if (np.seq > lastSeqRef.current) {
-                lastSeqRef.current = np.seq;
-                lastEventIdRef.current = String(np.seq);
-              }
-            }
-          }
+        }
+        if (accepted) {
+          advanceSseCursor(evt.id, acceptedSeq);
         }
         continue;
       }
@@ -955,19 +1030,29 @@ export function SwarmBoard({
             ? rec.members
             : null;
         if (list) {
-          replacementMembers = list
-            .map((m) => normalizeMember(m, policyRef.current))
+          const snapshotMembers = list
+            .map((m) => normalizeMember(m, effectivePolicy))
             .filter((m): m is SwarmMember => m !== null);
+          // Clear earlier member patches so an older patch in the same batch cannot overwrite this snapshot.
+          rosterOps.length = 0;
+          rosterOps.push({ kind: "snapshot", members: snapshotMembers });
+          advanceSseCursor(evt.id);
         }
         continue;
       }
 
       if (evtType === "swarm.status" && rec) {
+        let accepted = false;
         if (rec.status === "active" || rec.status === "paused" || rec.status === "completed") {
           nextStatus = rec.status;
+          accepted = true;
         }
         if (typeof rec.goal === "string") {
           nextGoal = rec.goal;
+          accepted = true;
+        }
+        if (accepted) {
+          advanceSseCursor(evt.id);
         }
         continue;
       }
@@ -975,15 +1060,20 @@ export function SwarmBoard({
       // Default: board.post / post / message
       const candidate = rec && asRecord(rec.post) ? rec.post : parsed;
       const post = normalizePost(candidate);
+      let accepted = false;
       if (post) {
         incomingPosts.push(post);
-        if (post.seq > lastSeqRef.current) {
-          lastSeqRef.current = post.seq;
-          lastEventIdRef.current = String(post.seq);
-        }
+        accepted = true;
       }
       if (rec && asRecord(rec.member)) {
-        memberPatches.push(rec.member as Record<string, unknown>);
+        const memberPatch = rec.member as Record<string, unknown>;
+        if (typeof memberPatch.name === "string" && memberPatch.name.trim()) {
+          rosterOps.push({ kind: "patch", patch: memberPatch, policy: effectivePolicy });
+          accepted = true;
+        }
+      }
+      if (accepted) {
+        advanceSseCursor(evt.id, post?.seq);
       }
     }
 
@@ -993,33 +1083,20 @@ export function SwarmBoard({
     if (incomingPosts.length > 0) {
       setPosts((prev) => mergePosts(prev, incomingPosts));
     }
-    if (replacementMembers !== null) {
-      const base = replacementMembers;
-      setMembers(
-        memberPatches.reduce(
-          (acc, patch) => mergeMemberPatch(acc, patch, nextPolicy ?? policyRef.current),
-          base
-        )
-      );
-    } else if (memberPatches.length > 0) {
+    if (rosterOps.length > 0) {
       setMembers((prev) =>
-        memberPatches.reduce(
-          (acc, patch) => mergeMemberPatch(acc, patch, nextPolicy ?? policyRef.current),
-          prev
-        )
+        rosterOps.reduce((acc, op) => {
+          if (op.kind === "snapshot") {
+            return op.members;
+          }
+          return mergeMemberPatch(acc, op.patch, op.policy);
+        }, prev)
       );
     }
-  }, []);
+  }, [advanceSseCursor]);
 
   const enqueueSseEvent = useCallback(
     (evt: ParsedSseEvent) => {
-      if (evt.id && evt.id.trim()) {
-        lastEventIdRef.current = evt.id.trim();
-        const numericId = Number.parseInt(evt.id.trim(), 10);
-        if (Number.isFinite(numericId) && numericId > lastSeqRef.current) {
-          lastSeqRef.current = numericId;
-        }
-      }
       pendingSseEventsRef.current.push(evt);
       if (flushTimerRef.current === null) {
         flushTimerRef.current = window.setTimeout(
@@ -1118,10 +1195,10 @@ export function SwarmBoard({
         return;
       }
 
-      attempt = 0;
       setSseState("live");
       setSseBanner(null);
 
+      let receivedBytes = false;
       try {
         if (response.body && typeof response.body.getReader === "function") {
           const reader = response.body.getReader();
@@ -1131,7 +1208,11 @@ export function SwarmBoard({
           while (!disposed && !signal.aborted) {
             const { value, done } = await reader.read();
             if (done) break;
-            if (value) {
+            if (value && value.byteLength > 0) {
+              if (!receivedBytes) {
+                receivedBytes = true;
+                attempt = 0;
+              }
               buffer += decoder.decode(value, { stream: true });
               const normalized = buffer.replace(/\r\n/g, "\n");
               const parts = normalized.split("\n\n");
@@ -1144,14 +1225,18 @@ export function SwarmBoard({
               }
             }
           }
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            const parsed = parseSseBlock(buffer);
-            if (parsed) enqueueSseEvent(parsed);
-          }
+          // Discard any trailing incomplete SSE frame at EOF without advancing cursor.
+          decoder.decode();
         } else {
-          const fullText = await response.text();
-          for (const part of fullText.replace(/\r\n/g, "\n").split("\n\n")) {
+          const fullText = (await response.text()).replace(/\r\n/g, "\n");
+          if (fullText.length > 0) {
+            receivedBytes = true;
+            attempt = 0;
+          }
+          const parts = fullText.split("\n\n");
+          // Drop trailing partial segment that lacked a blank-line event terminator.
+          parts.pop();
+          for (const part of parts) {
             const parsed = parseSseBlock(part);
             if (parsed) enqueueSseEvent(parsed);
           }
@@ -1358,7 +1443,7 @@ export function SwarmBoard({
     });
   };
 
-  // Composer submit with deterministic request_id reused across retries
+  // Composer submit with deterministic request_id reused ONLY on identical retry
   const submitBoardPost = async () => {
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || submittingPost) return;
@@ -1368,10 +1453,21 @@ export function SwarmBoard({
       return;
     }
 
-    if (!draftRequestIdRef.current) {
-      draftRequestIdRef.current = generateRequestId("post");
-    }
-    const requestId = draftRequestIdRef.current;
+    const existingMeta = draftRequestMetaRef.current;
+    const requestId =
+      existingMeta &&
+      existingMeta.swarmId === targetSwarmId &&
+      existingMeta.body === trimmed &&
+      existingMeta.kind === postKind
+        ? existingMeta.requestId
+        : generateRequestId("post");
+
+    draftRequestMetaRef.current = {
+      swarmId: targetSwarmId,
+      body: trimmed,
+      kind: postKind,
+      requestId,
+    };
 
     setSubmittingPost(true);
     setComposerError(null);
@@ -1385,23 +1481,21 @@ export function SwarmBoard({
 
       if (activeSwarmIdRef.current !== targetSwarmId) return;
 
+      // Merge returned post locally WITHOUT advancing the SSE resume cursor so
+      // intervening events created during SSE backoff are never skipped.
       const returnedPost = normalizePost(res);
       if (returnedPost) {
         setPosts((prev) => mergePosts(prev, [returnedPost]));
-        if (returnedPost.seq > lastSeqRef.current) {
-          lastSeqRef.current = returnedPost.seq;
-          lastEventIdRef.current = String(returnedPost.seq);
-        }
       }
 
       // Clear draft & rotate request_id only after confirmed success.
       setDraft("");
-      draftRequestIdRef.current = null;
+      draftRequestMetaRef.current = null;
       setMentionQuery(null);
       setMentionStartIndex(-1);
     } catch (err) {
       if (activeSwarmIdRef.current !== targetSwarmId) return;
-      // Keep draftRequestIdRef.current intact so retrying is strictly idempotent.
+      // Keep draftRequestMetaRef intact for identical retries; edits mint a fresh ID.
       const msg =
         err instanceof ApiError
           ? err.userMessage
@@ -1409,7 +1503,9 @@ export function SwarmBoard({
       setComposerError(msg);
       notify?.(msg, "error");
     } finally {
-      setSubmittingPost(false);
+      if (activeSwarmIdRef.current === targetSwarmId) {
+        setSubmittingPost(false);
+      }
     }
   };
 
@@ -1460,10 +1556,19 @@ export function SwarmBoard({
   ) => {
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId) return;
-    if (pendingByBot[botName]) return;
+    if (pendingByBot.has(botName)) return;
 
-    setPendingByBot((prev) => ({ ...prev, [botName]: pendingLabel }));
-    setBotErrorByName((prev) => ({ ...prev, [botName]: undefined }));
+    setPendingByBot((prev) => {
+      const next = new Map(prev);
+      next.set(botName, pendingLabel);
+      return next;
+    });
+    setBotErrorByName((prev) => {
+      if (!prev.has(botName)) return prev;
+      const next = new Map(prev);
+      next.delete(botName);
+      return next;
+    });
 
     try {
       const res = await apiClient.request<unknown>(
@@ -1489,14 +1594,21 @@ export function SwarmBoard({
         err instanceof ApiError
           ? err.userMessage
           : `Unable to update @${botName}. Try again in a moment.`;
-      setBotErrorByName((prev) => ({ ...prev, [botName]: msg }));
-      notify?.(msg, "error");
-    } finally {
-      setPendingByBot((prev) => {
-        const next = { ...prev };
-        delete next[botName];
+      setBotErrorByName((prev) => {
+        const next = new Map(prev);
+        next.set(botName, msg);
         return next;
       });
+      notify?.(msg, "error");
+    } finally {
+      if (activeSwarmIdRef.current === targetSwarmId) {
+        setPendingByBot((prev) => {
+          if (!prev.has(botName)) return prev;
+          const next = new Map(prev);
+          next.delete(botName);
+          return next;
+        });
+      }
     }
   };
 
@@ -1546,8 +1658,9 @@ export function SwarmBoard({
   const handleModelSelection = (member: SwarmMember, nextModel: string) => {
     if (!nextModel || nextModel === (member.model ?? policy.defaultModel)) {
       setPendingMeteredModel((prev) => {
-        const next = { ...prev };
-        delete next[member.name];
+        if (!prev.has(member.name)) return prev;
+        const next = new Map(prev);
+        next.delete(member.name);
         return next;
       });
       return;
@@ -1557,7 +1670,11 @@ export function SwarmBoard({
       policy.requireOptInForMetered &&
       isMeteredModel(nextModel, policy, member)
     ) {
-      setPendingMeteredModel((prev) => ({ ...prev, [member.name]: nextModel }));
+      setPendingMeteredModel((prev) => {
+        const next = new Map(prev);
+        next.set(member.name, nextModel);
+        return next;
+      });
       return;
     }
 
@@ -1576,11 +1693,12 @@ export function SwarmBoard({
   };
 
   const handleConfirmMeteredModel = (member: SwarmMember) => {
-    const nextModel = pendingMeteredModel[member.name];
+    const nextModel = pendingMeteredModel.get(member.name);
     if (!nextModel) return;
     setPendingMeteredModel((prev) => {
-      const next = { ...prev };
-      delete next[member.name];
+      if (!prev.has(member.name)) return prev;
+      const next = new Map(prev);
+      next.delete(member.name);
       return next;
     });
     void runScopedBotAction(
@@ -1660,6 +1778,12 @@ export function SwarmBoard({
     if (!SAFE_MEMBER_NAME_RE.test(cleanName)) {
       setHireError(
         "Handle must start with a lowercase letter or digit and use only a-z, 0-9, -, or _ (max 32 chars)."
+      );
+      return;
+    }
+    if (RESERVED_BOT_HANDLES.has(cleanName)) {
+      setHireError(
+        `Handle "@${cleanName}" is reserved for board addressing. Choose a distinct bot handle.`
       );
       return;
     }
@@ -1752,55 +1876,81 @@ export function SwarmBoard({
           : "Unable to hire that role right now. Review the form and try again.";
       setHireError(msg);
     } finally {
-      setHireSubmitting(false);
+      if (activeSwarmIdRef.current === targetSwarmId) {
+        setHireSubmitting(false);
+      }
     }
   };
 
-  // Export replay snapshot
+  // Export replay snapshot (single fetch; preserves raw NDJSON including 0-line and 1-line boards)
   const handleExportReplay = async () => {
-    if (!selectedSwarmId || exportingReplay) return;
+    const targetSwarmId = selectedSwarmId;
+    if (!targetSwarmId || exportingReplay) return;
     setExportingReplay(true);
 
     try {
-      let content: string;
-      let filename = `swarm-${selectedSwarmId}-board.jsonl`;
+      const replayUrl = apiClient
+        .swarmBoardEventsUrl(targetSwarmId)
+        .replace(/\/board\/events$/, "/replay");
+      const rawRes = await sseFetch(replayUrl, {
+        method: "GET",
+        headers: {
+          Accept: "application/x-ndjson, application/json;q=0.9",
+        },
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+
+      if (!rawRes.ok) {
+        let errCode = `http_${rawRes.status}`;
+        try {
+          const parsed = (await rawRes.json()) as { error?: unknown };
+          if (typeof parsed.error === "string" && parsed.error.trim()) {
+            errCode = parsed.error.trim();
+          }
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        throw new ApiError(
+          rawRes.status,
+          errCode,
+          mapPlainLanguageError(rawRes.status, errCode)
+        );
+      }
+
+      const contentType = (rawRes.headers.get("Content-Type") ?? "").toLowerCase();
+      const rawText = await rawRes.text();
+
+      let content = rawText;
+      let filename = `swarm-${targetSwarmId}-board.jsonl`;
       let mimeType = "application/x-ndjson";
 
-      try {
-        const payload = await apiClient.getSwarmReplay<unknown>(selectedSwarmId);
-        if (typeof payload === "string") {
-          content = payload;
+      const isJsonResponse =
+        contentType.includes("application/json") || contentType.includes("+json");
+      const isNdjsonResponse =
+        contentType.includes("ndjson") ||
+        contentType.includes("jsonl") ||
+        contentType.includes("text/plain");
+
+      if (isJsonResponse && !isNdjsonResponse) {
+        if (!rawText.trim()) {
+          content = "{}";
+          filename = `swarm-${targetSwarmId}-replay.json`;
+          mimeType = "application/json";
         } else {
-          const rec = asRecord(payload);
-          if (rec && typeof rec.board_jsonl === "string") {
-            content = rec.board_jsonl;
+          const parsed: unknown = JSON.parse(rawText);
+          if (typeof parsed === "string") {
+            content = parsed;
           } else {
-            content = JSON.stringify(payload, null, 2);
-            filename = `swarm-${selectedSwarmId}-replay.json`;
-            mimeType = "application/json";
+            const rec = asRecord(parsed);
+            if (rec && typeof rec.board_jsonl === "string") {
+              content = rec.board_jsonl;
+            } else {
+              content = JSON.stringify(parsed, null, 2);
+              filename = `swarm-${targetSwarmId}-replay.json`;
+              mimeType = "application/json";
+            }
           }
-        }
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "invalid_json") {
-          // Handle raw application/x-ndjson replay stream from swarmbridge.
-          const replayUrl = apiClient
-            .swarmBoardEventsUrl(selectedSwarmId)
-            .replace(/\/board\/events$/, "/replay");
-          const rawRes = await sseFetch(replayUrl, {
-            method: "GET",
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (!rawRes.ok) {
-            throw new ApiError(
-              rawRes.status,
-              `http_${rawRes.status}`,
-              mapPlainLanguageError(rawRes.status)
-            );
-          }
-          content = await rawRes.text();
-        } else {
-          throw err;
         }
       }
 
@@ -2283,7 +2433,7 @@ export function SwarmBoard({
                       setDraft(nextVal);
                       setComposerError(null);
                       if (!nextVal.trim()) {
-                        draftRequestIdRef.current = null;
+                        draftRequestMetaRef.current = null;
                       }
                       updateMentionAutocomplete(
                         nextVal,
@@ -2373,10 +2523,10 @@ export function SwarmBoard({
                 ) : (
                   <div className="roster-list">
                     {activeMembers.map((member) => {
-                      const pendingAction = pendingByBot[member.name];
+                      const pendingAction = pendingByBot.get(member.name);
                       const isBotBusy = Boolean(pendingAction);
-                      const botError = botErrorByName[member.name];
-                      const pendingMetered = pendingMeteredModel[member.name];
+                      const botError = botErrorByName.get(member.name);
+                      const pendingMetered = pendingMeteredModel.get(member.name);
                       const maxTokens = member.budget.maxTokens;
                       const ratio =
                         maxTokens > 0
@@ -2523,8 +2673,9 @@ export function SwarmBoard({
                                   disabled={isBotBusy}
                                   onClick={() =>
                                     setPendingMeteredModel((prev) => {
-                                      const next = { ...prev };
-                                      delete next[member.name];
+                                      if (!prev.has(member.name)) return prev;
+                                      const next = new Map(prev);
+                                      next.delete(member.name);
                                       return next;
                                     })
                                   }
@@ -2622,7 +2773,7 @@ export function SwarmBoard({
                         </p>
                       ) : (
                         archivedMembers.map((member) => {
-                          const pendingAction = pendingByBot[member.name];
+                          const pendingAction = pendingByBot.get(member.name);
                           const isBotBusy = Boolean(pendingAction);
                           return (
                             <article
