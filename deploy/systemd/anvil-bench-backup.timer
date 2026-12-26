@@ -1,0 +1,19 @@
+[Unit]
+Description=Anvil Bench Daily Crash-Consistent Volume Backup Timer
+Documentation=https://bench.example.test/docs/architecture
+
+# Triggers anvil-bench-backup.service on a daily schedule to execute
+# crash-consistent mounted-tree restic snapshots (default) or optional
+# fsfreeze + XFS reflink snapshots with retention pruning and isolated
+# restore checksum verification. Raw copies of live mounted ext4 images
+# are strictly forbidden fail-closed.
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+AccuracySec=1m
+Unit=anvil-bench-backup.service
+
+[Install]
+WantedBy=timers.target
