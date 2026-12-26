@@ -1646,7 +1646,6 @@ func TestT704_Hardening(t *testing.T) {
 	t.Run("post-create verifies /tmp tmpfs flags+size, /sandbox/data volume source, and expected providers", func(t *testing.T) {
 		cases := []struct {
 			name    string
-			spec    SandboxSpec
 			mutate  func(*ContainerInspect)
 			wantErr error
 		}{
@@ -1812,6 +1811,159 @@ func TestT704_Hardening(t *testing.T) {
 		}
 		if err := verifyTmpfsMount(rec.Mounts, DefaultTmpfsBytes); err != nil {
 			t.Fatalf("verifyTmpfsMount on parsed Docker tmpfs: %v", err)
+		}
+
+		// F2: Overriding exec/suid/dev or size=0 / malformed size= must reset flags/size and fail closed.
+		overrideCases := []struct {
+			name string
+			opts string
+		}{
+			{"exec overrides noexec", "rw,noexec,nosuid,nodev,size=256m,exec"},
+			{"suid overrides nosuid", "rw,noexec,nosuid,nodev,size=256m,suid"},
+			{"dev overrides nodev", "rw,noexec,nosuid,nodev,size=256m,dev"},
+			{"size=0 overrides prior size", "rw,noexec,nosuid,nodev,size=256m,size=0"},
+			{"malformed size overrides prior size", "rw,noexec,nosuid,nodev,size=256m,size=invalid"},
+		}
+		for _, tc := range overrideCases {
+			t.Run(tc.name, func(t *testing.T) {
+				payload := fmt.Sprintf(`[{
+					"Id": "tmpfs-override",
+					"Name": "/guest-alice",
+					"State": {"Status": "running", "Running": true},
+					"Config": {"Image": "anvil-bench/guest:v1"},
+					"HostConfig": {
+						"NanoCpus": 2000000000,
+						"Memory": 4294967296,
+						"MemorySwap": 4294967296,
+						"PidsLimit": 256,
+						"Tmpfs": {"/tmp": %q}
+					},
+					"Mounts": []
+				}]`, tc.opts)
+				parsed, err := ParseContainerInspectJSON([]byte(payload))
+				if err != nil {
+					t.Fatalf("ParseContainerInspectJSON: %v", err)
+				}
+				if err := VerifyContainerInspect(parsed); !errors.Is(err, ErrForbiddenMount) {
+					t.Fatalf("VerifyContainerInspect(%s): got %v, want ErrForbiddenMount", tc.name, err)
+				}
+			})
+		}
+
+		// F2: HostConfig.Mounts[].TmpfsOptions parsing (valid + exec override).
+		mountsValid := `[{
+			"Id": "hc-mounts-ok",
+			"Name": "/guest-alice",
+			"State": {"Status": "running", "Running": true},
+			"Config": {"Image": "anvil-bench/guest:v1"},
+			"HostConfig": {
+				"NanoCpus": 2000000000,
+				"Memory": 4294967296,
+				"MemorySwap": 4294967296,
+				"PidsLimit": 256,
+				"Mounts": [{
+					"Type": "tmpfs",
+					"Target": "/tmp",
+					"TmpfsOptions": {
+						"SizeBytes": 134217728,
+						"Options": [["noexec"], ["nosuid"], ["nodev"]]
+					}
+				}]
+			},
+			"Mounts": []
+		}]`
+		parsedHC, err := ParseContainerInspectJSON([]byte(mountsValid))
+		if err != nil {
+			t.Fatalf("ParseContainerInspectJSON HostConfig.Mounts: %v", err)
+		}
+		if err := VerifyContainerInspect(parsedHC); err != nil {
+			t.Fatalf("VerifyContainerInspect HostConfig.Mounts valid: %v", err)
+		}
+		if err := verifyTmpfsMount(parsedHC.Mounts, DefaultTmpfsBytes); err != nil {
+			t.Fatalf("verifyTmpfsMount HostConfig.Mounts valid: %v", err)
+		}
+
+		mountsBad := `[{
+			"Id": "hc-mounts-bad",
+			"Name": "/guest-alice",
+			"State": {"Status": "running", "Running": true},
+			"Config": {"Image": "anvil-bench/guest:v1"},
+			"HostConfig": {
+				"NanoCpus": 2000000000,
+				"Memory": 4294967296,
+				"MemorySwap": 4294967296,
+				"PidsLimit": 256,
+				"Mounts": [{
+					"Type": "tmpfs",
+					"Target": "/tmp",
+					"TmpfsOptions": {
+						"SizeBytes": 134217728,
+						"Options": [["noexec"], ["nosuid"], ["nodev"], ["size", "0"]]
+					}
+				}]
+			},
+			"Mounts": []
+		}]`
+		parsedHCBad, err := ParseContainerInspectJSON([]byte(mountsBad))
+		if err != nil {
+			t.Fatalf("ParseContainerInspectJSON HostConfig.Mounts bad: %v", err)
+		}
+		if err := VerifyContainerInspect(parsedHCBad); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("VerifyContainerInspect HostConfig.Mounts size=0 override: got %v, want ErrForbiddenMount", err)
+		}
+	})
+
+	t.Run("F1 and F3 default tmpfs clamps to small MemoryBytes and VerifyContainerInspect enforces /tmp size bounds", func(t *testing.T) {
+		smallMem := int64(128 << 20) // 128 MiB < DefaultTmpfsBytes (256 MiB)
+		gotTmpfs, err := normalizeAndValidateTmpfsBytes(0, smallMem)
+		if err != nil {
+			t.Fatalf("normalizeAndValidateTmpfsBytes(0, 128MiB): %v", err)
+		}
+		if gotTmpfs != smallMem {
+			t.Fatalf("normalizeAndValidateTmpfsBytes(0, 128MiB) = %d, want %d", gotTmpfs, smallMem)
+		}
+
+		insp := newFakeInspector()
+		runner := &fakeRunner{
+			handler: func(_ context.Context, req CommandRequest) (CommandResult, error) {
+				if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "create" {
+					ws := argValue(req.Args, "--workspace")
+					rec := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-small", StateRunning)
+					rec.MemoryBytes = smallMem
+					rec.Mounts[1].SizeBytes = smallMem
+					insp.Set(ws, rec)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			},
+		}
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+		if _, err := drv.Ensure(ctx, SandboxSpec{
+			SandboxID:  "small",
+			Image:      "anvil-bench/guest:v1",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-small", Subpath: "data"},
+			Limits:     ResourceLimits{CPUs: 1, MemoryBytes: smallMem, PidsLimit: 64},
+		}); err != nil {
+			t.Fatalf("Ensure with MemoryBytes < DefaultTmpfsBytes failed: %v", err)
+		}
+		createArgs := strings.Join(runner.Calls()[0].Req.Args, " ")
+		wantTmpfsFlag := fmt.Sprintf("--tmpfs /tmp:rw,noexec,nosuid,nodev,size=%d", smallMem)
+		if !strings.Contains(createArgs, wantTmpfsFlag) {
+			t.Fatalf("create args %q missing clamped tmpfs flag %q", createArgs, wantTmpfsFlag)
+		}
+
+		// F3: VerifyContainerInspect fails closed when /tmp is present with SizeBytes==0 or SizeBytes > inspect.MemoryBytes.
+		zeroTmp := compliantInspect("guest-small", "anvil-bench/guest:v1", "bench-vol-small", StateRunning)
+		zeroTmp.MemoryBytes = smallMem
+		zeroTmp.Mounts[1].SizeBytes = 0
+		if err := VerifyContainerInspect(zeroTmp); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("VerifyContainerInspect /tmp SizeBytes=0: got %v, want ErrForbiddenMount", err)
+		}
+
+		overMemTmp := compliantInspect("guest-small", "anvil-bench/guest:v1", "bench-vol-small", StateRunning)
+		overMemTmp.MemoryBytes = smallMem
+		overMemTmp.Mounts[1].SizeBytes = smallMem + 1
+		if err := VerifyContainerInspect(overMemTmp); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("VerifyContainerInspect /tmp SizeBytes > MemoryBytes: got %v, want ErrForbiddenMount", err)
 		}
 	})
 

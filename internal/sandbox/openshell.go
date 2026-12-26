@@ -598,6 +598,9 @@ func normalizeAndValidateDataVolume(dv DataVolumeSpec) (DataVolumeSpec, error) {
 
 func normalizeAndValidateTmpfsBytes(raw, maxMemoryBytes int64) (int64, error) {
 	if raw == 0 {
+		if maxMemoryBytes < DefaultTmpfsBytes {
+			return maxMemoryBytes, nil
+		}
 		return DefaultTmpfsBytes, nil
 	}
 	if raw < 0 || raw > maxMemoryBytes {
@@ -941,8 +944,8 @@ func verifyContainerInspectWithContext(inspect ContainerInspect, mctx mountValid
 			if !m.NoExec || !m.NoSUID || !m.NoDev {
 				return fmt.Errorf("%w: /tmp tmpfs mount must enforce noexec,nosuid,nodev (got noexec=%t nosuid=%t nodev=%t)", ErrForbiddenMount, m.NoExec, m.NoSUID, m.NoDev)
 			}
-			if m.SizeBytes > MaxMemoryBytes {
-				return fmt.Errorf("%w: /tmp tmpfs size_bytes %d exceeds ceiling %d", ErrForbiddenMount, m.SizeBytes, MaxMemoryBytes)
+			if m.SizeBytes <= 0 || m.SizeBytes > inspect.MemoryBytes {
+				return fmt.Errorf("%w: /tmp tmpfs size_bytes %d must be in (0, %d]", ErrForbiddenMount, m.SizeBytes, inspect.MemoryBytes)
 			}
 		}
 	}
@@ -2038,10 +2041,16 @@ func parseTmpfsOptionString(opts string, dst *MountSpec) {
 		switch {
 		case lower == "noexec":
 			dst.NoExec = true
+		case lower == "exec":
+			dst.NoExec = false
 		case lower == "nosuid":
 			dst.NoSUID = true
+		case lower == "suid":
+			dst.NoSUID = false
 		case lower == "nodev":
 			dst.NoDev = true
+		case lower == "dev":
+			dst.NoDev = false
 		case lower == "ro" || lower == "readonly":
 			dst.ReadOnly = true
 		case lower == "rw":
@@ -2049,6 +2058,8 @@ func parseTmpfsOptionString(opts string, dst *MountSpec) {
 		case strings.HasPrefix(lower, "size="):
 			if sz, ok := parseByteSize(strings.TrimPrefix(lower, "size=")); ok {
 				dst.SizeBytes = sz
+			} else {
+				dst.SizeBytes = 0
 			}
 		}
 	}
@@ -2219,7 +2230,7 @@ func ParseContainerInspectJSON(raw []byte) (ContainerInspect, error) {
 				target = &mounts[len(mounts)-1]
 			}
 			if hm.TmpfsOptions != nil {
-				if hm.TmpfsOptions.SizeBytes > 0 {
+				if hm.TmpfsOptions.SizeBytes != 0 {
 					target.SizeBytes = hm.TmpfsOptions.SizeBytes
 				}
 				for _, optPair := range hm.TmpfsOptions.Options {
