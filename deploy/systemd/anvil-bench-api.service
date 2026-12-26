@@ -1,0 +1,60 @@
+[Unit]
+Description=Anvil Bench Control-Plane API and Embedded Web UI (bench-api)
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target anvil-bench-proxy.service anvil-bench-provisioner.service
+Wants=network-online.target anvil-bench-proxy.service anvil-bench-provisioner.service
+
+[Service]
+Type=simple
+User=bench-api
+Group=bench-api
+
+# Single compiled binary serving embedded web/dist/ and /api/v1/* on loopback.
+# Loads only its per-resource 0600 HMAC secret env file (never a shared multi-resource env file).
+EnvironmentFile=/etc/anvil-bench/api/bench-api-identity.env
+ExecStart=/usr/local/bin/anvil-bench api --config /etc/anvil-bench/manifest.json --listen 127.0.0.1:18468
+Restart=on-failure
+RestartSec=2s
+
+RuntimeDirectory=anvil-bench/api
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=anvil-bench/api
+StateDirectoryMode=0750
+
+# Loopback-only network isolation.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Strict privilege and filesystem hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Explicit isolation from proxy and provisioner keys and control sockets
+# (/etc/anvil-bench/* are created by package/init setup; /run/anvil-bench/{proxy,provisioner}
+# are guaranteed by After/Wants ordering and RuntimeDirectoryPreserve=yes).
+ReadOnlyPaths=/etc/anvil-bench/manifest.json /etc/anvil-bench/api
+ReadWritePaths=/var/lib/anvil-bench/api /run/anvil-bench/api
+InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner /etc/anvil-bench/provisioner
+
+[Install]
+WantedBy=multi-user.target

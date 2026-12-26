@@ -1,0 +1,56 @@
+[Unit]
+Description=Anvil Bench SSRF-Hardened Outbound Egress Proxy (bench-egress)
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target anvil-bench-proxy.service anvil-bench-provisioner.service
+Wants=network-online.target anvil-bench-proxy.service anvil-bench-provisioner.service
+
+[Service]
+Type=simple
+User=bench-egress
+Group=bench-egress
+
+# Single compiled binary running under dedicated bench-egress UID.
+# Holds zero secrets; enforces public-unicast ports 80/443 SSRF filtering in Go.
+ExecStart=/usr/local/bin/anvil-bench egress --config /etc/anvil-bench/manifest.json
+Restart=on-failure
+RestartSec=2s
+
+# Runtime directory for host-local egress Unix socket.
+RuntimeDirectory=anvil-bench/egress
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+# Outbound IPv4/IPv6 HTTP/CONNECT traffic is filtered by the Go SSRF dialer.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Strict privilege and filesystem hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Explicit isolation from proxy, API, and provisioner keys and control sockets
+# (/etc/anvil-bench/* are created by package/init setup; /run/anvil-bench/{proxy,provisioner}
+# are guaranteed by After/Wants ordering and RuntimeDirectoryPreserve=yes).
+ReadOnlyPaths=/etc/anvil-bench/manifest.json
+ReadWritePaths=/run/anvil-bench/egress
+InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner /etc/anvil-bench/api /etc/anvil-bench/provisioner
+
+[Install]
+WantedBy=multi-user.target
