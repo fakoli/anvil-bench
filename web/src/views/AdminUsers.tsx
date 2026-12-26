@@ -41,7 +41,8 @@ interface UserDraft {
 /** Stores ONLY fields explicitly modified by the operator in a row drawer. */
 interface UserDraftPatch {
   role?: UserRole;
-  grants?: string[];
+  /** Per-grant deltas: true = explicitly add, false = explicitly remove. */
+  grantDeltas?: Map<string, boolean>;
   disabled?: boolean;
 }
 
@@ -176,13 +177,36 @@ function areGrantsEqual(a: readonly string[], b: readonly string[]): boolean {
   return left.every((val, idx) => val === right[idx]);
 }
 
+function applyGrantDeltas(
+  baseGrants: readonly string[],
+  deltas: ReadonlyMap<string, boolean> | undefined
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const grant of baseGrants) {
+    if (seen.has(grant)) continue;
+    seen.add(grant);
+    if (deltas?.get(grant) === false) continue;
+    result.push(grant);
+  }
+  if (deltas) {
+    for (const [grant, desired] of deltas.entries()) {
+      if (desired && !seen.has(grant)) {
+        seen.add(grant);
+        result.push(grant);
+      }
+    }
+  }
+  return result;
+}
+
 function resolveUserDraft(
   user: AdminUser,
   patch: UserDraftPatch | undefined
 ): UserDraft {
   return {
     role: patch?.role ?? user.role,
-    grants: patch?.grants ?? user.grants,
+    grants: applyGrantDeltas(user.grants, patch?.grantDeltas),
     disabled: patch?.disabled ?? user.disabled,
   };
 }
@@ -195,14 +219,23 @@ function prunePatchAgainstUser(
   if (patch.role !== undefined && patch.role !== user.role) {
     next.role = patch.role;
   }
-  if (patch.grants !== undefined && !areGrantsEqual(patch.grants, user.grants)) {
-    next.grants = [...patch.grants];
+  if (patch.grantDeltas && patch.grantDeltas.size > 0) {
+    const baseSet = new Set(user.grants);
+    const nextDeltas = new Map<string, boolean>();
+    for (const [grant, desired] of patch.grantDeltas.entries()) {
+      if (desired !== baseSet.has(grant)) {
+        nextDeltas.set(grant, desired);
+      }
+    }
+    if (nextDeltas.size > 0) {
+      next.grantDeltas = nextDeltas;
+    }
   }
   if (patch.disabled !== undefined && patch.disabled !== user.disabled) {
     next.disabled = patch.disabled;
   }
   return next.role !== undefined ||
-    next.grants !== undefined ||
+    next.grantDeltas !== undefined ||
     next.disabled !== undefined
     ? next
     : null;
@@ -285,6 +318,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
   const sessionKey = `${session?.principal ?? ""}:${session?.role ?? ""}`;
 
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [hasLoadedDirectory, setHasLoadedDirectory] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(isAdminSession);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState<boolean>(!isAdminSession);
@@ -351,35 +385,36 @@ export function AdminUsers({ context }: AdminUsersProps) {
     setLoading(false);
   }, []);
 
-  const clearAllSensitiveState = useCallback((message?: string) => {
-    loadEpochRef.current += 1;
-    loadAbortRef.current?.abort();
-    loadAbortRef.current = null;
-    accessDeniedRef.current = true;
+  const clearAllSensitiveState = useCallback(
+    (message?: string) => {
+      invalidatePendingLoads();
+      accessDeniedRef.current = true;
 
-    setUsers([]);
-    setDraftPatches(new Map());
-    setExpandedPrincipal(null);
-    setRowCustomGrants(new Map());
-    setRowCustomGrantErrors(new Map());
-    setSavingPrincipals(new Set());
-    setRowFeedback(new Map());
-    setBannerFeedback(null);
-    setCreateOpen(false);
-    setCreateForm(INITIAL_CREATE_FORM);
-    setCreateErrors({});
-    setCreateSubmitError(null);
-    setDeleteTarget(null);
-    setDeleteConfirmInput("");
-    setDeleteError(null);
-    setLoadError(null);
-    setLoading(false);
-    setAccessDenied(true);
-    setAccessDeniedMessage(
-      message ??
-        "Administrator privileges are required to view or modify users and grants."
-    );
-  }, []);
+      setUsers([]);
+      setHasLoadedDirectory(false);
+      setDraftPatches(new Map());
+      setExpandedPrincipal(null);
+      setRowCustomGrants(new Map());
+      setRowCustomGrantErrors(new Map());
+      setSavingPrincipals(new Set());
+      setRowFeedback(new Map());
+      setBannerFeedback(null);
+      setCreateOpen(false);
+      setCreateForm(INITIAL_CREATE_FORM);
+      setCreateErrors({});
+      setCreateSubmitError(null);
+      setDeleteTarget(null);
+      setDeleteConfirmInput("");
+      setDeleteError(null);
+      setLoadError(null);
+      setAccessDenied(true);
+      setAccessDeniedMessage(
+        message ??
+          "Administrator privileges are required to view or modify users and grants."
+      );
+    },
+    [invalidatePendingLoads]
+  );
 
   const loadUsers = useCallback(
     async (externalSignal?: AbortSignal) => {
@@ -423,6 +458,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
         setAccessDenied(false);
         setUsers(list);
+        setHasLoadedDirectory(true);
         setDraftPatches((prev) => {
           if (prev.size === 0) return prev;
           const next = new Map<string, UserDraftPatch>();
@@ -477,6 +513,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
     accessDeniedRef.current = false;
     setAccessDenied(false);
+    setHasLoadedDirectory(false);
     const controller = new AbortController();
     void loadUsers(controller.signal);
     return () => {
@@ -559,11 +596,10 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
   const handleToggleRowGrant = (user: AdminUser, grant: string) => {
     applyDraftField(user, (current, existingPatch) => {
-      const exists = current.grants.includes(grant);
-      const grants = exists
-        ? current.grants.filter((g) => g !== grant)
-        : [...current.grants, grant];
-      return { ...existingPatch, grants };
+      const nextChecked = !current.grants.includes(grant);
+      const nextDeltas = new Map(existingPatch.grantDeltas);
+      nextDeltas.set(grant, nextChecked);
+      return { ...existingPatch, grantDeltas: nextDeltas };
     });
   };
 
@@ -587,7 +623,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
       if (current.grants.includes(raw)) {
         return existingPatch;
       }
-      return { ...existingPatch, grants: [...current.grants, raw] };
+      const nextDeltas = new Map(existingPatch.grantDeltas);
+      nextDeltas.set(raw, true);
+      return { ...existingPatch, grantDeltas: nextDeltas };
     });
     setRowCustomGrants((prev) => {
       const next = new Map(prev);
@@ -652,8 +690,12 @@ export function AdminUsers({ context }: AdminUsersProps) {
     if (patch.role !== undefined && patch.role !== user.role) {
       payload.role = patch.role;
     }
-    if (patch.grants !== undefined && !areGrantsEqual(patch.grants, user.grants)) {
-      payload.grants = [...patch.grants];
+    if (
+      patch.grantDeltas !== undefined &&
+      patch.grantDeltas.size > 0 &&
+      !areGrantsEqual(draft.grants, user.grants)
+    ) {
+      payload.grants = [...draft.grants];
     }
     if (
       (patch.disabled !== undefined && patch.disabled !== user.disabled) ||
@@ -738,6 +780,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
   // Create User Modal Handlers
   const openCreateModal = () => {
+    if (!hasLoadedDirectory) return;
     setCreateForm(INITIAL_CREATE_FORM);
     setCreateErrors({});
     setCreateSubmitError(null);
@@ -785,6 +828,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!hasLoadedDirectory) return;
     setCreateSubmitError(null);
 
     const validationErrors = validateCreateUserForm(createForm);
@@ -810,7 +854,6 @@ export function AdminUsers({ context }: AdminUsersProps) {
       }
       invalidatePendingLoads();
       setUsers((prev) => [...prev, created]);
-      setLoadError(null);
       setCreateOpen(false);
       setCreateForm(INITIAL_CREATE_FORM);
       setCreateErrors({});
@@ -979,6 +1022,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
           <button
             type="button"
             className="btn btn-primary"
+            disabled={!hasLoadedDirectory}
             onClick={openCreateModal}
           >
             + Create user
@@ -1054,7 +1098,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
               Retry
             </button>
           </div>
-        ) : !loadError && !loading && users.length === 0 ? (
+        ) : hasLoadedDirectory && !loadError && !loading && users.length === 0 ? (
           <div className="admin-empty-state">
             <h2>No user accounts found</h2>
             <p>

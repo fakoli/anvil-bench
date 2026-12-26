@@ -114,9 +114,7 @@ export function AdminApprovals({
 
   const clearAllSensitiveState = useCallback(
     (message?: string) => {
-      loadEpochRef.current += 1;
-      loadAbortRef.current?.abort();
-      loadAbortRef.current = null;
+      invalidatePendingLoads();
       accessDeniedRef.current = true;
 
       setApprovals([]);
@@ -125,7 +123,6 @@ export function AdminApprovals({
       setRowFeedback(new Map());
       setBannerFeedback(null);
       setLoadError(null);
-      setLoading(false);
       setAccessDenied(true);
       setAccessDeniedMessage(
         message ??
@@ -133,7 +130,7 @@ export function AdminApprovals({
       );
       onPendingCountChangeRef.current?.(0);
     },
-    []
+    [invalidatePendingLoads]
   );
 
   const loadApprovals = useCallback(

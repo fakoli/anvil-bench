@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -803,10 +804,12 @@ describe("403 Access-Denied Guard — zero user or approval records exposed", ()
     expect(lateGetSignal?.aborted).toBe(true);
 
     // Even if the late GET ignores AbortSignal and resolves with user records, Access denied stays latched
-    resolveLateGet!(jsonResponse({ users: makeUsers() }));
-    await waitFor(() => {
-      expect(screen.getByText("Access denied")).toBeTruthy();
+    await act(async () => {
+      resolveLateGet!(jsonResponse({ users: makeUsers() }));
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(screen.getByText("Access denied")).toBeTruthy();
     expect(screen.queryByText("@alice")).toBeNull();
     expect(screen.queryByText("@operator")).toBeNull();
   });
@@ -858,10 +861,12 @@ describe("403 Access-Denied Guard — zero user or approval records exposed", ()
     });
     expect(lateGetSignal?.aborted).toBe(true);
 
-    resolveLateGet!(jsonResponse({ approvals: makeApprovals() }));
-    await waitFor(() => {
-      expect(screen.getByText("Access denied")).toBeTruthy();
+    await act(async () => {
+      resolveLateGet!(jsonResponse({ approvals: makeApprovals() }));
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(screen.getByText("Access denied")).toBeTruthy();
     expect(screen.queryByText("apr-1")).toBeNull();
     expect(screen.queryByText("@alice")).toBeNull();
   });
@@ -1004,15 +1009,148 @@ describe("403 Access-Denied Guard — zero user or approval records exposed", ()
     });
 
     // Late Refresh resolving with stale pending status must be ignored
-    resolveStaleGet!(jsonResponse({ approvals: [makeApprovals()[0]] }));
-    await waitFor(() => {
-      expect(screen.getByText("No pending router approvals")).toBeTruthy();
+    await act(async () => {
+      resolveStaleGet!(jsonResponse({ approvals: [makeApprovals()[0]] }));
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(screen.getByText("No pending router approvals")).toBeTruthy();
     expect(
       screen.queryByRole("button", {
         name: "Approve router request apr-1 for @alice",
       })
     ).toBeNull();
+  });
+
+  it("keeps + Create user disabled while initial directory load is pending or failed (r2 F1)", async () => {
+    let resolveInitialGet: ((res: Response) => void) | null = null;
+    let callCount = 0;
+
+    const mockFetch: typeof fetch = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((resolveFn) => {
+          resolveInitialGet = resolveFn;
+        });
+      }
+      if (callCount === 2) {
+        return Promise.resolve(
+          jsonResponse({ error: "backend_unavailable" }, 503)
+        );
+      }
+      return Promise.resolve(jsonResponse({ users: makeUsers() }));
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminUsers context={context} />);
+
+    const createBtn = screen.getByRole("button", {
+      name: "+ Create user",
+    }) as HTMLButtonElement;
+    // Disabled while initial directory GET is still pending
+    expect(createBtn.disabled).toBe(true);
+
+    // Initial GET fails with 503 -> + Create user remains disabled and no false empty state
+    await act(async () => {
+      resolveInitialGet!(jsonResponse({ error: "backend_unavailable" }, 503));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("User directory unavailable")).toBeTruthy();
+    });
+    expect(createBtn.disabled).toBe(true);
+    expect(screen.queryByText("No user accounts found")).toBeNull();
+
+    // Retry fails once more -> still disabled
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(callCount).toBe(2);
+    });
+    expect(createBtn.disabled).toBe(true);
+
+    // Retry succeeds -> + Create user unlocks
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByText("@alice")).toBeTruthy();
+    });
+    expect(createBtn.disabled).toBe(false);
+  });
+
+  it("preserves concurrent server grant additions across Refresh + Save via per-grant deltas (r2 F2)", async () => {
+    let getCount = 0;
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/admin/users") && method === "GET") {
+        getCount += 1;
+        const list = makeUsers();
+        if (getCount >= 2) {
+          // Concurrent admin added router:inference on the server
+          list[2] = {
+            ...list[2],
+            grants: ["bench:member", "router:inference"],
+          };
+        }
+        return jsonResponse({ users: list });
+      }
+      if (url.includes("/admin/users/") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        patchBodies.push(body);
+        return jsonResponse({
+          ...makeUsers()[2],
+          grants: body.grants as string[],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { context } = makeContext(mockFetch);
+    render(<AdminUsers context={context} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("@alice")).toBeTruthy();
+    });
+
+    // Open @alice drawer and locally add memory:personal
+    fireEvent.click(screen.getByRole("button", { name: "Edit @alice" }));
+    const inDrawer = within(screen.getByLabelText("Edit settings for @alice"));
+    fireEvent.click(
+      inDrawer.getByLabelText("Grant memory:personal for @alice")
+    );
+
+    // Refresh pulls concurrent server grant addition (router:inference)
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(
+        (
+          inDrawer.getByLabelText(
+            "Grant router:inference for @alice"
+          ) as HTMLInputElement
+        ).checked
+      ).toBe(true);
+    });
+    // Local delta (memory:personal) is also preserved
+    expect(
+      (
+        inDrawer.getByLabelText(
+          "Grant memory:personal for @alice"
+        ) as HTMLInputElement
+      ).checked
+    ).toBe(true);
+
+    // Save merges local delta onto fresh server grants without revoking router:inference
+    fireEvent.click(
+      inDrawer.getByRole("button", { name: "Save changes for @alice" })
+    );
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(1);
+    });
+    expect(patchBodies[0]).toEqual({
+      grants: ["bench:member", "router:inference", "memory:personal"],
+    });
   });
 
   it("never renders misleading affirmative empty states when initial load fails (F5, F6)", async () => {
