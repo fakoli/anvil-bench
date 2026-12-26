@@ -25,6 +25,18 @@ const (
 	// DefaultReplayCapacity is the default bounded JTI replay cache capacity per service.
 	DefaultReplayCapacity = 50000
 
+	// DefaultPerScopeLimit is the default maximum number of live JTIs a single
+	// scope (the verified token subject) may hold in a ReplayCache. It keeps one
+	// tenant from saturating the global cache and triggering a service-wide 503.
+	DefaultPerScopeLimit = 2048
+
+	// MaxVerificationRingKeys bounds the number of additional (rotation) keys a
+	// verifier accepts beyond its primary key.
+	MaxVerificationRingKeys = 8
+
+	// humanPrincipalPrefix is the required prefix for canonical subject principals.
+	humanPrincipalPrefix = "human:"
+
 	// DefaultMaxClockSkew is the default allowed clock skew for token timestamps.
 	DefaultMaxClockSkew = 5 * time.Second
 
@@ -43,6 +55,11 @@ var (
 	// ErrReplayCacheFull indicates the bounded replay cache is saturated with
 	// live unexpired entries. Callers must fail closed (HTTP 503).
 	ErrReplayCacheFull = errors.New("crypto: replay cache full")
+
+	// ErrReplayScopeQuotaExceeded indicates a single scope (subject) holds its
+	// maximum number of live unexpired JTIs. Callers must fail closed for that
+	// subject only (HTTP 429); other subjects remain unaffected.
+	ErrReplayScopeQuotaExceeded = errors.New("crypto: replay scope quota exceeded")
 
 	// ErrReplayDetected indicates a single-use JTI has already been consumed.
 	ErrReplayDetected = errors.New("crypto: jti replay detected")
@@ -86,6 +103,7 @@ var (
 
 type replayEntry struct {
 	jti       string
+	scope     string
 	expiresAt time.Time
 	index     int
 }
@@ -119,19 +137,37 @@ func (h *replayHeap) Pop() any {
 // ReplayCache is a bounded, thread-safe, fail-closed single-use JTI replay cache.
 // Expired entries are pruned before saturation is declared; live unexpired entries
 // are never evicted.
+//
+// JTIs are unique across the whole cache regardless of scope. Scoped records
+// (CheckAndRecordScoped) are additionally limited to perScopeLimit live entries
+// per scope, so one subject cannot exhaust the global capacity.
 type ReplayCache struct {
-	mu       sync.Mutex
-	capacity int
-	now      func() time.Time
-	entries  map[string]*replayEntry
-	heap     replayHeap
+	mu            sync.Mutex
+	capacity      int
+	perScopeLimit int
+	now           func() time.Time
+	entries       map[string]*replayEntry
+	scopeCounts   map[string]int
+	heap          replayHeap
 }
 
-// NewReplayCache creates a bounded ReplayCache. A non-positive capacity defaults
-// to DefaultReplayCapacity; a nil clock defaults to time.Now.
+// NewReplayCache creates a bounded ReplayCache with DefaultPerScopeLimit. A
+// non-positive capacity defaults to DefaultReplayCapacity; a nil clock defaults
+// to time.Now.
 func NewReplayCache(capacity int, now func() time.Time) *ReplayCache {
+	return NewScopedReplayCache(capacity, DefaultPerScopeLimit, now)
+}
+
+// NewScopedReplayCache creates a bounded ReplayCache with an explicit per-scope
+// live JTI limit. A non-positive capacity defaults to DefaultReplayCapacity, a
+// non-positive perScopeLimit defaults to DefaultPerScopeLimit, and a nil clock
+// defaults to time.Now.
+func NewScopedReplayCache(capacity, perScopeLimit int, now func() time.Time) *ReplayCache {
 	if capacity <= 0 {
 		capacity = DefaultReplayCapacity
+	}
+	if perScopeLimit <= 0 {
+		perScopeLimit = DefaultPerScopeLimit
 	}
 	if now == nil {
 		now = time.Now
@@ -141,21 +177,43 @@ func NewReplayCache(capacity int, now func() time.Time) *ReplayCache {
 		prealloc = 1024
 	}
 	return &ReplayCache{
-		capacity: capacity,
-		now:      now,
-		entries:  make(map[string]*replayEntry, prealloc),
-		heap:     make(replayHeap, 0, prealloc),
+		capacity:      capacity,
+		perScopeLimit: perScopeLimit,
+		now:           now,
+		entries:       make(map[string]*replayEntry, prealloc),
+		scopeCounts:   make(map[string]int),
+		heap:          make(replayHeap, 0, prealloc),
 	}
 }
 
 // CheckAndRecord checks whether jti is already live in the cache and, if not,
 // records it until expiresAt (exclusive: expired once now >= expiresAt).
 //
+// Unscoped records count only against the global capacity. Token verifiers
+// use CheckAndRecordScoped with the verified subject instead.
+//
 // If the cache is at capacity, expired entries are pruned first. If capacity
 // remains full with live unexpired entries, ErrReplayCacheFull is returned
 // without evicting any live entry.
 func (c *ReplayCache) CheckAndRecord(jti string, expiresAt time.Time) error {
-	if c == nil || c.capacity <= 0 || c.entries == nil || c.now == nil {
+	return c.checkAndRecord("", false, jti, expiresAt)
+}
+
+// CheckAndRecordScoped behaves like CheckAndRecord but also enforces the
+// per-scope live JTI quota. The quota is checked before the global capacity:
+// when scope already holds perScopeLimit live entries (after pruning expired
+// ones), ErrReplayScopeQuotaExceeded is returned and nothing is recorded, so a
+// single flooding scope receives a scoped rejection instead of exhausting the
+// cache and producing ErrReplayCacheFull for every other scope.
+func (c *ReplayCache) CheckAndRecordScoped(scope, jti string, expiresAt time.Time) error {
+	if scope == "" {
+		return fmt.Errorf("%w: empty replay scope", ErrInvalidClaim)
+	}
+	return c.checkAndRecord(scope, true, jti, expiresAt)
+}
+
+func (c *ReplayCache) checkAndRecord(scope string, scoped bool, jti string, expiresAt time.Time) error {
+	if c == nil || c.capacity <= 0 || c.perScopeLimit <= 0 || c.entries == nil || c.scopeCounts == nil || c.now == nil {
 		return ErrInvalidConfig
 	}
 	if jti == "" {
@@ -179,7 +237,14 @@ func (c *ReplayCache) CheckAndRecord(jti string, expiresAt time.Time) error {
 			return ErrReplayDetected
 		}
 		heap.Remove(&c.heap, existing.index)
-		delete(c.entries, jti)
+		c.removeEntryLocked(existing)
+	}
+
+	if scoped && c.scopeCounts[scope] >= c.perScopeLimit {
+		c.pruneLocked(now)
+		if c.scopeCounts[scope] >= c.perScopeLimit {
+			return ErrReplayScopeQuotaExceeded
+		}
 	}
 
 	if len(c.entries) >= c.capacity {
@@ -193,9 +258,27 @@ func (c *ReplayCache) CheckAndRecord(jti string, expiresAt time.Time) error {
 		jti:       jti,
 		expiresAt: expUTC,
 	}
+	if scoped {
+		entry.scope = scope
+		c.scopeCounts[scope]++
+	}
 	c.entries[jti] = entry
 	heap.Push(&c.heap, entry)
 	return nil
+}
+
+// removeEntryLocked deletes an entry already removed from the heap and
+// decrements its scope count, dropping the scope key once it reaches zero.
+func (c *ReplayCache) removeEntryLocked(entry *replayEntry) {
+	delete(c.entries, entry.jti)
+	if entry.scope == "" {
+		return
+	}
+	if n := c.scopeCounts[entry.scope] - 1; n > 0 {
+		c.scopeCounts[entry.scope] = n
+	} else {
+		delete(c.scopeCounts, entry.scope)
+	}
 }
 
 // Contains reports whether jti is currently present and unexpired in the cache.
@@ -234,6 +317,26 @@ func (c *ReplayCache) Len() int {
 	return len(c.entries)
 }
 
+// ScopeLen prunes expired entries and returns the number of live entries
+// currently recorded under scope.
+func (c *ReplayCache) ScopeLen(scope string) int {
+	if c == nil || c.entries == nil || c.scopeCounts == nil || c.now == nil || scope == "" {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneLocked(c.now().UTC())
+	return c.scopeCounts[scope]
+}
+
+// PerScopeLimit returns the maximum number of live entries permitted per scope.
+func (c *ReplayCache) PerScopeLimit() int {
+	if c == nil {
+		return 0
+	}
+	return c.perScopeLimit
+}
+
 // Capacity returns the maximum number of live entries permitted in the cache.
 func (c *ReplayCache) Capacity() int {
 	if c == nil {
@@ -246,7 +349,7 @@ func (c *ReplayCache) pruneLocked(now time.Time) int {
 	pruned := 0
 	for len(c.heap) > 0 && !now.Before(c.heap[0].expiresAt) {
 		entry := heap.Pop(&c.heap).(*replayEntry)
-		delete(c.entries, entry.jti)
+		c.removeEntryLocked(entry)
 		pruned++
 	}
 	return pruned
@@ -421,6 +524,24 @@ func isSafeClaimString(s string, maxLen int) bool {
 		}
 	}
 	return true
+}
+
+// IsHumanPrincipal reports whether s is a canonical subject principal matching
+// ^human:[0-9a-f]{64}$.
+func IsHumanPrincipal(s string) bool {
+	return strings.HasPrefix(s, humanPrincipalPrefix) && isLowerHex(s[len(humanPrincipalPrefix):], 64)
+}
+
+// matchHMACRing computes HMAC-SHA256(signingInput) under every secret in ring
+// and compares each against sig in constant time without early exit. It
+// returns the index of the matching secret, or -1 when none match.
+func matchHMACRing(ring [][]byte, signingInput string, sig []byte) int {
+	matched := -1
+	for i, secret := range ring {
+		eq := subtle.ConstantTimeCompare(sig, computeHMACSHA256(secret, signingInput))
+		matched = subtle.ConstantTimeSelect(eq, i, matched)
+	}
+	return matched
 }
 
 func isSafeIdentifier(s string, maxLen int) bool {

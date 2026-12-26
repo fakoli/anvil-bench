@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -74,9 +75,15 @@ type ACAI1Claims struct {
 }
 
 // ACAI1VerifierConfig configures a canonical acai1 verifier.
+//
+// Secret and KID form the primary key. AdditionalKeys maps extra KIDs to their
+// secrets so a verifier accepts both old and new keys during a hitless
+// rotation; a token verifies only when its signature matches one ring secret
+// and its kid claim names that same secret's KID.
 type ACAI1VerifierConfig struct {
 	Secret         []byte
 	KID            string
+	AdditionalKeys map[string][]byte
 	Resource       string
 	Host           string
 	MaxTTL         time.Duration
@@ -97,8 +104,8 @@ type ACAI1VerifyRequest struct {
 // ACAI1Verifier verifies acai1 HMAC-SHA256 assertions with constant-time comparison,
 // strict claim validation, bounded clock skew, and fail-closed JTI replay protection.
 type ACAI1Verifier struct {
-	secret         []byte
-	kid            string
+	secrets        [][]byte
+	kids           []string
 	resource       string
 	host           string
 	maxTTL         time.Duration
@@ -115,6 +122,10 @@ func NewACAI1Verifier(cfg ACAI1VerifierConfig) (*ACAI1Verifier, error) {
 	}
 	if !isSafeIdentifier(cfg.KID, 128) {
 		return nil, fmt.Errorf("%w: acai1 kid must be non-empty", ErrInvalidConfig)
+	}
+	kids, secrets, err := buildACAI1KeyRing(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Resource != "" && !isSafeIdentifier(cfg.Resource, 128) {
 		return nil, fmt.Errorf("%w: invalid acai1 default resource", ErrInvalidConfig)
@@ -158,8 +169,8 @@ func NewACAI1Verifier(cfg ACAI1VerifierConfig) (*ACAI1Verifier, error) {
 	}
 
 	return &ACAI1Verifier{
-		secret:         cloneBytes(cfg.Secret),
-		kid:            cfg.KID,
+		secrets:        secrets,
+		kids:           kids,
 		resource:       cfg.Resource,
 		host:           cfg.Host,
 		maxTTL:         maxTTL,
@@ -168,6 +179,43 @@ func NewACAI1Verifier(cfg ACAI1VerifierConfig) (*ACAI1Verifier, error) {
 		replayCache:    cache,
 		now:            nowFn,
 	}, nil
+}
+
+// buildACAI1KeyRing validates the primary and additional keys and returns the
+// ring as parallel KID and secret slices, primary first, additional keys in
+// sorted KID order. Duplicate KIDs or duplicate secrets are rejected so a
+// matching signature always identifies exactly one KID.
+func buildACAI1KeyRing(cfg ACAI1VerifierConfig) ([]string, [][]byte, error) {
+	if len(cfg.AdditionalKeys) > MaxVerificationRingKeys {
+		return nil, nil, fmt.Errorf("%w: acai1 accepts at most %d additional keys", ErrInvalidConfig, MaxVerificationRingKeys)
+	}
+	extraKIDs := make([]string, 0, len(cfg.AdditionalKeys))
+	for kid := range cfg.AdditionalKeys {
+		extraKIDs = append(extraKIDs, kid)
+	}
+	sort.Strings(extraKIDs)
+
+	kids := make([]string, 0, 1+len(extraKIDs))
+	secrets := make([][]byte, 0, 1+len(extraKIDs))
+	kids = append(kids, cfg.KID)
+	secrets = append(secrets, cloneBytes(cfg.Secret))
+	for _, kid := range extraKIDs {
+		secret := cfg.AdditionalKeys[kid]
+		if !isSafeIdentifier(kid, 128) || kid == cfg.KID {
+			return nil, nil, fmt.Errorf("%w: invalid or duplicate acai1 additional kid", ErrInvalidConfig)
+		}
+		if len(secret) < MinHMACKeyBytes {
+			return nil, nil, fmt.Errorf("%w: acai1 additional secret must be at least %d bytes", ErrInvalidKey, MinHMACKeyBytes)
+		}
+		for _, existing := range secrets {
+			if hmac.Equal(existing, secret) {
+				return nil, nil, fmt.Errorf("%w: duplicate acai1 secret in key ring", ErrInvalidConfig)
+			}
+		}
+		kids = append(kids, kid)
+		secrets = append(secrets, cloneBytes(secret))
+	}
+	return kids, secrets, nil
 }
 
 // TargetSHA256 computes the canonical lowercase 64-hex SHA-256 digest of a request target.
@@ -203,7 +251,7 @@ func SignACAI1(secret []byte, claims ACAI1Claims) (string, error) {
 // binding, temporal, and single-use replay invariants. The JTI is recorded in
 // the replay cache only after every other check succeeds.
 func (v *ACAI1Verifier) Verify(token string, req ACAI1VerifyRequest) (*ACAI1Claims, error) {
-	if v == nil || len(v.secret) < MinHMACKeyBytes || v.replayCache == nil || v.now == nil || v.kid == "" {
+	if v == nil || len(v.secrets) == 0 || len(v.secrets) != len(v.kids) || v.replayCache == nil || v.now == nil {
 		return nil, ErrInvalidConfig
 	}
 
@@ -245,8 +293,9 @@ func (v *ACAI1Verifier) Verify(token string, req ACAI1VerifyRequest) (*ACAI1Clai
 		return nil, fmt.Errorf("%w: invalid signature byte length", ErrInvalidSignature)
 	}
 
-	expectedMAC := computeHMACSHA256(v.secret, signingInput)
-	if !hmac.Equal(sigBytes, expectedMAC) {
+	// Verify the signature against every ring secret before any payload decoding.
+	matched := matchHMACRing(v.secrets, signingInput, sigBytes)
+	if matched < 0 {
 		return nil, ErrInvalidSignature
 	}
 
@@ -264,7 +313,7 @@ func (v *ACAI1Verifier) Verify(token string, req ACAI1VerifyRequest) (*ACAI1Clai
 		return nil, err
 	}
 
-	if !constantTimeStringEqual(claims.KID, v.kid) {
+	if !constantTimeStringEqual(claims.KID, v.kids[matched]) {
 		return nil, fmt.Errorf("%w: kid mismatch", ErrClaimMismatch)
 	}
 	if !constantTimeStringEqual(claims.Resource, expectedResource) {
@@ -295,7 +344,9 @@ func (v *ACAI1Verifier) Verify(token string, req ACAI1VerifyRequest) (*ACAI1Clai
 	}
 
 	// Record JTI only after every cryptographic, binding, and temporal check passes.
-	if err := v.replayCache.CheckAndRecord(claims.JTI, retainUntil); err != nil {
+	// The JTI is scoped to the verified subject so one subject cannot exhaust
+	// the global replay capacity.
+	if err := v.replayCache.CheckAndRecordScoped(claims.Sub, claims.JTI, retainUntil); err != nil {
 		return nil, err
 	}
 
@@ -411,8 +462,8 @@ func validateACAI1ClaimsStructure(c *ACAI1Claims, maxTTL time.Duration) error {
 	if !isSafeIdentifier(c.KID, 128) {
 		return fmt.Errorf("%w: invalid kid", ErrInvalidClaim)
 	}
-	if !isSafeClaimString(c.Sub, 256) {
-		return fmt.Errorf("%w: invalid sub", ErrInvalidClaim)
+	if !IsHumanPrincipal(c.Sub) {
+		return fmt.Errorf("%w: sub must match ^human:[0-9a-f]{64}$", ErrInvalidClaim)
 	}
 	if !isValidRole(c.Role) {
 		return fmt.Errorf("%w: role must be member or admin", ErrInvalidClaim)

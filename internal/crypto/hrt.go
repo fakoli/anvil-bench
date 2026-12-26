@@ -48,16 +48,22 @@ type HRT1Binding struct {
 }
 
 // HRT1Config configures an HMAC-SHA256 hrt1 signer and verifier.
+//
+// Secret signs new cookies and verifies existing ones. PreviousSecrets are
+// verification-only secrets retained during a hitless rotation so cookies
+// signed before the rotation stay valid until they expire.
 type HRT1Config struct {
-	Secret       []byte
-	MaxClockSkew time.Duration
-	Now          func() time.Time
+	Secret          []byte
+	PreviousSecrets [][]byte
+	MaxClockSkew    time.Duration
+	Now             func() time.Time
 }
 
 // HRT1Codec signs and verifies __Host-roam-target (hrt1) cookie values using
 // constant-time HMAC-SHA256 and bounded clock skew.
 type HRT1Codec struct {
 	secret       []byte
+	verifyRing   [][]byte
 	maxClockSkew time.Duration
 	now          func() time.Time
 }
@@ -66,6 +72,22 @@ type HRT1Codec struct {
 func NewHRT1Codec(cfg HRT1Config) (*HRT1Codec, error) {
 	if len(cfg.Secret) < MinHMACKeyBytes {
 		return nil, fmt.Errorf("%w: hrt1 secret must be at least %d bytes", ErrInvalidKey, MinHMACKeyBytes)
+	}
+	if len(cfg.PreviousSecrets) > MaxVerificationRingKeys {
+		return nil, fmt.Errorf("%w: hrt1 accepts at most %d previous secrets", ErrInvalidConfig, MaxVerificationRingKeys)
+	}
+	ring := make([][]byte, 0, 1+len(cfg.PreviousSecrets))
+	ring = append(ring, cloneBytes(cfg.Secret))
+	for _, prev := range cfg.PreviousSecrets {
+		if len(prev) < MinHMACKeyBytes {
+			return nil, fmt.Errorf("%w: hrt1 previous secret must be at least %d bytes", ErrInvalidKey, MinHMACKeyBytes)
+		}
+		for _, existing := range ring {
+			if hmac.Equal(existing, prev) {
+				return nil, fmt.Errorf("%w: duplicate hrt1 secret in key ring", ErrInvalidConfig)
+			}
+		}
+		ring = append(ring, cloneBytes(prev))
 	}
 	maxSkew := cfg.MaxClockSkew
 	if maxSkew == 0 {
@@ -81,6 +103,7 @@ func NewHRT1Codec(cfg HRT1Config) (*HRT1Codec, error) {
 
 	return &HRT1Codec{
 		secret:       cloneBytes(cfg.Secret),
+		verifyRing:   ring,
 		maxClockSkew: maxSkew,
 		now:          nowFn,
 	}, nil
@@ -114,11 +137,11 @@ func (c *HRT1Codec) Sign(claims HRT1Claims) (string, error) {
 // structure, caller binding (sub, epoch, pg, and optional target_sandbox_id), and
 // expiration within bounded clock skew.
 func (c *HRT1Codec) Verify(token string, binding HRT1Binding) (*HRT1Claims, error) {
-	if c == nil || len(c.secret) < MinHMACKeyBytes || c.now == nil {
+	if c == nil || len(c.verifyRing) == 0 || c.now == nil {
 		return nil, ErrInvalidConfig
 	}
-	if !isSafeClaimString(binding.Sub, 256) {
-		return nil, fmt.Errorf("%w: binding sub must be non-empty", ErrInvalidConfig)
+	if !IsHumanPrincipal(binding.Sub) {
+		return nil, fmt.Errorf("%w: binding sub must match ^human:[0-9a-f]{64}$", ErrInvalidConfig)
 	}
 	if !isLowerHex(binding.Epoch, 64) {
 		return nil, fmt.Errorf("%w: binding epoch must be 64 lowercase hex chars", ErrInvalidConfig)
@@ -153,8 +176,9 @@ func (c *HRT1Codec) Verify(token string, binding HRT1Binding) (*HRT1Claims, erro
 		return nil, fmt.Errorf("%w: invalid signature byte length", ErrInvalidSignature)
 	}
 
-	expectedMAC := computeHMACSHA256(c.secret, signingInput)
-	if !hmac.Equal(sigBytes, expectedMAC) {
+	// Verify the signature against the current and previous secrets before any
+	// payload decoding.
+	if matchHMACRing(c.verifyRing, signingInput, sigBytes) < 0 {
 		return nil, ErrInvalidSignature
 	}
 
@@ -244,8 +268,8 @@ func parseHRT1Claims(payloadJSON []byte) (*HRT1Claims, error) {
 }
 
 func validateHRT1ClaimsStructure(c *HRT1Claims) error {
-	if !isSafeClaimString(c.Sub, 256) {
-		return fmt.Errorf("%w: invalid sub", ErrInvalidClaim)
+	if !IsHumanPrincipal(c.Sub) {
+		return fmt.Errorf("%w: sub must match ^human:[0-9a-f]{64}$", ErrInvalidClaim)
 	}
 	if !isLowerHex(c.Epoch, 64) {
 		return fmt.Errorf("%w: epoch must be 64 lowercase hex chars", ErrInvalidClaim)

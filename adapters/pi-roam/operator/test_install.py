@@ -136,9 +136,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         self.assertTrue(set(sandbox.keys()).issubset(allowed))
         self.assertIs(schema["additionalProperties"], False)
         self.assertTrue(principal_pattern.match(sandbox["owner_principal"]))
-        self.assertEqual(
-            sandbox["public_origin"], schema["properties"]["public_origin"]["const"]
-        )
+        origin_pattern = re.compile(schema["properties"]["public_origin"]["pattern"])
+        self.assertTrue(origin_pattern.fullmatch(sandbox["public_origin"]))
         self.assertIs(sandbox["admin_only"], True)
 
     def test_fail_closed_on_missing_or_invalid_principal(self) -> None:

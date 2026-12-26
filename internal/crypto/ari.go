@@ -145,19 +145,24 @@ func (s *ARI1Signer) Sign(claims ARI1Claims) (string, error) {
 }
 
 // ARI1VerifierConfig configures an Ed25519 ari1 verifier.
+//
+// PublicKey is the primary key. AdditionalPublicKeys lists extra keys accepted
+// during a hitless signing-key rotation; a token verifies when its signature
+// is valid under any ring key.
 type ARI1VerifierConfig struct {
-	PublicKey    stdcrypto.PublicKey
-	SandboxID    string
-	MaxTTL       time.Duration
-	MaxClockSkew time.Duration
-	ReplayCache  *ReplayCache
-	Now          func() time.Time
+	PublicKey            stdcrypto.PublicKey
+	AdditionalPublicKeys []ed25519.PublicKey
+	SandboxID            string
+	MaxTTL               time.Duration
+	MaxClockSkew         time.Duration
+	ReplayCache          *ReplayCache
+	Now                  func() time.Time
 }
 
 // ARI1Verifier verifies Ed25519 ari1 assertions with strict sandbox_id binding,
 // bounded clock skew, and fail-closed single-use JTI replay protection.
 type ARI1Verifier struct {
-	pub          ed25519.PublicKey
+	pubs         []ed25519.PublicKey
 	sandboxID    string
 	maxTTL       time.Duration
 	maxClockSkew time.Duration
@@ -171,6 +176,22 @@ func NewARI1Verifier(cfg ARI1VerifierConfig) (*ARI1Verifier, error) {
 	pub, ok := cfg.PublicKey.(ed25519.PublicKey)
 	if !ok || len(pub) != ed25519.PublicKeySize || isAllZero(pub) {
 		return nil, fmt.Errorf("%w: ari1 verifier requires a valid %d-byte Ed25519 public key", ErrInvalidKey, ed25519.PublicKeySize)
+	}
+	if len(cfg.AdditionalPublicKeys) > MaxVerificationRingKeys {
+		return nil, fmt.Errorf("%w: ari1 accepts at most %d additional public keys", ErrInvalidConfig, MaxVerificationRingKeys)
+	}
+	pubs := make([]ed25519.PublicKey, 0, 1+len(cfg.AdditionalPublicKeys))
+	pubs = append(pubs, ed25519.PublicKey(cloneBytes(pub)))
+	for _, extra := range cfg.AdditionalPublicKeys {
+		if len(extra) != ed25519.PublicKeySize || isAllZero(extra) {
+			return nil, fmt.Errorf("%w: ari1 additional public key must be a valid %d-byte Ed25519 key", ErrInvalidKey, ed25519.PublicKeySize)
+		}
+		for _, existing := range pubs {
+			if subtle.ConstantTimeCompare(existing, extra) == 1 {
+				return nil, fmt.Errorf("%w: duplicate ari1 public key in key ring", ErrInvalidConfig)
+			}
+		}
+		pubs = append(pubs, ed25519.PublicKey(cloneBytes(extra)))
 	}
 	if cfg.SandboxID != "" && !isSafeIdentifier(cfg.SandboxID, 48) {
 		return nil, fmt.Errorf("%w: invalid default sandbox_id", ErrInvalidConfig)
@@ -203,7 +224,7 @@ func NewARI1Verifier(cfg ARI1VerifierConfig) (*ARI1Verifier, error) {
 	}
 
 	return &ARI1Verifier{
-		pub:          ed25519.PublicKey(cloneBytes(pub)),
+		pubs:         pubs,
 		sandboxID:    cfg.SandboxID,
 		maxTTL:       maxTTL,
 		maxClockSkew: maxSkew,
@@ -216,7 +237,7 @@ func NewARI1Verifier(cfg ARI1VerifierConfig) (*ARI1Verifier, error) {
 // exact sandbox_id binding, TTL, clock skew, and single-use JTI replay protection.
 // The JTI is recorded in the replay cache only after all other checks succeed.
 func (v *ARI1Verifier) Verify(token string, expectedSandboxID string) (*ARI1Claims, error) {
-	if v == nil || len(v.pub) != ed25519.PublicKeySize || v.replayCache == nil || v.now == nil {
+	if v == nil || len(v.pubs) == 0 || v.replayCache == nil || v.now == nil {
 		return nil, ErrInvalidConfig
 	}
 
@@ -251,7 +272,14 @@ func (v *ARI1Verifier) Verify(token string, expectedSandboxID string) (*ARI1Clai
 		return nil, fmt.Errorf("%w: invalid ed25519 signature byte length", ErrInvalidSignature)
 	}
 
-	if !ed25519.Verify(v.pub, []byte(signingInput), sigBytes) {
+	// Verify the signature against every ring key before any payload decoding.
+	verified := 0
+	for _, pub := range v.pubs {
+		if len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, []byte(signingInput), sigBytes) {
+			verified |= 1
+		}
+	}
+	if verified != 1 {
 		return nil, ErrInvalidSignature
 	}
 
@@ -286,7 +314,9 @@ func (v *ARI1Verifier) Verify(token string, expectedSandboxID string) (*ARI1Clai
 	}
 
 	// Record JTI only after every cryptographic, binding, and temporal check passes.
-	if err := v.replayCache.CheckAndRecord(claims.JTI, retainUntil); err != nil {
+	// The JTI is scoped to the verified subject so one subject cannot exhaust
+	// the global replay capacity.
+	if err := v.replayCache.CheckAndRecordScoped(claims.Sub, claims.JTI, retainUntil); err != nil {
 		return nil, err
 	}
 
@@ -390,8 +420,8 @@ func validateARI1ClaimsStructure(c *ARI1Claims, maxTTL time.Duration) error {
 	if !isSafeIdentifier(c.SandboxID, 48) {
 		return fmt.Errorf("%w: invalid sandbox_id", ErrInvalidClaim)
 	}
-	if !isSafeClaimString(c.Sub, 256) {
-		return fmt.Errorf("%w: invalid sub", ErrInvalidClaim)
+	if !IsHumanPrincipal(c.Sub) {
+		return fmt.Errorf("%w: sub must match ^human:[0-9a-f]{64}$", ErrInvalidClaim)
 	}
 	if !isSafeClaimString(c.Username, 64) {
 		return fmt.Errorf("%w: invalid username", ErrInvalidClaim)
