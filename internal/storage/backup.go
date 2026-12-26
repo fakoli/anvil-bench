@@ -711,25 +711,25 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 		switch method {
 		case BackupMethodRestic:
 			pruned, kept, err := m.pruneResticRepoByCutoff(ctx, absTargetDir, req.SandboxID, passwordFile, cutoff)
+			res.Pruned = pruned
+			res.Kept = kept
 			if err != nil {
 				return res, err
 			}
-			res.Pruned = pruned
-			res.Kept = kept
 		case BackupMethodBorg:
 			pruned, kept, err := m.pruneBorgRepoByCutoff(ctx, absTargetDir, req.SandboxID, passwordFile, cutoff)
+			res.Pruned = pruned
+			res.Kept = kept
 			if err != nil {
 				return res, err
 			}
-			res.Pruned = pruned
-			res.Kept = kept
 		case BackupMethodXFSReflink:
 			pruned, kept, err := pruneXFSReflinkDirByMTime(absTargetDir, req.SandboxID, cutoff)
+			res.Pruned = pruned
+			res.Kept = kept
 			if err != nil {
 				return res, err
 			}
-			res.Pruned = pruned
-			res.Kept = kept
 		}
 		return res, nil
 	}

@@ -2435,6 +2435,89 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		if !slices.Equal(borgDeleted, []string{borgRepo + "::sbx:alice:20261206T150000Z-aaaa1111"}) {
 			t.Fatalf("borg deleted = %v, want only sbx:alice:* archive", borgDeleted)
 		}
+
+		// F11 regression: on partial failure during storeless Borg pruning (first archive
+		// deleted, second delete fails), PruneSnapshots must still return the confirmed
+		// Pruned and Kept slices alongside the error.
+		partialErr := errors.New("borg delete lock contention")
+		sysBorgPartial := newFakeBackupSystemOps()
+		sysBorgPartial.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch args[0] {
+			case "list":
+				return []byte(`{"archives":[
+					{"name":"sbx:alice:20261201T150000Z-0001","time":"2026-12-01T15:00:00.000000"},
+					{"name":"sbx:alice:20261205T150000Z-0002","time":"2026-12-05T15:00:00.000000"},
+					{"name":"sbx:alice:20261224T150000Z-0003","time":"2026-12-24T15:00:00.000000"}
+				]}`), nil
+			case "delete":
+				if strings.HasSuffix(args[len(args)-1], "20261205T150000Z-0002") {
+					return nil, partialErr
+				}
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected borg args: %v", args)
+			}
+		}
+
+		partialRes, err := NewManager(sysBorgPartial).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodBorg,
+			TargetDir:     borgRepo,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Now:           func() time.Time { return now },
+		})
+		if !errors.Is(err, partialErr) {
+			t.Fatalf("partial borg prune err = %v, want partialErr", err)
+		}
+		if !slices.Equal(partialRes.Pruned, []string{"sbx:alice:20261201T150000Z-0001"}) {
+			t.Fatalf("partial borg Pruned = %v, want [sbx:alice:20261201T150000Z-0001]", partialRes.Pruned)
+		}
+		if !slices.Equal(partialRes.Kept, []string{"sbx:alice:20261224T150000Z-0003"}) {
+			t.Fatalf("partial borg Kept = %v, want [sbx:alice:20261224T150000Z-0003]", partialRes.Kept)
+		}
+
+		// F11 regression: on partial failure during storeless XFS pruning (first expired file
+		// deleted, second entry is a symlink), PruneSnapshots must still return confirmed
+		// Pruned progress alongside ErrSymlinkPath.
+		xfsDir := filepath.Join(root, "backups", "xfs-storeless-partial")
+		xfsSandboxDir := filepath.Join(xfsDir, "alice")
+		if err := os.MkdirAll(xfsSandboxDir, 0o700); err != nil {
+			t.Fatalf("mkdir xfsSandboxDir: %v", err)
+		}
+		oldXFS := filepath.Join(xfsSandboxDir, "a-old.ext4")
+		if err := os.WriteFile(oldXFS, []byte("old"), 0o600); err != nil {
+			t.Fatalf("write oldXFS: %v", err)
+		}
+		oldTime := now.Add(-20 * 24 * time.Hour)
+		if err := os.Chtimes(oldXFS, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes oldXFS: %v", err)
+		}
+		freshXFS := filepath.Join(xfsSandboxDir, "b-fresh.ext4")
+		if err := os.WriteFile(freshXFS, []byte("fresh"), 0o600); err != nil {
+			t.Fatalf("write freshXFS: %v", err)
+		}
+		if err := os.Chtimes(freshXFS, now.Add(-1*24*time.Hour), now.Add(-1*24*time.Hour)); err != nil {
+			t.Fatalf("chtimes freshXFS: %v", err)
+		}
+		symXFS := filepath.Join(xfsSandboxDir, "z-symlink.ext4")
+		if err := os.Symlink(freshXFS, symXFS); err != nil {
+			t.Fatalf("symlink symXFS: %v", err)
+		}
+
+		xfsPartialRes, err := NewManager(newFakeBackupSystemOps()).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodXFSReflink,
+			TargetDir:     xfsDir,
+			RetentionDays: 14,
+			Now:           func() time.Time { return now },
+		})
+		if !errors.Is(err, ErrSymlinkPath) {
+			t.Fatalf("partial xfs prune err = %v, want ErrSymlinkPath", err)
+		}
+		if !slices.Equal(xfsPartialRes.Pruned, []string{"a-old"}) || !slices.Equal(xfsPartialRes.Kept, []string{"b-fresh"}) {
+			t.Fatalf("partial xfs prune = (%v, %v), want ([a-old], [b-fresh])", xfsPartialRes.Pruned, xfsPartialRes.Kept)
+		}
 	})
 
 	t.Run("xfs-reflink retention pruning deletes expired artifacts and SQLite rows", func(t *testing.T) {
