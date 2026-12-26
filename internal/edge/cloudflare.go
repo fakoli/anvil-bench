@@ -103,6 +103,7 @@ type CloudflarePlan struct {
 	TunnelID                string                  `json:"tunnel_id"`
 	TunnelTarget            string                  `json:"tunnel_target"`
 	RetireOrphans           bool                    `json:"retire_orphans"`
+	IngressChanged          bool                    `json:"ingress_changed"`
 	DesiredHosts            []string                `json:"desired_hosts"`
 	AddedHosts              []string                `json:"added_hosts"`
 	UpdatedHosts            []string                `json:"updated_hosts"`
@@ -123,7 +124,8 @@ func (p *CloudflarePlan) HasChanges() bool {
 	if p == nil {
 		return false
 	}
-	return len(p.AddedHosts) > 0 ||
+	return p.IngressChanged ||
+		len(p.AddedHosts) > 0 ||
 		len(p.UpdatedHosts) > 0 ||
 		len(p.RetiredHosts) > 0 ||
 		len(p.DNSUpserts) > 0 ||
@@ -251,7 +253,7 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		if h == "" {
 			continue
 		}
-		if err := validateHostname("cloudflare.managed_hosts", h); err != nil {
+		if err := ValidateHostInZone(h, zoneName); err != nil {
 			return nil, err
 		}
 		managedSet[h] = struct{}{}
@@ -309,10 +311,38 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		DNSRecords:              []CloudflareDNSRecord{},
 	}
 
-	// Track existing ingress rules by normalized hostname for diff reporting.
+	// Classify orphan hosts once from managedSet \ desiredSet.
+	for host := range managedSet {
+		if _, isDesired := desiredSet[host]; isDesired {
+			continue
+		}
+		if opts.RetireOrphans {
+			plan.RetiredHosts = append(plan.RetiredHosts, host)
+		} else {
+			plan.RetainedOrphans = append(plan.RetainedOrphans, host)
+		}
+	}
+
+	// Track existing host-wide desired rules, preserve unrelated rules and
+	// non-wildcard positions, and ensure exact-host managed rules always
+	// precede wildcard/fallback rules.
 	existingHostRules := make(map[string]CloudflareIngressRule)
+	emittedDesired := make(map[string]bool, len(desiredHosts))
 	preservedUnrelatedSeen := make(map[string]struct{})
-	orphanSeen := make(map[string]struct{})
+	var headRules []CloudflareIngressRule
+	var wildcardTail []CloudflareIngressRule
+	seenWildcard := false
+
+	appendPreserved := func(r CloudflareIngressRule) {
+		if isWildcardOrFallbackRule(r) {
+			seenWildcard = true
+		}
+		if seenWildcard {
+			wildcardTail = append(wildcardTail, r)
+		} else {
+			headRules = append(headRules, r)
+		}
+	}
 
 	for _, rule := range current.Ingress {
 		// Strip existing catch-all rules; we always append http_status:404 strictly last.
@@ -321,58 +351,52 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		}
 		host := strings.ToLower(strings.TrimSpace(rule.Hostname))
 		if host == "" {
-			// Path-only unrelated rule: preserve untouched.
-			plan.Ingress = append(plan.Ingress, cloneIngressRule(rule))
+			// Path-only fallback rule: preserve untouched in wildcard/fallback tail.
+			appendPreserved(cloneIngressRule(rule))
 			continue
 		}
 		if _, isDesired := desiredSet[host]; isDesired {
-			if rule.Path == "" {
-				existingHostRules[host] = rule
-			} else {
+			if rule.Path != "" {
 				// Preserve unrelated path-scoped rule on the same host.
-				plan.Ingress = append(plan.Ingress, cloneIngressRule(rule))
+				appendPreserved(cloneIngressRule(rule))
+				continue
+			}
+			if _, seen := existingHostRules[host]; !seen {
+				existingHostRules[host] = rule
+				// Keep in place only if not shadowed by an earlier wildcard/fallback rule.
+				if !seenWildcard {
+					headRules = append(headRules, desiredRules[host])
+					emittedDesired[host] = true
+				}
 			}
 			continue
 		}
 		if _, isManaged := managedSet[host]; isManaged {
-			// Previously managed host removed from manifest.
-			if _, seen := orphanSeen[host]; !seen {
-				orphanSeen[host] = struct{}{}
-				if opts.RetireOrphans {
-					plan.RetiredHosts = append(plan.RetiredHosts, host)
-				} else {
-					plan.RetainedOrphans = append(plan.RetainedOrphans, host)
-				}
+			if rule.Path != "" {
+				// Never retire unrelated path-scoped rules on a managed host.
+				appendPreserved(cloneIngressRule(rule))
+				continue
 			}
+			// Host-wide previously managed orphan rule.
 			if !opts.RetireOrphans {
-				plan.Ingress = append(plan.Ingress, cloneIngressRule(rule))
+				if err := ValidateCloudflareOriginRequest(rule.OriginRequest); err != nil {
+					return nil, err
+				}
+				appendPreserved(cloneIngressRule(rule))
 			}
 			continue
 		}
 		// Unrelated existing ingress rule: preserve untouched.
-		plan.Ingress = append(plan.Ingress, cloneIngressRule(rule))
+		appendPreserved(cloneIngressRule(rule))
 		if _, seen := preservedUnrelatedSeen[host]; !seen {
 			preservedUnrelatedSeen[host] = struct{}{}
 			plan.PreservedUnrelatedHosts = append(plan.PreservedUnrelatedHosts, host)
 		}
 	}
 
-	// Account for managed hosts that existed only in ManagedHosts / DNSRecords.
-	for host := range managedSet {
-		if _, isDesired := desiredSet[host]; isDesired {
-			continue
-		}
-		if _, seen := orphanSeen[host]; !seen {
-			orphanSeen[host] = struct{}{}
-			if opts.RetireOrphans {
-				plan.RetiredHosts = append(plan.RetiredHosts, host)
-			} else {
-				plan.RetainedOrphans = append(plan.RetainedOrphans, host)
-			}
-		}
-	}
-
-	// Append desired managed rules in deterministic host order.
+	// Emit remaining desired managed rules (newly added or previously shadowed
+	// by a wildcard) before wildcardTail so exact-host rules are never shadowed.
+	plan.Ingress = append(plan.Ingress, headRules...)
 	for _, host := range desiredHosts {
 		desired := desiredRules[host]
 		existing, existed := existingHostRules[host]
@@ -383,13 +407,17 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		} else {
 			plan.UpdatedHosts = append(plan.UpdatedHosts, host)
 		}
-		plan.Ingress = append(plan.Ingress, desired)
+		if !emittedDesired[host] {
+			plan.Ingress = append(plan.Ingress, desired)
+		}
 	}
+	plan.Ingress = append(plan.Ingress, wildcardTail...)
 
 	// Guarantee http_status:404 catch-all is strictly last.
 	plan.Ingress = append(plan.Ingress, CloudflareIngressRule{
 		Service: DefaultCloudflareCatchAllService,
 	})
+	plan.IngressChanged = !ingressSlicesEqual(current.Ingress, plan.Ingress)
 
 	// Plan DNS CNAME records while preserving unrelated records untouched.
 	existingDNSByName := make(map[string]CloudflareDNSRecord)
@@ -471,9 +499,6 @@ func resolveOriginService(caddyListen, override string) (string, error) {
 	}
 
 	listen := strings.TrimSpace(caddyListen)
-	if listen == "" {
-		listen = DefaultCloudflareListen
-	}
 	if err := validateEdgeListen(config.EdgeModeCloudflare, listen); err != nil {
 		return "", err
 	}
@@ -486,6 +511,23 @@ func isCatchAllRule(r CloudflareIngressRule) bool {
 
 func isCatchAll404Rule(r CloudflareIngressRule) bool {
 	return isCatchAllRule(r) && r.Service == DefaultCloudflareCatchAllService
+}
+
+func isWildcardOrFallbackRule(r CloudflareIngressRule) bool {
+	h := strings.TrimSpace(r.Hostname)
+	return h == "" || strings.Contains(h, "*")
+}
+
+func ingressSlicesEqual(a, b []CloudflareIngressRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !ingressRulesEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneIngressRule(r CloudflareIngressRule) CloudflareIngressRule {
@@ -724,11 +766,11 @@ func RenderCloudflaredSystemdUnit(cfg CloudflaredSystemdConfig) (string, error) 
 }
 
 // ValidateCloudflaredUnitSecurity verifies that a rendered cloudflared systemd
-// unit uses LoadCredential + --token-file %d/<name> and contains zero raw
-// tunnel tokens in CLI flags or environment directives.
+// unit uses LoadCredential + --token-file %d/<name> with matching credential
+// names and contains zero raw tunnel tokens in CLI flags or environment directives.
 func ValidateCloudflaredUnitSecurity(unit string) error {
-	var hasLoadCredential bool
-	var hasTokenFile bool
+	loadedCreds := make(map[string]struct{})
+	var tokenFileCreds []string
 
 	for _, rawLine := range strings.Split(unit, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -747,7 +789,7 @@ func ValidateCloudflaredUnitSecurity(unit string) error {
 			if !ok || ValidateTokenCredentialName(name) != nil || validateAbsoluteSafePath("LoadCredential", path) != nil {
 				return fmt.Errorf("edge: invalid LoadCredential directive %q", line)
 			}
-			hasLoadCredential = true
+			loadedCreds[name] = struct{}{}
 		}
 		if strings.HasPrefix(line, "ExecStart=") {
 			cmd := strings.TrimPrefix(line, "ExecStart=")
@@ -756,8 +798,21 @@ func ValidateCloudflaredUnitSecurity(unit string) error {
 				if tok == "--token" || strings.HasPrefix(tok, "--token=") {
 					return errors.New("edge: cloudflared ExecStart must not pass --token on the command line")
 				}
-				if tok == "--token-file" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "%d/") {
-					hasTokenFile = true
+				if tok == "--token-file" {
+					if i+1 >= len(fields) {
+						return errors.New("edge: cloudflared --token-file flag requires %d/<name> argument")
+					}
+					credName, err := parseCredentialTokenFileArg(fields[i+1])
+					if err != nil {
+						return err
+					}
+					tokenFileCreds = append(tokenFileCreds, credName)
+				} else if strings.HasPrefix(tok, "--token-file=") {
+					credName, err := parseCredentialTokenFileArg(strings.TrimPrefix(tok, "--token-file="))
+					if err != nil {
+						return err
+					}
+					tokenFileCreds = append(tokenFileCreds, credName)
 				}
 				if execArgContainsRawToken(tok) {
 					return ErrRawTokenRejected
@@ -766,11 +821,27 @@ func ValidateCloudflaredUnitSecurity(unit string) error {
 		}
 	}
 
-	if !hasLoadCredential {
+	if len(loadedCreds) == 0 {
 		return errors.New("edge: cloudflared unit must declare LoadCredential=<name>:<path>")
 	}
-	if !hasTokenFile {
+	if len(tokenFileCreds) == 0 {
 		return errors.New("edge: cloudflared ExecStart must pass --token-file %d/<name>")
 	}
+	for _, credName := range tokenFileCreds {
+		if _, ok := loadedCreds[credName]; !ok {
+			return fmt.Errorf("edge: cloudflared --token-file credential %q does not match any LoadCredential directive", credName)
+		}
+	}
 	return nil
+}
+
+func parseCredentialTokenFileArg(arg string) (string, error) {
+	if !strings.HasPrefix(arg, "%d/") {
+		return "", fmt.Errorf("edge: cloudflared --token-file %q must reference %%d/<credential_name>", arg)
+	}
+	credName := strings.TrimPrefix(arg, "%d/")
+	if err := ValidateTokenCredentialName(credName); err != nil {
+		return "", fmt.Errorf("edge: invalid --token-file credential name: %w", err)
+	}
+	return credName, nil
 }

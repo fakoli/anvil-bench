@@ -61,12 +61,11 @@ func BuildColocatedConnectConfig(m *config.Manifest, opts LocalTunnelOptions) (*
 	if m == nil {
 		return nil, errors.New("edge: manifest must not be nil")
 	}
-	if err := m.Validate(); err != nil {
-		return nil, fmt.Errorf("edge: invalid manifest: %w", err)
-	}
-
 	if m.Edge.Mode == config.EdgeModeDirectACME && m.Edge.TrustCFConnectingIPOnLoopback {
 		return nil, ErrDirectACMETrustCFConnectingIP
+	}
+	if err := m.Validate(); err != nil {
+		return nil, fmt.Errorf("edge: invalid manifest: %w", err)
 	}
 
 	ingressSocket := strings.TrimSpace(opts.ConnectIngressSocket)
@@ -79,11 +78,6 @@ func BuildColocatedConnectConfig(m *config.Manifest, opts LocalTunnelOptions) (*
 		localTunnel = *opts.LocalTunnel
 	}
 
-	trustCF := m.Edge.TrustCFConnectingIPOnLoopback
-	if m.Edge.Mode == config.EdgeModeDirectACME {
-		trustCF = false
-	}
-
 	cfg := &ColocatedConnectConfig{
 		Schema:                        ColocatedConnectSchema,
 		EdgeMode:                      m.Edge.Mode,
@@ -94,7 +88,7 @@ func BuildColocatedConnectConfig(m *config.Manifest, opts LocalTunnelOptions) (*
 		CaddyListen:                   m.Edge.CaddyListen,
 		ConnectIngressSocket:          ingressSocket,
 		LocalTunnel:                   localTunnel,
-		TrustCFConnectingIPOnLoopback: trustCF,
+		TrustCFConnectingIPOnLoopback: m.Edge.TrustCFConnectingIPOnLoopback,
 		OriginProxyListen:             strings.TrimSpace(opts.OriginProxyListen),
 	}
 

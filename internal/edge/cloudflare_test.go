@@ -481,8 +481,8 @@ func TestColocatedConnectLocalTunnelDefaultAndDirectACMEInvariant(t *testing.T) 
 	// direct-acme with trust_cf_connecting_ip_on_loopback: true MUST fail closed.
 	badACME := sampleDirectACMEManifest()
 	badACME.Edge.TrustCFConnectingIPOnLoopback = true
-	if _, err := BuildColocatedConnectConfig(badACME, LocalTunnelOptions{}); err == nil {
-		t.Fatal("expected direct-acme with trust_cf_connecting_ip_on_loopback: true to fail closed")
+	if _, err := BuildColocatedConnectConfig(badACME, LocalTunnelOptions{}); !errors.Is(err, ErrDirectACMETrustCFConnectingIP) {
+		t.Fatalf("expected ErrDirectACMETrustCFConnectingIP for direct-acme with trust_cf_connecting_ip_on_loopback=true, got %v", err)
 	}
 
 	acmeCfg.TrustCFConnectingIPOnLoopback = true
@@ -509,4 +509,244 @@ func hasIngressHost(rules []CloudflareIngressRule, host string) bool {
 		}
 	}
 	return false
+}
+
+// Regression test for F1: historical current.ManagedHosts must be strictly inside zone_name.
+func TestPlanCloudflareManagedHostsOutsideZoneFailsClosed(t *testing.T) {
+	m := sampleCloudflareManifest()
+	current := CloudflareState{
+		ManagedHosts: []string{"legacy.other.test"},
+		Ingress: []CloudflareIngressRule{
+			{Hostname: "legacy.other.test", Service: "https://127.0.0.1:19443"},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+	}
+
+	_, err := PlanCloudflare(m, current, CloudflarePlanOptions{RetireOrphans: true})
+	if !errors.Is(err, ErrHostOutsideZone) {
+		t.Fatalf("expected ErrHostOutsideZone for out-of-zone ManagedHosts, got %v", err)
+	}
+}
+
+// Regression test for F2: orphan retirement must preserve unrelated path-scoped rules.
+func TestPlanCloudflareRetireOrphansPreservesPathScopedRules(t *testing.T) {
+	m := sampleCloudflareManifest()
+	current := CloudflareState{
+		ManagedHosts: []string{"legacy.example.test"},
+		Ingress: []CloudflareIngressRule{
+			{
+				Hostname: "legacy.example.test",
+				Path:     "/webhooks/*",
+				Service:  "http://127.0.0.1:9099",
+			},
+			{
+				Hostname: "legacy.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      false,
+					OriginServerName: "legacy.example.test",
+				},
+			},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+	}
+
+	plan, err := PlanCloudflare(m, current, CloudflarePlanOptions{RetireOrphans: true})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+
+	var foundPathScoped, foundHostWide bool
+	for _, r := range plan.Ingress {
+		if strings.EqualFold(r.Hostname, "legacy.example.test") {
+			if r.Path == "/webhooks/*" && r.Service == "http://127.0.0.1:9099" {
+				foundPathScoped = true
+			}
+			if r.Path == "" {
+				foundHostWide = true
+			}
+		}
+	}
+	if !foundPathScoped {
+		t.Fatal("expected path-scoped rule on legacy.example.test to be preserved when RetireOrphans=true")
+	}
+	if foundHostWide {
+		t.Fatal("expected host-wide managed orphan rule on legacy.example.test to be retired")
+	}
+}
+
+// Regression test for F3: retained managed orphan rules must pass ValidateCloudflareOriginRequest.
+func TestPlanCloudflareRetainedOrphanNoTLSVerifyFailsClosed(t *testing.T) {
+	m := sampleCloudflareManifest()
+	current := CloudflareState{
+		ManagedHosts: []string{"legacy.example.test"},
+		Ingress: []CloudflareIngressRule{
+			{
+				Hostname: "legacy.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      true,
+					OriginServerName: "legacy.example.test",
+				},
+			},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+	}
+
+	_, err := PlanCloudflare(m, current, CloudflarePlanOptions{RetireOrphans: false})
+	if !errors.Is(err, ErrNoTLSVerifyForbidden) {
+		t.Fatalf("expected ErrNoTLSVerifyForbidden for retained orphan with noTLSVerify=true, got %v", err)
+	}
+}
+
+// Regression test for F4: HasChanges detects catch-all-only repairs and duplicate host-wide collapses.
+func TestPlanCloudflareHasChangesDetectsCatchAllRepairAndDuplicateCollapse(t *testing.T) {
+	m := sampleCloudflareManifest()
+	tunnelTarget := m.Edge.Cloudflare.TunnelID + CloudflareTunnelDomainSuffix
+
+	authRule := CloudflareIngressRule{
+		Hostname: "auth.example.test",
+		Service:  "https://127.0.0.1:19443",
+		OriginRequest: &CloudflareOriginRequest{
+			CAPool:           "/etc/anvil-bench/edge/ca.crt",
+			NoTLSVerify:      false,
+			OriginServerName: "auth.example.test",
+		},
+	}
+	benchRule := CloudflareIngressRule{
+		Hostname: "bench.example.test",
+		Service:  "https://127.0.0.1:19443",
+		OriginRequest: &CloudflareOriginRequest{
+			CAPool:           "/etc/anvil-bench/edge/ca.crt",
+			NoTLSVerify:      false,
+			OriginServerName: "bench.example.test",
+		},
+	}
+	dns := []CloudflareDNSRecord{
+		{Type: "CNAME", Name: "auth.example.test", Content: tunnelTarget, Proxied: true},
+		{Type: "CNAME", Name: "bench.example.test", Content: tunnelTarget, Proxied: true},
+	}
+
+	// Clean idempotent state -> HasChanges() == false.
+	cleanPlan, err := PlanCloudflare(m, CloudflareState{
+		Ingress:    []CloudflareIngressRule{authRule, benchRule, {Service: DefaultCloudflareCatchAllService}},
+		DNSRecords: dns,
+	}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("clean PlanCloudflare failed: %v", err)
+	}
+	if cleanPlan.HasChanges() {
+		t.Fatalf("expected clean idempotent plan HasChanges() == false, got true")
+	}
+
+	// Missing catch-all -> HasChanges() == true.
+	missingCatchAllPlan, err := PlanCloudflare(m, CloudflareState{
+		Ingress:    []CloudflareIngressRule{authRule, benchRule},
+		DNSRecords: dns,
+	}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("missing catch-all PlanCloudflare failed: %v", err)
+	}
+	if !missingCatchAllPlan.HasChanges() || !missingCatchAllPlan.IngressChanged {
+		t.Fatal("expected HasChanges() == true when repairing missing catch-all")
+	}
+
+	// Duplicate host-wide rule -> collapsed and HasChanges() == true.
+	dupPlan, err := PlanCloudflare(m, CloudflareState{
+		Ingress:    []CloudflareIngressRule{authRule, benchRule, benchRule, {Service: DefaultCloudflareCatchAllService}},
+		DNSRecords: dns,
+	}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("duplicate rule PlanCloudflare failed: %v", err)
+	}
+	if !dupPlan.HasChanges() || !dupPlan.IngressChanged {
+		t.Fatal("expected HasChanges() == true when collapsing duplicate host-wide rule")
+	}
+	if len(dupPlan.Ingress) != 3 {
+		t.Fatalf("expected 3 ingress rules after collapsing duplicate, got %d", len(dupPlan.Ingress))
+	}
+}
+
+// Regression test for F5: exact-host managed rules always precede wildcard/fallback rules.
+func TestPlanCloudflareExactManagedRulesPrecedeWildcards(t *testing.T) {
+	m := sampleCloudflareManifest()
+	current := CloudflareState{
+		Ingress: []CloudflareIngressRule{
+			{
+				Hostname: "*.example.test",
+				Service:  "https://127.0.0.1:24443",
+			},
+			{
+				Hostname: "bench.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      false,
+					OriginServerName: "bench.example.test",
+				},
+			},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+	}
+
+	plan, err := PlanCloudflare(m, current, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	if len(plan.Ingress) != 4 {
+		t.Fatalf("expected 4 ingress rules (auth, bench, *.example.test, 404), got %d", len(plan.Ingress))
+	}
+	if plan.Ingress[0].Hostname != "auth.example.test" || plan.Ingress[1].Hostname != "bench.example.test" {
+		t.Fatalf("expected exact-host managed rules before wildcard, got %+v", plan.Ingress)
+	}
+	if plan.Ingress[2].Hostname != "*.example.test" {
+		t.Fatalf("expected wildcard rule after exact-host managed rules, got %+v", plan.Ingress[2])
+	}
+	if !isCatchAll404Rule(plan.Ingress[3]) {
+		t.Fatalf("expected http_status:404 strictly last, got %+v", plan.Ingress[3])
+	}
+}
+
+// Regression test for F6: ValidateCloudflaredUnitSecurity requires matching non-empty credential names.
+func TestValidateCloudflaredUnitSecurityRejectsMismatchedOrEmptyCreds(t *testing.T) {
+	cases := []struct {
+		name    string
+		unit    string
+		wantErr bool
+	}{
+		{
+			name:    "empty %d/ credential name",
+			unit:    "[Service]\nLoadCredential=cf:/etc/anvil-bench/edge/cf\nExecStart=/usr/bin/cloudflared tunnel run --token-file %d/\n",
+			wantErr: true,
+		},
+		{
+			name:    "mismatched credential name",
+			unit:    "[Service]\nLoadCredential=cf-a:/etc/anvil-bench/edge/cf-a\nExecStart=/usr/bin/cloudflared tunnel run --token-file %d/cf-b\n",
+			wantErr: true,
+		},
+		{
+			name:    "mismatched --token-file= syntax",
+			unit:    "[Service]\nLoadCredential=cf-a:/etc/anvil-bench/edge/cf-a\nExecStart=/usr/bin/cloudflared tunnel run --token-file=%d/cf-b\n",
+			wantErr: true,
+		},
+		{
+			name:    "matching --token-file= syntax",
+			unit:    "[Service]\nLoadCredential=cf-a:/etc/anvil-bench/edge/cf-a\nExecStart=/usr/bin/cloudflared tunnel run --token-file=%d/cf-a\n",
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCloudflaredUnitSecurity(tc.unit)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected nil error for %s, got %v", tc.name, err)
+			}
+		})
+	}
 }
