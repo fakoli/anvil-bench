@@ -227,8 +227,9 @@ func relaySSEStream(
 			continue
 		}
 
-		// Comment / heartbeat line when outside a buffered event: forward & flush immediately.
-		if trimmed[0] == ':' && eventBuf.Len() == 0 {
+		// Comment / heartbeat line: forward & flush immediately regardless of whether
+		// an SSE event is currently buffered, without counting toward maxEventBytes.
+		if trimmed[0] == ':' {
 			if _, wErr := dst.Write(trimmed); wErr != nil {
 				return wErr
 			}
@@ -257,41 +258,27 @@ func relaySSEStream(
 }
 
 // readBoundedSSELine reads a single \n-terminated line (or final bytes before EOF)
-// without ever allocating more than maxLineBytes+1 bytes.
+// without ever allocating more than maxLineBytes bytes.
 func readBoundedSSELine(br *bufio.Reader, maxLineBytes int) (line []byte, eof bool, err error) {
 	var acc []byte
 	for {
 		frag, rErr := br.ReadSlice('\n')
-		if len(frag) > 0 {
-			if len(acc)+len(frag) > maxLineBytes+1 {
-				return nil, false, errSSELineTooLarge
-			}
-			if acc == nil && rErr == nil {
-				// Fast path: single slice fits inside bufio internal buffer and ended with '\n'.
-				if len(frag) > maxLineBytes {
-					return nil, false, errSSELineTooLarge
-				}
+		if len(acc)+len(frag) > maxLineBytes {
+			return nil, false, errSSELineTooLarge
+		}
+		if rErr == nil {
+			if acc == nil {
 				return frag, false, nil
 			}
+			return append(acc, frag...), false, nil
+		}
+		if len(frag) > 0 {
 			acc = append(acc, frag...)
 		}
-
-		if rErr == nil {
-			if len(acc) > maxLineBytes {
-				return nil, false, errSSELineTooLarge
-			}
-			return acc, false, nil
-		}
 		if errors.Is(rErr, bufio.ErrBufferFull) {
-			if len(acc) > maxLineBytes {
-				return nil, false, errSSELineTooLarge
-			}
 			continue
 		}
 		if errors.Is(rErr, io.EOF) {
-			if len(acc) > maxLineBytes {
-				return nil, false, errSSELineTooLarge
-			}
 			return acc, true, nil
 		}
 		return nil, false, rErr

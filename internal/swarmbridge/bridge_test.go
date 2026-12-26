@@ -237,13 +237,14 @@ func TestAuthorizedStateAndSwarmProxy(t *testing.T) {
 
 	// 4. Member controls: hire, pause, resume, archive, restore, model, budget
 	controls := []string{
-		`{"action":"hire","name":"impl-1","roleId":"implementer","request_id":"req-hire-1"}`,
+		`{"action":"hire","name":"impl-1","roleId":"implementer","workspaceMode":"branch","request_id":"req-hire-1"}`,
 		`{"action":"pause","name":"impl-1"}`,
-		`{"action":"resume","name":"impl-1"}`,
+		`{"action":"resume","name":"impl-1","force":true}`,
 		`{"action":"archive","name":"impl-1"}`,
 		`{"action":"restore","name":"impl-1"}`,
 		`{"action":"set_model","name":"impl-1","model":"anvil/llm.primary"}`,
-		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":200000,"onLimit":"pause"}}`,
+		`{"action":"set_model","name":"impl-1","model":null}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":["anvil"],"maxTokens":200000,"onLimit":"pause"}}`,
 	}
 	for _, payload := range controls {
 		req = newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/members", strings.NewReader(payload), aliceCaller())
@@ -387,7 +388,11 @@ func TestIdempotentBoardPostForwardingAndValidation(t *testing.T) {
 		wantStatus  int
 	}{
 		{"missing_request_id", "application/json", `{"body":"hello"}`, http.StatusBadRequest},
+		{"null_request_id", "application/json", `{"body":"hello","request_id":null}`, http.StatusBadRequest},
 		{"empty_body", "application/json", `{"body":"","request_id":"req-1"}`, http.StatusBadRequest},
+		{"null_body", "application/json", `{"body":null,"request_id":"req-1"}`, http.StatusBadRequest},
+		{"empty_explicit_kind", "application/json", `{"body":"hi","kind":"","request_id":"req-1"}`, http.StatusBadRequest},
+		{"null_explicit_kind", "application/json", `{"body":"hi","kind":null,"request_id":"req-1"}`, http.StatusBadRequest},
 		{"invalid_kind", "application/json", `{"body":"hi","kind":"dm","request_id":"req-1"}`, http.StatusBadRequest},
 		{"unknown_field", "application/json", `{"body":"hi","request_id":"req-1","extra":true}`, http.StatusBadRequest},
 		{"trailing_json", "application/json", `{"body":"hi","request_id":"req-1"}{"extra":1}`, http.StatusBadRequest},
@@ -404,6 +409,15 @@ func TestIdempotentBoardPostForwardingAndValidation(t *testing.T) {
 				t.Fatalf("case %s: expected %d, got %d (%s)", tc.name, tc.wantStatus, rec.Code, rec.Body.String())
 			}
 		})
+	}
+
+	// Absent kind remains valid and omits kind on canonical forwarding.
+	reqAbsentKind := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/board/posts", strings.NewReader(`{"body":"absent kind ok","request_id":"req-absent-kind"}`), aliceCaller())
+	reqAbsentKind.Header.Set("Content-Type", "application/json")
+	recAbsentKind := httptest.NewRecorder()
+	bridge.ServeHTTP(recAbsentKind, reqAbsentKind)
+	if recAbsentKind.Code != http.StatusCreated {
+		t.Fatalf("absent kind POST expected 201, got %d (%s)", recAbsentKind.Code, recAbsentKind.Body.String())
 	}
 }
 
@@ -1243,6 +1257,82 @@ func TestSSEEdgeCasesBoundedBufferAndMidStreamDrop(t *testing.T) {
 		}
 	})
 
+	t.Run("interleaved_heartbeats_mid_event_flush_immediately", func(t *testing.T) {
+		releaseEvent := make(chan struct{})
+		swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+
+			// Start an event, then send > MaxSSEEventBytes worth of heartbeats mid-event.
+			_, _ = io.WriteString(w, "id: 7\n")
+			flusher.Flush()
+			for i := 0; i < 12; i++ {
+				_, _ = io.WriteString(w, ": heartbeat-1234567890\n")
+				flusher.Flush()
+			}
+			select {
+			case <-releaseEvent:
+				_, _ = io.WriteString(w, "data: {\"seq\":7}\n\n")
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
+		}))
+		defer swarmSrv.Close()
+
+		bridge, err := New(Config{
+			MaxSSELineBytes:  128,
+			MaxSSEEventBytes: 128,
+			Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+				return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, SwarmUpstream: swarmSrv.URL}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = bridge.Close() }()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bridge.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), aliceCaller())))
+		}))
+		defer apiSrv.Close()
+
+		resp, err := http.Get(apiSrv.URL + "/api/v1/me/swarms/sw-1/board/events")
+		if err != nil {
+			t.Fatalf("SSE connect: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		reader := bufio.NewReader(resp.Body)
+		// All 12 mid-event heartbeats MUST flush BEFORE we release the rest of the event.
+		for i := 0; i < 12; i++ {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				t.Fatalf("reading mid-event heartbeat %d: %v", i, readErr)
+			}
+			if line != ": heartbeat-1234567890\n" {
+				t.Fatalf("expected heartbeat line %d, got %q", i, line)
+			}
+		}
+
+		// Now release the completion of the buffered event and verify it arrives intact.
+		close(releaseEvent)
+		var ev strings.Builder
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				t.Fatalf("reading completed event: %v (partial=%q)", readErr, ev.String())
+			}
+			ev.WriteString(line)
+			if line == "\n" {
+				break
+			}
+		}
+		if ev.String() != "id: 7\ndata: {\"seq\":7}\n\n" {
+			t.Fatalf("expected intact event after mid-event heartbeats, got %q", ev.String())
+		}
+	})
+
 	t.Run("upstream_503_on_sse_connect_returns_structured_503", func(t *testing.T) {
 		swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -1303,13 +1393,26 @@ func TestMethodEnforcementAndNotFound(t *testing.T) {
 		}
 	}
 
-	// Member control JSON validation failures
+	// Member control JSON validation failures (strict unknown-field rejection + allowedProviders)
 	badMemberBodies := []string{
 		``,
+		`null`,
+		`{"action":"pause","name":"impl-1","extra":true}`,
+		`{"action":null,"name":"impl-1"}`,
+		`{"action":"pause","name":null}`,
 		`{"action":"exec_shell","name":"impl-1"}`,
-		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":-1,"onLimit":"pause"}}`,
-		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":100,"onLimit":"ignore"}}`,
 		`{"action":"hire","name":"../evil"}`,
+		`{"action":"update_budget","name":"impl-1","budget":null}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":200000,"extra":1}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":-1,"onLimit":"pause"}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":1.5}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"maxTokens":100,"onLimit":"ignore"}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":null}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":[""]}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":[null]}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":["bad\nprovider"]}}`,
+		`{"action":"update_budget","name":"impl-1","budget":{"allowedProviders":["anvil"],"allowed_providers":["anvil"]}}`,
+		`{"action":"hire","name":"impl-1","workspaceMode":"invalid"}`,
 	}
 	for _, body := range badMemberBodies {
 		req := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/members", strings.NewReader(body), aliceCaller())
@@ -1319,6 +1422,153 @@ func TestMethodEnforcementAndNotFound(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST /members body=%q: expected 400, got %d (%s)", body, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestMultilingualMaxLengthBoardPostAndSSE(t *testing.T) {
+	t.Parallel()
+
+	// 64,000 4-byte UTF-8 runes = 256,000 raw UTF-8 bytes (exceeds old 128 KiB limit).
+	maxUTF8Body := strings.Repeat("😀", MaxBoardPostBodyRunes)
+
+	var storedBody atomic.Value
+	swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/swarms/sw-1/board/posts":
+			var req CreateBoardPostRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			storedBody.Store(req.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"seq":       1,
+				"body":      req.Body,
+				"requestId": req.RequestID,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/swarms/sw-1/board/events":
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			payload, _ := json.Marshal(map[string]any{"seq": 1, "body": maxUTF8Body})
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: board.post\ndata: %s\n\n", payload)
+			flusher.Flush()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer swarmSrv.Close()
+
+	// Use all default limits (512 KiB body/SSE line, 1 MiB SSE event).
+	bridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, SwarmUpstream: swarmSrv.URL}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	postPayload, err := json.Marshal(CreateBoardPostRequest{
+		Body:      maxUTF8Body,
+		Kind:      "message",
+		RequestID: "req-utf8-64k",
+	})
+	if err != nil {
+		t.Fatalf("marshal postPayload: %v", err)
+	}
+
+	req := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/board/posts", bytes.NewReader(postPayload), aliceCaller())
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	bridge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("64,000-rune UTF-8 POST expected 201, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if storedBody.Load() != maxUTF8Body {
+		t.Fatal("upstream did not receive exact 64,000-rune UTF-8 body")
+	}
+
+	// Stream that same 64,000-rune UTF-8 post back over SSE with default limits.
+	sseRec := httptest.NewRecorder()
+	bridge.ServeHTTP(sseRec, newAuthedRequest(t, http.MethodGet, "/api/v1/me/swarms/sw-1/board/events", nil, aliceCaller()))
+	if sseRec.Code != http.StatusOK {
+		t.Fatalf("64,000-rune UTF-8 SSE expected 200, got %d", sseRec.Code)
+	}
+	if !strings.Contains(sseRec.Body.String(), maxUTF8Body) {
+		t.Fatalf("64,000-rune UTF-8 SSE event was truncated or dropped (got %d bytes)", sseRec.Body.Len())
+	}
+
+	// 64,001 runes must still fail contract validation with 400.
+	overPayload, _ := json.Marshal(CreateBoardPostRequest{
+		Body:      maxUTF8Body + "😀",
+		RequestID: "req-utf8-over",
+	})
+	overReq := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/board/posts", bytes.NewReader(overPayload), aliceCaller())
+	overReq.Header.Set("Content-Type", "application/json")
+	overRec := httptest.NewRecorder()
+	bridge.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusBadRequest {
+		t.Fatalf("64,001-rune UTF-8 POST expected 400, got %d", overRec.Code)
+	}
+}
+
+func TestTruncatedReplayExportAbortsDownstream(t *testing.T) {
+	t.Parallel()
+
+	// Upstream writes valid HTTP/1.1 chunked headers + one chunk, then hard-closes TCP
+	// without emitting the terminating 0-length chunk.
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/swarms/sw-1/replay" {
+			http.NotFound(w, r)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, bufrw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		// Write a chunk larger than net/http's 2 KiB response buffer so headers and
+		// initial chunked bytes commit to the downstream wire before upstream aborts.
+		chunk := fmt.Sprintf("{\"seq\":1,\"body\":\"%s\"}\n", strings.Repeat("a", 4096))
+		_, _ = fmt.Fprintf(bufrw, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(chunk), chunk)
+		_ = bufrw.Flush()
+		_ = conn.Close()
+	}))
+	defer upstreamSrv.Close()
+
+	bridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, SwarmUpstream: upstreamSrv.URL}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bridge.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), aliceCaller())))
+	}))
+	defer apiSrv.Close()
+
+	resp, err := http.Get(apiSrv.URL + "/api/v1/me/swarms/sw-1/replay")
+	if err != nil {
+		// Aborting before headers flush is also a valid fail-closed abort.
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	_, readErr := io.ReadAll(resp.Body)
+	if readErr == nil {
+		t.Fatal("expected read error on truncated chunked replay export, got clean EOF")
 	}
 }
 

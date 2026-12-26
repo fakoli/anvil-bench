@@ -36,9 +36,10 @@ const (
 	// DefaultSwarmUpstreamPrefix is the upstream anvil.swarm HTTP/SSE path prefix.
 	DefaultSwarmUpstreamPrefix = "/api/v1/swarms"
 
-	// DefaultMaxBodyBytes bounds request bodies (128 KiB accommodates max 64,000-rune
-	// board posts plus JSON escaping and metadata while blocking oversized payloads).
-	DefaultMaxBodyBytes int64 = 128 * 1024
+	// DefaultMaxBodyBytes bounds request bodies (512 KiB comfortably accommodates
+	// max 64,000-rune multilingual UTF-8 board posts plus JSON escaping and metadata
+	// while blocking oversized payloads).
+	DefaultMaxBodyBytes int64 = 512 * 1024
 
 	// DefaultMaxResponseHeaderBytes bounds upstream response headers.
 	DefaultMaxResponseHeaderBytes int64 = 64 * 1024
@@ -53,11 +54,12 @@ const (
 	// accept the stream and send response headers before failing closed with 503.
 	DefaultSSEResponseHeaderTimeout = 10 * time.Second
 
-	// DefaultMaxSSELineBytes bounds any single SSE line relayed from upstream.
-	DefaultMaxSSELineBytes = 128 * 1024
+	// DefaultMaxSSELineBytes bounds any single SSE line relayed from upstream
+	// (512 KiB accommodates max 64,000-rune multilingual UTF-8 BoardPost events).
+	DefaultMaxSSELineBytes = 512 * 1024
 
-	// DefaultMaxSSEEventBytes bounds any single accumulated SSE event block.
-	DefaultMaxSSEEventBytes = 256 * 1024
+	// DefaultMaxSSEEventBytes bounds any single accumulated SSE event block (1 MiB).
+	DefaultMaxSSEEventBytes = 1024 * 1024
 
 	// DefaultRetryAfterSeconds is sent on structured 503 backend_unavailable responses.
 	DefaultRetryAfterSeconds = 3
@@ -66,6 +68,11 @@ const (
 	MaxBoardPostBodyRunes = 64000
 	MaxRequestIDRunes     = 128
 	MaxMemberNameRunes    = 32
+	MaxRoleIDRunes        = 48
+	MaxProviderRunes      = 64
+	MaxModelRunes         = 160
+	MaxConversationRunes  = 128
+	MaxWorktreePathRunes  = 512
 	MaxSwarmIDLen         = 128
 	MaxBenchIDLen         = 48
 	MaxLastEventIDBytes   = 128
@@ -200,13 +207,13 @@ type Config struct {
 	// SwarmUpstreamPrefix is the upstream anvil.swarm path prefix (default "/api/v1/swarms").
 	SwarmUpstreamPrefix string
 
-	// MaxBodyBytes bounds incoming request bodies (default 128 KiB).
+	// MaxBodyBytes bounds incoming request bodies (default 512 KiB).
 	MaxBodyBytes int64
 
-	// MaxSSELineBytes bounds any single SSE line relayed from upstream (default 128 KiB).
+	// MaxSSELineBytes bounds any single SSE line relayed from upstream (default 512 KiB).
 	MaxSSELineBytes int
 
-	// MaxSSEEventBytes bounds any single SSE event block relayed from upstream (default 256 KiB).
+	// MaxSSEEventBytes bounds any single SSE event block relayed from upstream (default 1 MiB).
 	MaxSSEEventBytes int
 
 	// DialTimeout bounds TCP dial time to loopback bench upstreams (default 5s).
@@ -680,7 +687,10 @@ func (b *Bridge) proxyHTTP(
 		return
 	}
 	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil {
-		b.logger.Debug("swarmbridge response body copy interrupted", "service", route.service, "error", copyErr)
+		b.logger.Warn("swarmbridge response body copy interrupted; aborting response", "service", route.service, "error", copyErr)
+		// Abort the downstream response so truncated chunked exports/bodies never
+		// finalize as complete HTTP responses.
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -787,7 +797,7 @@ func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string)
 		}
 		segments := strings.Split(subpath, "/")
 		swarmID := segments[0]
-		if !isSafeSwarmID(swarmID) {
+		if !isSafePathSegment(swarmID) {
 			return matchedRoute{}, http.StatusBadRequest, "invalid_swarm_id", "invalid swarm identifier"
 		}
 		rest := segments[1:]
@@ -985,12 +995,103 @@ func (b *Bridge) readAndValidateBody(
 	}
 }
 
+type strictString struct {
+	set bool
+	val string
+}
+
+func (s *strictString) UnmarshalJSON(data []byte) error {
+	s.set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("must be a string, not null")
+	}
+	return json.Unmarshal(data, &s.val)
+}
+
+type nullableString struct {
+	set  bool
+	null bool
+	val  string
+}
+
+func (s *nullableString) UnmarshalJSON(data []byte) error {
+	s.set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		s.null = true
+		s.val = ""
+		return nil
+	}
+	return json.Unmarshal(data, &s.val)
+}
+
+type strictInt64 struct {
+	set bool
+	val int64
+}
+
+func (n *strictInt64) UnmarshalJSON(data []byte) error {
+	n.set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("must be an integer, not null")
+	}
+	return json.Unmarshal(data, &n.val)
+}
+
+type strictBool struct {
+	set bool
+	val bool
+}
+
+func (b *strictBool) UnmarshalJSON(data []byte) error {
+	b.set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("must be a boolean, not null")
+	}
+	return json.Unmarshal(data, &b.val)
+}
+
+type strictStringSlice struct {
+	set bool
+	val []string
+}
+
+func (s *strictStringSlice) UnmarshalJSON(data []byte) error {
+	s.set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("must be an array of strings, not null")
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(data, &rawElems); err != nil {
+		return errors.New("must be an array of strings")
+	}
+	out := make([]string, len(rawElems))
+	for i, elem := range rawElems {
+		if bytes.Equal(bytes.TrimSpace(elem), []byte("null")) {
+			return fmt.Errorf("element %d must be a string, not null", i)
+		}
+		if err := json.Unmarshal(elem, &out[i]); err != nil {
+			return fmt.Errorf("element %d must be a string", i)
+		}
+	}
+	s.val = out
+	return nil
+}
+
+type boardPostWireRequest struct {
+	Body      strictString `json:"body"`
+	Kind      strictString `json:"kind"`
+	RequestID strictString `json:"request_id"`
+}
+
 func validateBoardPostBody(raw []byte) ([]byte, string, error) {
+	if bytes.Equal(raw, []byte("null")) {
+		return nil, "", errors.New("board post body must be a JSON object")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 
-	var req CreateBoardPostRequest
-	if err := dec.Decode(&req); err != nil {
+	var wire boardPostWireRequest
+	if err := dec.Decode(&wire); err != nil {
 		return nil, "", fmt.Errorf("malformed board post JSON: %v", err)
 	}
 	var trailing any
@@ -998,20 +1099,34 @@ func validateBoardPostBody(raw []byte) ([]byte, string, error) {
 		return nil, "", errors.New("unexpected trailing JSON data")
 	}
 
-	if err := validateRequestID(req.RequestID); err != nil {
+	if !wire.RequestID.set {
+		return nil, "", errors.New("request_id is required")
+	}
+	if err := validateRequestID(wire.RequestID.val); err != nil {
 		return nil, "", err
 	}
 
-	bodyRunes := utf8.RuneCountInString(req.Body)
+	if !wire.Body.set {
+		return nil, "", errors.New("body is required")
+	}
+	bodyRunes := utf8.RuneCountInString(wire.Body.val)
 	if bodyRunes < 1 || bodyRunes > MaxBoardPostBodyRunes {
 		return nil, "", fmt.Errorf("body length must be between 1 and %d characters", MaxBoardPostBodyRunes)
 	}
-	if strings.IndexByte(req.Body, 0) >= 0 {
+	if strings.IndexByte(wire.Body.val, 0) >= 0 {
 		return nil, "", errors.New("body must not contain NUL bytes")
 	}
 
-	if req.Kind != "" && !isValidBoardPostKind(req.Kind) {
-		return nil, "", fmt.Errorf("invalid post kind %q", req.Kind)
+	if wire.Kind.set && !isValidBoardPostKind(wire.Kind.val) {
+		return nil, "", fmt.Errorf("invalid post kind %q", wire.Kind.val)
+	}
+
+	req := CreateBoardPostRequest{
+		Body:      wire.Body.val,
+		RequestID: wire.RequestID.val,
+	}
+	if wire.Kind.set {
+		req.Kind = wire.Kind.val
 	}
 
 	canonical, err := json.Marshal(req)
@@ -1021,82 +1136,225 @@ func validateBoardPostBody(raw []byte) ([]byte, string, error) {
 	return canonical, req.RequestID, nil
 }
 
+type memberBudgetPatch struct {
+	AllowedProviders      strictStringSlice `json:"allowedProviders"`
+	AllowedProvidersSnake strictStringSlice `json:"allowed_providers"`
+	MaxTokens             strictInt64       `json:"maxTokens"`
+	MaxTokensSnake        strictInt64       `json:"max_tokens"`
+	OnLimit               strictString      `json:"onLimit"`
+	OnLimitSnake          strictString      `json:"on_limit"`
+}
+
+type memberControlWireRequest struct {
+	Action             strictString    `json:"action"`
+	Name               strictString    `json:"name"`
+	Member             strictString    `json:"member"`
+	MemberName         strictString    `json:"memberName"`
+	RoleID             strictString    `json:"roleId"`
+	RoleIDSnake        strictString    `json:"role_id"`
+	WorkspaceMode      strictString    `json:"workspaceMode"`
+	WorkspaceModeSnake strictString    `json:"workspace_mode"`
+	WorktreePath       nullableString  `json:"worktreePath"`
+	WorktreePathSnake  nullableString  `json:"worktree_path"`
+	Conversation       nullableString  `json:"conversation"`
+	Model              nullableString  `json:"model"`
+	Budget             json.RawMessage `json:"budget"`
+	MeteredOptIn       strictBool      `json:"meteredOptIn"`
+	MeteredOptInSnake  strictBool      `json:"metered_opt_in"`
+	Force              strictBool      `json:"force"`
+	RequestID          strictString    `json:"request_id"`
+	RequestIDCamel     strictString    `json:"requestId"`
+}
+
 func validateMemberControlBody(raw []byte) (string, error) {
+	if bytes.Equal(raw, []byte("null")) {
+		return "", errors.New("member control payload must be a JSON object")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var payload map[string]any
-	if err := dec.Decode(&payload); err != nil {
+	dec.DisallowUnknownFields()
+
+	var req memberControlWireRequest
+	if err := dec.Decode(&req); err != nil {
 		return "", fmt.Errorf("malformed member control JSON: %v", err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return "", errors.New("unexpected trailing JSON data")
 	}
-	if payload == nil {
-		return "", errors.New("member control payload must be a JSON object")
+
+	if req.Action.set && !isAllowedMemberAction(req.Action.val) {
+		return "", errors.New("unsupported or invalid member control action")
 	}
 
-	if rawAction, exists := payload["action"]; exists {
-		action, ok := rawAction.(string)
-		if !ok || !isAllowedMemberAction(action) {
-			return "", errors.New("unsupported or invalid member control action")
+	// Validate member name aliases and reject conflicting values.
+	var memberName string
+	for _, entry := range []struct {
+		key string
+		f   strictString
+	}{
+		{"name", req.Name},
+		{"member", req.Member},
+		{"memberName", req.MemberName},
+	} {
+		if !entry.f.set {
+			continue
+		}
+		if !isSafeMemberName(entry.f.val) {
+			return "", fmt.Errorf("invalid %s value", entry.key)
+		}
+		if memberName != "" && memberName != entry.f.val {
+			return "", errors.New("conflicting member name fields")
+		}
+		memberName = entry.f.val
+	}
+
+	if err := validateOptionalAliasString("roleId", req.RoleID, "role_id", req.RoleIDSnake, MaxRoleIDRunes); err != nil {
+		return "", err
+	}
+
+	if req.WorkspaceMode.set && req.WorkspaceModeSnake.set {
+		return "", errors.New("conflicting workspaceMode and workspace_mode fields")
+	}
+	for _, wm := range []strictString{req.WorkspaceMode, req.WorkspaceModeSnake} {
+		if wm.set && !isValidWorkspaceMode(wm.val) {
+			return "", fmt.Errorf("invalid workspaceMode %q", wm.val)
 		}
 	}
 
-	for _, nameKey := range []string{"name", "member", "memberName"} {
-		if rawName, exists := payload[nameKey]; exists && rawName != nil {
-			name, ok := rawName.(string)
-			if !ok || !isSafeMemberName(name) {
-				return "", fmt.Errorf("invalid %s value", nameKey)
-			}
+	if req.WorktreePath.set && req.WorktreePathSnake.set {
+		return "", errors.New("conflicting worktreePath and worktree_path fields")
+	}
+	for _, wp := range []nullableString{req.WorktreePath, req.WorktreePathSnake} {
+		if err := validateNullableBoundedString("worktreePath", wp, MaxWorktreePathRunes); err != nil {
+			return "", err
 		}
+	}
+
+	if err := validateNullableBoundedString("conversation", req.Conversation, MaxConversationRunes); err != nil {
+		return "", err
+	}
+	if err := validateNullableBoundedString("model", req.Model, MaxModelRunes); err != nil {
+		return "", err
+	}
+
+	if req.MeteredOptIn.set && req.MeteredOptInSnake.set && req.MeteredOptIn.val != req.MeteredOptInSnake.val {
+		return "", errors.New("conflicting meteredOptIn and metered_opt_in fields")
 	}
 
 	var reqID string
-	for _, idKey := range []string{"request_id", "requestId"} {
-		if rawID, exists := payload[idKey]; exists && rawID != nil {
-			id, ok := rawID.(string)
-			if !ok {
-				return "", fmt.Errorf("%s must be a string", idKey)
-			}
-			if err := validateRequestID(id); err != nil {
-				return "", err
-			}
-			if reqID != "" && reqID != id {
-				return "", errors.New("conflicting request_id and requestId fields")
-			}
-			reqID = id
+	for _, entry := range []struct {
+		f strictString
+	}{
+		{req.RequestID},
+		{req.RequestIDCamel},
+	} {
+		if !entry.f.set {
+			continue
 		}
+		if err := validateRequestID(entry.f.val); err != nil {
+			return "", err
+		}
+		if reqID != "" && reqID != entry.f.val {
+			return "", errors.New("conflicting request_id and requestId fields")
+		}
+		reqID = entry.f.val
 	}
 
-	if rawBudget, exists := payload["budget"]; exists && rawBudget != nil {
-		budgetObj, ok := rawBudget.(map[string]any)
-		if !ok {
-			return "", errors.New("budget must be a JSON object")
-		}
-		for _, tokKey := range []string{"maxTokens", "max_tokens"} {
-			if rawMax, ok := budgetObj[tokKey]; ok {
-				num, ok := rawMax.(json.Number)
-				if !ok {
-					return "", fmt.Errorf("budget.%s must be a non-negative integer", tokKey)
-				}
-				v, err := num.Int64()
-				if err != nil || v < 0 {
-					return "", fmt.Errorf("budget.%s must be a non-negative integer", tokKey)
-				}
-			}
-		}
-		for _, limKey := range []string{"onLimit", "on_limit"} {
-			if rawOnLimit, ok := budgetObj[limKey]; ok {
-				s, ok := rawOnLimit.(string)
-				if !ok || (s != "pause" && s != "fallback-local") {
-					return "", fmt.Errorf("budget.%s must be pause or fallback-local", limKey)
-				}
-			}
+	if len(req.Budget) > 0 {
+		if err := validateMemberBudgetPatch(req.Budget); err != nil {
+			return "", err
 		}
 	}
 
 	return reqID, nil
+}
+
+func validateMemberBudgetPatch(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("budget must be a JSON object, not null")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+
+	var patch memberBudgetPatch
+	if err := dec.Decode(&patch); err != nil {
+		return fmt.Errorf("invalid budget object: %v", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data in budget")
+	}
+
+	if patch.MaxTokens.set && patch.MaxTokensSnake.set {
+		return errors.New("conflicting budget.maxTokens and budget.max_tokens fields")
+	}
+	if patch.MaxTokens.set && patch.MaxTokens.val < 0 {
+		return errors.New("budget.maxTokens must be a non-negative integer")
+	}
+	if patch.MaxTokensSnake.set && patch.MaxTokensSnake.val < 0 {
+		return errors.New("budget.max_tokens must be a non-negative integer")
+	}
+
+	if patch.OnLimit.set && patch.OnLimitSnake.set {
+		return errors.New("conflicting budget.onLimit and budget.on_limit fields")
+	}
+	for _, lim := range []strictString{patch.OnLimit, patch.OnLimitSnake} {
+		if lim.set && lim.val != "pause" && lim.val != "fallback-local" {
+			return errors.New("budget.onLimit must be pause or fallback-local")
+		}
+	}
+
+	if patch.AllowedProviders.set && patch.AllowedProvidersSnake.set {
+		return errors.New("conflicting budget.allowedProviders and budget.allowed_providers fields")
+	}
+	for _, ap := range []strictStringSlice{patch.AllowedProviders, patch.AllowedProvidersSnake} {
+		if !ap.set {
+			continue
+		}
+		for i, provider := range ap.val {
+			n := utf8.RuneCountInString(provider)
+			if n < 1 || n > MaxProviderRunes || strings.TrimSpace(provider) != provider || hasControlChars(provider) {
+				return fmt.Errorf("budget.allowedProviders[%d] is invalid", i)
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateOptionalAliasString(nameA string, a strictString, nameB string, b strictString, maxRunes int) error {
+	if a.set && b.set {
+		return fmt.Errorf("conflicting %s and %s fields", nameA, nameB)
+	}
+	for _, f := range []struct {
+		name string
+		s    strictString
+	}{{nameA, a}, {nameB, b}} {
+		if !f.s.set {
+			continue
+		}
+		n := utf8.RuneCountInString(f.s.val)
+		if n < 1 || n > maxRunes || strings.TrimSpace(f.s.val) != f.s.val || hasControlChars(f.s.val) {
+			return fmt.Errorf("invalid %s value", f.name)
+		}
+	}
+	return nil
+}
+
+func validateNullableBoundedString(name string, s nullableString, maxRunes int) error {
+	if !s.set || s.null {
+		return nil
+	}
+	n := utf8.RuneCountInString(s.val)
+	if n < 1 || n > maxRunes || hasControlChars(s.val) {
+		return fmt.Errorf("invalid %s value", name)
+	}
+	return nil
+}
+
+func isValidWorkspaceMode(mode string) bool {
+	return mode == "inherit" || mode == "branch" || mode == "share"
 }
 
 func isRedirectStatus(code int) bool {
@@ -1262,11 +1520,7 @@ func normalizeCleanPrefix(prefix, field string) (string, error) {
 	if strings.Contains(prefix, "//") || strings.Contains(prefix, "..") || strings.Contains(prefix, "\\") || hasControlChars(prefix) {
 		return "", fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, field, prefix)
 	}
-	prefix = strings.TrimRight(prefix, "/")
-	if prefix == "" {
-		return "", fmt.Errorf("%w: %s must be a non-root absolute path prefix", ErrInvalidConfig, field)
-	}
-	return prefix, nil
+	return strings.TrimRight(prefix, "/"), nil
 }
 
 func extractRawRequestTarget(r *http.Request) string {
@@ -1430,8 +1684,7 @@ func validateRequestID(id string) error {
 	if !utf8.ValidString(id) || hasControlChars(id) {
 		return errors.New("request_id contains invalid characters")
 	}
-	n := utf8.RuneCountInString(id)
-	if n < 1 || n > MaxRequestIDRunes {
+	if utf8.RuneCountInString(id) > MaxRequestIDRunes {
 		return fmt.Errorf("request_id length must be between 1 and %d characters", MaxRequestIDRunes)
 	}
 	return nil
@@ -1500,22 +1753,8 @@ func isSafeBenchID(id string) bool {
 	return true
 }
 
-func isSafeSwarmID(id string) bool {
-	if len(id) == 0 || len(id) > MaxSwarmIDLen || id == "." || id == ".." {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') {
-			return false
-		}
-	}
-	return true
-}
-
 func isSafeMemberName(name string) bool {
-	n := utf8.RuneCountInString(name)
-	if n < 1 || n > MaxMemberNameRunes || name == "." || name == ".." {
+	if len(name) == 0 || len(name) > MaxMemberNameRunes {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -1538,7 +1777,7 @@ func validateSafeSubpathSegments(subpath string) bool {
 }
 
 func isSafePathSegment(seg string) bool {
-	if len(seg) == 0 || len(seg) > 128 || seg == "." || seg == ".." {
+	if len(seg) == 0 || len(seg) > MaxSwarmIDLen || seg == "." || seg == ".." {
 		return false
 	}
 	for i := 0; i < len(seg); i++ {
