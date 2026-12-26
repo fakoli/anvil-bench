@@ -1,14 +1,21 @@
 package edge
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fakoli/anvil-bench/internal/config"
 )
@@ -21,6 +28,13 @@ const (
 	DefaultCloudflaredGroup          = "cloudflared"
 	DefaultCloudflareDNSType         = "CNAME"
 	CloudflareTunnelDomainSuffix     = ".cfargotunnel.com"
+	CloudflareManagedComment         = "managed-by:anvil-bench"
+
+	// CredstoreEncryptedDir holds systemd-creds encrypted credentials loaded
+	// with LoadCredentialEncrypted=; PlainCredentialDir holds root-owned 0600
+	// plaintext credentials loaded with LoadCredential=.
+	CredstoreEncryptedDir = "/etc/credstore.encrypted/"
+	PlainCredentialDir    = "/etc/anvil-bench/edge/"
 )
 
 // Sentinel errors for fail-closed Cloudflare planning and credential wiring.
@@ -29,6 +43,16 @@ var (
 	ErrNoTLSVerifyForbidden   = errors.New("edge: cloudflare originRequest.noTLSVerify must be false")
 	ErrHostOutsideZone        = errors.New("edge: hostname falls outside declared cloudflare zone_name")
 	ErrRawTokenRejected       = errors.New("edge: raw tunnel token values are forbidden; use a systemd LoadCredential name")
+	// ErrDNSRecordConflict is returned when an existing non-CNAME record (A,
+	// AAAA, TXT, MX, NS, ...) or an unmanaged foreign CNAME already occupies a
+	// hostname the planner would publish.
+	ErrDNSRecordConflict = errors.New("edge: conflicting cloudflare dns record")
+	// ErrApexHostNotAllowed is returned when a desired host equals the zone
+	// apex without CloudflarePlanOptions.AllowApex.
+	ErrApexHostNotAllowed = errors.New("edge: publishing the bare zone apex requires allow_apex")
+	// ErrCredentialPathMismatch is returned when the credential directive and
+	// credential file location disagree (encrypted vs plaintext).
+	ErrCredentialPathMismatch = errors.New("edge: cloudflared credential path does not match credential directive")
 )
 
 var (
@@ -57,6 +81,8 @@ type CloudflareIngressRule struct {
 
 // CloudflareDNSRecord represents a DNS record in the Cloudflare zone.
 type CloudflareDNSRecord struct {
+	// ID is the Cloudflare record identifier when read from the API.
+	ID      string `json:"id,omitempty"`
 	Type    string `json:"type"`
 	Name    string `json:"name"`
 	Content string `json:"content"`
@@ -93,6 +119,8 @@ type CloudflarePlanOptions struct {
 	OriginServerName string
 	// NoTLSVerify must always remain false; setting true fails closed.
 	NoTLSVerify bool
+	// AllowApex permits publishing a desired host equal to the bare zone apex.
+	AllowApex bool
 }
 
 // CloudflarePlan captures the deterministic diff and resulting Cloudflare
@@ -237,6 +265,9 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		if err := ValidateHostInZone(host, zoneName); err != nil {
 			return nil, err
 		}
+		if host == zoneName && !opts.AllowApex {
+			return nil, fmt.Errorf("%w: %q", ErrApexHostNotAllowed, host)
+		}
 	}
 
 	desiredSet := make(map[string]struct{}, len(desiredHosts))
@@ -284,7 +315,7 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 			Name:    host,
 			Content: tunnelTarget,
 			Proxied: true,
-			Comment: "managed-by:anvil-bench",
+			Comment: CloudflareManagedComment,
 		}
 	}
 
@@ -435,11 +466,27 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		}
 	}
 
-	// Plan DNS CNAME records while preserving unrelated records untouched.
+	// Plan DNS CNAME records while preserving unrelated records untouched and
+	// failing closed on records that would collide with a desired CNAME: a
+	// CNAME cannot coexist with any other record type at the same name, and an
+	// unmanaged foreign CNAME must never be silently hijacked.
 	existingDNSByName := make(map[string]CloudflareDNSRecord)
 	for _, rec := range current.DNSRecords {
 		name := strings.ToLower(strings.TrimSpace(rec.Name))
-		if _, isDesired := desiredSet[name]; isDesired && strings.EqualFold(rec.Type, DefaultCloudflareDNSType) {
+		if _, isDesired := desiredSet[name]; isDesired {
+			if !strings.EqualFold(rec.Type, DefaultCloudflareDNSType) {
+				return nil, fmt.Errorf("%w: existing %s record at %q collides with desired CNAME", ErrDNSRecordConflict, strings.ToUpper(rec.Type), name)
+			}
+			_, isManaged := managedSet[name]
+			ownsRecord := isManaged ||
+				rec.Comment == CloudflareManagedComment ||
+				strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(rec.Content), "."), tunnelTarget)
+			if !ownsRecord {
+				return nil, fmt.Errorf("%w: unmanaged CNAME at %q points to %q", ErrDNSRecordConflict, name, rec.Content)
+			}
+			if _, dup := existingDNSByName[name]; dup {
+				return nil, fmt.Errorf("%w: duplicate CNAME records at %q", ErrDNSRecordConflict, name)
+			}
 			existingDNSByName[name] = rec
 			continue
 		}
@@ -465,6 +512,9 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		existingRec, existed := existingDNSByName[host]
 		if !existed || !dnsRecordsEqual(existingRec, desiredRec) {
 			plan.DNSUpserts = append(plan.DNSUpserts, desiredRec)
+		}
+		if existed {
+			desiredRec.ID = existingRec.ID
 		}
 		plan.DNSRecords = append(plan.DNSRecords, desiredRec)
 	}
@@ -587,18 +637,26 @@ func dnsRecordsEqual(a, b CloudflareDNSRecord) bool {
 // --- Systemd LoadCredential wiring for cloudflared ---
 
 // CloudflaredSystemdConfig defines the non-secret parameters for rendering a
-// hardened cloudflared systemd unit backed by LoadCredential.
+// hardened cloudflared systemd unit backed by LoadCredential (plaintext under
+// PlainCredentialDir) or LoadCredentialEncrypted (systemd-creds under
+// CredstoreEncryptedDir).
 type CloudflaredSystemdConfig struct {
 	TokenCredentialName string
 	CredentialFilePath  string
-	BinaryPath          string
-	User                string
-	Group               string
-	MetricsListen       string
+	// Encrypted selects LoadCredentialEncrypted= and requires
+	// CredentialFilePath under CredstoreEncryptedDir; false selects
+	// LoadCredential= and requires CredentialFilePath under PlainCredentialDir.
+	Encrypted     bool
+	BinaryPath    string
+	User          string
+	Group         string
+	MetricsListen string
 }
 
 // CloudflaredSystemdConfigFromManifest derives a CloudflaredSystemdConfig from
-// a validated unified manifest and a 0600 root-owned credential file path.
+// a validated unified manifest and a credential file path. Paths under
+// CredstoreEncryptedDir select LoadCredentialEncrypted=; all others select
+// LoadCredential= with a 0600 root-owned plaintext file.
 func CloudflaredSystemdConfigFromManifest(m *config.Manifest, credentialFilePath string) (CloudflaredSystemdConfig, error) {
 	if m == nil {
 		return CloudflaredSystemdConfig{}, errors.New("edge: manifest must not be nil")
@@ -612,6 +670,7 @@ func CloudflaredSystemdConfigFromManifest(m *config.Manifest, credentialFilePath
 	return CloudflaredSystemdConfig{
 		TokenCredentialName: m.Edge.Cloudflare.TokenCredentialName,
 		CredentialFilePath:  credentialFilePath,
+		Encrypted:           strings.HasPrefix(credentialFilePath, CredstoreEncryptedDir),
 		BinaryPath:          DefaultCloudflaredBinaryPath,
 		User:                DefaultCloudflaredUser,
 		Group:               DefaultCloudflaredGroup,
@@ -703,6 +762,15 @@ func RenderCloudflaredSystemdUnit(cfg CloudflaredSystemdConfig) (string, error) 
 			return "", fmt.Errorf("%w: credential_file_path contains token-shaped segment", ErrRawTokenRejected)
 		}
 	}
+	credDirective := "LoadCredential"
+	if cfg.Encrypted {
+		credDirective = "LoadCredentialEncrypted"
+		if !strings.HasPrefix(cfg.CredentialFilePath, CredstoreEncryptedDir) {
+			return "", fmt.Errorf("%w: encrypted credential %q must live under %s", ErrCredentialPathMismatch, cfg.CredentialFilePath, CredstoreEncryptedDir)
+		}
+	} else if !strings.HasPrefix(cfg.CredentialFilePath, PlainCredentialDir) {
+		return "", fmt.Errorf("%w: plaintext credential %q must live under %s (set Encrypted for %s)", ErrCredentialPathMismatch, cfg.CredentialFilePath, PlainCredentialDir, CredstoreEncryptedDir)
+	}
 
 	binaryPath := strings.TrimSpace(cfg.BinaryPath)
 	if binaryPath == "" {
@@ -766,7 +834,7 @@ func RenderCloudflaredSystemdUnit(cfg CloudflaredSystemdConfig) (string, error) 
 	b.WriteString("Type=simple\n")
 	fmt.Fprintf(&b, "User=%s\n", user)
 	fmt.Fprintf(&b, "Group=%s\n", group)
-	fmt.Fprintf(&b, "LoadCredential=%s:%s\n", cfg.TokenCredentialName, cfg.CredentialFilePath)
+	fmt.Fprintf(&b, "%s=%s:%s\n", credDirective, cfg.TokenCredentialName, cfg.CredentialFilePath)
 	fmt.Fprintf(&b, "ExecStart=%s\n", strings.Join(execArgs, " "))
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5s\n")
@@ -786,8 +854,9 @@ func RenderCloudflaredSystemdUnit(cfg CloudflaredSystemdConfig) (string, error) 
 }
 
 // ValidateCloudflaredUnitSecurity verifies that a rendered cloudflared systemd
-// unit uses LoadCredential + --token-file %d/<name> with matching credential
-// names and contains zero raw tunnel tokens in CLI flags or environment directives.
+// unit uses LoadCredential= or LoadCredentialEncrypted= plus --token-file
+// %d/<name> with matching credential names and contains zero raw tunnel
+// tokens in CLI flags or environment directives.
 func ValidateCloudflaredUnitSecurity(unit string) error {
 	loadedCreds := make(map[string]struct{})
 	var tokenFileCreds []string
@@ -803,8 +872,8 @@ func ValidateCloudflaredUnitSecurity(unit string) error {
 				return errors.New("edge: cloudflared unit must not pass tunnel tokens via environment variables")
 			}
 		}
-		if strings.HasPrefix(line, "LoadCredential=") {
-			val := strings.TrimPrefix(line, "LoadCredential=")
+		if strings.HasPrefix(line, "LoadCredential=") || strings.HasPrefix(line, "LoadCredentialEncrypted=") {
+			_, val, _ := strings.Cut(line, "=")
 			name, path, ok := strings.Cut(val, ":")
 			if !ok || ValidateTokenCredentialName(name) != nil || validateAbsoluteSafePath("LoadCredential", path) != nil {
 				return fmt.Errorf("edge: invalid LoadCredential directive %q", line)
@@ -842,7 +911,7 @@ func ValidateCloudflaredUnitSecurity(unit string) error {
 	}
 
 	if len(loadedCreds) == 0 {
-		return errors.New("edge: cloudflared unit must declare LoadCredential=<name>:<path>")
+		return errors.New("edge: cloudflared unit must declare LoadCredential=<name>:<path> or LoadCredentialEncrypted=<name>:<path>")
 	}
 	if len(tokenFileCreds) == 0 {
 		return errors.New("edge: cloudflared ExecStart must pass --token-file %d/<name>")
@@ -864,4 +933,639 @@ func parseCredentialTokenFileArg(arg string) (string, error) {
 		return "", fmt.Errorf("edge: invalid --token-file credential name: %w", err)
 	}
 	return credName, nil
+}
+
+// --- Bounded, paginated Cloudflare REST sync client ---
+
+// Cloudflare REST client defaults. Every loop is bounded: pagination by
+// MaxPages, 429 retries by MaxRetries, and each Retry-After wait by
+// MaxRetryAfter.
+const (
+	DefaultCloudflareAPIBaseURL       = "https://api.cloudflare.com/client/v4"
+	DefaultCloudflareAPIPerPage       = 100
+	DefaultCloudflareAPIMaxPages      = 50
+	DefaultCloudflareAPIMaxRetries    = 5
+	DefaultCloudflareAPIMaxRetryAfter = 60 * time.Second
+	DefaultCloudflareAPITimeout       = 30 * time.Second
+
+	maxCloudflareAPIResponseBytes = 8 << 20
+	maxCloudflareAPITokenBytes    = 4096
+)
+
+// Sentinel errors for the Cloudflare REST sync client.
+var (
+	ErrCloudflarePaginationLimit  = errors.New("edge: cloudflare api pagination exceeds max_pages")
+	ErrCloudflareRateLimited      = errors.New("edge: cloudflare api rate limit retries exhausted")
+	ErrCloudflareResponseTooLarge = errors.New("edge: cloudflare api response exceeds size limit")
+)
+
+var reCloudflareID = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// CloudflareAPIError describes a non-success Cloudflare API response. It never
+// includes request headers or the API token.
+type CloudflareAPIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Codes      []int
+	Messages   []string
+}
+
+func (e *CloudflareAPIError) Error() string {
+	return fmt.Sprintf("edge: cloudflare api %s %s failed: status=%d codes=%v messages=%q", e.Method, e.Path, e.StatusCode, e.Codes, e.Messages)
+}
+
+// CloudflareAPIClient is a minimal, bounded Cloudflare v4 REST client used to
+// sync tunnel ingress and DNS records. The token is held in memory only and
+// is never logged or included in errors.
+type CloudflareAPIClient struct {
+	BaseURL       string
+	Token         string
+	HTTPClient    *http.Client
+	PerPage       int
+	MaxPages      int
+	MaxRetries    int
+	MaxRetryAfter time.Duration
+	// Sleep waits between 429 retries; tests may inject a fake clock.
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+// NewCloudflareAPIClient validates baseURL (https, or http only on a literal
+// loopback IP for local test servers) and returns a client with bounded
+// defaults. An empty baseURL selects DefaultCloudflareAPIBaseURL.
+func NewCloudflareAPIClient(baseURL, token string) (*CloudflareAPIClient, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = DefaultCloudflareAPIBaseURL
+	}
+	if err := validateCloudflareAPIBaseURL(baseURL); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(token) == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+		return nil, errors.New("edge: cloudflare api token must be non-empty without whitespace")
+	}
+	return &CloudflareAPIClient{
+		BaseURL:       strings.TrimSuffix(baseURL, "/"),
+		Token:         token,
+		HTTPClient:    &http.Client{Timeout: DefaultCloudflareAPITimeout},
+		PerPage:       DefaultCloudflareAPIPerPage,
+		MaxPages:      DefaultCloudflareAPIMaxPages,
+		MaxRetries:    DefaultCloudflareAPIMaxRetries,
+		MaxRetryAfter: DefaultCloudflareAPIMaxRetryAfter,
+	}, nil
+}
+
+// ReadCloudflareAPITokenFile reads a bounded API token from a regular file
+// (for example a systemd $CREDENTIALS_DIRECTORY entry) without following
+// symlinks into unexpected locations.
+func ReadCloudflareAPITokenFile(path string) (string, error) {
+	if err := validateAbsoluteSafePath("cloudflare_api_token_file", path); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("edge: stat cloudflare api token file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("edge: cloudflare api token file must be a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("edge: open cloudflare api token file: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxCloudflareAPITokenBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("edge: read cloudflare api token file: %w", err)
+	}
+	if len(raw) > maxCloudflareAPITokenBytes {
+		return "", errors.New("edge: cloudflare api token file exceeds size limit")
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || strings.ContainsAny(token, " \t\r\n\x00") {
+		return "", errors.New("edge: cloudflare api token file must contain a single non-empty token")
+	}
+	return token, nil
+}
+
+func validateCloudflareAPIBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("edge: invalid cloudflare api base url %q", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		ip := net.ParseIP(u.Hostname())
+		if ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("edge: cloudflare api base url %q must use https (http only on a loopback IP)", raw)
+}
+
+func validateCloudflareID(field, id string) error {
+	if !reCloudflareID.MatchString(id) {
+		return fmt.Errorf("edge: invalid cloudflare %s %q", field, id)
+	}
+	return nil
+}
+
+type cloudflareAPIMessage struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type cloudflareResultInfo struct {
+	Page       int `json:"page"`
+	PerPage    int `json:"per_page"`
+	TotalPages int `json:"total_pages"`
+	Count      int `json:"count"`
+	TotalCount int `json:"total_count"`
+}
+
+type cloudflareEnvelope struct {
+	Success    bool                   `json:"success"`
+	Errors     []cloudflareAPIMessage `json:"errors"`
+	Result     json.RawMessage        `json:"result"`
+	ResultInfo *cloudflareResultInfo  `json:"result_info"`
+}
+
+func (c *CloudflareAPIClient) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return &http.Client{Timeout: DefaultCloudflareAPITimeout}
+}
+
+func (c *CloudflareAPIClient) sleep(ctx context.Context, d time.Duration) error {
+	if c.Sleep != nil {
+		return c.Sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func positiveOr(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// parseRetryAfter interprets a Retry-After header as delta-seconds or an
+// HTTP-date. ok is false when the header is missing or malformed.
+func parseRetryAfter(h string, now time.Time) (time.Duration, bool) {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(h); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// do performs one bounded API call, retrying only on 429 with Retry-After
+// backoff, and decodes the Cloudflare response envelope.
+func (c *CloudflareAPIClient) do(ctx context.Context, method, path string, query url.Values, body []byte) (*cloudflareEnvelope, error) {
+	if err := validateCloudflareAPIBaseURL(c.BaseURL); err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimSuffix(c.BaseURL, "/") + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	maxRetries := c.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	maxRetryAfter := c.MaxRetryAfter
+	if maxRetryAfter <= 0 {
+		maxRetryAfter = DefaultCloudflareAPIMaxRetryAfter
+	}
+
+	for attempt := 0; ; attempt++ {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+		if err != nil {
+			return nil, fmt.Errorf("edge: build cloudflare api request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+		req.Header.Set("Accept", "application/json")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("edge: cloudflare api %s %s: %w", method, path, err)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCloudflareAPIResponseBytes+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("edge: read cloudflare api %s %s: %w", method, path, readErr)
+		}
+		if len(raw) > maxCloudflareAPIResponseBytes {
+			return nil, fmt.Errorf("%w: %s %s", ErrCloudflareResponseTooLarge, method, path)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if attempt >= maxRetries {
+				return nil, fmt.Errorf("%w: %s %s after %d retries", ErrCloudflareRateLimited, method, path, attempt)
+			}
+			wait, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if !ok {
+				wait = time.Second << uint(attempt)
+			}
+			if wait > maxRetryAfter {
+				if ok {
+					return nil, fmt.Errorf("%w: %s %s Retry-After %s exceeds max %s", ErrCloudflareRateLimited, method, path, wait, maxRetryAfter)
+				}
+				wait = maxRetryAfter
+			}
+			if err := c.sleep(ctx, wait); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		var env cloudflareEnvelope
+		decodeErr := json.Unmarshal(raw, &env)
+		if resp.StatusCode < 200 || resp.StatusCode > 299 || decodeErr != nil || !env.Success {
+			apiErr := &CloudflareAPIError{Method: method, Path: path, StatusCode: resp.StatusCode}
+			for _, m := range env.Errors {
+				apiErr.Codes = append(apiErr.Codes, m.Code)
+				apiErr.Messages = append(apiErr.Messages, m.Message)
+			}
+			return nil, apiErr
+		}
+		return &env, nil
+	}
+}
+
+// listAll walks every page of a paginated list endpoint, bounded by MaxPages
+// using result_info.total_pages.
+func (c *CloudflareAPIClient) listAll(ctx context.Context, path string, query url.Values, visit func(json.RawMessage) error) error {
+	perPage := positiveOr(c.PerPage, DefaultCloudflareAPIPerPage)
+	maxPages := positiveOr(c.MaxPages, DefaultCloudflareAPIMaxPages)
+	for page := 1; ; page++ {
+		if page > maxPages {
+			return fmt.Errorf("%w: %s beyond %d pages", ErrCloudflarePaginationLimit, path, maxPages)
+		}
+		q := url.Values{}
+		for k, v := range query {
+			q[k] = append([]string(nil), v...)
+		}
+		q.Set("page", strconv.Itoa(page))
+		q.Set("per_page", strconv.Itoa(perPage))
+		env, err := c.do(ctx, http.MethodGet, path, q, nil)
+		if err != nil {
+			return err
+		}
+		if err := visit(env.Result); err != nil {
+			return err
+		}
+		if env.ResultInfo == nil || env.ResultInfo.TotalPages <= page {
+			return nil
+		}
+		if env.ResultInfo.TotalPages > maxPages {
+			return fmt.Errorf("%w: %s reports %d pages (max %d)", ErrCloudflarePaginationLimit, path, env.ResultInfo.TotalPages, maxPages)
+		}
+	}
+}
+
+// LookupZoneID resolves zoneName (scoped to accountID) to exactly one zone ID.
+func (c *CloudflareAPIClient) LookupZoneID(ctx context.Context, zoneName, accountID string) (string, error) {
+	zone := strings.ToLower(strings.TrimSpace(zoneName))
+	if err := validateHostname("cloudflare.zone_name", zone); err != nil {
+		return "", err
+	}
+	if err := validateCloudflareID("account_id", accountID); err != nil {
+		return "", err
+	}
+	var ids []string
+	q := url.Values{"name": {zone}, "account.id": {accountID}}
+	err := c.listAll(ctx, "/zones", q, func(raw json.RawMessage) error {
+		var zones []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &zones); err != nil {
+			return fmt.Errorf("edge: decode cloudflare zones: %w", err)
+		}
+		for _, z := range zones {
+			if strings.EqualFold(z.Name, zone) {
+				ids = append(ids, z.ID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(ids) != 1 {
+		return "", fmt.Errorf("edge: expected exactly one cloudflare zone named %q, found %d", zone, len(ids))
+	}
+	if err := validateCloudflareID("zone_id", ids[0]); err != nil {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+// ListDNSRecords returns every DNS record in zoneID across all pages.
+func (c *CloudflareAPIClient) ListDNSRecords(ctx context.Context, zoneID string) ([]CloudflareDNSRecord, error) {
+	if err := validateCloudflareID("zone_id", zoneID); err != nil {
+		return nil, err
+	}
+	var out []CloudflareDNSRecord
+	err := c.listAll(ctx, "/zones/"+zoneID+"/dns_records", nil, func(raw json.RawMessage) error {
+		var recs []CloudflareDNSRecord
+		if err := json.Unmarshal(raw, &recs); err != nil {
+			return fmt.Errorf("edge: decode cloudflare dns records: %w", err)
+		}
+		out = append(out, recs...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func tunnelConfigPath(accountID, tunnelID string) (string, error) {
+	if err := validateCloudflareID("account_id", accountID); err != nil {
+		return "", err
+	}
+	if err := validateCloudflareID("tunnel_id", tunnelID); err != nil {
+		return "", err
+	}
+	return "/accounts/" + accountID + "/cfd_tunnel/" + tunnelID + "/configurations", nil
+}
+
+// getTunnelConfig returns the raw remotely managed tunnel config object so
+// unrelated top-level keys (for example warp-routing) survive ingress updates.
+func (c *CloudflareAPIClient) getTunnelConfig(ctx context.Context, accountID, tunnelID string) (map[string]json.RawMessage, error) {
+	path, err := tunnelConfigPath(accountID, tunnelID)
+	if err != nil {
+		return nil, err
+	}
+	env, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var result struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	if len(env.Result) > 0 && string(env.Result) != "null" {
+		if err := json.Unmarshal(env.Result, &result); err != nil {
+			return nil, fmt.Errorf("edge: decode cloudflare tunnel config: %w", err)
+		}
+	}
+	if result.Config == nil {
+		result.Config = map[string]json.RawMessage{}
+	}
+	return result.Config, nil
+}
+
+// GetTunnelIngress returns the current remotely managed tunnel ingress rules.
+func (c *CloudflareAPIClient) GetTunnelIngress(ctx context.Context, accountID, tunnelID string) ([]CloudflareIngressRule, error) {
+	cfg, err := c.getTunnelConfig(ctx, accountID, tunnelID)
+	if err != nil {
+		return nil, err
+	}
+	var ingress []CloudflareIngressRule
+	if raw, ok := cfg["ingress"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &ingress); err != nil {
+			return nil, fmt.Errorf("edge: decode cloudflare tunnel ingress: %w", err)
+		}
+	}
+	return ingress, nil
+}
+
+// PutTunnelIngress replaces the tunnel ingress list (which must end with the
+// http_status:404 catch-all) while preserving other config keys.
+func (c *CloudflareAPIClient) PutTunnelIngress(ctx context.Context, accountID, tunnelID string, ingress []CloudflareIngressRule) error {
+	if len(ingress) == 0 || !isCatchAll404Rule(ingress[len(ingress)-1]) {
+		return errors.New("edge: cloudflare ingress must terminate with http_status:404 catch-all")
+	}
+	cfg, err := c.getTunnelConfig(ctx, accountID, tunnelID)
+	if err != nil {
+		return err
+	}
+	rawIngress, err := json.Marshal(ingress)
+	if err != nil {
+		return fmt.Errorf("edge: marshal cloudflare ingress: %w", err)
+	}
+	cfg["ingress"] = rawIngress
+	body, err := json.Marshal(map[string]interface{}{"config": cfg})
+	if err != nil {
+		return fmt.Errorf("edge: marshal cloudflare tunnel config: %w", err)
+	}
+	path, err := tunnelConfigPath(accountID, tunnelID)
+	if err != nil {
+		return err
+	}
+	_, err = c.do(ctx, http.MethodPut, path, nil, body)
+	return err
+}
+
+type cloudflareDNSPayload struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Proxied bool   `json:"proxied"`
+	TTL     int    `json:"ttl"`
+	Comment string `json:"comment,omitempty"`
+}
+
+func dnsPayload(rec CloudflareDNSRecord) ([]byte, error) {
+	return json.Marshal(cloudflareDNSPayload{
+		Type:    rec.Type,
+		Name:    rec.Name,
+		Content: rec.Content,
+		Proxied: rec.Proxied,
+		TTL:     1,
+		Comment: rec.Comment,
+	})
+}
+
+// FetchCloudflareState reads the current tunnel ingress and DNS records.
+// ManagedHosts is derived from CNAME records carrying CloudflareManagedComment.
+func (c *CloudflareAPIClient) FetchCloudflareState(ctx context.Context, accountID, zoneID, tunnelID string) (CloudflareState, error) {
+	ingress, err := c.GetTunnelIngress(ctx, accountID, tunnelID)
+	if err != nil {
+		return CloudflareState{}, err
+	}
+	records, err := c.ListDNSRecords(ctx, zoneID)
+	if err != nil {
+		return CloudflareState{}, err
+	}
+	managed := map[string]struct{}{}
+	for _, r := range records {
+		if strings.EqualFold(r.Type, DefaultCloudflareDNSType) && r.Comment == CloudflareManagedComment {
+			managed[strings.ToLower(strings.TrimSpace(r.Name))] = struct{}{}
+		}
+	}
+	hosts := make([]string, 0, len(managed))
+	for h := range managed {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	return CloudflareState{Ingress: ingress, DNSRecords: records, ManagedHosts: hosts}, nil
+}
+
+// CloudflareApplyResult summarizes the mutations performed by ApplyCloudflarePlan.
+type CloudflareApplyResult struct {
+	IngressUpdated bool `json:"ingress_updated"`
+	DNSCreated     int  `json:"dns_created"`
+	DNSUpdated     int  `json:"dns_updated"`
+	DNSDeleted     int  `json:"dns_deleted"`
+}
+
+// ApplyCloudflarePlan applies plan with ingress-before-DNS ordering: the
+// tunnel ingress is published first so new CNAMEs never resolve to a tunnel
+// that cannot serve them, then DNS upserts, then DNS deletions. DNS is re-read
+// immediately before mutation and any newly colliding non-CNAME record fails
+// closed with ErrDNSRecordConflict.
+func (c *CloudflareAPIClient) ApplyCloudflarePlan(ctx context.Context, zoneID string, plan *CloudflarePlan) (CloudflareApplyResult, error) {
+	var res CloudflareApplyResult
+	if plan == nil {
+		return res, errors.New("edge: cloudflare plan must not be nil")
+	}
+	if err := validateCloudflareID("zone_id", zoneID); err != nil {
+		return res, err
+	}
+	if plan.IngressChanged {
+		if err := c.PutTunnelIngress(ctx, plan.AccountID, plan.TunnelID, plan.Ingress); err != nil {
+			return res, err
+		}
+		res.IngressUpdated = true
+	}
+	if len(plan.DNSUpserts) == 0 && len(plan.DNSDeletes) == 0 {
+		return res, nil
+	}
+
+	records, err := c.ListDNSRecords(ctx, zoneID)
+	if err != nil {
+		return res, err
+	}
+	byName := make(map[string][]CloudflareDNSRecord, len(records))
+	for _, r := range records {
+		name := strings.ToLower(strings.TrimSpace(r.Name))
+		byName[name] = append(byName[name], r)
+	}
+
+	base := "/zones/" + zoneID + "/dns_records"
+	for _, up := range plan.DNSUpserts {
+		name := strings.ToLower(strings.TrimSpace(up.Name))
+		var existingID string
+		for _, r := range byName[name] {
+			if !strings.EqualFold(r.Type, DefaultCloudflareDNSType) {
+				return res, fmt.Errorf("%w: existing %s record at %q collides with desired CNAME", ErrDNSRecordConflict, strings.ToUpper(r.Type), name)
+			}
+			if existingID != "" {
+				return res, fmt.Errorf("%w: duplicate CNAME records at %q", ErrDNSRecordConflict, name)
+			}
+			existingID = r.ID
+		}
+		body, err := dnsPayload(up)
+		if err != nil {
+			return res, fmt.Errorf("edge: marshal cloudflare dns record: %w", err)
+		}
+		if existingID != "" {
+			if err := validateCloudflareID("dns_record_id", existingID); err != nil {
+				return res, err
+			}
+			if _, err := c.do(ctx, http.MethodPut, base+"/"+existingID, nil, body); err != nil {
+				return res, err
+			}
+			res.DNSUpdated++
+			continue
+		}
+		if _, err := c.do(ctx, http.MethodPost, base, nil, body); err != nil {
+			return res, err
+		}
+		res.DNSCreated++
+	}
+
+	for _, del := range plan.DNSDeletes {
+		name := strings.ToLower(strings.TrimSpace(del.Name))
+		id := ""
+		for _, r := range byName[name] {
+			if strings.EqualFold(r.Type, del.Type) && strings.EqualFold(r.Content, del.Content) && (del.ID == "" || r.ID == del.ID) {
+				id = r.ID
+				break
+			}
+		}
+		if id == "" {
+			continue // already gone
+		}
+		if err := validateCloudflareID("dns_record_id", id); err != nil {
+			return res, err
+		}
+		if _, err := c.do(ctx, http.MethodDelete, base+"/"+id, nil, nil); err != nil {
+			return res, err
+		}
+		res.DNSDeleted++
+	}
+	return res, nil
+}
+
+// CloudflareSyncOptions controls SyncCloudflare.
+type CloudflareSyncOptions struct {
+	Plan   CloudflarePlanOptions
+	DryRun bool
+}
+
+// SyncCloudflare resolves the zone, fetches live state, plans, and (unless
+// DryRun or the plan is a no-op) applies the plan with ingress-before-DNS
+// ordering.
+func SyncCloudflare(ctx context.Context, c *CloudflareAPIClient, m *config.Manifest, opts CloudflareSyncOptions) (*CloudflarePlan, CloudflareApplyResult, error) {
+	var res CloudflareApplyResult
+	if c == nil {
+		return nil, res, errors.New("edge: cloudflare api client must not be nil")
+	}
+	if m == nil {
+		return nil, res, errors.New("edge: manifest must not be nil")
+	}
+	if m.Edge.Mode != config.EdgeModeCloudflare || m.Edge.Cloudflare == nil {
+		return nil, res, ErrCloudflareModeRequired
+	}
+	cf := m.Edge.Cloudflare
+	zoneID, err := c.LookupZoneID(ctx, cf.ZoneName, cf.AccountID)
+	if err != nil {
+		return nil, res, err
+	}
+	state, err := c.FetchCloudflareState(ctx, cf.AccountID, zoneID, cf.TunnelID)
+	if err != nil {
+		return nil, res, err
+	}
+	plan, err := PlanCloudflare(m, state, opts.Plan)
+	if err != nil {
+		return nil, res, err
+	}
+	if opts.DryRun || !plan.HasChanges() {
+		return plan, res, nil
+	}
+	res, err = c.ApplyCloudflarePlan(ctx, zoneID, plan)
+	return plan, res, err
 }
