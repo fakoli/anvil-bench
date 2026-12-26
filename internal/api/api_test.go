@@ -1633,6 +1633,13 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 	if strings.Contains(rr1.Body.String(), cspNoncePlaceholder) {
 		t.Fatalf("index.html leaked unreplaced CSP nonce placeholder")
 	}
+	if strings.Contains(rr1.Body.String(), runtimeOriginPlaceholder) {
+		t.Fatalf("index.html leaked unreplaced runtime origin placeholder")
+	}
+	expectedRuntimeMeta := `<meta name="anvil-runtime-origin" content="` + customRuntime + `"`
+	if !strings.Contains(rr1.Body.String(), expectedRuntimeMeta) {
+		t.Fatalf("index.html missing injected runtime origin meta %q; body=%s", expectedRuntimeMeta, rr1.Body.String())
+	}
 	if !strings.Contains(rr1.Body.String(), "Anvil Bench") {
 		t.Fatalf("unexpected embedded index.html body: %s", rr1.Body.String())
 	}
@@ -1690,6 +1697,32 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 	}
 	if rrMissing := hCustomFS.do(hCustomFS.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/assets/missing.js", "")); rrMissing.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing asset, got %d", rrMissing.Code)
+	}
+
+	// 5. Verify HTML attribute escaping on runtime origin injection and fail-closed validation on bad RuntimeOrigin.
+	if _, err := NewServer(Config{
+		PublicOrigin:  "https://bench.example.test",
+		RuntimeOrigin: `https://evil.example.test/"><script>alert(1)</script>`,
+		ACAIVerifier:  h.server.acaiVerifier,
+	}); err == nil {
+		t.Fatalf("expected NewServer to reject RuntimeOrigin containing path/HTML injection characters")
+	}
+	escapeSrv := &Server{
+		runtimeOrigin: `https://rt.example.test" onclick="alert(1)`,
+		csrf:          h.server.csrf,
+	}
+	rrEsc := httptest.NewRecorder()
+	escapeSrv.writeHTMLWithNonceCSP(
+		rrEsc,
+		httptest.NewRequest(http.MethodGet, "/", nil),
+		nil,
+		[]byte(`<meta name="anvil-runtime-origin" content="__ANVIL_RUNTIME_ORIGIN__">`),
+	)
+	if strings.Contains(rrEsc.Body.String(), `" onclick="`) {
+		t.Fatalf("runtime origin meta injection must HTML-escape attribute characters: %s", rrEsc.Body.String())
+	}
+	if !strings.Contains(rrEsc.Body.String(), `&#34;`) {
+		t.Fatalf("expected HTML-escaped quotes in runtime origin meta: %s", rrEsc.Body.String())
 	}
 }
 

@@ -11,7 +11,13 @@ import {
   type BenchesResponse,
   type SessionResponse,
 } from "./api";
-import { App, isSafeSameOriginSwitchPath } from "./App";
+import {
+  App,
+  OperatorConsole,
+  isSafeSameOriginSwitchPath,
+  resolveAllowedRuntimeOrigins,
+  type WorkspaceSlotContext,
+} from "./App";
 import { Shell } from "./components/Shell";
 
 afterEach(() => {
@@ -841,5 +847,143 @@ describe("Shell and pluggable App workspace slots", () => {
     // Must stay on Swarm workspace when switch fails
     expect(screen.getByTestId("slot-swarm")).toBeTruthy();
     expect(screen.queryByTestId("slot-active")).toBeNull();
+  });
+
+  it("resolves server-injected runtime origin meta without self-authorizing API embed_url (F-002)", () => {
+    expect(
+      resolveAllowedRuntimeOrigins(["https://pinned.example.test"])
+    ).toEqual(["https://pinned.example.test"]);
+
+    // Without explicit prop or meta tag, returns undefined (falls back to DEFAULT_RUNTIME_ORIGIN).
+    expect(resolveAllowedRuntimeOrigins(undefined)).toBeUndefined();
+
+    // Unsubstituted placeholder and unsafe origins in meta tag are rejected.
+    const badMeta = document.createElement("meta");
+    badMeta.name = "anvil-runtime-origin";
+    badMeta.content = "__ANVIL_RUNTIME_ORIGIN__";
+    document.head.appendChild(badMeta);
+    try {
+      expect(resolveAllowedRuntimeOrigins(undefined)).toBeUndefined();
+      badMeta.content = "http://insecure.example.test";
+      expect(resolveAllowedRuntimeOrigins(undefined)).toBeUndefined();
+      badMeta.content = "https://user:pass@evil.example.test";
+      expect(resolveAllowedRuntimeOrigins(undefined)).toBeUndefined();
+    } finally {
+      badMeta.remove();
+    }
+
+    // Valid server-injected <meta name="anvil-runtime-origin"> pins ActiveBench and rejects mismatched API embed_url.
+    const meta = document.createElement("meta");
+    meta.name = "anvil-runtime-origin";
+    meta.content = "https://pinned-rt.example.test";
+    document.head.appendChild(meta);
+    try {
+      expect(resolveAllowedRuntimeOrigins(undefined)).toEqual([
+        "https://pinned-rt.example.test",
+      ]);
+
+      const session: SessionResponse = {
+        principal: "human:" + "a".repeat(64),
+        username: "alice",
+        role: "member",
+        csrf_token: "csrf1.a.sig",
+        expires_at: "2026-12-27T00:00:00Z",
+      };
+      const makeBench = (embedUrl: string): BenchResponse => ({
+        principal: session.principal,
+        username: "alice",
+        role: "member",
+        track: "guest",
+        sandbox_id: "sbx-alice",
+        status: "ready",
+        open_url: embedUrl,
+        storage: {
+          used_bytes: 1024,
+          limit_bytes: 16 * 1024 * 1024 * 1024,
+          used_inodes: 100,
+          limit_inodes: 524288,
+        },
+        runtime: {
+          adapter: "pi-roam",
+          version: "1.11.0",
+          image_current: true,
+          toolchains: [],
+          ui: {
+            adapter: "pi-roam",
+            display_name: "Pi Roam",
+            version: "1.11.0",
+            embed_url: embedUrl,
+            capabilities: {
+              embedded_viewport: true,
+              deep_link_conversation: true,
+              native_swarm_board: true,
+              guest_invites: true,
+              theme_sync: true,
+            },
+          },
+        },
+        capabilities: {
+          inference_attached: true,
+          memory_enrolled: true,
+          internet_egress: true,
+        },
+      });
+
+      const { unmount } = render(
+        <App
+          skipBootstrap={true}
+          initialSession={session}
+          initialBench={makeBench("https://untrusted-rt.example.test/")}
+        />
+      );
+      expect(screen.getByText("Embedded runtime viewport blocked")).toBeTruthy();
+      expect(document.querySelector("iframe.ab-iframe")).toBeNull();
+      unmount();
+
+      render(
+        <App
+          skipBootstrap={true}
+          initialSession={session}
+          initialBench={makeBench("https://pinned-rt.example.test/")}
+        />
+      );
+      const iframe = document.querySelector<HTMLIFrameElement>("iframe.ab-iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.src).toBe("https://pinned-rt.example.test/");
+    } finally {
+      meta.remove();
+    }
+  });
+
+  it("enforces 403 guard on OperatorConsole for non-admin sessions", () => {
+    const navigate = vi.fn();
+    const ctx: WorkspaceSlotContext = {
+      api: new AnvilApiClient({
+        fetchImpl: vi.fn(async () => new Response("{}", { status: 403 })),
+      }),
+      session: {
+        principal: "human:" + "b".repeat(64),
+        username: "bob",
+        role: "member",
+        csrf_token: "csrf1.bob.sig",
+        expires_at: "2026-12-27T00:00:00Z",
+      },
+      bench: null,
+      benches: null,
+      activeBenchId: null,
+      theme: "light",
+      navigate,
+      selectBench: vi.fn(async () => false),
+      refreshBench: vi.fn(async () => {}),
+      notify: vi.fn(),
+    };
+
+    render(<OperatorConsole context={ctx} />);
+    expect(screen.getByTestId("operator-console-denied")).toBeTruthy();
+    expect(screen.getByText("403 Forbidden")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Return to Active Bench" })
+    );
+    expect(navigate).toHaveBeenCalledWith("active");
   });
 });
