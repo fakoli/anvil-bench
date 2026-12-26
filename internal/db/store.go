@@ -46,6 +46,9 @@ const (
 	// DefaultBusyTimeoutMillis is the SQLite WAL busy_timeout setting in milliseconds.
 	DefaultBusyTimeoutMillis = 5000
 
+	// maxOwnersMirrorBytes bounds owners.json reads so a corrupted or hostile file cannot exhaust memory.
+	maxOwnersMirrorBytes = 16 << 20
+
 	redactedValue = "[REDACTED]"
 
 	canonicalTimeLayout = "2006-01-02T15:04:05.000000Z"
@@ -347,7 +350,7 @@ func openWALDatabase(ctx context.Context, absPath string) (*sql.DB, error) {
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
-	if err := configureAndVerifyPragmas(ctx, sqlDB); err != nil {
+	if err := retryOnBusy(ctx, func() error { return configureAndVerifyPragmas(ctx, sqlDB) }); err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
@@ -491,7 +494,9 @@ func withImmediateTx(ctx context.Context, sqlDB *sql.DB, fn func(conn *sql.Conn)
 		return fmt.Errorf("acquire database connection: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-	return execImmediateTx(ctx, conn, func() error { return fn(conn) })
+	return retryOnBusy(ctx, func() error {
+		return execImmediateTx(ctx, conn, func() error { return fn(conn) })
+	})
 }
 
 // execImmediateTx wraps fn in BEGIN IMMEDIATE / COMMIT on conn. On failure it rolls back with a
@@ -1290,9 +1295,12 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 		return OwnersMirror{}, fmt.Errorf("%w: owners mirror %q is not a regular file", ErrInvalidPath, absPath)
 	}
 
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxOwnersMirrorBytes+1))
 	if err != nil {
 		return OwnersMirror{}, fmt.Errorf("read owners mirror: %w", err)
+	}
+	if len(data) > maxOwnersMirrorBytes {
+		return OwnersMirror{}, fmt.Errorf("%w: owners mirror exceeds %d bytes", ErrInvalidInput, maxOwnersMirrorBytes)
 	}
 
 	var mirror OwnersMirror
@@ -1736,9 +1744,11 @@ func buildSQLiteDSN(absPath string) string {
 }
 
 func configureAndVerifyPragmas(ctx context.Context, sqlDB *sql.DB) error {
+	// busy_timeout goes first so every later pragma (and the schema read each one triggers)
+	// waits on lock contention instead of failing immediately.
 	pragmas := []string{
-		"PRAGMA foreign_keys = ON",
 		fmt.Sprintf("PRAGMA busy_timeout = %d", DefaultBusyTimeoutMillis),
+		"PRAGMA foreign_keys = ON",
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 	}
@@ -1780,7 +1790,9 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
 	// Fast path for normal restarts: an up-to-date schema needs neither the FK toggle nor the
 	// write lock. The version is re-checked inside the transaction before migrating.
 	var observedVersion int
-	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion); err != nil {
+	if err := retryOnBusy(ctx, func() error {
+		return conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion)
+	}); err != nil {
 		return fmt.Errorf("read schema user_version: %w", err)
 	}
 	if observedVersion == SchemaVersion {
@@ -1790,7 +1802,10 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
 	// PRAGMA foreign_keys is a no-op inside a transaction, so it is disabled on this dedicated
 	// connection before BEGIN IMMEDIATE (required by the v1 -> v2 table rebuild) and always
 	// restored afterwards. Integrity is re-verified with PRAGMA foreign_key_check before COMMIT.
-	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+	if err := retryOnBusy(ctx, func() error {
+		_, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+		return err
+	}); err != nil {
 		return fmt.Errorf("disable foreign keys for schema migration: %w", err)
 	}
 	defer func() {
@@ -1799,37 +1814,80 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
 		}
 	}()
 
-	return execImmediateTx(ctx, conn, func() error {
-		var currentVersion int
-		if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
-			return fmt.Errorf("read schema user_version: %w", err)
-		}
-		switch {
-		case currentVersion < 0 || currentVersion > SchemaVersion:
-			return fmt.Errorf(
-				"unsupported control store schema version %d (this binary supports up to %d): refusing downgrade",
-				currentVersion,
-				SchemaVersion,
-			)
-		case currentVersion == SchemaVersion:
-			return nil
-		case currentVersion == 0:
-			if err := applyFreshSchema(ctx, conn); err != nil {
-				return err
-			}
-		case currentVersion == 1:
-			if err := migrateV1ToV2(ctx, conn); err != nil {
-				return fmt.Errorf("migrate control store schema v1 -> v2: %w", err)
-			}
-		}
-		if err := verifyForeignKeyIntegrity(ctx, conn); err != nil {
+	// The whole migration transaction is idempotent (it re-reads user_version), so a transient
+	// SQLITE_BUSY that escapes busy_timeout rolls back and retries.
+	return retryOnBusy(ctx, func() error {
+		return execImmediateTx(ctx, conn, func() error {
+			return applyPendingMigrations(ctx, conn)
+		})
+	})
+}
+
+func applyPendingMigrations(ctx context.Context, conn *sql.Conn) error {
+	var currentVersion int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
+		return fmt.Errorf("read schema user_version: %w", err)
+	}
+	switch {
+	case currentVersion < 0 || currentVersion > SchemaVersion:
+		return fmt.Errorf(
+			"unsupported control store schema version %d (this binary supports up to %d): refusing downgrade",
+			currentVersion,
+			SchemaVersion,
+		)
+	case currentVersion == SchemaVersion:
+		return nil
+	case currentVersion == 0:
+		if err := applyFreshSchema(ctx, conn); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
-			return fmt.Errorf("record schema user_version: %w", err)
+	case currentVersion == 1:
+		if err := migrateV1ToV2(ctx, conn); err != nil {
+			return fmt.Errorf("migrate control store schema v1 -> v2: %w", err)
 		}
-		return nil
-	})
+	}
+	if err := verifyForeignKeyIntegrity(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+		return fmt.Errorf("record schema user_version: %w", err)
+	}
+	return nil
+}
+
+// isSQLiteBusy reports whether err carries an SQLITE_BUSY primary result code
+// (including SQLITE_BUSY_RECOVERY, SQLITE_BUSY_SNAPSHOT, and SQLITE_BUSY_TIMEOUT).
+func isSQLiteBusy(err error) bool {
+	var sqlErr *sqlite.Error
+	if errors.As(err, &sqlErr) {
+		return sqlErr.Code()&0xff == 5 // SQLITE_BUSY
+	}
+	return false
+}
+
+// retryOnBusy re-runs an idempotent fn when it fails with SQLITE_BUSY, using exponential backoff
+// bounded by DefaultBusyTimeoutMillis. SQLite returns SQLITE_BUSY without invoking the busy
+// handler in a few cases (schema reads racing a concurrent rollback-to-WAL switch on a fresh
+// file, deadlock avoidance), so connection setup and migrations retry explicitly.
+func retryOnBusy(ctx context.Context, fn func() error) error {
+	deadline := time.Now().Add(time.Duration(DefaultBusyTimeoutMillis) * time.Millisecond)
+	delay := 2 * time.Millisecond
+	for {
+		err := fn()
+		if err == nil || !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+		if delay < 128*time.Millisecond {
+			delay *= 2
+		}
+	}
 }
 
 // restoreForeignKeys re-enables and verifies PRAGMA foreign_keys on a pooled connection,
@@ -1837,7 +1895,10 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
 func restoreForeignKeys(conn *sql.Conn) error {
 	ctx := context.Background()
 	var fk int
-	_, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+	err := retryOnBusy(ctx, func() error {
+		_, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+		return err
+	})
 	if err == nil {
 		err = conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk)
 	}

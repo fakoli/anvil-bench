@@ -2494,6 +2494,82 @@ func TestReworkRound1Regressions(t *testing.T) {
 	})
 }
 
+func TestRetryOnBusyAndOwnersMirrorSizeBound(t *testing.T) {
+	ctx := context.Background()
+
+	// A real SQLITE_BUSY: hold the write lock on one handle and attempt BEGIN IMMEDIATE on
+	// another with busy_timeout disabled.
+	dbPath := filepath.Join(t.TempDir(), "busy.db")
+	holder, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer func() { _ = holder.Close() }()
+	holderConn, err := holder.Conn(ctx)
+	if err != nil {
+		t.Fatalf("holder conn: %v", err)
+	}
+	defer func() { _ = holderConn.Close() }()
+	if _, err := holderConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold write lock: %v", err)
+	}
+	contender, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open contender: %v", err)
+	}
+	defer func() { _ = contender.Close() }()
+	contenderConn, err := contender.Conn(ctx)
+	if err != nil {
+		t.Fatalf("contender conn: %v", err)
+	}
+	defer func() { _ = contenderConn.Close() }()
+	if _, err := contenderConn.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
+		t.Fatalf("busy_timeout 0: %v", err)
+	}
+	_, busyErr := contenderConn.ExecContext(ctx, "BEGIN IMMEDIATE")
+	if !isSQLiteBusy(busyErr) {
+		t.Fatalf("contender BEGIN IMMEDIATE err = %v, want SQLITE_BUSY", busyErr)
+	}
+	if isSQLiteBusy(errors.New("database is locked")) || isSQLiteBusy(nil) {
+		t.Fatal("isSQLiteBusy matched a non-sqlite error")
+	}
+
+	// retryOnBusy retries BUSY until success, and never retries other errors.
+	attempts := 0
+	if err := retryOnBusy(ctx, func() error {
+		attempts++
+		if attempts < 3 {
+			return fmt.Errorf("wrapped: %w", busyErr)
+		}
+		return nil
+	}); err != nil || attempts != 3 {
+		t.Fatalf("retryOnBusy = (%v, attempts=%d), want (nil, 3)", err, attempts)
+	}
+	attempts = 0
+	sentinel := errors.New("not busy")
+	if err := retryOnBusy(ctx, func() error { attempts++; return sentinel }); !errors.Is(err, sentinel) || attempts != 1 {
+		t.Fatalf("retryOnBusy non-busy = (%v, attempts=%d), want (sentinel, 1)", err, attempts)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := retryOnBusy(canceled, func() error { return busyErr }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("retryOnBusy canceled err = %v, want context.Canceled", err)
+	}
+
+	// owners.json reads are bounded.
+	bigPath := filepath.Join(t.TempDir(), "owners.json")
+	big := make([]byte, maxOwnersMirrorBytes+1)
+	for i := range big {
+		big[i] = ' '
+	}
+	if err := os.WriteFile(bigPath, big, 0o600); err != nil {
+		t.Fatalf("write big mirror: %v", err)
+	}
+	if _, err := ReadOwnersMirror(bigPath); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ReadOwnersMirror oversized err = %v, want ErrInvalidInput", err)
+	}
+}
+
 // schemaV1SQL is a frozen copy of the Schema v1 DDL used to exercise the v1 -> v2 upgrade path.
 const schemaV1SQL = `-- Anvil Bench Control-Plane SQLite WAL Schema (v1)
 -- PRAGMA foreign_keys = ON and PRAGMA journal_mode = WAL are enforced by Open

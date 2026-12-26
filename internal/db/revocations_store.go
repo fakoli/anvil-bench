@@ -102,7 +102,9 @@ func OpenRevocationStore(dbPath string, opts ...Option) (*RevocationStore, error
 func runRevocationMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	// Fast path for normal restarts: skip the write lock when already current.
 	var observedVersion int
-	if err := sqlDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion); err != nil {
+	if err := retryOnBusy(ctx, func() error {
+		return sqlDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion)
+	}); err != nil {
 		return fmt.Errorf("read revocation store user_version: %w", err)
 	}
 	if observedVersion == RevocationSchemaVersion {
