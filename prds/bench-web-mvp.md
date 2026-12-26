@@ -249,4 +249,4 @@ Author automated E2E qualification verifying two-user isolation, SSRF denial mat
 - When desktop (`1280×800`) and mobile (`390×844`) viewport checks run, then all 5 workspaces return HTTP `200`, `0` console errors, and `scrollWidth <= clientWidth`.
 
 **Verification:**
-- `python3 -m unittest discover -s tests/qualification -p "test_mvp_*.py"` (covers 1, 2)
+- `python3 -m unittest tests/qualification/test_mvp_e2e.py tests/qualification/test_ui_viewports.py` (covers 1, 2)

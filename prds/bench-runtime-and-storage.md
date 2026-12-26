@@ -157,7 +157,7 @@ Implement idempotent `16 GiB / 524,288`-inode `ext4` creation, `owners.json` cus
 
 **Feature:** F003
 **Priority:** high
-**Likely files:** adapters/pi-roam/guest/Dockerfile.toolchain, adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/policy.yaml, adapters/pi-roam/guest/pi.json, adapters/pi-roam/guest/models.json, adapters/pi-roam/guest/mcp.json
+**Likely files:** adapters/pi-roam/guest/Dockerfile.toolchain, adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/policy.yaml, adapters/pi-roam/guest/pi.json, adapters/pi-roam/guest/models.json, adapters/pi-roam/guest/mcp.json, tests/qualification/test_guest_images.py
 **Dependencies:** None
 
 Move and parameterize the two-layer guest image stack (Node `v26.15.1`, Rust `1.101.0`, Zig `0.17.1`, Pixi `v0.87.0`, Headless Chrome `159.0.8154.112`, `uv 0.12.10`, `gh 2.100.0`, `PI_ROAM_MODEL_CATALOG=disabled`, persistent `/sandbox/data` env vars, in-container loopback-to-UDS egress relay with `allow_direct_registries: false`, host-local router placeholders, immutable `/etc/pi/`).
@@ -167,7 +167,7 @@ Move and parameterize the two-layer guest image stack (Node `v26.15.1`, Rust `1.
 - When `policy.yaml` is checked, then `anvil_router` enforces `protocol: rest` and `enforcement: enforce` with zero hardcoded tailnet hostnames.
 
 **Verification:**
-- `python3 -m unittest discover -s tests/qualification -p "test_guest_*.py"` (covers 1, 2)
+- `python3 -m unittest tests/qualification/test_guest_images.py` (covers 1, 2)
 
 ### T305: Package `anvil.connect` Ed25519 runtime verifier plugin
 

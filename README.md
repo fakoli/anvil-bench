@@ -2,7 +2,7 @@
 
 A complete, self-hosted, end-to-end production platform for multi-tenant, stateful, zero-trust AI developer workbenches—unifying public edge ingress (**Cloudflare Named Tunnels** or direct ACME + **Caddy**), identity & authority (**Authelia** + **Anvil Connect**), a dedicated production frontend & control API (**`web/`** + **`anvil-bench api`**), direct **`anvil-state-rs`** PRD/task management and **`pi-anvil-swarm`** persistent bot swarms over a live **Agent Message Board**, automated lifecycle & host-local SSRF-hardened egress, and persistent polyglot toolchains.
 
-> **Status:** **M1 Design & PRD Freeze.** Every core runtime, edge, identity, state, and swarm component is proven in the Anvil lab; this repository holds the consolidated v1 architecture, canonical data models, machine-readable contracts, and five `anvil-rs` PRDs ready for owner Q&A and execution toward First-Customer MVP.
+> **Status:** **M1 Approved & Planned — 32 `ready` tasks across 5 PRDs.** Every core runtime, edge, identity, state, and swarm component is proven in the Anvil lab; all five `anvil-rs` PRDs have passed owner Q&A, approval, and wave planning (`0` open questions, `0` size warnings) ready for execution toward First-Customer MVP.
 
 ## End-to-End Architecture
 
@@ -40,11 +40,11 @@ flowchart LR
 
 | PRD | Phase | Rev | Status | Open Questions | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`bench-foundation`](prds/bench-foundation.md) | Phase 0 | `2` | `draft` | 0 | Go binary scaffold, `contracts/` validator, `anvil-bench init` TUI (`cloudflare` + `bundled-connect` defaults), canonical `acai1`/`ari1`/`hrt1` (`50000` JTI cap), 4-UID systemd units, SQLite WAL + `principal_aliases`. |
-| [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `4` | `draft` | 0 | `anvil-bench proxy`, dedicated-UID UDS `anvil-bench egress` (`allow_direct_registries: false`, zero `tailscaled`), Caddy renderer, Cloudflare (`LoadCredential`-only) / direct ACME, health probes. |
-| [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `3` | `draft` | 0 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + mounted-tree `restic` default backups, `PiRoamRuntime` images, `anvil.connect`, opt-in Track A pairing. |
-| [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `3` | `draft` | 0 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}` (`200k` default cap, `300s` monitor, auto-board on PRD init), persistent bots + worktrees + `@mention` board, `internal/swarmbridge`. |
-| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `5` | `draft` | 0 | `anvil-bench api` + embedded `web/dist/` (**Vellum Drafting** / **Blueprint Night**), Active Bench/SSE, **State & Swarm Control Room**, Benches/Capabilities, Operator Console, `anvil.bench-shell` plugin, MVP gate. |
+| [`bench-foundation`](prds/bench-foundation.md) | Phase 0 | `2` | `approved` | 0 | Go binary scaffold, `contracts/` validator, `anvil-bench init` TUI (`cloudflare` + `bundled-connect` defaults), canonical `acai1`/`ari1`/`hrt1` (`50000` JTI cap), 4-UID systemd units, SQLite WAL + `principal_aliases`. |
+| [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `4` | `approved` | 0 | `anvil-bench proxy`, dedicated-UID UDS `anvil-bench egress` (`allow_direct_registries: false`, zero `tailscaled`), Caddy renderer, Cloudflare (`LoadCredential`-only) / direct ACME, health probes. |
+| [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `4` | `approved` | 0 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + mounted-tree `restic` default backups, `PiRoamRuntime` images, `anvil.connect`, opt-in Track A pairing. |
+| [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `3` | `approved` | 0 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}` (`200k` default cap, `300s` monitor, auto-board on PRD init), persistent bots + worktrees + `@mention` board, `internal/swarmbridge`. |
+| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `6` | `approved` | 0 | `anvil-bench api` + embedded `web/dist/` (**Vellum Drafting** / **Blueprint Night**), Active Bench/SSE, **State & Swarm Control Room**, Benches/Capabilities, Operator Console, `anvil.bench-shell` plugin, MVP gate. |
 
 ## Design Documents & Contracts
 
