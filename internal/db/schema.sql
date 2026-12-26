@@ -275,7 +275,11 @@ CREATE TABLE IF NOT EXISTS invites (
         CHECK (uses >= 0 AND uses <= max_uses),
     revoked_at TEXT
         CHECK (revoked_at IS NULL OR revoked_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
-    CHECK (julianday(expires_at) > julianday(created_at))
+    CHECK (
+        julianday(expires_at) IS NOT NULL
+        AND julianday(created_at) IS NOT NULL
+        AND julianday(expires_at) > julianday(created_at)
+    )
 );
 
 CREATE INDEX IF NOT EXISTS idx_invites_sandbox_id

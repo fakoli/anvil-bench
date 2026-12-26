@@ -872,18 +872,26 @@ func (s *Store) PruneExpiredRevocations(ctx context.Context, now time.Time) (int
 	return pruneExpiredRevocations(ctx, s.db, now.UTC())
 }
 
-// activeRevocationsQuery filters expired rows in SQL. datetime() has whole-second resolution, so
-// the SQL filter is the inclusive superset (datetime(expires_at) >= datetime(now)) and
-// scanRevocationRows applies the exact sub-second "expires_at > now" cutoff.
+// activeRevocationsQuery filters expired rows in SQL with a direct comparison against the
+// 19-character UTC second prefix of now ("2006-01-02T15:04:05"), so SQLite can use
+// idx_revocations_expires_at. Canonical expires_at values sort lexically, making the SQL filter
+// the inclusive same-second superset; listActiveRevocations applies the exact sub-second
+// "expires_at > now" cutoff and parseUTCTime fails closed on malformed timestamps.
 const activeRevocationsQuery = `
 	SELECT id, sub, sandbox_id, expires_at, reason
 	FROM revocations
-	WHERE datetime(expires_at) >= datetime(?)
+	WHERE expires_at >= ?
 	ORDER BY expires_at ASC, id ASC
 `
 
+const revocationSecondPrefixLayout = "2006-01-02T15:04:05"
+
+func revocationSecondPrefix(nowUTC time.Time) string {
+	return nowUTC.UTC().Truncate(time.Second).Format(revocationSecondPrefixLayout)
+}
+
 func listActiveRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Time) ([]Revocation, error) {
-	rows, err := sqlDB.QueryContext(ctx, activeRevocationsQuery, formatUTCTime(nowUTC))
+	rows, err := sqlDB.QueryContext(ctx, activeRevocationsQuery, revocationSecondPrefix(nowUTC))
 	if err != nil {
 		return nil, classifyDBError("list active revocations", err)
 	}
@@ -922,13 +930,14 @@ func listActiveRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Time)
 	return out, nil
 }
 
-// pruneExpiredRevocations only deletes rows whose expiry second is strictly before now's second,
-// so a row is never pruned while it could still be active at sub-second precision.
+// pruneExpiredRevocations only deletes rows whose expiry is strictly before now's whole second
+// (a lexical comparison against the 19-character UTC second prefix), so a row is never pruned
+// while it could still be active at sub-second precision.
 func pruneExpiredRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Time) (int64, error) {
 	res, err := sqlDB.ExecContext(ctx, `
 		DELETE FROM revocations
-		WHERE datetime(expires_at) < datetime(?)
-	`, formatUTCTime(nowUTC))
+		WHERE expires_at < ?
+	`, revocationSecondPrefix(nowUTC))
 	if err != nil {
 		return 0, classifyDBError("prune expired revocations", err)
 	}
@@ -1067,30 +1076,13 @@ func (s *Store) SyncOwnersMirror(ctx context.Context, mirrorPath string) error {
 // and strict 0600 permissions, refusing symlinked directories or targets. The write is serialized
 // with UpdateOwnersMirror through the same in-process mutex and cross-process flock.
 func WriteOwnersMirror(mirrorPath string, owners map[string]string) error {
-	absPath, err := validateFilePath(mirrorPath)
-	if err != nil {
-		return err
-	}
-
 	normalizedOwners, err := normalizeOwners(owners)
 	if err != nil {
 		return err
 	}
-
-	dir := filepath.Dir(absPath)
-	if err := rejectSymlinkTargetAndDir(absPath, dir); err != nil {
-		return err
-	}
-	if err := ensureSecureDir(dir); err != nil {
-		return err
-	}
-
-	unlock, err := lockOwnersMirror(absPath)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return writeOwnersMirrorFile(absPath, normalizedOwners)
+	return withLockedOwnersMirror(mirrorPath, func(absPath string) error {
+		return writeOwnersMirrorFile(absPath, normalizedOwners)
+	})
 }
 
 // UpdateOwnersMirror performs a locked read-modify-write of owners.json. It holds an in-process
@@ -1101,6 +1093,30 @@ func UpdateOwnersMirror(mirrorPath string, fn func(owners map[string]string) err
 	if fn == nil {
 		return fmt.Errorf("%w: owners mirror update function is required", ErrInvalidInput)
 	}
+	return withLockedOwnersMirror(mirrorPath, func(absPath string) error {
+		owners := make(map[string]string)
+		mirror, err := ReadOwnersMirror(absPath)
+		switch {
+		case err == nil:
+			owners = mirror.Owners
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("read owners mirror under lock: %w", err)
+		}
+
+		if err := fn(owners); err != nil {
+			return err
+		}
+		normalizedOwners, err := normalizeOwners(owners)
+		if err != nil {
+			return err
+		}
+		return writeOwnersMirrorFile(absPath, normalizedOwners)
+	})
+}
+
+// withLockedOwnersMirror validates the mirror path fail-closed, ensures a 0700 non-symlink parent
+// directory, and runs fn while holding the in-process mutex and cross-process flock.
+func withLockedOwnersMirror(mirrorPath string, fn func(absPath string) error) error {
 	absPath, err := validateFilePath(mirrorPath)
 	if err != nil {
 		return err
@@ -1118,26 +1134,7 @@ func UpdateOwnersMirror(mirrorPath string, fn func(owners map[string]string) err
 		return err
 	}
 	defer unlock()
-
-	owners := make(map[string]string)
-	if _, statErr := os.Lstat(absPath); statErr == nil {
-		mirror, err := ReadOwnersMirror(absPath)
-		if err != nil {
-			return fmt.Errorf("read owners mirror under lock: %w", err)
-		}
-		owners = mirror.Owners
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("lstat owners mirror %q: %w", absPath, statErr)
-	}
-
-	if err := fn(owners); err != nil {
-		return err
-	}
-	normalizedOwners, err := normalizeOwners(owners)
-	if err != nil {
-		return err
-	}
-	return writeOwnersMirrorFile(absPath, normalizedOwners)
+	return fn(absPath)
 }
 
 var ownersMirrorMutexes sync.Map // absolute mirror path -> *sync.Mutex
@@ -1200,8 +1197,8 @@ func lockOwnersMirror(absPath string) (func(), error) {
 func normalizeOwners(owners map[string]string) (map[string]string, error) {
 	normalizedOwners := make(map[string]string, len(owners))
 	for sandboxID, principalID := range owners {
-		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
-			return nil, fmt.Errorf("%w: owners mirror sandbox_id %q must be canonical trimmed 1..64 characters", ErrInvalidInput, sandboxID)
+		if !IsValidSandboxID(sandboxID) {
+			return nil, fmt.Errorf("%w: owners mirror sandbox_id %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$", ErrInvalidInput, sandboxID)
 		}
 		if !IsValidPrincipalID(principalID) {
 			return nil, fmt.Errorf("%w: owners mirror principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
@@ -1313,13 +1310,8 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 	if mirror.Owners == nil {
 		mirror.Owners = make(map[string]string)
 	}
-	for sandboxID, principalID := range mirror.Owners {
-		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
-			return OwnersMirror{}, fmt.Errorf("%w: invalid owners mirror sandbox_id %q", ErrInvalidInput, sandboxID)
-		}
-		if !IsValidPrincipalID(principalID) {
-			return OwnersMirror{}, fmt.Errorf("%w: invalid owners principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
-		}
+	if _, err := normalizeOwners(mirror.Owners); err != nil {
+		return OwnersMirror{}, err
 	}
 	return mirror, nil
 }
@@ -1785,6 +1777,16 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
 	}
 	defer func() { _ = conn.Close() }()
 
+	// Fast path for normal restarts: an up-to-date schema needs neither the FK toggle nor the
+	// write lock. The version is re-checked inside the transaction before migrating.
+	var observedVersion int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion); err != nil {
+		return fmt.Errorf("read schema user_version: %w", err)
+	}
+	if observedVersion == SchemaVersion {
+		return nil
+	}
+
 	// PRAGMA foreign_keys is a no-op inside a transaction, so it is disabled on this dedicated
 	// connection before BEGIN IMMEDIATE (required by the v1 -> v2 table rebuild) and always
 	// restored afterwards. Integrity is re-verified with PRAGMA foreign_key_check before COMMIT.
@@ -1970,7 +1972,9 @@ func rebuildTableFromSchema(ctx context.Context, conn *sql.Conn, table string) e
 		if err != nil {
 			return fmt.Errorf("restore %s autoincrement sequence: %w", table, err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("read %s autoincrement sequence update count: %w", table, err)
+		} else if n == 0 {
 			if _, err := conn.ExecContext(ctx,
 				`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, table, oldSeq.Int64); err != nil {
 				return fmt.Errorf("insert %s autoincrement sequence: %w", table, err)

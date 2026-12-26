@@ -2384,6 +2384,116 @@ func TestIsUnsafeWALMountTypeExpanded(t *testing.T) {
 	}
 }
 
+func TestReworkRound1Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("F1-invites-reject-unparseable-timestamps", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		if _, err := st.EnsurePrincipal(ctx, testAlicePrincipal, "alice"); err != nil {
+			t.Fatalf("EnsurePrincipal: %v", err)
+		}
+		if err := st.CreateBench(ctx, Bench{SandboxID: "alice", OwnerPrincipal: testAlicePrincipal, Track: "guest", WorkspaceName: "guest-alice", Port: 18473, Phase: "Ready"}); err != nil {
+			t.Fatalf("CreateBench: %v", err)
+		}
+		// GLOB-shaped but invalid dates make julianday() NULL; the CHECK must still reject them.
+		for i, ts := range [][2]string{
+			{"2026-13-45T99:99:99Z", "2026-12-27T03:00:00Z"},
+			{"2026-12-26T03:00:00Z", "2026-99-99T99:99:99Z"},
+		} {
+			if _, err := st.DB().ExecContext(ctx, `
+				INSERT INTO invites (invite_id, sandbox_id, token_sha256, created_at, expires_at)
+				VALUES (?, 'alice', ?, ?, ?)
+			`, fmt.Sprintf("inv-bad-ts-%d", i), strings.Repeat(fmt.Sprintf("%02x", i+1), 32), ts[0], ts[1]); err == nil {
+				t.Fatalf("invite with timestamps %v succeeded, want CHECK failure", ts)
+			}
+		}
+	})
+
+	t.Run("F2-revocation-queries-use-expires_at-index", func(t *testing.T) {
+		rs, err := OpenRevocationStore(filepath.Join(t.TempDir(), "proxy", "revocations.db"))
+		if err != nil {
+			t.Fatalf("OpenRevocationStore: %v", err)
+		}
+		defer func() { _ = rs.Close() }()
+		rows, err := rs.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+activeRevocationsQuery, "2026-12-26T06:00:00")
+		if err != nil {
+			t.Fatalf("explain: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan plan: %v", err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		if !strings.Contains(plan.String(), "idx_revocations_expires_at") {
+			t.Fatalf("active revocations query does not use idx_revocations_expires_at:\n%s", plan.String())
+		}
+		if got := revocationSecondPrefix(time.Date(2026, 12, 26, 6, 0, 0, 999_000_000, time.UTC)); got != "2026-12-26T06:00:00" {
+			t.Fatalf("revocationSecondPrefix = %q", got)
+		}
+	})
+
+	t.Run("F3-owners-mirror-enforces-sandbox-id-pattern", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, id := range []string{".", "..", "-alice", strings.Repeat("a", 49), "a/b"} {
+			if err := WriteOwnersMirror(filepath.Join(dir, "owners.json"), map[string]string{id: testAlicePrincipal}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("WriteOwnersMirror(%q) err = %v, want ErrInvalidInput", id, err)
+			}
+			if err := UpdateOwnersMirror(filepath.Join(dir, "owners.json"), func(o map[string]string) error {
+				o[id] = testAlicePrincipal
+				return nil
+			}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("UpdateOwnersMirror(%q) err = %v, want ErrInvalidInput", id, err)
+			}
+			path := filepath.Join(dir, "read.json")
+			content := `{"schema":"anvil-bench-owners/v1","owners":{"` + id + `":"` + testAlicePrincipal + `"}}`
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := ReadOwnersMirror(path); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("ReadOwnersMirror(%q) err = %v, want ErrInvalidInput", id, err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "owners.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owners.json created by rejected writes: %v", err)
+		}
+	})
+
+	t.Run("F6-current-schema-open-skips-write-lock", func(t *testing.T) {
+		st, dbPath := openTestStore(t)
+		_ = st.Close()
+
+		holder, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+		if err != nil {
+			t.Fatalf("open holder: %v", err)
+		}
+		defer func() { _ = holder.Close() }()
+		conn, err := holder.Conn(ctx)
+		if err != nil {
+			t.Fatalf("holder conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			t.Fatalf("hold write lock: %v", err)
+		}
+		defer func() { _, _ = conn.ExecContext(context.Background(), "ROLLBACK") }()
+
+		start := time.Now()
+		st2, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open while writer holds lock: %v", err)
+		}
+		_ = st2.Close()
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Open on current schema waited %v for the write lock", elapsed)
+		}
+	})
+}
+
 // schemaV1SQL is a frozen copy of the Schema v1 DDL used to exercise the v1 -> v2 upgrade path.
 const schemaV1SQL = `-- Anvil Bench Control-Plane SQLite WAL Schema (v1)
 -- PRAGMA foreign_keys = ON and PRAGMA journal_mode = WAL are enforced by Open
