@@ -60,6 +60,8 @@ const (
 	mountUnitSandboxIDHeader = "X-Anvil-Bench-Sandbox-ID"
 	simpleMountUnitPrefix    = "anvil-bench-"
 	mountUnitSuffix          = ".mount"
+	resizeLockPrefix         = ".resize-"
+	resizeLockSuffix         = ".lock"
 )
 
 var (
@@ -507,30 +509,43 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 			}
 		}
 
-		safeToRemoveImage := !weMounted
-		if weMounted {
+		safeToRemoveImage := !weMounted && !weActivatedUnit
+		if weMounted || weActivatedUnit {
 			var umountErr error
 			if weActivatedUnit && unitName != "" {
 				umountErr = m.disableAndStopMountUnit(rollbackCtx, unitName)
 			} else {
 				_, umountErr = m.sys.RunCommand(rollbackCtx, "umount", norm.MountTarget)
 			}
-			if umountErr != nil {
-				// Confirm whether MountTarget is already unmounted before touching the backing file.
-				if info, checkErr := m.sys.IsMounted(rollbackCtx, norm.MountTarget); checkErr == nil && !info.Mounted {
-					safeToRemoveImage = true
-				} else {
+			// Always confirm MountTarget is unmounted before touching the unit file or backing image.
+			info, checkErr := m.sys.IsMounted(rollbackCtx, norm.MountTarget)
+			switch {
+			case checkErr != nil:
+				if umountErr != nil {
 					rollbackErrs = append(rollbackErrs, fmt.Errorf(
 						"rollback umount %q failed (preserving image %q): %w",
 						norm.MountTarget,
 						norm.ImagePath,
 						umountErr,
 					))
-					if checkErr != nil {
-						rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback mount verification for %q failed: %w", norm.MountTarget, checkErr))
-					}
 				}
-			} else {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback mount verification for %q failed: %w", norm.MountTarget, checkErr))
+			case info.Mounted:
+				if umountErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf(
+						"rollback umount %q failed (preserving image %q): %w",
+						norm.MountTarget,
+						norm.ImagePath,
+						umountErr,
+					))
+				} else {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf(
+						"rollback mount target %q remains mounted (preserving image %q)",
+						norm.MountTarget,
+						norm.ImagePath,
+					))
+				}
+			default:
 				safeToRemoveImage = true
 			}
 		}
@@ -605,6 +620,10 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 			return VolumeReceipt{}, err
 		}
 	} else if norm.UnitsDir != "" {
+		// Mark activation attempt BEFORE calling systemctl enable --now so rollbackFresh
+		// always runs disable --now and checks IsMounted if activation fails or times out.
+		weMounted = true
+		weActivatedUnit = true
 		if err := m.enableAndStartMountUnit(ctx, unitName); err != nil {
 			cause := fmt.Errorf("activate mount unit %q for %q: %w", unitName, norm.MountTarget, err)
 			if created {
@@ -612,8 +631,6 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 			}
 			return VolumeReceipt{}, cause
 		}
-		weMounted = true
-		weActivatedUnit = true
 	} else {
 		if _, err := m.sys.RunCommand(
 			ctx,
@@ -1052,6 +1069,40 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest, alread
 	return fsUUID, verifiedSize, verifiedInode, nil
 }
 
+func resizeLockPath(imagePath, sandboxID string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(imagePath)), resizeLockPrefix+sandboxID+resizeLockSuffix)
+}
+
+func writeResizeLock(lockPath, sandboxID string, fromBytes, toBytes int64) error {
+	if err := rejectSymlinkTargetAndDir(lockPath, filepath.Dir(lockPath)); err != nil {
+		return err
+	}
+	payload := struct {
+		SandboxID string `json:"sandbox_id"`
+		FromBytes int64  `json:"from_bytes"`
+		ToBytes   int64  `json:"to_bytes"`
+	}{
+		SandboxID: sandboxID,
+		FromBytes: fromBytes,
+		ToBytes:   toBytes,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile(lockPath, append(raw, '\n'), 0o600)
+}
+
+func removeResizeLock(lockPath string) error {
+	if err := rejectSymlinkTargetAndDir(lockPath, filepath.Dir(lockPath)); err != nil {
+		return err
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove resize lock %q: %w", lockPath, err)
+	}
+	return syncDir(filepath.Dir(lockPath))
+}
+
 func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequest) (string, int64, int64, error) {
 	info, err := os.Lstat(req.ImagePath)
 	if err != nil {
@@ -1074,13 +1125,19 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 			req.SizeBytes,
 		)
 	}
-	if req.SizeBytes == currentFileSize {
+
+	rLockPath := resizeLockPath(req.ImagePath, req.SandboxID)
+	hasResizeLock, err := regularFileExistsNoSymlink(rLockPath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	// Normal idempotent reconcile when no resize is in progress and file size matches target.
+	if req.SizeBytes == currentFileSize && !hasResizeLock {
 		return m.verifyExt4Image(ctx, req.ImagePath, req.SizeBytes, req.InodeLimit)
 	}
 
-	// Monotonic expansion requested (req.SizeBytes > currentFileSize).
-	// First verify the existing image is a consistent, uncorrupted ext4 filesystem
-	// matching currentFileSize so truncated/corrupt images always fail closed.
+	// Inspect superblock geometry before deciding whether to verify or expand/resume expansion.
 	if currentFileSize < MinVolumeSizeBytes || currentFileSize%ext4BlockAlignBytes != 0 {
 		return "", 0, 0, fmt.Errorf(
 			"%w: existing volume image %q has invalid size %d bytes before expansion",
@@ -1102,7 +1159,35 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
 	}
-	if priorGeom.FSBytes != currentFileSize {
+
+	// If a stale resize lock remained after resize2fs already finished at req.SizeBytes,
+	// verify the completed image and clear the lock cleanly.
+	if req.SizeBytes == currentFileSize && priorGeom.FSBytes == req.SizeBytes {
+		if priorGeom.InodeCount < req.InodeLimit {
+			return "", 0, 0, fmt.Errorf(
+				"%w: ext4 image %q inode count %d is below expected floor %d",
+				ErrVolumeFormatMismatch,
+				req.ImagePath,
+				priorGeom.InodeCount,
+				req.InodeLimit,
+			)
+		}
+		if err := removeResizeLock(rLockPath); err != nil {
+			return "", 0, 0, err
+		}
+		return fsUUID, currentFileSize, priorGeom.InodeCount, nil
+	}
+
+	// Allow resuming an interrupted expansion (priorGeom.FSBytes < currentFileSize <= req.SizeBytes)
+	// ONLY when a prior resize intent lock exists and priorGeom.FSBytes is a valid 4 KiB-aligned size
+	// >= MinVolumeSizeBytes; otherwise require exact FSBytes == currentFileSize so truncated/corrupt
+	// images always fail closed with ErrVolumeFormatMismatch.
+	resumingPartialResize := hasResizeLock &&
+		priorGeom.FSBytes < currentFileSize &&
+		currentFileSize <= req.SizeBytes &&
+		priorGeom.FSBytes >= MinVolumeSizeBytes &&
+		priorGeom.FSBytes%ext4BlockAlignBytes == 0
+	if priorGeom.FSBytes != currentFileSize && !resumingPartialResize {
 		return "", 0, 0, fmt.Errorf(
 			"%w: ext4 image %q filesystem size is %d bytes, file size is %d bytes (refusing to expand inconsistent image)",
 			ErrVolumeFormatMismatch,
@@ -1126,6 +1211,12 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 		return "", 0, 0, fmt.Errorf("check mount state before expanding %q: %w", req.ImagePath, err)
 	}
 
+	// Persist resize intent marker BEFORE truncating so any post-truncate failure or crash
+	// in losetup -c / e2fsck / resize2fs can resume cleanly on retry.
+	if err := writeResizeLock(rLockPath, req.SandboxID, priorGeom.FSBytes, req.SizeBytes); err != nil {
+		return "", 0, 0, fmt.Errorf("write resize lock %q: %w", rLockPath, err)
+	}
+
 	if mountInfo.Mounted {
 		if _, recErr := m.recoverStaleFreezeUnlocked(ctx, req.MountTarget, req.SandboxID); recErr != nil {
 			return "", 0, 0, recErr
@@ -1142,8 +1233,10 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 				loopDev,
 			)
 		}
-		if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
-			return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+		if currentFileSize < req.SizeBytes {
+			if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
+				return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+			}
 		}
 		if _, err := m.sys.RunCommand(ctx, "losetup", "-c", loopDev); err != nil {
 			return "", 0, 0, fmt.Errorf("refresh loop device %q capacity after image expansion: %w", loopDev, err)
@@ -1152,8 +1245,10 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 			return "", 0, 0, fmt.Errorf("online resize2fs on %q (%q): %w", loopDev, req.ImagePath, err)
 		}
 	} else {
-		if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
-			return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+		if currentFileSize < req.SizeBytes {
+			if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
+				return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+			}
 		}
 		if _, err := m.sys.RunCommand(ctx, "e2fsck", "-f", "-p", req.ImagePath); err != nil && !isE2fsckCorrectedErr(err) {
 			return "", 0, 0, fmt.Errorf("check ext4 image %q before offline expansion: %w", req.ImagePath, err)
@@ -1216,6 +1311,9 @@ func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequ
 			postGeom.InodeCount,
 			minExpectedInodes,
 		)
+	}
+	if err := removeResizeLock(rLockPath); err != nil {
+		return "", 0, 0, err
 	}
 	return postUUID, postInfo.Size(), postGeom.InodeCount, nil
 }

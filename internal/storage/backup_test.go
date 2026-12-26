@@ -3378,6 +3378,44 @@ func TestExtractTarSafelyPAXGlobalFIFOHardlinkIsolationAndModes(t *testing.T) {
 			t.Fatalf("cross-subtree hardlink err = %v, want ErrRestoreTargetUnsafe", err)
 		}
 	})
+
+	t.Run("deferred directory chmod sorts deepest-first when child precedes restrictive parent in tar", func(t *testing.T) {
+		deepDest := filepath.Join(root, "deep-dest")
+		if err := os.MkdirAll(deepDest, 0o700); err != nil {
+			t.Fatalf("mkdir deepDest: %v", err)
+		}
+		t.Cleanup(func() { _ = removeAllForce(deepDest) })
+
+		deepTar := filepath.Join(root, "child-before-parent.tar")
+		df, err := os.Create(deepTar)
+		if err != nil {
+			t.Fatalf("create deepTar: %v", err)
+		}
+		dtw := tar.NewWriter(df)
+		// Child directory header appears BEFORE restrictive 0500 parent directory header in tar stream.
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/nested/leaf/", Mode: 0o755, Typeflag: tar.TypeDir})
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/nested/", Mode: 0o555, Typeflag: tar.TypeDir})
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/", Mode: 0o500, Typeflag: tar.TypeDir})
+		_ = dtw.Close()
+		_ = df.Close()
+
+		if err := extractTarSafely(deepTar, deepDest); err != nil {
+			t.Fatalf("extractTarSafely child-before-parent failed: %v", err)
+		}
+		for _, tc := range []struct {
+			rel  string
+			want os.FileMode
+		}{
+			{"restricted/nested/leaf", 0o755},
+			{"restricted/nested", 0o555},
+			{"restricted", 0o500},
+		} {
+			info, err := os.Lstat(filepath.Join(deepDest, tc.rel))
+			if err != nil || info.Mode().Perm() != tc.want {
+				t.Fatalf("%s perm = %v err=%v, want %#o", tc.rel, info, err, tc.want)
+			}
+		}
+	})
 }
 
 func TestStaleFreezeLockRecoveryAfterSIGKILL(t *testing.T) {

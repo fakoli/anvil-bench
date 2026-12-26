@@ -88,9 +88,6 @@ const (
 
 	freezeLockPrefix = ".freeze-"
 	freezeLockSuffix = ".lock"
-
-	// maxFreezeLockBytes bounds reads of .freeze-<id>.lock recovery markers.
-	maxFreezeLockBytes int64 = 4096
 )
 
 var (
@@ -1146,6 +1143,9 @@ func (m *Manager) BackupControlPlane(ctx context.Context, req ControlPlaneBackup
 	case BackupMethodLocal:
 		cpDir := filepath.Join(absTargetDir, "control-plane")
 		destDir := filepath.Join(cpDir, snapshotID)
+		if err := syncDir(stagingDir); err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("sync control-plane staging dir %q: %w", stagingDir, err)
+		}
 		if err := rejectSymlinkTargetOrDir(destDir); err != nil {
 			return ControlPlaneBackupResult{}, err
 		}
@@ -3025,11 +3025,19 @@ func extractTarReaderSafely(r io.Reader, destDir, isolateMountTarget string) err
 		}
 	}
 
-	// Apply recorded directory permissions in reverse order (deepest children first)
-	// so restrictive directory modes (e.g. 0555 Go module cache) never block child extraction.
-	for i := len(dirModes) - 1; i >= 0; i-- {
-		if err := os.Chmod(dirModes[i].path, dirModes[i].perm); err != nil {
-			return fmt.Errorf("chmod extracted directory %q (%#o): %w", dirModes[i].path, dirModes[i].perm, err)
+	// Apply recorded directory permissions deepest-first so child directories are always
+	// chmodded before restrictive ancestors (e.g. 0555 Go module cache) regardless of tar order.
+	slices.SortFunc(dirModes, func(a, b deferredDirMode) int {
+		depthA := strings.Count(filepath.ToSlash(a.path), "/")
+		depthB := strings.Count(filepath.ToSlash(b.path), "/")
+		if depthA != depthB {
+			return depthB - depthA
+		}
+		return len(b.path) - len(a.path)
+	})
+	for _, dm := range dirModes {
+		if err := os.Chmod(dm.path, dm.perm); err != nil {
+			return fmt.Errorf("chmod extracted directory %q (%#o): %w", dm.path, dm.perm, err)
 		}
 	}
 	return nil
@@ -3093,15 +3101,6 @@ func (m *Manager) recoverStaleFreezeUnlocked(ctx context.Context, mountTarget, s
 	}
 
 	targetToUnfreeze := filepath.Clean(mountTarget)
-	if raw, readErr := readRegularBounded(lockPath, maxFreezeLockBytes); readErr == nil {
-		var payload freezeLockPayload
-		if json.Unmarshal(raw, &payload) == nil && strings.TrimSpace(payload.MountTarget) != "" {
-			if absLockMount, pathErr := validateNonRootDirPath(payload.MountTarget, "freeze_lock.mount_target"); pathErr == nil && absLockMount == targetToUnfreeze {
-				targetToUnfreeze = absLockMount
-			}
-		}
-	}
-
 	unfreezeCtx, cancel := context.WithTimeout(ctx, defaultUnfreezeTimeout)
 	defer cancel()
 	if _, unfreezeErr := m.sys.RunCommand(unfreezeCtx, "fsfreeze", "-u", targetToUnfreeze); unfreezeErr != nil && !isEINVALError(unfreezeErr) {
