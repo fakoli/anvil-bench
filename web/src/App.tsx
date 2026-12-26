@@ -110,12 +110,12 @@ function readConfiguredRuntimeOriginMeta(): string | null {
 /**
  * Resolves the trusted HTTPS runtime origin allowlist for ActiveBench.
  * Priority: explicit AppProps.allowedRuntimeOrigins -> server-injected
- * <meta name="anvil-runtime-origin"> -> authenticated GET /api/v1/me/bench
- * runtime.ui.embed_url HTTPS origin -> ActiveBench default.
+ * <meta name="anvil-runtime-origin"> -> ActiveBench default.
+ * Never derives the allowlist from API bench.runtime.ui.embed_url so
+ * ActiveBench's validateEmbedUrl check cannot become self-referential.
  */
 export function resolveAllowedRuntimeOrigins(
-  explicitOrigins: string[] | undefined,
-  benchEmbedUrl: string | undefined
+  explicitOrigins: string[] | undefined
 ): string[] | undefined {
   if (explicitOrigins !== undefined) {
     return explicitOrigins;
@@ -123,10 +123,6 @@ export function resolveAllowedRuntimeOrigins(
   const metaOrigin = readConfiguredRuntimeOriginMeta();
   if (metaOrigin) {
     return [metaOrigin];
-  }
-  const embedOrigin = parseHttpsOrigin(benchEmbedUrl);
-  if (embedOrigin) {
-    return [embedOrigin];
   }
   return undefined;
 }
@@ -739,12 +735,8 @@ export function App({
   }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
   const effectiveAllowedRuntimeOrigins = useMemo(
-    () =>
-      resolveAllowedRuntimeOrigins(
-        allowedRuntimeOrigins,
-        bench?.runtime?.ui?.embed_url
-      ),
-    [allowedRuntimeOrigins, bench?.runtime?.ui?.embed_url]
+    () => resolveAllowedRuntimeOrigins(allowedRuntimeOrigins),
+    [allowedRuntimeOrigins]
   );
 
   const handlePendingConversationConsumed = useCallback(

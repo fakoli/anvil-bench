@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import http.server
 import json
 import mimetypes
@@ -67,6 +68,7 @@ def _discover_chrome_binary() -> str:
         f"set CHROME_BIN to override)."
     )
 CSP_NONCE_PLACEHOLDER = "__ANVIL_CSP_NONCE__"
+RUNTIME_ORIGIN_PLACEHOLDER = "__ANVIL_RUNTIME_ORIGIN__"
 
 VIEWPORTS: tuple[tuple[str, int, int, bool], ...] = (
     ("desktop", 1280, 800, False),
@@ -749,6 +751,10 @@ class _BenchTestRequestHandler(http.server.BaseHTTPRequestHandler):
         html_bytes = (dist_dir / "index.html").read_bytes()
         nonce = base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
         rendered = html_bytes.replace(CSP_NONCE_PLACEHOLDER.encode("ascii"), nonce.encode("ascii"))
+        rendered = rendered.replace(
+            RUNTIME_ORIGIN_PLACEHOLDER.encode("ascii"),
+            html.escape(RUNTIME_ORIGIN, quote=True).encode("ascii"),
+        )
         self._send_bytes(
             200,
             "text/html; charset=utf-8",
@@ -1275,6 +1281,12 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
         self.assertGreaterEqual(len(asset_responses), 2, "Expected built JS and CSS assets to load")
         for resp in asset_responses:
             self.assertEqual(resp["status"], 200, f"Asset failed: {resp}")
+
+        # Verify server-injected runtime origin meta matches RUNTIME_ORIGIN
+        meta_origin = self.cdp.eval_js(
+            "document.querySelector('meta[name=\"anvil-runtime-origin\"]')?.getAttribute('content') || ''"
+        )
+        self.assertEqual(meta_origin, RUNTIME_ORIGIN)
 
         # Verify origin-isolated runtime iframe loaded cleanly under frame-src CSP
         runtime_responses = [

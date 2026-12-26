@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -51,10 +52,11 @@ const (
 	// DefaultSSEHeartbeatInterval is the keepalive comment interval on /api/v1/me/bench/events.
 	DefaultSSEHeartbeatInterval = 15 * time.Second
 
-	apiBasePath        = "/api/v1"
-	cspNoncePlaceholder = "__ANVIL_CSP_NONCE__"
-	maxKeyFileBytes    = 4096
-	maxLastEventIDLen  = 128
+	apiBasePath              = "/api/v1"
+	cspNoncePlaceholder      = "__ANVIL_CSP_NONCE__"
+	runtimeOriginPlaceholder = "__ANVIL_RUNTIME_ORIGIN__"
+	maxKeyFileBytes          = 4096
+	maxLastEventIDLen        = 128
 )
 
 var (
@@ -1169,6 +1171,7 @@ func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, c
 	}
 
 	rendered := bytes.ReplaceAll(htmlBytes, []byte(cspNoncePlaceholder), []byte(nonce))
+	rendered = bytes.ReplaceAll(rendered, []byte(runtimeOriginPlaceholder), []byte(html.EscapeString(s.runtimeOrigin)))
 	csp := buildHTMLCSP(nonce, s.runtimeOrigin)
 
 	if claims != nil {
