@@ -63,7 +63,7 @@ func validCloudflareMap() map[string]any {
 			"sandbox_backend":     SandboxBackendOpenShell,
 			"port_min":            19000,
 			"port_max":            19127,
-			"cpus":                4,
+			"cpus":                2,
 			"memory_bytes":        int64(4294967296),
 			"anvil_state_enabled": true,
 			"swarm_enabled":       true,
@@ -192,10 +192,11 @@ func TestParseAndLoadValidManifests(t *testing.T) {
 
 	t.Run("port_min equal to port_max and host-bridge egress with 127.0.0.1", func(t *testing.T) {
 		doc := validDirectACMEMap()
-		doc["runtime"].(map[string]any)["port_min"] = 18470
-		doc["runtime"].(map[string]any)["port_max"] = 18470
+		doc["storage"].(map[string]any)["max_sandboxes"] = 1
+		doc["runtime"].(map[string]any)["port_min"] = 19200
+		doc["runtime"].(map[string]any)["port_max"] = 19200
 		doc["egress"].(map[string]any)["transport"] = EgressTransportHostBridge
-		doc["egress"].(map[string]any)["bind_addr"] = "127.0.0.1:18472"
+		doc["egress"].(map[string]any)["bind_addr"] = "127.0.0.1:18471"
 		doc["egress"].(map[string]any)["allowed_ports"] = []int{443}
 		doc["ai_engines"].(map[string]any)["router_url"] = "https://router.example.ts.net/v1"
 		delete(doc["identity"].(map[string]any), "admin_host_principal")
@@ -206,11 +207,43 @@ func TestParseAndLoadValidManifests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseManifest failed: %v", err)
 		}
-		if m.Runtime.PortMin != 18470 || m.Runtime.PortMax != 18470 {
+		if m.Runtime.PortMin != 19200 || m.Runtime.PortMax != 19200 {
 			t.Errorf("unexpected ports: %d..%d", m.Runtime.PortMin, m.Runtime.PortMax)
 		}
 		if m.Identity.AdminHostPrincipal != "" {
 			t.Errorf("expected empty AdminHostPrincipal, got %q", m.Identity.AdminHostPrincipal)
+		}
+	})
+
+	t.Run("IPv6 loopback router_url, optional backup.password_file, unix:// egress, and non-openshell resources", func(t *testing.T) {
+		doc := validCloudflareMap()
+		doc["ai_engines"].(map[string]any)["router_url"] = "http://[::1]:8080/v1"
+		doc["backup"].(map[string]any)["password_file"] = "/etc/anvil-bench/backup/restic.key"
+		doc["egress"].(map[string]any)["bind_addr"] = "unix:///run/anvil-bench/egress/egress.sock"
+		doc["edge"].(map[string]any)["caddy_listen"] = "[::1]:19443"
+		doc["runtime"].(map[string]any)["sandbox_backend"] = SandboxBackendFirecracker
+		doc["runtime"].(map[string]any)["cpus"] = 8
+		doc["runtime"].(map[string]any)["memory_bytes"] = int64(8589934592)
+
+		m, err := ParseManifest(mustMarshalJSON(t, doc))
+		if err != nil {
+			t.Fatalf("ParseManifest failed: %v", err)
+		}
+		if m.AIEngines.RouterURL != "http://[::1]:8080/v1" {
+			t.Errorf("RouterURL = %q", m.AIEngines.RouterURL)
+		}
+		if m.Backup.PasswordFile != "/etc/anvil-bench/backup/restic.key" {
+			t.Errorf("PasswordFile = %q", m.Backup.PasswordFile)
+		}
+		if err := m.Validate(); err != nil {
+			t.Fatalf("Validate() failed: %v", err)
+		}
+		roundTripped, err := ParseManifest(mustMarshalJSON(t, m))
+		if err != nil {
+			t.Fatalf("round-trip ParseManifest failed: %v", err)
+		}
+		if !reflect.DeepEqual(m, roundTripped) {
+			t.Errorf("round-trip mismatch:\ngot:  %+v\nwant: %+v", roundTripped, m)
 		}
 	})
 }
@@ -756,7 +789,11 @@ func TestLoadManifestSymlinkAndPathHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("load valid manifest via relative path", func(t *testing.T) {
+	t.Run("load valid manifest via relative path ignores poisoned symlinked PWD", func(t *testing.T) {
+		linkDir := filepath.Join(base, "pwd-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("Symlink failed: %v", err)
+		}
 		origWD, err := os.Getwd()
 		if err != nil {
 			t.Fatalf("Getwd failed: %v", err)
@@ -765,13 +802,24 @@ func TestLoadManifestSymlinkAndPathHardening(t *testing.T) {
 			t.Fatalf("Chdir failed: %v", err)
 		}
 		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		// Poison $PWD with a symlink that stats to the same directory inode as cwd.
+		// os.Getwd() would return linkDir, falsely failing or trusting $PWD;
+		// syscall.Getwd() ignores $PWD and resolves the true kernel cwd.
+		t.Setenv("PWD", linkDir)
 
 		m, err := LoadManifest("manifest.json")
 		if err != nil {
-			t.Fatalf("LoadManifest relative path failed: %v", err)
+			t.Fatalf("LoadManifest relative path failed with poisoned PWD: %v", err)
 		}
 		if m.Schema != SchemaVersion {
 			t.Errorf("Schema = %q, want %q", m.Schema, SchemaVersion)
+		}
+
+		// Explicit relative traversal through the symlink must still fail closed.
+		_, err = LoadManifest(filepath.Join("..", "pwd-link", "manifest.json"))
+		requireIssue(t, err, "path", "symlink_path")
+		if !errors.Is(err, ErrSymlinkPath) {
+			t.Errorf("expected errors.Is(err, ErrSymlinkPath), got %v", err)
 		}
 	})
 
@@ -940,6 +988,42 @@ func TestContractSchemaParity(t *testing.T) {
 	if got := mustStringSlice(mustObject(edgeProps, "mode"), "enum"); !slices.Equal(got, []string{EdgeModeCloudflare, EdgeModeDirectACME}) {
 		t.Errorf("edge.mode.enum = %v", got)
 	}
+	// Edge allOf conditional rules
+	edgeAllOf, ok := edgeSchema["allOf"].([]any)
+	if !ok || len(edgeAllOf) < 2 {
+		t.Fatalf("edge.allOf must declare cloudflare and direct-acme conditional rules, got %v", edgeSchema["allOf"])
+	}
+	var hasCFReqRule, hasDirectACMECFHeaderRule bool
+	for _, entry := range edgeAllOf {
+		rule, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		ifObj, _ := rule["if"].(map[string]any)
+		thenObj, _ := rule["then"].(map[string]any)
+		ifProps, _ := ifObj["properties"].(map[string]any)
+		modeCond, _ := ifProps["mode"].(map[string]any)
+		switch modeCond["const"] {
+		case EdgeModeCloudflare:
+			req := mustStringSlice(thenObj, "required")
+			if slices.Contains(req, "cloudflare") {
+				hasCFReqRule = true
+			}
+		case EdgeModeDirectACME:
+			thenProps, _ := thenObj["properties"].(map[string]any)
+			trustCond, _ := thenProps["trust_cf_connecting_ip_on_loopback"].(map[string]any)
+			if v, ok := trustCond["const"].(bool); ok && !v {
+				hasDirectACMECFHeaderRule = true
+			}
+		}
+	}
+	if !hasCFReqRule {
+		t.Errorf("edge.allOf missing cloudflare -> required: [cloudflare] rule")
+	}
+	if !hasDirectACMECFHeaderRule {
+		t.Errorf("edge.allOf missing direct-acme -> trust_cf_connecting_ip_on_loopback: {const: false} rule")
+	}
+
 	cfSchema := mustObject(edgeProps, "cloudflare")
 	checkNoAdditionalProps("edge.cloudflare", cfSchema)
 	checkStructFieldsMatchSchema("CloudflareConfig", reflect.TypeOf(CloudflareConfig{}), cfSchema)
@@ -1017,6 +1101,9 @@ func TestContractSchemaParity(t *testing.T) {
 	if got := mustInt64(allowedPortsSchema, "minItems"); got != 1 {
 		t.Errorf("egress.allowed_ports.minItems = %d, want 1", got)
 	}
+	if uniq, ok := allowedPortsSchema["uniqueItems"].(bool); !ok || !uniq {
+		t.Errorf("egress.allowed_ports.uniqueItems = %v, want true", allowedPortsSchema["uniqueItems"])
+	}
 	allowedPortItems := mustObject(allowedPortsSchema, "items")
 	rawPortEnum, ok := allowedPortItems["enum"].([]any)
 	if !ok || len(rawPortEnum) != 2 || int(rawPortEnum[0].(float64)) != 80 || int(rawPortEnum[1].(float64)) != 443 {
@@ -1055,6 +1142,34 @@ func TestContractSchemaParity(t *testing.T) {
 	if got := mustInt64(mustObject(runtimeProps, "memory_bytes"), "minimum"); got != MinRuntimeMemoryBytes {
 		t.Errorf("runtime.memory_bytes.minimum = %d, want %d", got, MinRuntimeMemoryBytes)
 	}
+	runtimeAllOf, ok := runtimeSchema["allOf"].([]any)
+	if !ok || len(runtimeAllOf) < 1 {
+		t.Fatalf("runtime.allOf must declare openshell resource ceilings, got %v", runtimeSchema["allOf"])
+	}
+	var hasOpenShellCeilings bool
+	for _, entry := range runtimeAllOf {
+		rule, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		ifObj, _ := rule["if"].(map[string]any)
+		thenObj, _ := rule["then"].(map[string]any)
+		ifProps, _ := ifObj["properties"].(map[string]any)
+		backendCond, _ := ifProps["sandbox_backend"].(map[string]any)
+		if backendCond["const"] == SandboxBackendOpenShell {
+			thenProps := mustObject(thenObj, "properties")
+			if got := mustInt64(mustObject(thenProps, "cpus"), "maximum"); got != int64(MaxOpenShellCPUs) {
+				t.Errorf("runtime.allOf openshell cpus.maximum = %d, want %d", got, MaxOpenShellCPUs)
+			}
+			if got := mustInt64(mustObject(thenProps, "memory_bytes"), "maximum"); got != MaxOpenShellMemoryBytes {
+				t.Errorf("runtime.allOf openshell memory_bytes.maximum = %d, want %d", got, MaxOpenShellMemoryBytes)
+			}
+			hasOpenShellCeilings = true
+		}
+	}
+	if !hasOpenShellCeilings {
+		t.Errorf("runtime.allOf missing openshell ceiling rule")
+	}
 
 	// AI engines
 	aiSchema := mustObject(rootProps, "ai_engines")
@@ -1081,6 +1196,16 @@ func TestContractSchemaParity(t *testing.T) {
 	}
 	if got := mustInt64(mustObject(backupProps, "retention_days"), "maximum"); got != int64(MaxBackupRetentionDays) {
 		t.Errorf("backup.retention_days.maximum = %d, want %d", got, MaxBackupRetentionDays)
+	}
+	if slices.Contains(mustStringSlice(backupSchema, "required"), "password_file") {
+		t.Errorf("backup.password_file must be optional, not in backup.required")
+	}
+	pwFileSchema := mustObject(backupProps, "password_file")
+	if got := pwFileSchema["type"]; got != "string" {
+		t.Errorf("backup.password_file.type = %v, want string", got)
+	}
+	if got := mustInt64(pwFileSchema, "minLength"); got != 1 {
+		t.Errorf("backup.password_file.minLength = %d, want 1", got)
 	}
 
 	// Verify every exported pattern constant compiles as valid RE2 regex.
@@ -1120,4 +1245,424 @@ func TestValidateNilAndErrorFormatting(t *testing.T) {
 	if !strings.Contains(valErr.Error(), "edge.cloudflare.account_id") {
 		t.Errorf("ValidationError.Error() = %q, expected field name", valErr.Error())
 	}
+}
+
+func TestHardenedManifestValidators(t *testing.T) {
+	t.Run("duplicate egress.allowed_ports rejected in ParseManifest and Validate", func(t *testing.T) {
+		doc := validCloudflareMap()
+		doc["egress"].(map[string]any)["allowed_ports"] = []int{443, 80, 443}
+		_, err := ParseManifest(mustMarshalJSON(t, doc))
+		requireIssue(t, err, "egress.allowed_ports[2]", "duplicate_item")
+
+		m, err := ParseManifest(mustMarshalJSON(t, validCloudflareMap()))
+		if err != nil {
+			t.Fatalf("setup ParseManifest failed: %v", err)
+		}
+		m.Egress.AllowedPorts = []int{80, 80}
+		requireIssue(t, m.Validate(), "egress.allowed_ports[1]", "duplicate_item")
+	})
+
+	t.Run("non-root clean absolute paths and non-overlap enforced", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			mutate    func(map[string]any)
+			wantField string
+			wantCode  string
+		}{
+			{
+				name:      "storage.data_root root dir",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "/" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "storage.data_root relative",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "var/lib/anvil-bench" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "storage.data_root dotdot traversal",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "/var/lib/../etc/anvil-bench" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "storage.data_root dot segment",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "/var/lib/./anvil-bench" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "storage.data_root trailing slash",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "/var/lib/anvil-bench/" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "storage.data_root double slash",
+				mutate:    func(d map[string]any) { d["storage"].(map[string]any)["data_root"] = "/var//lib/anvil-bench" },
+				wantField: "storage.data_root",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.target_dir root dir",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["target_dir"] = "/" },
+				wantField: "backup.target_dir",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.target_dir dotdot",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["target_dir"] = "/var/backups/../tmp" },
+				wantField: "backup.target_dir",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.password_file relative",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = "restic.key" },
+				wantField: "backup.password_file",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.password_file dotdot",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = "/etc/anvil-bench/../restic.key" },
+				wantField: "backup.password_file",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.password_file root",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = "/" },
+				wantField: "backup.password_file",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.password_file null rejected",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = nil },
+				wantField: "backup.password_file",
+				wantCode:  "invalid_type",
+			},
+			{
+				name:      "identity.connect_manifest_path dotdot",
+				mutate:    func(d map[string]any) { d["identity"].(map[string]any)["connect_manifest_path"] = "/etc/../etc/manifest.json" },
+				wantField: "identity.connect_manifest_path",
+				wantCode:  "invalid_path",
+			},
+			{
+				name: "edge.cloudflare.ca_pool_path relative",
+				mutate: func(d map[string]any) {
+					d["edge"].(map[string]any)["cloudflare"].(map[string]any)["ca_pool_path"] = "ca.pem"
+				},
+				wantField: "edge.cloudflare.ca_pool_path",
+				wantCode:  "invalid_path",
+			},
+			{
+				name:      "backup.target_dir equals storage.data_root",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["target_dir"] = "/var/lib/anvil-bench" },
+				wantField: "backup.target_dir",
+				wantCode:  "overlapping_path",
+			},
+			{
+				name:      "backup.target_dir inside storage.data_root",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["target_dir"] = "/var/lib/anvil-bench/backups" },
+				wantField: "backup.target_dir",
+				wantCode:  "overlapping_path",
+			},
+			{
+				name:      "storage.data_root inside backup.target_dir",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["target_dir"] = "/var/lib" },
+				wantField: "backup.target_dir",
+				wantCode:  "overlapping_path",
+			},
+			{
+				name:      "backup.password_file inside backup.target_dir",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = "/var/backups/anvil-bench/restic.key" },
+				wantField: "backup.password_file",
+				wantCode:  "overlapping_path",
+			},
+			{
+				name:      "backup.password_file inside storage.data_root",
+				mutate:    func(d map[string]any) { d["backup"].(map[string]any)["password_file"] = "/var/lib/anvil-bench/restic.key" },
+				wantField: "backup.password_file",
+				wantCode:  "overlapping_path",
+			},
+			{
+				name:      "egress UDS inside storage.data_root",
+				mutate:    func(d map[string]any) { d["egress"].(map[string]any)["bind_addr"] = "/var/lib/anvil-bench/egress.sock" },
+				wantField: "egress.bind_addr",
+				wantCode:  "overlapping_path",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := validCloudflareMap()
+				tc.mutate(doc)
+				_, err := ParseManifest(mustMarshalJSON(t, doc))
+				requireIssue(t, err, tc.wantField, tc.wantCode)
+			})
+		}
+
+		// Sibling directory sharing a string prefix must NOT trigger overlapping_path.
+		sibling := validCloudflareMap()
+		sibling["backup"].(map[string]any)["target_dir"] = "/var/lib/anvil-bench-backups"
+		if _, err := ParseManifest(mustMarshalJSON(t, sibling)); err != nil {
+			t.Fatalf("sibling target_dir should be accepted, got: %v", err)
+		}
+	})
+
+	t.Run("mode-matched caddy_listen and egress.bind_addr (including 104-byte UDS cap)", func(t *testing.T) {
+		exact104 := "/run/" + strings.Repeat("a", MaxUnixSocketPathBytes-len("/run/")-len(".sock")) + ".sock"
+		if len(exact104) != MaxUnixSocketPathBytes {
+			t.Fatalf("test bug: len(exact104)=%d, want %d", len(exact104), MaxUnixSocketPathBytes)
+		}
+		okDoc := validCloudflareMap()
+		okDoc["egress"].(map[string]any)["bind_addr"] = exact104
+		if _, err := ParseManifest(mustMarshalJSON(t, okDoc)); err != nil {
+			t.Fatalf("expected 104-byte UDS path to succeed, got: %v", err)
+		}
+
+		over104 := exact104 + "x"
+		cases := []struct {
+			name      string
+			base      func() map[string]any
+			mutate    func(map[string]any)
+			wantField string
+			wantCode  string
+		}{
+			{
+				name:      "cloudflare caddy_listen wildcard :443 rejected",
+				base:      validCloudflareMap,
+				mutate:    func(d map[string]any) { d["edge"].(map[string]any)["caddy_listen"] = ":443" },
+				wantField: "edge.caddy_listen",
+				wantCode:  "invalid_listen",
+			},
+			{
+				name:      "cloudflare caddy_listen 0.0.0.0 rejected",
+				base:      validCloudflareMap,
+				mutate:    func(d map[string]any) { d["edge"].(map[string]any)["caddy_listen"] = "0.0.0.0:19443" },
+				wantField: "edge.caddy_listen",
+				wantCode:  "invalid_listen",
+			},
+			{
+				name:      "direct-acme caddy_listen non-443 rejected",
+				base:      validDirectACMEMap,
+				mutate:    func(d map[string]any) { d["edge"].(map[string]any)["caddy_listen"] = ":8443" },
+				wantField: "edge.caddy_listen",
+				wantCode:  "invalid_listen",
+			},
+			{
+				name:      "direct-acme caddy_listen loopback rejected",
+				base:      validDirectACMEMap,
+				mutate:    func(d map[string]any) { d["edge"].(map[string]any)["caddy_listen"] = "127.0.0.1:443" },
+				wantField: "edge.caddy_listen",
+				wantCode:  "invalid_listen",
+			},
+			{
+				name:      "egress unix-socket rejects ip:port",
+				base:      validCloudflareMap,
+				mutate:    func(d map[string]any) { d["egress"].(map[string]any)["bind_addr"] = "127.0.0.1:18471" },
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+			{
+				name:      "egress unix-socket rejects >104-byte path",
+				base:      validCloudflareMap,
+				mutate:    func(d map[string]any) { d["egress"].(map[string]any)["bind_addr"] = over104 },
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+			{
+				name:      "egress unix-socket rejects dotdot",
+				base:      validCloudflareMap,
+				mutate:    func(d map[string]any) { d["egress"].(map[string]any)["bind_addr"] = "/run/anvil-bench/../egress.sock" },
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+			{
+				name: "egress host-bridge rejects unix socket path",
+				base: validCloudflareMap,
+				mutate: func(d map[string]any) {
+					d["egress"].(map[string]any)["transport"] = EgressTransportHostBridge
+					d["egress"].(map[string]any)["bind_addr"] = "/run/anvil-bench/egress.sock"
+				},
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+			{
+				name: "egress host-bridge rejects unspecified 0.0.0.0",
+				base: validCloudflareMap,
+				mutate: func(d map[string]any) {
+					d["egress"].(map[string]any)["transport"] = EgressTransportHostBridge
+					d["egress"].(map[string]any)["bind_addr"] = "0.0.0.0:18471"
+				},
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+			{
+				name: "egress host-bridge rejects invalid IP 127.0.0.999",
+				base: validCloudflareMap,
+				mutate: func(d map[string]any) {
+					d["egress"].(map[string]any)["transport"] = EgressTransportHostBridge
+					d["egress"].(map[string]any)["bind_addr"] = "127.0.0.999:18471"
+				},
+				wantField: "egress.bind_addr",
+				wantCode:  "invalid_bind_addr",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := tc.base()
+				tc.mutate(doc)
+				_, err := ParseManifest(mustMarshalJSON(t, doc))
+				requireIssue(t, err, tc.wantField, tc.wantCode)
+			})
+		}
+	})
+
+	t.Run("openshell resource ceilings enforced in ParseManifest and Validate", func(t *testing.T) {
+		doc := validCloudflareMap()
+		doc["runtime"].(map[string]any)["cpus"] = 3
+		_, err := ParseManifest(mustMarshalJSON(t, doc))
+		requireIssue(t, err, "runtime.cpus", "out_of_range")
+
+		doc2 := validCloudflareMap()
+		doc2["runtime"].(map[string]any)["memory_bytes"] = MaxOpenShellMemoryBytes + 1
+		_, err = ParseManifest(mustMarshalJSON(t, doc2))
+		requireIssue(t, err, "runtime.memory_bytes", "out_of_range")
+
+		m, err := ParseManifest(mustMarshalJSON(t, validCloudflareMap()))
+		if err != nil {
+			t.Fatalf("setup ParseManifest failed: %v", err)
+		}
+		m.Runtime.CPUs = 4
+		m.Runtime.MemoryBytes = MaxOpenShellMemoryBytes + 1024
+		valErr := requireIssue(t, m.Validate(), "runtime.cpus", "out_of_range")
+		foundMem := false
+		for _, issue := range valErr.Issues {
+			if issue.Field == "runtime.memory_bytes" && issue.Code == "out_of_range" {
+				foundMem = true
+			}
+		}
+		if !foundMem {
+			t.Errorf("expected runtime.memory_bytes out_of_range issue, got %+v", valErr.Issues)
+		}
+	})
+
+	t.Run("port pool capacity and reserved loopback port collisions (18468/19443/9091)", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			mutate   func(map[string]any)
+			wantCode string
+		}{
+			{
+				name: "collides with bench-api 18468",
+				mutate: func(d map[string]any) {
+					d["runtime"].(map[string]any)["port_min"] = 18460
+					d["runtime"].(map[string]any)["port_max"] = 18520
+				},
+				wantCode: "port_collision",
+			},
+			{
+				name: "collides with caddy 19443",
+				mutate: func(d map[string]any) {
+					d["runtime"].(map[string]any)["port_min"] = 19430
+					d["runtime"].(map[string]any)["port_max"] = 19490
+				},
+				wantCode: "port_collision",
+			},
+			{
+				name: "collides with authelia 9091",
+				mutate: func(d map[string]any) {
+					d["runtime"].(map[string]any)["port_min"] = 9080
+					d["runtime"].(map[string]any)["port_max"] = 9120
+				},
+				wantCode: "port_collision",
+			},
+			{
+				name: "collides with configured router_url loopback port",
+				mutate: func(d map[string]any) {
+					d["ai_engines"].(map[string]any)["router_url"] = "http://127.0.0.1:19050/v1"
+				},
+				wantCode: "port_collision",
+			},
+			{
+				name: "insufficient capacity for max_sandboxes",
+				mutate: func(d map[string]any) {
+					d["storage"].(map[string]any)["max_sandboxes"] = 16
+					d["runtime"].(map[string]any)["port_min"] = 19000
+					d["runtime"].(map[string]any)["port_max"] = 19010
+				},
+				wantCode: "insufficient_capacity",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := validCloudflareMap()
+				tc.mutate(doc)
+				_, err := ParseManifest(mustMarshalJSON(t, doc))
+				requireIssue(t, err, "runtime.port_max", tc.wantCode)
+			})
+		}
+	})
+
+	t.Run("raw-token rejection on token_credential_name without leaking token", func(t *testing.T) {
+		rawTokens := []string{
+			"eyJhIjoiMDEyMzQ1Njc4OWFiY2RlZiIsInQiOiIxMTExIn0",
+			"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890",
+			"0123456789abcdef0123456789abcdef",
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop012345",
+		}
+		for _, tok := range rawTokens {
+			doc := validCloudflareMap()
+			doc["edge"].(map[string]any)["cloudflare"].(map[string]any)["token_credential_name"] = tok
+			_, err := ParseManifest(mustMarshalJSON(t, doc))
+			valErr := requireIssue(t, err, "edge.cloudflare.token_credential_name", "raw_token_rejected")
+			if strings.Contains(valErr.Error(), tok) {
+				t.Errorf("error message leaked raw token %q: %s", tok, valErr.Error())
+			}
+		}
+
+		for _, bad := range []string{".", "..", "cf..token"} {
+			doc := validCloudflareMap()
+			doc["edge"].(map[string]any)["cloudflare"].(map[string]any)["token_credential_name"] = bad
+			_, err := ParseManifest(mustMarshalJSON(t, doc))
+			requireIssue(t, err, "edge.cloudflare.token_credential_name", "invalid_credential_name")
+		}
+	})
+
+	t.Run("canonical UUID tunnel_id and strict netip router_url validation", func(t *testing.T) {
+		for _, badTunnel := range []string{
+			strings.Repeat("-", 36),
+			"1111111-12222-3333-4444-555555555555",
+			"11111111-2222-3333-4444-55555555555A",
+		} {
+			doc := validCloudflareMap()
+			doc["edge"].(map[string]any)["cloudflare"].(map[string]any)["tunnel_id"] = badTunnel
+			_, err := ParseManifest(mustMarshalJSON(t, doc))
+			requireIssue(t, err, "edge.cloudflare.tunnel_id", "invalid_pattern")
+		}
+
+		for _, badRouter := range []string{
+			"http://127.0.0.999:8080/v1",
+			"http://127.0.0.01:8080/v1",
+			"http://127.0.1:8080/v1",
+			"http://[:::1]:8080/v1",
+			"http://0.0.0.0:8080/v1",
+			"http://[::]:8080/v1",
+			"http://[::1]:0/v1",
+			"http://127.0.0.1:08080/v1",
+		} {
+			doc := validCloudflareMap()
+			doc["ai_engines"].(map[string]any)["router_url"] = badRouter
+			_, err := ParseManifest(mustMarshalJSON(t, doc))
+			requireIssue(t, err, "ai_engines.router_url", "invalid_url")
+		}
+
+		badOrigin := validCloudflareMap()
+		badOrigin["public_origin"] = "https://127.0.0.999"
+		_, err := ParseManifest(mustMarshalJSON(t, badOrigin))
+		requireIssue(t, err, "public_origin", "invalid_url")
+	})
 }

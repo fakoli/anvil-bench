@@ -37,12 +37,34 @@
           "properties": {
             "account_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
             "zone_name": { "type": "string", "minLength": 3 },
-            "tunnel_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
+            "tunnel_id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
             "ca_pool_path": { "type": "string", "minLength": 1 },
             "token_credential_name": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "mode": { "const": "cloudflare" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "required": ["cloudflare"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "mode": { "const": "direct-acme" } },
+            "required": ["mode"]
+          },
+          "then": {
+            "properties": {
+              "trust_cf_connecting_ip_on_loopback": { "const": false }
+            }
+          }
+        }
+      ]
     },
     "identity": {
       "type": "object",
@@ -85,7 +107,8 @@
         "allowed_ports": {
           "type": "array",
           "items": { "type": "integer", "enum": [80, 443] },
-          "minItems": 1
+          "minItems": 1,
+          "uniqueItems": true
         },
         "allow_direct_registries": { "type": "boolean", "default": false }
       }
@@ -103,14 +126,28 @@
         "memory_bytes": { "type": "integer", "minimum": 1073741824 },
         "anvil_state_enabled": { "type": "boolean" },
         "swarm_enabled": { "type": "boolean" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "sandbox_backend": { "const": "openshell" } },
+            "required": ["sandbox_backend"]
+          },
+          "then": {
+            "properties": {
+              "cpus": { "maximum": 2 },
+              "memory_bytes": { "maximum": 4294967296 }
+            }
+          }
+        }
+      ]
     },
     "ai_engines": {
       "type": "object",
       "additionalProperties": false,
       "required": ["router_url", "default_model", "auto_enroll_memory"],
       "properties": {
-        "router_url": { "type": "string", "pattern": "^https?://[a-z0-9.:-]+(/.*)?$" },
+        "router_url": { "type": "string", "pattern": "^https?://(\\[[0-9a-f:]+\\]|[a-z0-9.-]+)(:[0-9]{1,5})?(/.*)?$" },
         "default_model": { "type": "string", "minLength": 1 },
         "auto_enroll_memory": { "type": "boolean" }
       }
@@ -124,7 +161,8 @@
         "method": { "enum": ["xfs-reflink", "restic", "borg"], "default": "restic" },
         "schedule": { "type": "string", "minLength": 1 },
         "retention_days": { "type": "integer", "minimum": 1, "maximum": 365 },
-        "target_dir": { "type": "string", "minLength": 1 }
+        "target_dir": { "type": "string", "minLength": 1 },
+        "password_file": { "type": "string", "minLength": 1 }
       }
     }
   }
