@@ -2,11 +2,15 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -93,7 +97,7 @@ func TestOpenInitializesSchemaPragmasAndPermissions(t *testing.T) {
 		t.Fatalf("PRAGMA user_version = %d, want %d", userVersion, SchemaVersion)
 	}
 
-	// Verify all 7 canonical tables exist.
+	// Verify all 13 canonical Schema v2 tables exist.
 	rows, err := st.DB().QueryContext(ctx, `
 		SELECT name FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
@@ -124,6 +128,12 @@ func TestOpenInitializesSchemaPragmasAndPermissions(t *testing.T) {
 		"backup_snapshots",
 		"revocations",
 		"audit_events",
+		"grants",
+		"invites",
+		"bench_collaborators",
+		"router_keys",
+		"router_approvals",
+		"memory_drafts",
 	}
 	if len(gotTables) != len(wantTables) {
 		t.Fatalf("table count = %d (%v), want %d (%v)", len(gotTables), gotTables, len(wantTables), wantTables)
@@ -690,13 +700,24 @@ func TestOwnersMirrorAtomicAndSymlinkSafe(t *testing.T) {
 		t.Fatalf("owners.json mode = %#o, want 0600", perm)
 	}
 
-	// Ensure no stray temp files remain in mirrorDir.
+	// Ensure no stray temp files remain in mirrorDir (only owners.json and its 0600 flock sidecar).
 	entries, err := os.ReadDir(mirrorDir)
 	if err != nil {
 		t.Fatalf("readdir mirrorDir: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "owners.json" {
-		t.Fatalf("unexpected files in mirrorDir: %v", entries)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 2 || names[0] != ".owners.json.lock" || names[1] != "owners.json" {
+		t.Fatalf("unexpected files in mirrorDir: %v", names)
+	}
+	lockInfo, err := os.Lstat(filepath.Join(mirrorDir, ".owners.json.lock"))
+	if err != nil {
+		t.Fatalf("lstat owners lock: %v", err)
+	}
+	if perm := lockInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("owners lock mode = %#o, want 0600", perm)
 	}
 
 	mirror, err := ReadOwnersMirror(mirrorPath)
@@ -987,13 +1008,15 @@ func TestForeignKeyEnforcementAndEdgeCases(t *testing.T) {
 		t.Fatal("AddRevocation with missing sub succeeded, want FK error")
 	}
 
+	// Schema v2: audit_events.sandbox_id has no foreign key, so events targeting
+	// nonexistent sandboxes must persist.
 	if _, err := st.AppendAuditEvent(ctx, AuditEvent{
 		Actor:     "operator",
 		Action:    "bench.check",
 		SandboxID: "missing-bench",
 		Outcome:   "ok",
-	}); err == nil {
-		t.Fatal("AppendAuditEvent with missing sandbox_id succeeded, want FK error")
+	}); err != nil {
+		t.Fatalf("AppendAuditEvent with missing sandbox_id: %v, want success (no FK)", err)
 	}
 
 	// Setup valid principal + bench + volume receipt to verify ON DELETE RESTRICT and volume immutability.
@@ -1374,3 +1397,1196 @@ func TestReviewRegressionF1ThroughF6AndF11(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// Schema v2, RevocationStore, owners mirror locking, scrubber, and mount tests
+// ---------------------------------------------------------------------------
+
+func principalN(n int) string {
+	return fmt.Sprintf("human:%064x", n)
+}
+
+func TestSandboxIDPatternGoAndSQL(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	valid := []string{"a", "A", "0", "alice", "alice.dev_x-1", "Bench-01", strings.Repeat("a", 48)}
+	invalid := []string{
+		"", ".", "..", "-alice", "_alice", ".hidden", strings.Repeat("a", 49),
+		"a/b", "a b", "a\\b", "al:ce", "caf\u00e9", "a\x00b", "../etc",
+	}
+	for _, id := range valid {
+		if !IsValidSandboxID(id) {
+			t.Fatalf("IsValidSandboxID(%q) = false, want true", id)
+		}
+	}
+	for _, id := range invalid {
+		if IsValidSandboxID(id) {
+			t.Fatalf("IsValidSandboxID(%q) = true, want false", id)
+		}
+	}
+
+	for i, id := range valid {
+		principal := principalN(1000 + i)
+		if _, err := st.EnsurePrincipal(ctx, principal, fmt.Sprintf("user-%d", i)); err != nil {
+			t.Fatalf("EnsurePrincipal: %v", err)
+		}
+		if err := st.CreateBench(ctx, Bench{
+			SandboxID:      id,
+			OwnerPrincipal: principal,
+			Track:          "guest",
+			WorkspaceName:  fmt.Sprintf("g-%d", i),
+			Port:           18000 + i,
+			Phase:          "Ready",
+			MemoryBankID:   fmt.Sprintf("bank-%d", i),
+		}); err != nil {
+			t.Fatalf("CreateBench(%q): %v", id, err)
+		}
+		got, err := st.GetBench(ctx, id)
+		if err != nil || got.MemoryBankID != fmt.Sprintf("bank-%d", i) {
+			t.Fatalf("GetBench(%q) = (%+v, %v), want memory_bank_id bank-%d", id, got, err, i)
+		}
+	}
+
+	if _, err := st.EnsurePrincipal(ctx, testAlicePrincipal, "alice"); err != nil {
+		t.Fatalf("EnsurePrincipal alice: %v", err)
+	}
+	for _, id := range []string{".", "..", "-alice", strings.Repeat("b", 49), "a/b"} {
+		if err := st.CreateBench(ctx, Bench{
+			SandboxID:      id,
+			OwnerPrincipal: testAlicePrincipal,
+			Track:          "guest",
+			WorkspaceName:  "guest-alice",
+			Port:           18473,
+			Phase:          "Ready",
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CreateBench(%q) err = %v, want ErrInvalidInput", id, err)
+		}
+	}
+	// The SQL CHECK enforces the same pattern for raw writers.
+	for _, id := range []string{".", "..", "-alice", "_alice", strings.Repeat("c", 49), "a/b", "a b", "caf\u00e9"} {
+		if _, err := st.DB().ExecContext(ctx, `
+			INSERT INTO benches (sandbox_id, owner_principal, track, workspace_name, port, phase, updated_at)
+			VALUES (?, ?, 'guest', 'guest-alice', 18473, 'Ready', '2026-12-26T03:00:00Z')
+		`, id, testAlicePrincipal); err == nil {
+			t.Fatalf("raw INSERT benches sandbox_id=%q succeeded, want CHECK failure", id)
+		}
+	}
+}
+
+func TestSchemaV2TablesAndConstraints(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	db := st.DB()
+
+	alice, err := st.EnsurePrincipal(ctx, testAlicePrincipal, "alice")
+	if err != nil {
+		t.Fatalf("EnsurePrincipal alice: %v", err)
+	}
+	if alice.Role != "member" || alice.Email != "" || alice.Protected || alice.PasswordSetupRequested {
+		t.Fatalf("unexpected v2 principal defaults: %+v", alice)
+	}
+	if _, err := st.EnsurePrincipal(ctx, testBobPrincipal, "bob"); err != nil {
+		t.Fatalf("EnsurePrincipal bob: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE principals SET email = 'alice@example.test', role = 'admin', protected = 1, password_setup_requested = 1 WHERE principal_id = ?`,
+		testAlicePrincipal); err != nil {
+		t.Fatalf("update principal v2 columns: %v", err)
+	}
+	alice, err = st.GetPrincipal(ctx, testAlicePrincipal)
+	if err != nil || alice.Email != "alice@example.test" || alice.Role != "admin" || !alice.Protected || !alice.PasswordSetupRequested {
+		t.Fatalf("GetPrincipal v2 columns = (%+v, %v)", alice, err)
+	}
+	for _, stmt := range []string{
+		`UPDATE principals SET role = 'root' WHERE principal_id = ?`,
+		`UPDATE principals SET protected = 2 WHERE principal_id = ?`,
+		`UPDATE principals SET email = 'not-an-email' WHERE principal_id = ?`,
+		`UPDATE principals SET email = 'ALICE@example.test' WHERE principal_id = ?`, // case-insensitive unique
+	} {
+		target := testAlicePrincipal
+		if strings.Contains(stmt, "ALICE") {
+			target = testBobPrincipal
+		}
+		if _, err := db.ExecContext(ctx, stmt, target); err == nil {
+			t.Fatalf("%s succeeded, want constraint failure", stmt)
+		}
+	}
+
+	if err := st.CreateBench(ctx, Bench{
+		SandboxID: "alice", OwnerPrincipal: testAlicePrincipal, Track: "guest",
+		WorkspaceName: "guest-alice", Port: 18473, Phase: "Ready",
+	}); err != nil {
+		t.Fatalf("CreateBench alice: %v", err)
+	}
+
+	digest := strings.Repeat("ab", 32)
+	// invites store SHA-256 digests only: raw tokens and uppercase/short digests are rejected.
+	for _, bad := range []string{"raw-invite-token-value", strings.Repeat("AB", 32), digest[:63]} {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO invites (invite_id, sandbox_id, token_sha256, created_at, expires_at)
+			VALUES ('inv-bad', 'alice', ?, '2026-12-26T03:00:00Z', '2026-12-27T03:00:00Z')
+		`, bad); err == nil {
+			t.Fatalf("invite with token_sha256=%q succeeded, want CHECK failure", bad)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO invites (invite_id, sandbox_id, token_sha256, label, created_at, expires_at, max_uses)
+		VALUES ('inv-1', 'alice', ?, 'pairing', '2026-12-26T03:00:00Z', '2026-12-27T03:00:00Z', 2)
+	`, digest); err != nil {
+		t.Fatalf("insert valid invite: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE invites SET uses = 3 WHERE invite_id = 'inv-1'`); err == nil {
+		t.Fatal("invite uses > max_uses succeeded, want CHECK failure")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE invites SET token_sha256 = ? WHERE invite_id = 'inv-1'`, strings.Repeat("cd", 32)); err == nil {
+		t.Fatal("invite token_sha256 rebinding succeeded, want trigger failure")
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO invites (invite_id, sandbox_id, token_sha256, created_at, expires_at)
+		VALUES ('inv-ghost', 'ghost-bench', ?, '2026-12-26T03:00:00Z', '2026-12-27T03:00:00Z')
+	`, strings.Repeat("ef", 32)); err == nil {
+		t.Fatal("invite for nonexistent bench succeeded, want FK failure")
+	}
+
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO bench_collaborators (sandbox_id, principal_id, redeemed_at)
+		VALUES ('alice', ?, '2026-12-26T03:05:00Z')
+	`, testBobPrincipal); err != nil {
+		t.Fatalf("insert bench collaborator: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO grants (principal_id, service, role, granted_at)
+		VALUES (?, 'bench', 'member', '2026-12-26T03:05:00Z')
+	`, testBobPrincipal); err != nil {
+		t.Fatalf("insert grant: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO router_keys (key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at)
+		VALUES ('rk-1', ?, 'ank_ab12', ?, '["llm.primary"]', '2026-12-26T03:00:00Z')
+	`, testAlicePrincipal, digest); err != nil {
+		t.Fatalf("insert router key: %v", err)
+	}
+	for _, tc := range []struct{ prefix, sha, models string }{
+		{"ank_ab12", "sk-plaintext-router-key", `[]`},
+		{"ank_cd34", strings.Repeat("12", 32), `{"model":"x"}`},
+		{"a b", strings.Repeat("34", 32), `[]`},
+	} {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO router_keys (key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at)
+			VALUES ('rk-bad', ?, ?, ?, ?, '2026-12-26T03:00:00Z')
+		`, testAlicePrincipal, tc.prefix, tc.sha, tc.models); err == nil {
+			t.Fatalf("router key %+v succeeded, want CHECK failure", tc)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO router_approvals (approval_id, principal_id, requested_models_json, requested_at)
+		VALUES ('ra-1', ?, '["llm.primary"]', '2026-12-26T03:00:00Z')
+	`, testBobPrincipal); err != nil {
+		t.Fatalf("insert router approval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE router_approvals SET status = 'approved' WHERE approval_id = 'ra-1'`); err == nil {
+		t.Fatal("approved router approval without decided_by/decided_at succeeded, want CHECK failure")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE router_approvals SET status = 'approved', decided_by = ?, decided_at = '2026-12-26T03:10:00Z' WHERE approval_id = 'ra-1'`,
+		testAlicePrincipal); err != nil {
+		t.Fatalf("approve router approval: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO memory_drafts (owner_principal, content, updated_at)
+		VALUES (?, 'draft notes', '2026-12-26T03:00:00Z')
+	`, testAlicePrincipal); err != nil {
+		t.Fatalf("insert memory draft: %v", err)
+	}
+}
+
+func TestAuditEventsPersistForNonexistentSandboxWithExpandedScrubbing(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	leaks := []string{
+		"csrf-secret-payload-1",
+		"hrt-cookie-sig-2",
+		"anvil-csrf-cookie-3",
+		"correct-horse-battery-4",
+		"live-join-token-5",
+		"userinfo-pass-6",
+		"kv-csrf-7",
+		"quoted-passphrase-8",
+	}
+	seq, err := st.AppendAuditEvent(ctx, AuditEvent{
+		Actor:     "operator",
+		Action:    "invite.redeem",
+		SandboxID: "ghost-bench",
+		Outcome:   "denied",
+		Detail: map[string]any{
+			"note":       "csrf1." + leaks[0] + " then hrt1." + leaks[1],
+			"log_line":   "__Host-anvil-csrf=" + leaks[2] + "; __Host-roam-target=hrt1." + leaks[1],
+			"passphrase": leaks[3],
+			"wallet":     map[string]any{"backup_passphrase": leaks[3]},
+			"join_url":   "https://bench.example.test/_anvil/join/inv-123/" + leaks[4] + "?next=/",
+			"upstream":   "https://router-user:" + leaks[5] + "@router.example.ts.net/v1",
+			"kv":         "csrf1=" + leaks[6] + ` passphrase="` + leaks[7] + `"`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendAuditEvent for nonexistent sandbox: %v", err)
+	}
+
+	var storedSandbox, storedDetail string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT sandbox_id, detail_json FROM audit_events WHERE seq = ?`, seq,
+	).Scan(&storedSandbox, &storedDetail); err != nil {
+		t.Fatalf("select audit event: %v", err)
+	}
+	if storedSandbox != "ghost-bench" {
+		t.Fatalf("stored sandbox_id = %q, want ghost-bench", storedSandbox)
+	}
+	for _, leak := range leaks {
+		if strings.Contains(storedDetail, leak) {
+			t.Fatalf("detail_json leaked %q: %s", leak, storedDetail)
+		}
+	}
+
+	events, err := st.ListAuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("ListAuditEvents = (%+v, %v)", events, err)
+	}
+	d := events[0].Detail
+	for key, want := range map[string]string{
+		"join_url":   "https://bench.example.test/_anvil/join/inv-123/[REDACTED]?next=/",
+		"upstream":   "https://router-user:[REDACTED]@router.example.ts.net/v1",
+		"note":       "csrf1.[REDACTED] then hrt1.[REDACTED]",
+		"passphrase": "[REDACTED]",
+	} {
+		if got, _ := d[key].(string); got != want {
+			t.Fatalf("detail[%q] = %q, want %q", key, got, want)
+		}
+	}
+	if got, _ := d["log_line"].(string); got != "__Host-anvil-csrf=[REDACTED]; __Host-roam-target=[REDACTED]" {
+		t.Fatalf("log_line = %q", got)
+	}
+
+	// Direct scrubber cases.
+	for in, want := range map[string]string{
+		"postgres://svc:pw-123@db.example.test:5432/app": "postgres://svc:[REDACTED]@db.example.test:5432/app",
+		"ssh://git@code.example.test/repo.git":           "ssh://git@code.example.test/repo.git",
+		"/_anvil/join/abc/tok123":                        "/_anvil/join/abc/[REDACTED]",
+		"/_anvil/join/abc":                               "/_anvil/join/abc",
+		"Cookie: __Host-anvil-csrf=zzz":                  "Cookie: [REDACTED]",
+		"x-csrf: csrf1.aaa.bbb":                          "x-csrf: csrf1.[REDACTED]",
+		"passphrase=hunter2 user=alice":                  "passphrase=[REDACTED] user=alice",
+	} {
+		if got := scrubSecretString(in); got != want {
+			t.Fatalf("scrubSecretString(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, key := range []string{"passphrase", "Backup-Passphrase", "csrf", "__Host-anvil-csrf", "csrf1"} {
+		if !isSensitiveAuditKey(key) {
+			t.Fatalf("isSensitiveAuditKey(%q) = false, want true", key)
+		}
+	}
+}
+
+func TestConcurrentOpenAndBindAliasOnFreshDB(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "control.db")
+	ctx := context.Background()
+
+	const workers = 8
+	const aliasesPerWorker = 5
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			record := func(err error) {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+			st, err := Open(dbPath)
+			if err != nil {
+				record(fmt.Errorf("worker %d Open: %w", w, err))
+				return
+			}
+			defer func() { _ = st.Close() }()
+			principal := principalN(w + 1)
+			if _, err := st.EnsurePrincipal(ctx, principal, fmt.Sprintf("user-%d", w)); err != nil {
+				record(fmt.Errorf("worker %d EnsurePrincipal: %w", w, err))
+				return
+			}
+			for i := 0; i < aliasesPerWorker; i++ {
+				if err := st.BindAlias(ctx, "https://auth.example.test", fmt.Sprintf("sub-%d-%d", w, i), principal); err != nil {
+					record(fmt.Errorf("worker %d BindAlias %d: %w", w, i, err))
+				}
+				// Re-binding the shared alias concurrently must be idempotent for its owner.
+				if w == 0 {
+					if err := st.BindAlias(ctx, "https://auth.example.test", "shared-sub", principal); err != nil {
+						record(fmt.Errorf("worker 0 rebind shared: %w", err))
+					}
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	for _, err := range errs {
+		t.Errorf("concurrent Open/BindAlias error: %v", err)
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	var version, aliases, tables int
+	if err := st.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("user_version = (%d, %v), want %d", version, err, SchemaVersion)
+	}
+	if err := st.DB().QueryRowContext(ctx, `SELECT count(*) FROM principal_aliases`).Scan(&aliases); err != nil {
+		t.Fatalf("count aliases: %v", err)
+	}
+	if aliases != workers*aliasesPerWorker+1 {
+		t.Fatalf("alias count = %d, want %d", aliases, workers*aliasesPerWorker+1)
+	}
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('grants','invites','bench_collaborators','router_keys','router_approvals','memory_drafts')`,
+	).Scan(&tables); err != nil || tables != 6 {
+		t.Fatalf("v2 table count = (%d, %v), want 6", tables, err)
+	}
+}
+
+func TestDSNUsesImmediateTxLock(t *testing.T) {
+	if dsn := buildSQLiteDSN("/var/lib/anvil-bench/provisioner/control.db"); !strings.Contains(dsn, "_txlock=immediate") {
+		t.Fatalf("DSN %q missing _txlock=immediate", dsn)
+	}
+}
+
+// createV1Database builds a Schema v1 control.db populated with representative rows.
+func createV1Database(t *testing.T, dbPath string, extraBenchSQL string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir v1 state dir: %v", err)
+	}
+	raw, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("open raw v1 db: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	ctx := context.Background()
+	stmts := []string{
+		schemaV1SQL,
+		`INSERT INTO principals (principal_id, username, disabled, created_at) VALUES
+			('` + testAlicePrincipal + `', 'alice', 0, '2026-12-01T00:00:00Z'),
+			('` + testBobPrincipal + `', 'bob', 1, '2026-12-02T00:00:00Z')`,
+		`INSERT INTO principal_aliases (issuer, subject, principal_id, active) VALUES
+			('https://auth.example.test', 'alice-sub', '` + testAlicePrincipal + `', 1)`,
+		`INSERT INTO benches (sandbox_id, owner_principal, track, workspace_name, port, phase, image_digest, memory_attached, updated_at) VALUES
+			('alice', '` + testAlicePrincipal + `', 'guest', 'guest-alice', 18473, 'Ready', 'sha256:1111', 1, '2026-12-03T00:00:00Z')`,
+		`INSERT INTO volume_receipts (sandbox_id, volume_name, fs_uuid, image_path, mount_target, owner_principal) VALUES
+			('alice', 'vol-alice', '11111111-2222-3333-4444-555555555555', '/var/lib/anvil-bench/volumes/alice.ext4', '/sandbox/data', '` + testAlicePrincipal + `')`,
+		`INSERT INTO backup_snapshots (snapshot_id, sandbox_id, method, created_at, size_bytes, checksum, status) VALUES
+			('snap-1', 'alice', 'restic', '2026-12-04T00:00:00Z', 4096, 'sha256:abc', 'verified')`,
+		`INSERT INTO revocations (id, sub, sandbox_id, expires_at, reason) VALUES
+			('rev-1', '` + testBobPrincipal + `', 'alice', '2099-01-01T00:00:00Z', 'collaborator removed')`,
+		`INSERT INTO audit_events (at, actor, action, sandbox_id, outcome, detail_json) VALUES
+			('2026-12-05T00:00:00Z', 'operator', 'bench.create', 'alice', 'ok', '{}'),
+			('2026-12-05T00:01:00Z', 'operator', 'bench.check', NULL, 'ok', '{"n":1}'),
+			('2026-12-05T00:02:00Z', 'operator', 'bench.check', 'alice', 'ok', '{"n":2}')`,
+	}
+	if extraBenchSQL != "" {
+		stmts = append(stmts, extraBenchSQL)
+	}
+	stmts = append(stmts, "PRAGMA user_version = 1")
+	for _, stmt := range stmts {
+		if _, err := raw.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed v1 db: %v\n%s", err, stmt)
+		}
+	}
+}
+
+func normalizedSchemaObjects(t *testing.T, sqlDB *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := sqlDB.Query(`
+		SELECT type, name, sql FROM sqlite_master
+		WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+	`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]string)
+	for rows.Next() {
+		var typ, name, ddl string
+		if err := rows.Scan(&typ, &name, &ddl); err != nil {
+			t.Fatalf("scan sqlite_master: %v", err)
+		}
+		out[typ+":"+name] = strings.Join(strings.Fields(strings.ReplaceAll(ddl, `"`, "")), " ")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate sqlite_master: %v", err)
+	}
+	return out
+}
+
+func TestMigrateV1ToV2PreservesDataAndMatchesFreshSchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state", "control.db")
+	createV1Database(t, dbPath, "")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v1 database: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var version, fk int
+	if err := st.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		t.Fatalf("user_version after upgrade = (%d, %v), want 2", version, err)
+	}
+	if err := st.DB().QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("foreign_keys after upgrade = (%d, %v), want 1", fk, err)
+	}
+
+	// Data preserved, new columns defaulted.
+	alice, err := st.GetPrincipal(ctx, testAlicePrincipal)
+	if err != nil || alice.Username != "alice" || alice.Role != "member" || alice.Email != "" {
+		t.Fatalf("migrated alice = (%+v, %v)", alice, err)
+	}
+	bob, err := st.GetPrincipal(ctx, testBobPrincipal)
+	if err != nil || !bob.Disabled {
+		t.Fatalf("migrated bob = (%+v, %v), want disabled", bob, err)
+	}
+	if got, err := st.ResolveAlias(ctx, "https://auth.example.test", "alice-sub"); err != nil || got != testAlicePrincipal {
+		t.Fatalf("migrated alias = (%q, %v)", got, err)
+	}
+	bench, err := st.GetBench(ctx, "alice")
+	if err != nil || bench.Port != 18473 || !bench.MemoryAttached || bench.MemoryBankID != "" {
+		t.Fatalf("migrated bench = (%+v, %v)", bench, err)
+	}
+	if rec, err := st.GetVolumeReceipt(ctx, "alice"); err != nil || rec.VolumeName != "vol-alice" {
+		t.Fatalf("migrated volume receipt = (%+v, %v)", rec, err)
+	}
+	if snaps, err := st.ListBackupSnapshots(ctx, "alice"); err != nil || len(snaps) != 1 {
+		t.Fatalf("migrated snapshots = (%+v, %v)", snaps, err)
+	}
+	if revs, err := st.ListActiveRevocations(ctx, time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)); err != nil || len(revs) != 1 {
+		t.Fatalf("migrated revocations = (%+v, %v)", revs, err)
+	}
+	events, err := st.ListAuditEvents(ctx, 0)
+	if err != nil || len(events) != 3 || events[2].Seq != 3 || events[0].SandboxID != "alice" {
+		t.Fatalf("migrated audit events = (%+v, %v)", events, err)
+	}
+
+	// AUTOINCREMENT continues past migrated rows and the FK is gone.
+	seq, err := st.AppendAuditEvent(ctx, AuditEvent{Actor: "operator", Action: "bench.check", SandboxID: "ghost-bench", Outcome: "ok"})
+	if err != nil || seq != 4 {
+		t.Fatalf("post-migration audit seq = (%d, %v), want 4", seq, err)
+	}
+	// Append-only triggers are recreated on the rebuilt table.
+	if _, err := st.DB().ExecContext(ctx, `DELETE FROM audit_events WHERE seq = 1`); err == nil {
+		t.Fatal("DELETE on migrated audit_events succeeded, want append-only trigger error")
+	}
+	// Immutable binding triggers are recreated on rebuilt benches and principals.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE benches SET owner_principal = ? WHERE sandbox_id = 'alice'`, testBobPrincipal); err == nil {
+		t.Fatal("UPDATE migrated benches.owner_principal succeeded, want trigger error")
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE principals SET principal_id = ? WHERE principal_id = ?`, testOpPrincipal, testBobPrincipal); err == nil {
+		t.Fatal("UPDATE migrated principals.principal_id succeeded, want trigger error")
+	}
+	// The dropped-and-recreated cross-table volume trigger still enforces owner matching.
+	if _, err := st.EnsurePrincipal(ctx, testOpPrincipal, "operator"); err != nil {
+		t.Fatalf("EnsurePrincipal operator: %v", err)
+	}
+	if err := st.CreateBench(ctx, Bench{SandboxID: "op", OwnerPrincipal: testOpPrincipal, Track: "operator", WorkspaceName: "op", Port: 8799, Phase: "Ready"}); err != nil {
+		t.Fatalf("CreateBench op: %v", err)
+	}
+	if err := st.RecordVolumeReceipt(ctx, VolumeReceipt{
+		SandboxID: "op", VolumeName: "vol-op", FSUUID: "22222222-2222-3333-4444-555555555555",
+		ImagePath: "/var/lib/anvil-bench/volumes/op.ext4", MountTarget: "/sandbox/data", OwnerPrincipal: testAlicePrincipal,
+	}); !errors.Is(err, ErrImmutableBinding) {
+		t.Fatalf("mismatched volume owner after migration err = %v, want ErrImmutableBinding", err)
+	}
+	// FKs still reference the rebuilt parents.
+	if _, err := st.DB().ExecContext(ctx, `DELETE FROM benches WHERE sandbox_id = 'alice'`); err == nil {
+		t.Fatal("DELETE referenced migrated bench succeeded, want FK RESTRICT error")
+	}
+	if _, err := st.DB().ExecContext(ctx, `
+		INSERT INTO benches (sandbox_id, owner_principal, track, workspace_name, port, phase, updated_at)
+		VALUES ('..', ?, 'guest', 'x', 1, 'Ready', '2026-12-26T03:00:00Z')`, testOpPrincipal); err == nil {
+		t.Fatal("migrated benches accepted sandbox_id '..', want CHECK failure")
+	}
+
+	// The upgraded schema is structurally identical to a fresh v2 schema.
+	fresh, _ := openTestStore(t)
+	upgradedObjs := normalizedSchemaObjects(t, st.DB())
+	freshObjs := normalizedSchemaObjects(t, fresh.DB())
+	if len(upgradedObjs) != len(freshObjs) {
+		t.Fatalf("schema object count upgraded=%d fresh=%d", len(upgradedObjs), len(freshObjs))
+	}
+	for name, ddl := range freshObjs {
+		if upgradedObjs[name] != ddl {
+			t.Fatalf("schema object %s differs after upgrade:\nupgraded: %s\nfresh:    %s", name, upgradedObjs[name], ddl)
+		}
+	}
+
+	// Re-opening is idempotent.
+	if err := st.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-open upgraded db: %v", err)
+	}
+	_ = st2.Close()
+}
+
+func TestMigrateV1ToV2FailsClosedOnNonconformingSandboxID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state", "control.db")
+	createV1Database(t, dbPath, `INSERT INTO benches (sandbox_id, owner_principal, track, workspace_name, port, phase, updated_at)
+		VALUES ('-legacy', '`+testBobPrincipal+`', 'guest', 'guest-bob', 18474, 'Ready', '2026-12-03T00:00:00Z')`)
+
+	if st, err := Open(dbPath); err == nil {
+		_ = st.Close()
+		t.Fatal("Open succeeded on v1 database with nonconforming sandbox_id, want migration failure")
+	} else if !strings.Contains(err.Error(), "v1 -> v2") {
+		t.Fatalf("migration error = %v, want v1 -> v2 context", err)
+	}
+
+	raw, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer func() { _ = raw.Close() }()
+	var version, benches, audits int
+	if err := raw.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 1 {
+		t.Fatalf("user_version after failed migration = (%d, %v), want 1", version, err)
+	}
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM benches").Scan(&benches); err != nil || benches != 2 {
+		t.Fatalf("benches after failed migration = (%d, %v), want 2", benches, err)
+	}
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM audit_events").Scan(&audits); err != nil || audits != 3 {
+		t.Fatalf("audit_events after failed migration = (%d, %v), want 3", audits, err)
+	}
+	var leftovers int
+	if err := raw.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name LIKE '%__v2_rebuild'`).Scan(&leftovers); err != nil || leftovers != 0 {
+		t.Fatalf("rebuild leftovers = (%d, %v), want 0", leftovers, err)
+	}
+}
+
+func TestOpenRefusesUnversionedExistingTables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "control.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	raw, err := sql.Open("sqlite", buildSQLiteDSN(dbPath))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE unknown_data (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	_ = raw.Close()
+	if st, err := Open(dbPath); err == nil {
+		_ = st.Close()
+		t.Fatal("Open succeeded on unversioned database with tables, want refusal")
+	}
+}
+
+func TestRevocationStoreNullableFKFreeAndPrune(t *testing.T) {
+	base := time.Date(2026, 12, 26, 6, 0, 0, 500_000_000, time.UTC)
+	stateDir := filepath.Join(t.TempDir(), "proxy")
+	dbPath := filepath.Join(stateDir, "revocations.db")
+	rs, err := OpenRevocationStore(dbPath, WithClock(func() time.Time { return base }))
+	if err != nil {
+		t.Fatalf("OpenRevocationStore: %v", err)
+	}
+	defer func() { _ = rs.Close() }()
+	ctx := context.Background()
+
+	if info, err := os.Stat(stateDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("revocation state dir mode = (%v, %v), want 0700", info, err)
+	}
+	// Force WAL/SHM creation, then verify 0600 on the database and sidecars after reopen.
+	if err := rs.AddRevocation(ctx, Revocation{ID: "rev-sub", Sub: testAlicePrincipal, ExpiresAt: base.Add(time.Hour), Reason: "account disabled"}); err != nil {
+		t.Fatalf("AddRevocation sub-only: %v", err)
+	}
+	if err := rs.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	rs, err = OpenRevocationStore(dbPath, WithClock(func() time.Time { return base }))
+	if err != nil {
+		t.Fatalf("re-open revocation store: %v", err)
+	}
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = (%v, %v), want 0600", p, info, err)
+		}
+	}
+
+	// FK-free: sub/sandbox_id need no local principals or benches.
+	var fkCount int
+	if err := rs.DB().QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_list('revocations')`).Scan(&fkCount); err != nil || fkCount != 0 {
+		t.Fatalf("revocations foreign keys = (%d, %v), want 0", fkCount, err)
+	}
+
+	for _, rev := range []Revocation{
+		{ID: "rev-sandbox", SandboxID: "ghost-bench", ExpiresAt: base.Add(30 * time.Minute), Reason: "bench revoked"},
+		{ID: "rev-both", Sub: testBobPrincipal, SandboxID: "alice", ExpiresAt: base.Add(10 * time.Minute), Reason: "collaborator removed"},
+		{ID: "rev-subsecond-active", Sub: testOpPrincipal, ExpiresAt: base.Add(200 * time.Millisecond), Reason: "expires later this second"},
+		{ID: "rev-subsecond-expired", Sub: testOpPrincipal, ExpiresAt: base.Add(-300 * time.Millisecond), Reason: "expired earlier this second"},
+		{ID: "rev-expired", SandboxID: "old-bench", ExpiresAt: base.Add(-2 * time.Second), Reason: "old"},
+	} {
+		if err := rs.AddRevocation(ctx, rev); err != nil {
+			t.Fatalf("AddRevocation(%s): %v", rev.ID, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		rev  Revocation
+		want error
+	}{
+		{Revocation{ID: "rev-neither", ExpiresAt: base.Add(time.Hour), Reason: "x"}, ErrInvalidInput},
+		{Revocation{ID: "rev-bad-sub", Sub: "human:short", ExpiresAt: base.Add(time.Hour), Reason: "x"}, ErrInvalidPrincipal},
+		{Revocation{ID: "rev-dotdot", SandboxID: "..", ExpiresAt: base.Add(time.Hour), Reason: "x"}, ErrInvalidInput},
+		{Revocation{ID: "rev-long", SandboxID: strings.Repeat("a", 49), ExpiresAt: base.Add(time.Hour), Reason: "x"}, ErrInvalidInput},
+		{Revocation{ID: "rev-noexp", Sub: testAlicePrincipal, Reason: "x"}, ErrInvalidInput},
+		{Revocation{ID: "rev-sub", Sub: testAlicePrincipal, ExpiresAt: base.Add(time.Hour), Reason: "dup"}, ErrConflict},
+	} {
+		if err := rs.AddRevocation(ctx, tc.rev); !errors.Is(err, tc.want) {
+			t.Fatalf("AddRevocation(%s) err = %v, want %v", tc.rev.ID, err, tc.want)
+		}
+	}
+	// SQL CHECKs mirror the Go validation for raw writers.
+	for _, args := range [][]any{
+		{"raw-neither", nil, nil},
+		{"raw-bad-sub", "alice", nil},
+		{"raw-dot", nil, "."},
+		{"raw-slash", nil, "a/b"},
+	} {
+		if _, err := rs.DB().ExecContext(ctx, `
+			INSERT INTO revocations (id, sub, sandbox_id, expires_at, reason, created_at)
+			VALUES (?, ?, ?, '2099-01-01T00:00:00Z', 'raw', '2026-12-26T00:00:00Z')
+		`, args...); err == nil {
+			t.Fatalf("raw revocation insert %v succeeded, want CHECK failure", args)
+		}
+	}
+
+	active, err := rs.ListActiveRevocations(ctx, base)
+	if err != nil {
+		t.Fatalf("ListActiveRevocations: %v", err)
+	}
+	var ids []string
+	for _, r := range active {
+		ids = append(ids, r.ID)
+	}
+	wantIDs := []string{"rev-subsecond-active", "rev-both", "rev-sandbox", "rev-sub"}
+	if strings.Join(ids, ",") != strings.Join(wantIDs, ",") {
+		t.Fatalf("active revocations = %v, want %v", ids, wantIDs)
+	}
+	if active[2].Sub != "" || active[2].SandboxID != "ghost-bench" || active[3].SandboxID != "" || active[3].Sub != testAlicePrincipal {
+		t.Fatalf("nullable columns not round-tripped: %+v", active)
+	}
+	// Zero now uses the store clock.
+	if viaClock, err := rs.ListActiveRevocations(ctx, time.Time{}); err != nil || len(viaClock) != len(active) {
+		t.Fatalf("ListActiveRevocations(zero) = (%d, %v), want %d", len(viaClock), err, len(active))
+	}
+
+	// Prune removes only rows whose expiry second is strictly before now's second.
+	pruned, err := rs.PruneExpiredRevocations(ctx, base)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneExpiredRevocations = (%d, %v), want 1 (rev-expired)", pruned, err)
+	}
+	var remaining int
+	if err := rs.DB().QueryRowContext(ctx, `SELECT count(*) FROM revocations`).Scan(&remaining); err != nil || remaining != 5 {
+		t.Fatalf("remaining rows = (%d, %v), want 5", remaining, err)
+	}
+	pruned, err = rs.PruneExpiredRevocations(ctx, base.Add(2*time.Hour))
+	if err != nil || pruned != 5 {
+		t.Fatalf("PruneExpiredRevocations(+2h) = (%d, %v), want 5", pruned, err)
+	}
+
+	// Downgrade guard.
+	if _, err := rs.DB().ExecContext(ctx, "PRAGMA user_version = 9"); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	_ = rs.Close()
+	if bad, err := OpenRevocationStore(dbPath); err == nil {
+		_ = bad.Close()
+		t.Fatal("OpenRevocationStore on newer schema succeeded, want refusal")
+	}
+
+	// Unsafe mounts and symlinks fail closed like Open.
+	if bad, err := OpenRevocationStore(filepath.Join(t.TempDir(), "never", "revocations.db"),
+		WithMountDetector(func(string) (string, error) { return "fuse.sshfs", nil })); !errors.Is(err, ErrUnsafeWALMount) {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("OpenRevocationStore on fuse.sshfs err = %v, want ErrUnsafeWALMount", err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if bad, err := OpenRevocationStore(filepath.Join(linkDir, "revocations.db")); !errors.Is(err, ErrSymlinkPath) {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("OpenRevocationStore in symlinked dir err = %v, want ErrSymlinkPath", err)
+	}
+}
+
+func TestStoreRevocationsFilterAndPruneExpired(t *testing.T) {
+	base := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC)
+	st, _ := openTestStore(t, WithClock(func() time.Time { return base }))
+	ctx := context.Background()
+	if _, err := st.EnsurePrincipal(ctx, testAlicePrincipal, "alice"); err != nil {
+		t.Fatalf("EnsurePrincipal: %v", err)
+	}
+	for i, offset := range []time.Duration{-time.Minute, -time.Second, time.Second, time.Hour} {
+		if err := st.AddRevocation(ctx, Revocation{
+			ID: fmt.Sprintf("rev-%d", i), Sub: testAlicePrincipal, ExpiresAt: base.Add(offset), Reason: "test",
+		}); err != nil {
+			t.Fatalf("AddRevocation %d: %v", i, err)
+		}
+	}
+	active, err := st.ListActiveRevocations(ctx, time.Time{})
+	if err != nil || len(active) != 2 || active[0].ID != "rev-2" || active[1].ID != "rev-3" {
+		t.Fatalf("ListActiveRevocations = (%+v, %v), want rev-2, rev-3", active, err)
+	}
+	if n, err := st.PruneExpiredRevocations(ctx, time.Time{}); err != nil || n != 2 {
+		t.Fatalf("Store.PruneExpiredRevocations = (%d, %v), want 2", n, err)
+	}
+}
+
+const ownersHelperEnv = "ANVIL_BENCH_TEST_OWNERS_HELPER"
+
+// TestOwnersMirrorHelperProcess is re-executed as a separate OS process by
+// TestUpdateOwnersMirrorConcurrentWriters to exercise the cross-process flock.
+func TestOwnersMirrorHelperProcess(t *testing.T) {
+	if os.Getenv(ownersHelperEnv) != "1" {
+		t.Skip("helper process only")
+	}
+	path := os.Getenv("OWNERS_PATH")
+	prefix := os.Getenv("OWNERS_PREFIX")
+	for i := 0; i < 10; i++ {
+		key := fmt.Sprintf("%s-%d", prefix, i)
+		if err := UpdateOwnersMirror(path, func(owners map[string]string) error {
+			owners[key] = testBobPrincipal
+			return nil
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "helper update %s: %v\n", key, err)
+			os.Exit(3)
+		}
+	}
+}
+
+func TestUpdateOwnersMirrorConcurrentWriters(t *testing.T) {
+	mirrorDir := filepath.Join(t.TempDir(), "owners-state")
+	mirrorPath := filepath.Join(mirrorDir, "owners.json")
+
+	const procs = 3
+	var cmds []*exec.Cmd
+	for p := 0; p < procs; p++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOwnersMirrorHelperProcess$", "-test.count=1")
+		cmd.Env = append(os.Environ(),
+			ownersHelperEnv+"=1",
+			"OWNERS_PATH="+mirrorPath,
+			fmt.Sprintf("OWNERS_PREFIX=proc%d", p),
+		)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		cmd.Stdout = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start helper: %v", err)
+		}
+		cmds = append(cmds, cmd)
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("helper output: %s", stderr.String())
+			}
+		})
+	}
+
+	const goroutines = 16
+	const perGoroutine = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines*perGoroutine)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < perGoroutine; i++ {
+				key := fmt.Sprintf("g%d-%d", g, i)
+				if err := UpdateOwnersMirror(mirrorPath, func(owners map[string]string) error {
+					owners[key] = testAlicePrincipal
+					return nil
+				}); err != nil {
+					errCh <- err
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("UpdateOwnersMirror: %v", err)
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("helper process: %v", err)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+
+	mirror, err := ReadOwnersMirror(mirrorPath)
+	if err != nil {
+		t.Fatalf("ReadOwnersMirror: %v", err)
+	}
+	if want := goroutines*perGoroutine + procs*10; len(mirror.Owners) != want {
+		t.Fatalf("owners entries = %d, want %d (lost updates)", len(mirror.Owners), want)
+	}
+	for p := 0; p < procs; p++ {
+		if mirror.Owners[fmt.Sprintf("proc%d-9", p)] != testBobPrincipal {
+			t.Fatalf("missing cross-process entry proc%d-9", p)
+		}
+	}
+	lockInfo, err := os.Lstat(filepath.Join(mirrorDir, ".owners.json.lock"))
+	if err != nil || lockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("owners lock = (%v, %v), want 0600", lockInfo, err)
+	}
+
+	// A failing update writes nothing.
+	before, _ := os.ReadFile(mirrorPath)
+	sentinel := errors.New("abort update")
+	if err := UpdateOwnersMirror(mirrorPath, func(owners map[string]string) error {
+		owners["should-not-land"] = testAlicePrincipal
+		return sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("UpdateOwnersMirror abort err = %v, want sentinel", err)
+	}
+	after, _ := os.ReadFile(mirrorPath)
+	if string(before) != string(after) {
+		t.Fatal("owners.json changed after aborted update")
+	}
+	// Invalid entries are rejected without writing.
+	if err := UpdateOwnersMirror(mirrorPath, func(owners map[string]string) error {
+		owners["bad"] = "human:bad"
+		return nil
+	}); !errors.Is(err, ErrInvalidPrincipal) {
+		t.Fatalf("UpdateOwnersMirror invalid principal err = %v, want ErrInvalidPrincipal", err)
+	}
+	if err := UpdateOwnersMirror(mirrorPath, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateOwnersMirror(nil) err = %v, want ErrInvalidInput", err)
+	}
+	// Deletions work and are visible to the next reader.
+	if err := UpdateOwnersMirror(mirrorPath, func(owners map[string]string) error {
+		delete(owners, "g0-0")
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateOwnersMirror delete: %v", err)
+	}
+	if mirror, err := ReadOwnersMirror(mirrorPath); err != nil || mirror.Owners["g0-0"] != "" {
+		t.Fatalf("delete not persisted: (%v, %v)", mirror.Owners["g0-0"], err)
+	}
+
+	// A symlinked lock sidecar is refused without touching the target.
+	symDir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := os.Symlink(victim, filepath.Join(symDir, ".owners.json.lock")); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	if err := UpdateOwnersMirror(filepath.Join(symDir, "owners.json"), func(map[string]string) error { return nil }); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("UpdateOwnersMirror with symlinked lock err = %v, want ErrSymlinkPath", err)
+	}
+	if info, err := os.Stat(victim); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("symlink victim mutated: (%v, %v)", info, err)
+	}
+}
+
+func TestIsUnsafeWALMountTypeExpanded(t *testing.T) {
+	unsafe := []string{
+		"", "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs",
+		"fuse.sshfs", "fuse.s3fs", "fuse.gcsfuse", "fuse.rclone", "fuse.glusterfs", "fuse.ceph-fuse",
+		"glusterfs", "ceph", "lustre", "afs", "ocfs2", "gfs2", "vboxsf", "prl_fs",
+		"FUSE.SSHFS", " Ceph ", "VBoxSF",
+	}
+	safe := []string{"ext4", "xfs", "btrfs", "tmpfs", "overlay", "zfs", "fuse.fuse-overlayfs", "fuseblk"}
+	for _, fsType := range unsafe {
+		if !IsUnsafeWALMountType(fsType) {
+			t.Fatalf("IsUnsafeWALMountType(%q) = false, want true", fsType)
+		}
+	}
+	for _, fsType := range safe {
+		if IsUnsafeWALMountType(fsType) {
+			t.Fatalf("IsUnsafeWALMountType(%q) = true, want false", fsType)
+		}
+	}
+
+	for _, fsType := range []string{"fuse.sshfs", "ceph", "vboxsf", "fuse.gcsfuse", "lustre"} {
+		t.Run(fsType, func(t *testing.T) {
+			newStateDir := filepath.Join(t.TempDir(), "never-created")
+			st, err := Open(filepath.Join(newStateDir, "control.db"), WithMountDetector(func(string) (string, error) {
+				return fsType, nil
+			}))
+			if st != nil {
+				_ = st.Close()
+			}
+			if !errors.Is(err, ErrUnsafeWALMount) {
+				t.Fatalf("Open on %q err = %v, want ErrUnsafeWALMount", fsType, err)
+			}
+			if _, statErr := os.Lstat(newStateDir); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("state dir created despite unsafe mount %q", fsType)
+			}
+		})
+	}
+
+	for magic, want := range map[int64]string{
+		fsMagicCeph:   "ceph",
+		fsMagicLustre: "lustre",
+		fsMagicAFS:    "afs",
+		fsMagicOCFS2:  "ocfs2",
+		fsMagicGFS2:   "gfs2",
+		fsMagicVBoxSF: "vboxsf",
+		fsMagicPrlFS:  "prl_fs",
+	} {
+		got, isUnsafe := unsafeStatfsMagicType(magic)
+		if !isUnsafe || got != want || !IsUnsafeWALMountType(got) {
+			t.Fatalf("unsafeStatfsMagicType(%#x) = (%q, %v), want (%q, true)", magic, got, isUnsafe, want)
+		}
+	}
+	// ext4 magic is not flagged.
+	if _, isUnsafe := unsafeStatfsMagicType(0xEF53); isUnsafe {
+		t.Fatal("ext4 statfs magic flagged unsafe")
+	}
+}
+
+// schemaV1SQL is a frozen copy of the Schema v1 DDL used to exercise the v1 -> v2 upgrade path.
+const schemaV1SQL = `-- Anvil Bench Control-Plane SQLite WAL Schema (v1)
+-- PRAGMA foreign_keys = ON and PRAGMA journal_mode = WAL are enforced by Open
+-- prior to executing this migration inside an atomic transaction.
+
+CREATE TABLE IF NOT EXISTS principals (
+    principal_id TEXT PRIMARY KEY NOT NULL
+        CHECK (
+            length(principal_id) = 70
+            AND substr(principal_id, 1, 6) = 'human:'
+            AND substr(principal_id, 7) NOT GLOB '*[^0-9a-f]*'
+        ),
+    username TEXT NOT NULL
+        CHECK (length(username) >= 1 AND length(username) <= 64 AND username = trim(username)),
+    disabled INTEGER NOT NULL DEFAULT 0
+        CHECK (disabled IN (0, 1)),
+    created_at TEXT NOT NULL
+        CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z')
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_principals_immutable_id
+BEFORE UPDATE ON principals
+FOR EACH ROW
+WHEN NEW.principal_id != OLD.principal_id
+BEGIN
+    SELECT RAISE(ABORT, 'principals.principal_id is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS principal_aliases (
+    issuer TEXT NOT NULL
+        CHECK (length(issuer) >= 1 AND length(issuer) <= 512 AND issuer = trim(issuer)),
+    subject TEXT NOT NULL
+        CHECK (length(subject) >= 1 AND length(subject) <= 512 AND subject = trim(subject)),
+    principal_id TEXT NOT NULL
+        REFERENCES principals(principal_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    active INTEGER NOT NULL DEFAULT 1
+        CHECK (active IN (0, 1)),
+    PRIMARY KEY (issuer, subject)
+);
+
+CREATE INDEX IF NOT EXISTS idx_principal_aliases_principal_id
+    ON principal_aliases(principal_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_principal_aliases_immutable_binding
+BEFORE UPDATE ON principal_aliases
+FOR EACH ROW
+WHEN NEW.principal_id != OLD.principal_id
+BEGIN
+    SELECT RAISE(ABORT, 'principal_aliases.principal_id is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS benches (
+    sandbox_id TEXT PRIMARY KEY NOT NULL
+        CHECK (length(sandbox_id) >= 1 AND length(sandbox_id) <= 64 AND sandbox_id = trim(sandbox_id)),
+    owner_principal TEXT NOT NULL UNIQUE
+        REFERENCES principals(principal_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    track TEXT NOT NULL
+        CHECK (track IN ('operator', 'guest')),
+    workspace_name TEXT NOT NULL
+        CHECK (length(workspace_name) >= 1 AND length(workspace_name) <= 19 AND workspace_name = trim(workspace_name)),
+    port INTEGER NOT NULL
+        CHECK (port >= 0 AND port <= 65535),
+    phase TEXT NOT NULL
+        CHECK (length(phase) >= 1 AND length(phase) <= 64 AND phase = trim(phase)),
+    image_digest TEXT NOT NULL DEFAULT '',
+    memory_attached INTEGER NOT NULL DEFAULT 0
+        CHECK (memory_attached IN (0, 1)),
+    updated_at TEXT NOT NULL
+        CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z')
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_benches_immutable_owner_principal
+BEFORE UPDATE ON benches
+FOR EACH ROW
+WHEN NEW.owner_principal != OLD.owner_principal
+BEGIN
+    SELECT RAISE(ABORT, 'benches.owner_principal is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_benches_immutable_sandbox_id
+BEFORE UPDATE ON benches
+FOR EACH ROW
+WHEN NEW.sandbox_id != OLD.sandbox_id
+BEGIN
+    SELECT RAISE(ABORT, 'benches.sandbox_id is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS volume_receipts (
+    sandbox_id TEXT PRIMARY KEY NOT NULL
+        REFERENCES benches(sandbox_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    volume_name TEXT NOT NULL
+        CHECK (length(volume_name) >= 1 AND length(volume_name) <= 128 AND volume_name = trim(volume_name)),
+    fs_uuid TEXT NOT NULL UNIQUE
+        CHECK (length(fs_uuid) >= 1 AND length(fs_uuid) <= 64 AND fs_uuid = trim(fs_uuid)),
+    image_path TEXT NOT NULL
+        CHECK (length(image_path) >= 1 AND image_path = trim(image_path)),
+    mount_target TEXT NOT NULL
+        CHECK (length(mount_target) >= 1 AND mount_target = trim(mount_target)),
+    size_bytes INTEGER NOT NULL DEFAULT 17179869184
+        CHECK (size_bytes > 0),
+    inode_limit INTEGER NOT NULL DEFAULT 524288
+        CHECK (inode_limit > 0),
+    owner_principal TEXT NOT NULL
+        REFERENCES principals(principal_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_volume_receipts_owner_matches_bench
+BEFORE INSERT ON volume_receipts
+FOR EACH ROW
+WHEN EXISTS (SELECT 1 FROM benches b WHERE b.sandbox_id = NEW.sandbox_id)
+ AND NOT EXISTS (
+    SELECT 1 FROM benches b
+    WHERE b.sandbox_id = NEW.sandbox_id
+      AND b.owner_principal = NEW.owner_principal
+)
+BEGIN
+    SELECT RAISE(ABORT, 'volume_receipts.owner_principal must match benches.owner_principal');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_volume_receipts_immutable_binding
+BEFORE UPDATE ON volume_receipts
+FOR EACH ROW
+WHEN NEW.sandbox_id != OLD.sandbox_id
+   OR NEW.owner_principal != OLD.owner_principal
+   OR NEW.fs_uuid != OLD.fs_uuid
+BEGIN
+    SELECT RAISE(ABORT, 'volume_receipts ownership and fs_uuid bindings are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS backup_snapshots (
+    snapshot_id TEXT PRIMARY KEY NOT NULL
+        CHECK (length(snapshot_id) >= 1 AND length(snapshot_id) <= 128 AND snapshot_id = trim(snapshot_id)),
+    sandbox_id TEXT NOT NULL
+        REFERENCES benches(sandbox_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    method TEXT NOT NULL
+        CHECK (method IN ('xfs-reflink', 'restic', 'borg')),
+    created_at TEXT NOT NULL
+        CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
+    verified_at TEXT
+        CHECK (
+            verified_at IS NULL
+            OR verified_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'
+        ),
+    size_bytes INTEGER NOT NULL
+        CHECK (size_bytes >= 0),
+    checksum TEXT NOT NULL
+        CHECK (length(checksum) >= 1 AND checksum = trim(checksum)),
+    status TEXT NOT NULL
+        CHECK (length(status) >= 1 AND length(status) <= 64 AND status = trim(status))
+);
+
+CREATE INDEX IF NOT EXISTS idx_backup_snapshots_sandbox_id
+    ON backup_snapshots(sandbox_id);
+
+CREATE TABLE IF NOT EXISTS revocations (
+    id TEXT PRIMARY KEY NOT NULL
+        CHECK (length(id) >= 1 AND length(id) <= 128 AND id = trim(id)),
+    sub TEXT NOT NULL
+        REFERENCES principals(principal_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    sandbox_id TEXT
+        REFERENCES benches(sandbox_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+        CHECK (sandbox_id IS NULL OR (length(sandbox_id) >= 1 AND sandbox_id = trim(sandbox_id))),
+    expires_at TEXT NOT NULL
+        CHECK (expires_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
+    reason TEXT NOT NULL
+        CHECK (length(reason) >= 1 AND length(reason) <= 512 AND reason = trim(reason))
+);
+
+CREATE INDEX IF NOT EXISTS idx_revocations_expires_at
+    ON revocations(expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_revocations_sub
+    ON revocations(sub);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL
+        CHECK (at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'),
+    actor TEXT NOT NULL
+        CHECK (length(actor) >= 1 AND length(actor) <= 128 AND actor = trim(actor)),
+    action TEXT NOT NULL
+        CHECK (length(action) >= 1 AND length(action) <= 128 AND action = trim(action)),
+    sandbox_id TEXT
+        REFERENCES benches(sandbox_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+        CHECK (sandbox_id IS NULL OR (length(sandbox_id) >= 1 AND sandbox_id = trim(sandbox_id))),
+    outcome TEXT NOT NULL
+        CHECK (length(outcome) >= 1 AND length(outcome) <= 64 AND outcome = trim(outcome)),
+    detail_json TEXT NOT NULL
+        CHECK (json_valid(detail_json))
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_at
+    ON audit_events(at);
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only: UPDATE is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_events_no_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit_events is append-only: DELETE is forbidden');
+END;
+`
