@@ -4,51 +4,55 @@
 
 ## Summary
 
-Build and ship **`anvil-bench api`** (`127.0.0.1:18468`, per-resource HMAC key, CSRF, SSE) and the **new standalone production frontend (`web/` → `web/dist/` embedded via Go `embed.FS`)** unifying Workbench Launcher + live SSE provisioning, Collaboration Switcher & Invite Hub, **Anvil State RS PRD/Task & Persistent Bot Agent Message Board UI**, and Operator Console (one-screen Create User, Grants, Fleet Ops, Edge & Cert Health), culminating in the end-to-end First-Customer MVP qualification gate.
+Build and ship **`anvil-bench api`** (`127.0.0.1:18468`, per-resource HMAC key, CSRF, SSE), the **standalone Vellum Drafting production frontend (`web/` → `web/dist/` via Go `embed.FS`, React 19 + Vite + TypeScript)**, and the **zero-fork Pi Roam `1.11.0` reskin/bridge plugin (`anvil.bench-shell`)**—unifying Active Bench (origin-isolated runtime viewport + live 6-step SSE cold boot), **State & Swarm Control Room** (`anvil-rs` PRDs/waves + `#seq` Agent Message Board + Persistent Bot Roster), Benches & Invites, tabbed Capabilities, and the admin-only Operator Console (one-screen Create User, Router Approvals, Fleet Ops, Edge & Cert Health), culminating in the First-Customer MVP qualification gate.
 
 ## Problem Statement & Why Now
 
-Even after backend layers are unified, a collection of separate portals, hardcoded `HTTP 202` HTML pages, raw `/_anvil/*` URLs, and CLI-only `users create` commands does not feel like a finished product to first customers. Shipping one dedicated, accessible, strict-CSP frontend embedded in the `anvil-bench` binary turns the entire stack into a cohesive, ready-to-launch product.
+Even after backend layers are unified, fragmented portals, raw `/_anvil/*` URLs, blind meta-refresh provisioning pages, raw JSON proxy errors, and CLI-only `users create` commands do not deliver a finished product to first customers. Shipping one dedicated, strict-CSP, runtime-agnostic Operate shell—styled with **Vellum Drafting** daylight and paired **Blueprint Night** (`DESIGN.md`)—turns the entire stack into a cohesive product that can swap Pi Roam for Hermes without rebuilding UI chrome.
 
 ## Target Users & Journeys
 
-- **First Customer (`member`):** Opens `https://bench.example.test/`, watches real-time SSE provisioning steps, launches their `16 GiB` bench, shares invite links visually, manages `anvil-rs` PRDs/tasks, hires persistent bot swarms, and chats with `@prd-lead`, `@impl-1`, and `@verifier` directly on the live Agent Message Board.
-- **Operator (`admin`):** Creates a new customer account directly in the Operator Console (closing the CLI-only gap), adjusts grants, inspects live `16 GiB` disk/inode usage, triggers Stop/Start/Revoke/Upgrade actions, and monitors tunnel, TLS leaf cert, Connect 24h cert, and backup health.
+- **First Customer (`member`):** Signs in once via Anvil Connect, lands directly on their **Active Bench** when ready (or watches live 6-step SSE provisioning when cold), switches or shares benches via `⌘K` without raw URLs, manages `anvil-rs` PRDs/tasks, hires persistent bot swarms, and coordinates `@prd-lead`, `@impl-1`, and `@verifier` directly on the live Agent Message Board.
+- **Operator (`admin`):** Creates a new customer account directly in the Operator Console (`+ Create user`, closing the CLI-only gap), reviews pending router approvals in a dedicated queue, adjusts grants, inspects live `16 GiB` disk/inode usage, triggers confirmed Start/Stop/Revoke/Upgrade actions, and monitors tunnel, TLS leaf cert, Connect 24h cert, and backup health.
 
 ## Goals
 
-- Serve embedded `web/dist/` static assets and authenticated `/api/v1/*` + SSE routes from `anvil-bench api` using a single per-resource `0600` HMAC key and strict CSRF enforcement.
-- Display live SSE provisioning stages, `16 GiB` storage/inode gauges, runtime toolchain badges, and one-click Open/My Bench/Restart controls in the Workbench Launcher.
-- Display owned and invited benches plus visual invite link creation and one-click switching inside the Collaboration Hub.
-- Display `anvil-rs` PRDs/tasks, persistent bot role/budget cards, worktree badges, transcript links, and an interactive `@mention` composer for the live Agent Message Board.
-- Allow operators to create users, assign grants, stop/start/revoke/upgrade sandboxes, and verify edge/certificate/backup health entirely inside the Operator Console.
+- Serve embedded `web/dist/` static assets and authenticated `/api/v1/*` + SSE routes from `anvil-bench api` using a dedicated per-resource `0600` HMAC key and strict CSRF enforcement.
+- Implement the locked **Vellum Drafting** daylight and **Blueprint Night** visual system (`DESIGN.md`) with persistent top bar (`⌘K` Bench Switcher), amber guest-session banner, collapsible left rail, and clean signed-out recovery card.
+- Isolate the active runtime on `https://runtime.bench.example.test` (`frame-ancestors https://bench.example.test`) over an origin-pinned 6-message `postMessage` bridge so Pi Roam `1.11.0` plugs in zero-fork via `anvil.bench-shell` and future Hermes runtimes drop in cleanly.
+- Render live 6-step SSE provisioning inside Active Bench and Vellum-styled `bench-proxy` HTML interstitials for cross-site invites and `403`/`503` errors—never raw JSON or meta-refresh loops.
+- Deliver the 3-pane **State & Swarm Control Room**, **Benches & Invites**, tabbed **Capabilities** (with idle blur-lock memory edit protection), and admin-only **Operator Console**.
 - Verify the complete end-to-end MVP across two isolated users, SSRF blocks, crash-consistent backup/restore, and desktop/mobile live browser viewports.
 
 ## Non-Goals
 
 - Adding third-party analytics, external CDNs, or browser-side host secrets.
 - Implementing billing, SaaS Stripe checkout, or public anonymous sign-up in v1.0.
-- Implementing multi-node cluster scheduling UI (post-MVP v2.0).
+- Forking upstream Pi Roam frontend bundles or adding multi-node cluster scheduling UI (post-MVP v2.0).
 
 ## Success Metrics & KPIs
 
-- Fresh user onboarding from Operator Console **Create User** to ready `16 GiB` bench + live Agent Message Board requires zero SSH commands.
-- Desktop (`1280×800`) and mobile (`390×844`) browser checks return HTTP `200`, zero console errors, zero horizontal overflow, and strict CSP compliance.
-- Two-user qualification suite passes 100% of isolation, SSRF, revocation, persistence, swarm board, and backup/restore checks.
+- Fresh user onboarding from Operator Console **Create User** to ready `16 GiB` bench + live Agent Message Board requires zero SSH commands and zero raw `/_anvil/*` URLs.
+- Desktop (`1280×800`) and mobile (`390×844`) browser checks return HTTP `200`, `0` console errors, `0px` horizontal overflow, and strict CSP compliance.
+- Two-user qualification suite passes 100% of isolation, SSRF, revocation, persistence, swarm board, bridge handshake, and backup/restore checks.
 
 ## Requirements
 
-- R001: `anvil-bench api` binds loopback `127.0.0.1:18468`, verifies `acai1` using its dedicated per-resource HMAC key (never shared `gateway.env`), enforces CSRF on all mutating `POST`/`PATCH` routes, serves `web/dist/` via Go `embed.FS`, sets strict nonce/hash CSP and `Cache-Control: no-store` on API responses, and implements every endpoint in `contracts/control-api.v1.json`.
-- R002: `web/` builds deterministically into `web/dist/` with zero external CDNs, self-hosted assets, WCAG 2.2 keyboard/ARIA support, and responsive layouts across `1280×800` desktop and `390×844` mobile viewports.
-- R003: The Workbench Launcher displays bench status (`ready`, `provisioning`, `stopped`, `revoked`, `upgrading`), step-by-step SSE provisioning progress (replacing 3-second meta-refresh), `16 GiB` storage/inode meter, active toolchain badges, and Open/My Bench/Restart controls.
-- R004: The Collaboration & Switcher Hub lists owned and invited benches, generates/copies single-origin invite links (`/_anvil/join/<id>/<token>`), shows collaborator state, and performs one-click switching (`/_anvil/switch/<id>`).
-- R005: The **Anvil State & Agent Message Board** workspace displays PRD revisions, open decisions, task waves, persistent bot cards (`@name`, role/provenance badge, worktree mode, model, live `tokensUsed`/`maxTokens`, paused/fallback state, transcript link), and a live SSE Agent Message Board feed with inline `@mention` composer and Hire/Pause/Resume/Budget controls.
-- R006: The Operator Console (strictly gated to `admin`) provides one-screen **Create User** (`username`, `email`, initial grants, password-setup email dispatch), role/grant/disable controls, live fleet table with Stop/Start/Revoke/Upgrade actions, `max_sandboxes` and `/data` free-space gauges, and Edge/Auth/Cert/Backup health indicators.
-- R007: The First-Customer MVP qualification suite validates end-to-end two-user isolation, SSRF denial, live `/chord` revocation, `16 GiB` persistence across restart and upgrade, live `anvil-rs` + persistent bot board coordination, crash-consistent backup/restore drill, and desktop/mobile browser rendering.
+- R001: `anvil-bench api` binds loopback `127.0.0.1:18468`, verifies `acai1` using its dedicated per-resource HMAC key (never shared `gateway.env`), enforces CSRF on all mutating `POST`/`PATCH`/`DELETE` routes, serves `web/dist/` via Go `embed.FS`, sets strict nonce/hash CSP and `Cache-Control: no-store` on API responses, and implements every endpoint in `contracts/control-api.v1.json`.
+- R002: `web/` (**React 19 + Vite + TypeScript**) builds deterministically into `web/dist/` implementing **Vellum Drafting** daylight + **Blueprint Night** (`DESIGN.md`) with zero external CDNs, `>= 4.5:1` WCAG 2.2 AA contrast, `12px` minimum text, `44px` minimum interactive targets, `3px` amber focus rings, persistent shell chrome (`48px` top bar, `⌘K` switcher, amber guest-session banner, collapsible rail, signed-out recovery card), and responsive layouts across `1280×800` desktop and `390×844` mobile viewports.
+- R003: The **Active Bench** workspace lands directly on the ready session (or inline 6-step SSE provisioning when cold/upgrading), displaying the Architectural Title-Block Strip, origin-isolated `runtime.bench.example.test` viewport, toggleable right State & Swarm drawer, and `bench-proxy` HTML interstitials for cross-site invites and plain-language `403`/`503` errors.
+- R004: The **Benches & Invites** and tabbed **Capabilities** workspaces provide `16 GiB` storage/inode meters, toolchain chips, owned/invited bench switching, visual invite link creation/copy/revoke, Router API Keys (model search + `Select all / Clear`, consistent `/v1/models` dirty tracking, one-time reveal), Personal Memory (idle blur-lock preserving unsaved edits across tab switches), CLI/SSH login helpers, and Account links.
+- R005: The 3-pane **State & Swarm Control Room** displays `anvil-rs` PRD revisions, task waves, conflict flags, `#seq` Agent Message Board with 4 primary filter tabs + `More ▾` popover, `<form>` `⌘/Ctrl+Enter` composer with inline `@` autocomplete, `+ Hire role`, `Export replay`, and role-colored Persistent Bot Roster cards with scoped per-bot pending state, inline model switcher, `Open transcript` (`postMessage` deep-link), and `<dialog>`-confirmed `Archive` + `Archived agents` Restore disclosure.
+- R006: The admin-only **Operator Console** (server-enforced `HTTP 403` on `/api/v1/admin/*`) separates **Users & Grants** (search, `+ Create user` modal, collapsed row drawers, dirty-checked inline Save, 0-service allowed when disabled, typed-username `<dialog>` Delete), **Router Approvals**, **Fleet & Storage** (confirmed Start/Stop/Revoke/Upgrade), and **Edge & Health**.
+- R007: The zero-fork Pi Roam `1.11.0` plugin (`anvil.bench-shell`) hides duplicate sign-out/chrome via `HostKeepsSignIn` and `TitleBarView`, applies `'self'`-hosted Elanor CSS variable overrides matching `DESIGN.md`, and enforces strict origin-pinned `window.postMessage` using `RuntimeBridgeMessage`.
+- R008: The First-Customer MVP qualification suite validates end-to-end two-user isolation, SSRF denial, live `/chord` revocation, `16 GiB` persistence across restart and upgrade, live `anvil-rs` + persistent bot board coordination, origin-pinned `postMessage` bridge, crash-consistent backup/restore drill, and desktop/mobile browser rendering.
 
 ## Architecture & Technical Constraints
 
-- Zero Node runtime required in production to serve `web/dist/` (embedded directly into the Go `anvil-bench` binary).
+- Frontend stack locked to **React 19 + Vite + TypeScript** embedded directly into the Go `anvil-bench` binary via `embed.FS` (zero Node runtime required in production).
+- Visual system locked to **Vellum Drafting** daylight + paired **Blueprint Night** (`DESIGN.md`, `PRODUCT.md`, `.impeccable/design.json`).
+- Default post-login landing opens **Active Bench** when `ready` and transitions cleanly through live 6-step SSE provisioning when cold/stopped/upgrading.
+- Control shell (`https://bench.example.test`) and runtime viewport (`https://runtime.bench.example.test`) are strictly origin-isolated (`frame-ancestors https://bench.example.test`) so runtime Service Workers and `localStorage` tokens cannot shadow API routes or CSRF tokens.
 - All `/api/v1/admin/*` routes verify `role === "admin"` server-side on every request; UI hiding is never treated as authorization.
 - External CDNs, third-party fonts, and inline script tags without nonces are forbidden by CSP.
 
@@ -57,33 +61,31 @@ Even after backend layers are unified, a collection of separate portals, hardcod
 - SSE stream disconnects gracefully reconnect with backoff and resume from last seen board `seq`.
 - Mutating requests missing or carrying an invalid CSRF token return `HTTP 403` without invoking backend actions.
 - Non-admin callers hitting `/api/v1/admin/*` return `HTTP 403`.
-- Empty states (zero swarms, zero invites, zero secondary users) render clear next actions rather than blank screens.
+- Cross-site `/_anvil/join/` or `/_anvil/switch/` links and `403`/`503` proxy failures render Vellum-styled HTML recovery pages when `Accept: text/html` is present.
+- Switching browser tabs during Memory Review blurs content after idle timeout without discarding unsaved drafts.
+- Empty states (zero swarms, zero invites, zero filtered posts, zero archived bots) render clear next actions rather than blank screens.
 
 ## Acceptance Criteria
 
 - When `anvil-bench api` serves `web/dist/` and `/api/v1/*`, then valid requests match `contracts/control-api.v1.json`, missing CSRF returns `403`, and non-admin callers hitting `/api/v1/admin/*` receive `403`.
-- When a user opens the Launcher while provisioning runs, then SSE progress events advance step-by-step until the bench reaches `ready` without full-page meta-refresh flicker.
-- When a user opens the State & Swarm Board view, then PRDs/tasks, persistent bot role/budget cards, and live `@mention` posts render and submitting a message posts idempotently with `request_id`.
-- When an operator creates a user and triggers sandbox Stop/Start/Revoke/Upgrade in the Operator Console, then each mutation dispatches through the expected backend contract and refreshes state cleanly.
-- When desktop (`1280×800`) and mobile (`390×844`) qualification tests run against the built frontend, then all views render with HTTP `200`, `0` horizontal overflow, and `0` console errors.
+- When a user opens Active Bench while provisioning runs or hits a cold cross-site invite link, then SSE progress steps advance cleanly without reloads and proxy interstitials render styled HTML with recovery actions.
+- When a user opens Benches & Invites or Capabilities, then invite creation/revocation, model search + `Select all`, and Memory Review blur-lock edit preservation work cleanly.
+- When a user opens the State & Swarm Control Room, then PRDs/tasks, `#seq` filtered board posts with `⌘↵` `@`-autocomplete, scoped per-bot controls, confirm-gated Archive/Restore, and `Open transcript` deep-links work cleanly.
+- When an operator creates a user, approves a router request, or triggers sandbox Start/Stop/Revoke/Upgrade in Operator Console, then each mutation dispatches cleanly with inline feedback and typed confirmation on permanent deletion.
+- When `anvil.bench-shell` loads inside the origin-isolated iframe, then duplicate sign-out/chrome are suppressed, Vellum/Night tokens apply without inline `<style>`, and mismatched `event.origin` `postMessage` frames are rejected.
+- When desktop (`1280×800`) and mobile (`390×844`) qualification tests run against the built frontend, then all 5 workspaces render with HTTP `200`, `0px` horizontal overflow, and `0` console errors.
 
 ## Risks
 
 - Re-rendering high-frequency SSE swarm board updates can cause jank on large boards; virtualize or window post lists and batch state updates.
 - Embedding `web/dist/` inside the Go binary requires keeping committed `web/dist/` output deterministic and clean in CI.
-- Misconfigured CSP could break SSE or styles; test exact response headers inside automated Playwright/Chrome verification.
+- Misconfigured CSP or `frame-ancestors` could block SSE, styles, or embedded runtime framing; test exact response headers inside automated Playwright/Chrome verification.
 
 ## Rollout, Observability & Rollback
 
-- Gate first-customer release on the complete checklist in `docs/design/14-v1-mvp-roadmap.md`.
+- Gate first-customer release on the complete checklist in `docs/design/14-v1-mvp-roadmap.md` and `docs/design/15-web-ui-and-runtime-shell-design.md`.
 - Record UI/admin actions in SQLite `audit_events` with actor principal and outcome.
 - Roll back to prior `anvil-bench` binary release without mutating `control.db` or user volumes.
-
-## Open Questions
-
-- Choose the `web/` frontend stack (React 19 + Vite matching `anvil-state-rs/apps/web` vs. lighter Preact/TypeScript bundle).
-- Should the default landing view after login open the Launcher (`/`) directly or jump into the user's bench when already `ready`?
-- Confirm whether `web/` should include a dark/light theme toggle or follow system color preference automatically.
 
 ## Features
 
@@ -95,15 +97,21 @@ Deliver the loopback HTTP/SSE server embedding `web/dist/` with strict `acai1`, 
 
 ### F002: Dedicated Production Frontend (`web/`)
 
-Deliver the responsive launcher, switcher/invite hub, **Anvil State & Agent Message Board** UI, and Operator Console.
+Deliver the Vellum Drafting Operate shell, Active Bench + SSE provisioning, Benches & Invites, tabbed Capabilities, 3-pane **State & Swarm Control Room**, and admin-only Operator Console.
 
 **Requirements:** R002, R003, R004, R005, R006
 
-### F003: First-Customer MVP End-to-End Qualification
+### F003: Zero-Fork Runtime Reskin & Bridge (`anvil.bench-shell`)
 
-Deliver automated two-user isolation, SSRF, swarm board, backup/restore, and desktop/mobile browser qualification.
+Deliver the thin root-owned Pi Roam `1.11.0` shell plugin and `bench-proxy` HTML interstitials enabling drop-in Hermes parity.
 
 **Requirements:** R007
+
+### F004: First-Customer MVP End-to-End Qualification
+
+Deliver automated two-user isolation, SSRF, swarm board, bridge handshake, backup/restore, and desktop/mobile browser qualification.
+
+**Requirements:** R008
 
 ## Tasks
 
@@ -114,7 +122,7 @@ Deliver automated two-user isolation, SSRF, swarm board, backup/restore, and des
 **Likely files:** internal/api/server.go, internal/api/csrf.go, internal/api/admin.go, internal/api/api_test.go
 **Dependencies:** None
 
-Build the `127.0.0.1:18468` HTTP/SSE server using `internal/crypto` per-resource `acai1` verification, CSRF checks on all mutations, strict CSP + `no-store` headers, Go `embed.FS` serving of `web/dist/`, and every endpoint declared in `contracts/control-api.v1.json`.
+Build the `127.0.0.1:18468` HTTP/SSE server using `internal/crypto` per-resource `acai1` verification, CSRF checks on all mutations, strict CSP + `no-store` headers, Go `embed.FS` serving of `web/dist/`, and every endpoint declared in `contracts/control-api.v1.json` (including `DELETE /me/invites/{id}`, `GET /me/swarms/{id}/replay`, `DELETE /admin/users/{principal}`, and `/admin/approvals`).
 
 **Acceptance criteria:**
 - When valid member and admin requests hit `/api/v1/me/*` and `/api/v1/admin/*`, then responses match `contracts/control-api.v1.json` with strict CSP and `no-store`.
@@ -123,98 +131,115 @@ Build the `127.0.0.1:18468` HTTP/SSE server using `internal/crypto` per-resource
 **Verification:**
 - `go test ./internal/api/...` (covers 1, 2)
 
-### T502: Scaffold standalone `web/` build and strict-CSP design tokens
+### T502: Scaffold Vellum Drafting shell, tokens, and `⌘K` switcher
 
 **Feature:** F002
 **Priority:** high
-**Likely files:** web/package.json, web/index.html, web/src/styles.css, web/src/main.tsx, web/src/api.ts
+**Likely files:** web/package.json, web/index.html, web/src/styles/tokens.css, web/src/components/Shell.tsx, web/src/api.ts
 **Dependencies:** T501
 
-Initialize the standalone frontend build producing deterministic static `web/dist/` bundles with zero external CDNs, responsive grid tokens, accessible focus/ARIA primitives, and typed `bench-api` client helpers.
+Initialize the React 19 + Vite + TypeScript build producing deterministic static `web/dist/` bundles implementing **Vellum Drafting** daylight and **Blueprint Night** (`DESIGN.md`) with zero external CDNs, persistent `48px` Prussian top bar, `⌘K` Bench Switcher dialog, amber guest-session banner, collapsible left rail + mobile bottom tabs, signed-out recovery card, and typed CSRF-aware API client.
 
 **Acceptance criteria:**
-- When `npm --prefix web test` and build run, then static `web/dist/` compiles cleanly with zero external CDN URLs.
-- When `api.ts` sends a mutating request or handles a `403`/`503` response, then it attaches the CSRF token and surfaces structured error messages cleanly.
+- When `npm --prefix web test` and build run, then static `web/dist/` compiles cleanly with zero external CDN URLs and passes contrast/size token checks.
+- When `api.ts` sends a mutating request or handles a `403`/`503` response, then it attaches the CSRF token and surfaces plain-language error messages cleanly.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T503: Build Workbench Launcher with live SSE provisioning and storage meter
+### T503: Build Active Bench viewport and live 6-step SSE provisioning
 
 **Feature:** F002
 **Priority:** high
-**Likely files:** web/src/views/Launcher.tsx, web/src/views/Launcher.test.tsx
+**Likely files:** web/src/views/ActiveBench.tsx, web/src/views/ActiveBench.test.tsx
 **Dependencies:** T502
 
-Implement the customer landing view displaying bench status, step-by-step SSE provisioning progress with reconnect backoff, `16 GiB` disk and `524,288`-inode meters, toolchain badges, and Open/My Bench/Restart actions.
+Implement the default post-login workspace featuring the Architectural Title-Block Strip (`Bench / Owner`, `Runtime Adapter`, `Linked PRD`, `Viewport State`, SVG `Activity Pulse`), origin-isolated `runtime.bench.example.test` iframe + origin-pinned `postMessage` listener, toggleable right State & Swarm drawer, and inline 6-step SSE provisioning progress with reconnect backoff and `Back to Benches` recovery.
 
 **Acceptance criteria:**
-- When `provisioning_progress` SSE events arrive, then step indicators advance cleanly and transition to **Open Bench** on `ready`.
-- When SSE disconnects transiently or storage nears quota, then reconnect backoff engages and warning status renders accessibly.
+- When `provisioning_progress` SSE events arrive, then steps advance cleanly and transition to the ready embedded viewport without page reloads.
+- When the runtime adapter swaps or emits `runtime:active-context`, then the title block updates dynamically without hardcoding `"Pi Roam"`.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T504: Build Collaboration Switcher and Visual Invite Hub
+### T504: Build Benches & Invites and tabbed Capabilities workspaces
 
 **Feature:** F002
 **Priority:** medium
-**Likely files:** web/src/views/Collaborate.tsx, web/src/views/Collaborate.test.tsx
+**Likely files:** web/src/views/Benches.tsx, web/src/views/Capabilities.tsx, web/src/views/Benches.test.tsx
 **Dependencies:** T502
 
-Implement owned and invited bench cards, visual invite link creation and copy controls (`/_anvil/join/<id>/<token>`), collaborator roster, and one-click switching (`/_anvil/switch/<id>`).
+Implement `16 GiB` volume and `524k`-inode meters, toolchain chips, shared guest bench cards, visual invite link create/copy/revoke (`<dialog>`), and tabbed **Capabilities** (Router API Keys with model search/`Select all / Clear` and `/v1/models` dirty fix, Personal Memory idle blur-lock preserving unsaved edits across tab switches, CLI/SSH, and Account).
 
 **Acceptance criteria:**
-- When an owner generates an invite link, then the UI displays the copyable `/_anvil/join/` URL and updates collaborator counts.
-- When the user has zero invites or switches to an unauthorized bench, then clear empty or `403` error states display.
+- When an owner creates or revokes an invite link, then the UI updates active links and displays copyable `/_anvil/join/` paths cleanly.
+- When a user edits a Memory Review draft and simulates a tab blur-lock, then resuming restores the exact unsaved text without data loss.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T505: Build Anvil State PRD/Task and Persistent Bot Agent Message Board UI
+### T505: Build 3-pane State & Swarm Control Room
 
 **Feature:** F002
 **Priority:** critical
 **Likely files:** web/src/views/SwarmBoard.tsx, web/src/views/StatePanel.tsx, web/src/views/SwarmBoard.test.tsx
 **Dependencies:** T502
 
-Implement the integrated `anvil-rs` PRD/task wave panel, persistent bot cards (`@name`, role/provenance badge, worktree mode, model, `tokensUsed`/`maxTokens`, paused/fallback state, transcript link), live SSE Agent Message Board feed with highlighted `@mentions`, idempotent inline composer, and Hire/Pause/Resume/Budget controls.
+Implement the 3-pane `anvil-rs` PRDs/waves + `#seq` Agent Message Board (4 primary filter tabs + `More ▾` popover, `<form>` auto-expanding `<textarea>`, `⌘/Ctrl+Enter` submit, inline `@` autocomplete, `+ Hire role`, `Export replay`) and role-colored Persistent Bot Roster with per-bot scoped pending state, inline model switching, `Open transcript` (`postMessage` deep-link), and `<dialog>`-confirmed `Archive` + `Archived agents` Restore disclosure.
 
 **Acceptance criteria:**
-- When live SSE board posts and budget alerts arrive, then entries appear in monotonic `seq` order with highlighted `@mentions` and updated member token meters.
-- When posting fails or a user hits an unavailable `anvil-rs` backend, then the draft message is preserved and an actionable retry error displays.
+- When live SSE board posts and budget alerts arrive, then entries appear in monotonic `#seq` order with highlighted `@mentions` and updated member token meters.
+- When pausing one bot or archiving/restoring a bot, then sibling controls stay interactive and archive requires confirmation with restore available.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T506: Build Operator Console (Create User, Grants, Fleet Ops, Edge/Cert Health)
+### T506: Build admin-only Operator Console
 
 **Feature:** F002
 **Priority:** critical
 **Likely files:** web/src/views/AdminConsole.tsx, web/src/views/AdminConsole.test.tsx
 **Dependencies:** T502
 
-Implement the admin-only Operator Console with one-screen **Create User** (`username`, `email`, initial grants, password-setup email toggle), role/grant/disable controls, live fleet table with confirmed Stop/Start/Revoke/Upgrade actions, `max_sandboxes` and `/data` free-space gauges, and Edge/Auth/Cert/Backup health cards.
+Implement the 4-tab Operator Console separated from personal tools: **Users & Grants** (search, `+ Create user` modal, collapsed row drawers, dirty-checked inline Save, 0-service allowed when disabled, typed-username `<dialog>` Delete), **Router Approvals**, **Fleet & Storage** (confirmed Start/Stop/Revoke/Upgrade), and **Edge & Health**.
 
 **Acceptance criteria:**
-- When an operator submits **Create User** or triggers a confirmed sandbox `upgrade`, then `bench-api` receives schema-valid JSON and the UI updates status cleanly.
+- When an operator creates a user, approves a router request, or triggers a confirmed sandbox `upgrade`, then `bench-api` receives schema-valid JSON and the UI updates inline state cleanly.
 - When a `403` response is returned for a non-admin session, then the Operator Console displays an access-denied screen without exposing fleet data.
 
 **Verification:**
 - `npm --prefix web test` (covers 1, 2)
 
-### T507: Build First-Customer MVP E2E qualification and viewport suite
+### T507: Build `anvil.bench-shell` reskin plugin and `bench-proxy` HTML interstitials
 
 **Feature:** F003
-**Priority:** critical
-**Likely files:** tests/qualification/test_mvp_e2e.py, tests/qualification/test_ui_viewports.py
-**Dependencies:** T503, T504, T505, T506
+**Priority:** high
+**Likely files:** plugins/anvil-bench-shell/web.tsx, plugins/anvil-bench-shell/theme.css, internal/proxy/interstitials.go, internal/proxy/interstitials_test.go
+**Dependencies:** T501
 
-Author automated E2E qualification verifying two-user isolation, SSRF denial matrix, live WebSocket revocation, `16 GiB` persistence across restart/upgrade, live `anvil-rs` + persistent bot swarm board coordination, crash-consistent backup/restore drill, and `1280×800` / `390×844` browser rendering checks.
+Implement the zero-fork root-owned Pi Roam `1.11.0` plugin using `HostKeepsSignIn`, `TitleBarView` (`home: null`, `account: null`), `'self'`-hosted Elanor CSS overrides for Vellum Drafting / Blueprint Night, and origin-pinned `postMessage`, plus content-negotiated `Accept: text/html` Vellum-styled cross-site invite confirmations and plain-language `403`/`503` recovery pages in `bench-proxy`.
 
 **Acceptance criteria:**
-- When the qualification suite runs against a staging MVP stack, then every isolation, SSRF, revocation, persistence, swarm board, and restore assertion passes.
-- When desktop (`1280×800`) and mobile (`390×844`) viewport checks run, then every view returns HTTP `200`, `0` console errors, and `scrollWidth <= clientWidth`.
+- When `anvil.bench-shell` mounts inside `https://bench.example.test`, then duplicate chrome/sign-out are suppressed and mismatched `event.origin` frames are rejected silently.
+- When a browser sends `Accept: text/html` to a cross-site invite or `503` error path on `bench-proxy`, then styled HTML recovery pages render with zero raw JSON.
+
+**Verification:**
+- `go test ./internal/proxy/...` (covers 2)
+- `npm --prefix plugins/anvil-bench-shell test` (covers 1)
+
+### T508: Build First-Customer MVP E2E qualification and viewport suite
+
+**Feature:** F004
+**Priority:** critical
+**Likely files:** tests/qualification/test_mvp_e2e.py, tests/qualification/test_ui_viewports.py
+**Dependencies:** T503, T504, T505, T506, T507
+
+Author automated E2E qualification verifying two-user isolation, SSRF denial matrix, live WebSocket revocation, `16 GiB` persistence across restart/upgrade, live `anvil-rs` + persistent bot swarm board coordination, origin-pinned `postMessage` bridge, crash-consistent backup/restore drill, and `1280×800` / `390×844` browser rendering checks.
+
+**Acceptance criteria:**
+- When the qualification suite runs against a staging MVP stack, then every isolation, SSRF, revocation, persistence, swarm board, bridge, and restore assertion passes.
+- When desktop (`1280×800`) and mobile (`390×844`) viewport checks run, then all 5 workspaces return HTTP `200`, `0` console errors, and `scrollWidth <= clientWidth`.
 
 **Verification:**
 - `python3 -m unittest discover -s tests/qualification -p "test_mvp_*.py"` (covers 1, 2)

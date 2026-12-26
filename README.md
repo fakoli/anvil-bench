@@ -44,7 +44,7 @@ flowchart LR
 | [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `3` | `draft` | 3 | `anvil-bench proxy`, dedicated-UID host-local `anvil-bench egress` (no `tailscaled`), Caddy renderer, optional Cloudflare / direct ACME, health probes. |
 | [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `2` | `draft` | 3 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + crash-consistent backups, `PiRoamRuntime` images, `anvil.connect`, Track A pairing. |
 | [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `2` | `draft` | 3 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}`, persistent bots + worktrees + budgets, `@mention` Agent Message Board, `internal/swarmbridge`. |
-| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `2` | `draft` | 3 | `anvil-bench api` + embedded `web/dist/`, Launcher/SSE, Switcher/Invites, State/Swarm Board UI, Operator Console, MVP qualification suite. |
+| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `4` | `draft` | 0 | `anvil-bench api` + embedded `web/dist/` (**Vellum Drafting** / **Blueprint Night**), Active Bench/SSE, **State & Swarm Control Room**, Benches/Capabilities, Operator Console, `anvil.bench-shell` plugin, MVP gate. |
 
 ## Design Documents & Contracts
 
@@ -63,6 +63,11 @@ flowchart LR
   - [12 — Contracts and Canonical Data Model](docs/design/12-contracts-and-data-model.md)
   - [13 — Project Structure and v1 Architecture](docs/design/13-project-structure-and-architecture.md)
   - [14 — v1 Foundational to First-Customer MVP Roadmap](docs/design/14-v1-mvp-roadmap.md)
+  - [15 — Unified Web UI and Runtime-Agnostic Shell](docs/design/15-web-ui-and-runtime-shell-design.md)
+
+- **Product & Visual System:**
+  - [`PRODUCT.md`](PRODUCT.md) — Durable product truth, personas, origin-isolation invariants, and accessibility commitments.
+  - [`DESIGN.md`](DESIGN.md) — **Vellum Drafting** daylight and **Blueprint Night** visual system tokens, components, and rules.
 
 - **Machine-Readable Contracts (`contracts/`):**
   - [`bench-manifest.schema.json`](contracts/bench-manifest.schema.json)

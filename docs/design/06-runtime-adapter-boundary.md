@@ -36,7 +36,10 @@ Every runtime adapter implements the same small surface so the core control plan
 | Identity verifier | Root-owned in-container verifier validating Ed25519 `ari1` against `/etc/pi/roam-proxy.pub` and `/etc/pi/sandbox.json`. | `anvil.connect` plugin registered in `SignInProviders`. | Runtime-native auth middleware accepting `X-Anvil-Roam-Identity`. |
 | Capability emitter | Emit immutable model, MCP, and policy config referencing `$ANVIL_ROUTER_KEY` / `$ANVIL_MEMORY_KEY`. | `/etc/pi/{pi,models,mcp}.json` + required plugins. | Hermes home/config + MCP registrations. |
 | Switching & invites *(optional)* | Declare whether single-origin `/_anvil/switch` and `/_anvil/join` redeem routes are supported. | Enabled for guests (`pi.sign-in` clear + `/_pi-roam/sign-in/anvil-connect/redeem`); disabled for `admin_only`. | Optional; owner-only by default. |
+| UI shell & reskinning (`RuntimeUIAdapter`) | Advertise `runtime.ui` capabilities on `GET /api/v1/me/bench`, frame under `frame-ancestors https://bench.example.test`, hide duplicate sign-out/chrome, map CSS variables to `DESIGN.md`, and handle the 6-message `postMessage` bridge. | Zero-fork root-owned `anvil.bench-shell` plugin (`HostKeepsSignIn`, `TitleBarView`, Elanor token override sheet). | `hermes-bench-bridge` (`?embed=1` / `hostOwnsAuth: true`, mapped CSS tokens, same 6 `postMessage` envelopes). |
 | Track A pairing *(optional)* | Bind a designated operator `admin` principal to a host-native instance instead of a guest container. | Supported (`127.0.0.1:8799`, `admin_only: true`, Tailscale Serve `:8461` + fleet `pi-env`). | Optional. |
+
+See [15 — Unified Web UI and Runtime-Agnostic Shell](15-web-ui-and-runtime-shell-design.md) for the complete frontend shell, `postMessage` protocol, and zero-fork Pi Roam reskinning specification.
 
 ## Design Rule for Future Additions
 

@@ -9,3 +9,7 @@ build/
 .anvil-review-cases/
 site/
 .DS_Store
+.impeccable/config.local.json
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/build/

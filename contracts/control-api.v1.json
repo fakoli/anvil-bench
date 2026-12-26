@@ -10,6 +10,7 @@
     { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream." },
     { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches for the switcher hub." },
     { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create an expiring single-origin invite link." },
+    { "method": "DELETE", "path": "/me/invites/{invite_id}", "scope": "member", "csrf": true, "description": "Revoke an existing single-origin invite link." },
     { "method": "GET", "path": "/me/capabilities", "scope": "member", "description": "Personal memory enrollment, scoped router keys, and device-login status." },
     { "method": "GET", "path": "/me/state/prds", "scope": "member", "description": "List Anvil State RS PRDs, revisions, and open decisions in the user bench." },
     { "method": "GET", "path": "/me/state/tasks", "scope": "member", "description": "List task waves, holders, dependencies, and status counts for a PRD." },
@@ -17,9 +18,13 @@
     { "method": "GET", "path": "/me/swarms/{swarm_id}/board/events", "scope": "member", "transport": "sse", "description": "Stream Agent Message Board posts, @mentions, member state, and budgets." },
     { "method": "POST", "path": "/me/swarms/{swarm_id}/board/posts", "scope": "member", "csrf": true, "description": "Post an idempotent message onto the Agent Message Board." },
     { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Hire, pause, resume, archive, or update budget caps for a persistent bot." },
+    { "method": "GET", "path": "/me/swarms/{swarm_id}/replay", "scope": "member", "description": "Export deterministic board.jsonl and members.json replay snapshot." },
     { "method": "GET", "path": "/admin/users", "scope": "admin", "description": "List users, opaque principals, and bench grants." },
     { "method": "POST", "path": "/admin/users", "scope": "admin", "csrf": true, "description": "Create a user account, assign initial grants, and request password setup." },
     { "method": "PATCH", "path": "/admin/users/{principal}", "scope": "admin", "csrf": true, "description": "Update grants, role, or disabled state." },
+    { "method": "DELETE", "path": "/admin/users/{principal}", "scope": "admin", "csrf": true, "description": "Permanently delete a non-operator user account after typed confirmation." },
+    { "method": "GET", "path": "/admin/approvals", "scope": "admin", "description": "List pending router API key access requests." },
+    { "method": "POST", "path": "/admin/approvals/{approval_id}", "scope": "admin", "csrf": true, "description": "Approve or decline a router API key access request." },
     { "method": "GET", "path": "/admin/fleet", "scope": "admin", "description": "Global capacity, edge/auth health, and live sandbox telemetry." },
     { "method": "POST", "path": "/admin/sandboxes/{sandbox_id}/action", "scope": "admin", "csrf": true, "description": "Execute start, stop, revoke, or upgrade (preserving /sandbox/data)." },
     { "method": "GET", "path": "/admin/health", "scope": "admin", "description": "Tunnel, Caddy TLS leaf, Connect 24h cert window, Authelia, backup, and daemon health." }
@@ -54,6 +59,47 @@
         "body": { "type": "string", "minLength": 1, "maxLength": 64000 },
         "kind": { "enum": ["message", "brief", "decision", "review", "budget", "system"] },
         "request_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "RuntimeUICapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "display_name", "version", "embed_url", "capabilities"],
+      "properties": {
+        "adapter": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "embed_url": { "type": "string", "format": "uri" },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["embedded_viewport", "deep_link_conversation", "native_swarm_board", "guest_invites", "theme_sync"],
+          "properties": {
+            "embedded_viewport": { "type": "boolean" },
+            "deep_link_conversation": { "type": "boolean" },
+            "native_swarm_board": { "type": "boolean" },
+            "guest_invites": { "type": "boolean" },
+            "theme_sync": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "RuntimeBridgeMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "payload"],
+      "properties": {
+        "type": {
+          "enum": [
+            "anvil:theme",
+            "anvil:open-conversation",
+            "anvil:focus-worktree",
+            "runtime:ready",
+            "runtime:active-context",
+            "runtime:connection"
+          ]
+        },
+        "payload": { "type": "object" }
       }
     }
   }
