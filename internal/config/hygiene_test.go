@@ -121,7 +121,7 @@ func TestHygieneScannerCatchesPlantedStrings(t *testing.T) {
 		"workspace path":      "cd /da" + "ta/work" + "spaces/x",
 		"private org":         "org fakoli" + "-lab",
 		"tailnet host":        "host box.tail1234.ts" + ".net",
-		"tailnet ip":          "ip 100.100.1.2",
+		"tailnet ip":          "ip 100.100" + ".1.2",
 		"localhost url":       "curl http://local" + "host:8080/",
 		"credential":          "t=ghp_" + strings.Repeat("a", 36),
 		"non-synthetic email": "mail bob@corp" + "mail.io",
