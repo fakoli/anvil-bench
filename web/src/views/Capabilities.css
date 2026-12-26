@@ -49,11 +49,6 @@
   font-weight: 700;
 }
 
-.cap-subtab.active:hover {
-  background: var(--plate-alt);
-  color: var(--ink);
-}
-
 .cap-panel {
   display: flex;
   flex-direction: column;

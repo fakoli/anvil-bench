@@ -89,17 +89,47 @@ const TABS: readonly TabDef[] = [
 
 /**
  * Normalizes a list of /v1/models IDs into a deduplicated, sorted array for
- * deterministic dirty-state comparisons.
+ * deterministic dirty-state comparisons. Safely handles null/non-array Go nil-slice inputs.
  */
-export function normalizeModelSet(models: readonly string[]): string[] {
+export function normalizeModelSet(models: unknown): string[] {
+  if (!Array.isArray(models)) {
+    return [];
+  }
   const unique = new Set<string>();
   for (const model of models) {
+    if (typeof model !== "string") continue;
     const trimmed = model.trim();
     if (trimmed) {
       unique.add(trimmed);
     }
   }
   return Array.from(unique).sort((a, b) => a.localeCompare(b));
+}
+
+function isKeyRevoked(key: Pick<RouterKeySummary, "status">): boolean {
+  return (typeof key.status === "string" ? key.status : "")
+    .trim()
+    .toLowerCase() === "revoked";
+}
+
+function normalizeRouterKey(key: RouterKeySummary): RouterKeySummary {
+  return {
+    ...key,
+    status: typeof key.status === "string" ? key.status : "",
+    allowed_models: normalizeModelSet(key.allowed_models),
+  };
+}
+
+function normalizeCapabilitiesPayload(
+  raw: CapabilitiesPayload
+): CapabilitiesPayload {
+  return {
+    ...raw,
+    available_models: normalizeModelSet(raw?.available_models),
+    router_keys: Array.isArray(raw?.router_keys)
+      ? raw.router_keys.map(normalizeRouterKey)
+      : [],
+  };
 }
 
 /**
@@ -152,7 +182,7 @@ export function isSafeCapabilityUrl(url: string | undefined): boolean {
 }
 
 function isExternalHttpsUrl(url: string): boolean {
-  return url.startsWith("https://");
+  return /^https:\/\//i.test(url);
 }
 
 function maskSecret(secret: string): string {
@@ -261,11 +291,18 @@ export function Capabilities({
 
   // Router API Keys state (strictly personal)
   const [routerKeys, setRouterKeys] = useState<RouterKeySummary[]>([]);
+  const routerKeysRef = useRef<RouterKeySummary[]>([]);
+  routerKeysRef.current = routerKeys;
   const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
+  const selectedKeyIdRef = useRef<string | null>(null);
+  selectedKeyIdRef.current = selectedKeyId;
+  const scopeSaveOpRef = useRef<number>(0);
   const [baselineModels, setBaselineModels] = useState<string[]>([]);
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [modelSearch, setModelSearch] = useState<string>("");
-  const [savingScope, setSavingScope] = useState<boolean>(false);
+  const [savingScopeKeyIds, setSavingScopeKeyIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [newKeyLabel, setNewKeyLabel] = useState<string>("");
   const [creatingKey, setCreatingKey] = useState<boolean>(false);
   const [routerActionError, setRouterActionError] = useState<string | null>(null);
@@ -298,18 +335,21 @@ export function Capabilities({
       setLoading(true);
       setLoadError(null);
       try {
-        const res = (await context.api.getMyCapabilities(
+        const raw = (await context.api.getMyCapabilities(
           signal
         )) as CapabilitiesPayload;
         if (signal?.aborted) return;
+        const res = normalizeCapabilitiesPayload(raw);
         setCapabilities(res);
-        const keys = Array.isArray(res.router_keys) ? res.router_keys : [];
+        const keys = res.router_keys;
         setRouterKeys(keys);
 
-        const activeKey =
-          keys.find((k) => k.status.toLowerCase() === "active") ?? keys[0] ?? null;
-        setSelectedKeyId(activeKey ? activeKey.key_id : null);
-        const initialAllowed = normalizeModelSet(activeKey?.allowed_models ?? []);
+        scopeSaveOpRef.current += 1;
+        const activeKey = keys.find((k) => !isKeyRevoked(k)) ?? null;
+        const nextKeyId = activeKey ? activeKey.key_id : null;
+        selectedKeyIdRef.current = nextKeyId;
+        setSelectedKeyId(nextKeyId);
+        const initialAllowed = normalizeModelSet(activeKey?.allowed_models);
         setBaselineModels(initialAllowed);
         setSelectedModels(initialAllowed);
       } catch (err) {
@@ -403,55 +443,76 @@ export function Capabilities({
   );
 
   const activeKeyCount = useMemo(
-    () =>
-      routerKeys.filter((k) => k.status.trim().toLowerCase() !== "revoked")
-        .length,
+    () => routerKeys.filter((k) => !isKeyRevoked(k)).length,
     [routerKeys]
   );
 
-  const selectedKey = useMemo(
-    () => routerKeys.find((k) => k.key_id === selectedKeyId) ?? null,
-    [routerKeys, selectedKeyId]
+  const selectedKey = useMemo(() => {
+    const found = routerKeys.find((k) => k.key_id === selectedKeyId) ?? null;
+    return found && !isKeyRevoked(found) ? found : null;
+  }, [routerKeys, selectedKeyId]);
+
+  const isSelectedKeySavingScope = Boolean(
+    selectedKey && savingScopeKeyIds.has(selectedKey.key_id)
+  );
+  const anyScopeSaving = savingScopeKeyIds.size > 0;
+
+  const handleSelectKeyForEditing = useCallback(
+    (key: RouterKeySummary) => {
+      if (isKeyRevoked(key) || savingScopeKeyIds.has(key.key_id)) return;
+      scopeSaveOpRef.current += 1;
+      selectedKeyIdRef.current = key.key_id;
+      setSelectedKeyId(key.key_id);
+      const normalized = normalizeModelSet(key.allowed_models);
+      setBaselineModels(normalized);
+      setSelectedModels(normalized);
+      setRouterActionError(null);
+    },
+    [savingScopeKeyIds]
   );
 
-  const handleSelectKeyForEditing = useCallback((key: RouterKeySummary) => {
-    setSelectedKeyId(key.key_id);
-    const normalized = normalizeModelSet(key.allowed_models);
-    setBaselineModels(normalized);
-    setSelectedModels(normalized);
-    setRouterActionError(null);
-  }, []);
-
-  const handleToggleModel = useCallback((model: string) => {
-    setSelectedModels((prev) => {
-      const next = new Set(prev);
-      if (next.has(model)) {
-        next.delete(model);
-      } else {
-        next.add(model);
-      }
-      return normalizeModelSet(Array.from(next));
-    });
-  }, []);
+  const handleToggleModel = useCallback(
+    (model: string) => {
+      if (isSelectedKeySavingScope) return;
+      setSelectedModels((prev) => {
+        const next = new Set(prev);
+        if (next.has(model)) {
+          next.delete(model);
+        } else {
+          next.add(model);
+        }
+        return normalizeModelSet(Array.from(next));
+      });
+    },
+    [isSelectedKeySavingScope]
+  );
 
   const handleSelectAllFiltered = useCallback(() => {
-    if (filteredModels.length === 0) return;
+    if (filteredModels.length === 0 || isSelectedKeySavingScope) return;
     setSelectedModels((prev) =>
       normalizeModelSet([...prev, ...filteredModels])
     );
-  }, [filteredModels]);
+  }, [filteredModels, isSelectedKeySavingScope]);
 
   const handleClearFiltered = useCallback(() => {
-    if (filteredModels.length === 0) return;
+    if (filteredModels.length === 0 || isSelectedKeySavingScope) return;
     const filteredSet = new Set(filteredModels);
     setSelectedModels((prev) =>
       normalizeModelSet(prev.filter((model) => !filteredSet.has(model)))
     );
-  }, [filteredModels]);
+  }, [filteredModels, isSelectedKeySavingScope]);
 
   const handleSaveModelScope = useCallback(async () => {
-    if (!isModelScopeDirty || savingScope) return;
+    if (
+      !selectedKey ||
+      isKeyRevoked(selectedKey) ||
+      !isModelScopeDirty ||
+      savingScopeKeyIds.has(selectedKey.key_id)
+    ) {
+      return;
+    }
     setRouterActionError(null);
+    const targetKeyId = selectedKey.key_id;
     const normalized = normalizeModelSet(selectedModels);
 
     if (!onUpdateRouterKeyModels) {
@@ -461,33 +522,37 @@ export function Capabilities({
       return;
     }
 
-    setSavingScope(true);
+    const opId = ++scopeSaveOpRef.current;
+    setSavingScopeKeyIds((prev) => {
+      const next = new Set(prev);
+      next.add(targetKeyId);
+      return next;
+    });
+
     try {
-      const updated = await Promise.resolve(
+      const updatedRaw = await Promise.resolve(
         onUpdateRouterKeyModels({
-          key_id: selectedKeyId,
+          key_id: targetKeyId,
           allowed_models: normalized,
         })
       );
-      if (updated) {
-        setRouterKeys((prev) =>
-          prev.map((item) => (item.key_id === updated.key_id ? updated : item))
-        );
-        const committed = normalizeModelSet(updated.allowed_models);
+      const updated = updatedRaw ? normalizeRouterKey(updatedRaw) : null;
+      const committed = updated ? updated.allowed_models : normalized;
+
+      setRouterKeys((prev) =>
+        prev.map((item) =>
+          item.key_id === targetKeyId
+            ? updated ?? { ...item, allowed_models: committed }
+            : item
+        )
+      );
+
+      if (
+        selectedKeyIdRef.current === targetKeyId &&
+        scopeSaveOpRef.current === opId
+      ) {
         setBaselineModels(committed);
         setSelectedModels(committed);
-      } else {
-        if (selectedKeyId) {
-          setRouterKeys((prev) =>
-            prev.map((item) =>
-              item.key_id === selectedKeyId
-                ? { ...item, allowed_models: normalized }
-                : item
-            )
-          );
-        }
-        setBaselineModels(normalized);
-        setSelectedModels(normalized);
       }
       context.notify("Saved /v1/models allowlist.", "ok");
     } catch (err) {
@@ -495,17 +560,26 @@ export function Capabilities({
         err,
         "Unable to save /v1/models allowlist."
       );
-      setRouterActionError(message);
+      if (
+        selectedKeyIdRef.current === targetKeyId &&
+        scopeSaveOpRef.current === opId
+      ) {
+        setRouterActionError(message);
+      }
       context.notify(message, "error");
     } finally {
-      setSavingScope(false);
+      setSavingScopeKeyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(targetKeyId);
+        return next;
+      });
     }
   }, [
     context,
     isModelScopeDirty,
     onUpdateRouterKeyModels,
-    savingScope,
-    selectedKeyId,
+    savingScopeKeyIds,
+    selectedKey,
     selectedModels,
   ]);
 
@@ -513,7 +587,7 @@ export function Capabilities({
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
       const trimmedLabel = newKeyLabel.trim();
-      if (!trimmedLabel || creatingKey) return;
+      if (!trimmedLabel || creatingKey || oneTimeReveal !== null) return;
       setRouterActionError(null);
 
       if (!onCreateRouterKey) {
@@ -532,22 +606,27 @@ export function Capabilities({
             allowed_models: normalized,
           })
         );
-        setRouterKeys((prev) => [created.key, ...prev]);
-        setSelectedKeyId(created.key.key_id);
-        const committed = normalizeModelSet(created.key.allowed_models);
-        setBaselineModels(committed);
-        setSelectedModels(committed);
+        const normalizedKey = normalizeRouterKey(created.key);
+        setRouterKeys((prev) => [normalizedKey, ...prev]);
+        scopeSaveOpRef.current += 1;
+        selectedKeyIdRef.current = normalizedKey.key_id;
+        setSelectedKeyId(normalizedKey.key_id);
+        setBaselineModels(normalizedKey.allowed_models);
+        setSelectedModels(normalizedKey.allowed_models);
         setNewKeyLabel("");
 
-        if (!dismissedRevealIdsRef.current.has(created.key.key_id)) {
+        if (!dismissedRevealIdsRef.current.has(normalizedKey.key_id)) {
           setOneTimeReveal({
-            keyId: created.key.key_id,
-            label: created.key.label,
+            keyId: normalizedKey.key_id,
+            label: normalizedKey.label,
             plaintextKey: created.plaintext_key,
             revealed: false,
           });
         }
-        context.notify(`Created router API key "${created.key.label}".`, "ok");
+        context.notify(
+          `Created router API key "${normalizedKey.label}".`,
+          "ok"
+        );
       } catch (err) {
         const { message } = toPlainError(
           err,
@@ -559,7 +638,14 @@ export function Capabilities({
         setCreatingKey(false);
       }
     },
-    [context, creatingKey, newKeyLabel, onCreateRouterKey, selectedModels]
+    [
+      context,
+      creatingKey,
+      newKeyLabel,
+      onCreateRouterKey,
+      oneTimeReveal,
+      selectedModels,
+    ]
   );
 
   const handleDismissOneTimeReveal = useCallback(() => {
@@ -594,11 +680,24 @@ export function Capabilities({
 
     try {
       await Promise.resolve(onRevokeRouterKey(target.key_id));
-      setRouterKeys((prev) =>
-        prev.map((item) =>
-          item.key_id === target.key_id ? { ...item, status: "revoked" } : item
-        )
+      const updatedKeys = routerKeysRef.current.map((item) =>
+        item.key_id === target.key_id ? { ...item, status: "revoked" } : item
       );
+      routerKeysRef.current = updatedKeys;
+      setRouterKeys(updatedKeys);
+      if (selectedKeyIdRef.current === target.key_id) {
+        scopeSaveOpRef.current += 1;
+        const nextActiveKey =
+          updatedKeys.find((item) => !isKeyRevoked(item)) ?? null;
+        const nextId = nextActiveKey ? nextActiveKey.key_id : null;
+        const nextAllowed = nextActiveKey
+          ? normalizeModelSet(nextActiveKey.allowed_models)
+          : [];
+        selectedKeyIdRef.current = nextId;
+        setSelectedKeyId(nextId);
+        setBaselineModels(nextAllowed);
+        setSelectedModels(nextAllowed);
+      }
       setOneTimeReveal((prev) => {
         if (prev && prev.keyId === target.key_id) {
           dismissedRevealIdsRef.current.add(prev.keyId);
@@ -982,7 +1081,10 @@ export function Capabilities({
                             type="button"
                             className="btn btn-sm"
                             onClick={handleSelectAllFiltered}
-                            disabled={filteredModels.length === 0}
+                            disabled={
+                              filteredModels.length === 0 ||
+                              isSelectedKeySavingScope
+                            }
                           >
                             Select all
                           </button>
@@ -990,7 +1092,10 @@ export function Capabilities({
                             type="button"
                             className="btn btn-sm"
                             onClick={handleClearFiltered}
-                            disabled={filteredModels.length === 0}
+                            disabled={
+                              filteredModels.length === 0 ||
+                              isSelectedKeySavingScope
+                            }
                           >
                             Clear
                           </button>
@@ -1026,6 +1131,7 @@ export function Capabilities({
                                     <input
                                       type="checkbox"
                                       checked={checked}
+                                      disabled={isSelectedKeySavingScope}
                                       onChange={() => handleToggleModel(model)}
                                     />
                                     <span>{model}</span>
@@ -1045,10 +1151,16 @@ export function Capabilities({
                             type="button"
                             className="btn btn-primary"
                             onClick={() => void handleSaveModelScope()}
-                            disabled={!isModelScopeDirty || savingScope}
-                            aria-busy={savingScope}
+                            disabled={
+                              !selectedKey ||
+                              !isModelScopeDirty ||
+                              isSelectedKeySavingScope
+                            }
+                            aria-busy={isSelectedKeySavingScope}
                           >
-                            {savingScope ? "Saving…" : "Save model scope"}
+                            {isSelectedKeySavingScope
+                              ? "Saving…"
+                              : "Save model scope"}
                           </button>
                         </div>
                       </>
@@ -1099,6 +1211,7 @@ export function Capabilities({
                           className="btn btn-primary"
                           disabled={
                             creatingKey ||
+                            oneTimeReveal !== null ||
                             newKeyLabel.trim().length === 0 ||
                             selectedModels.length === 0
                           }
@@ -1107,6 +1220,12 @@ export function Capabilities({
                           {creatingKey ? "Creating…" : "Create API key"}
                         </button>
                       </div>
+                      {oneTimeReveal !== null && (
+                        <span className="hint">
+                          Dismiss the current one-time key reveal above before
+                          creating another key.
+                        </span>
+                      )}
                     </form>
 
                     {routerKeys.length === 0 ? (
@@ -1120,10 +1239,13 @@ export function Capabilities({
                     ) : (
                       <div className="cap-key-list">
                         {routerKeys.map((key) => {
-                          const isRevoked =
-                            key.status.trim().toLowerCase() === "revoked";
+                          const isRevoked = isKeyRevoked(key);
                           const isRevoking = revokingKeyIds.has(key.key_id);
-                          const isSelected = key.key_id === selectedKeyId;
+                          const isSelected =
+                            !isRevoked && key.key_id === selectedKeyId;
+                          const normalizedModels = normalizeModelSet(
+                            key.allowed_models
+                          );
                           return (
                             <article
                               key={key.key_id}
@@ -1140,14 +1262,14 @@ export function Capabilities({
                                       : "stamp"
                                   }
                                 >
-                                  {key.status}
+                                  {key.status || "unknown"}
                                 </span>
                               </div>
                               <div className="cap-key-meta">
                                 <span>{key.key_id}</span>
                                 <span>
-                                  {key.allowed_models.length} model
-                                  {key.allowed_models.length === 1 ? "" : "s"}
+                                  {normalizedModels.length} model
+                                  {normalizedModels.length === 1 ? "" : "s"}
                                 </span>
                                 <span>
                                   Created {formatTimestamp(key.created_at)}
@@ -1156,15 +1278,13 @@ export function Capabilities({
                                   Last used {formatTimestamp(key.last_used_at)}
                                 </span>
                               </div>
-                              {key.allowed_models.length > 0 && (
+                              {normalizedModels.length > 0 && (
                                 <div className="chip-list">
-                                  {normalizeModelSet(key.allowed_models).map(
-                                    (model) => (
-                                      <span key={model} className="chip">
-                                        {model}
-                                      </span>
-                                    )
-                                  )}
+                                  {normalizedModels.map((model) => (
+                                    <span key={model} className="chip">
+                                      {model}
+                                    </span>
+                                  ))}
                                 </div>
                               )}
                               <div className="cap-actions">
@@ -1175,7 +1295,7 @@ export function Capabilities({
                                     onClick={() =>
                                       handleSelectKeyForEditing(key)
                                     }
-                                    disabled={isRevoking}
+                                    disabled={isRevoking || anyScopeSaving}
                                     aria-label={`Edit model scope for ${key.label}`}
                                   >
                                     {isSelected

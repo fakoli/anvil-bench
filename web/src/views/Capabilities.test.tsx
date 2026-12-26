@@ -566,4 +566,158 @@ describe("Capabilities workspace", () => {
       screen.getByText(/temporarily unavailable/i)
     ).toBeTruthy();
   });
+
+  it("F1: disables model scope controls and Edit scope while a save is in flight", async () => {
+    let resolveSave!: () => void;
+    const onUpdateRouterKeyModels = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    renderCapabilities({ onUpdateRouterKeyModels });
+    await screen.findByText(/Allowed \/v1\/models scope/i);
+
+    // Toggle openai/gpt-5.4 and click Save
+    const checkbox = screen.getByLabelText("openai/gpt-5.4") as HTMLInputElement;
+    fireEvent.click(checkbox);
+    const saveBtn = screen.getByRole("button", { name: /Save model scope/i });
+    fireEvent.click(saveBtn);
+
+    // While saving: checkboxes, Select all/Clear, and Edit scope buttons are disabled
+    await waitFor(() => {
+      expect(checkbox.disabled).toBe(true);
+      expect(
+        (screen.getByRole("button", { name: /^Select all$/i }) as HTMLButtonElement)
+          .disabled
+      ).toBe(true);
+      expect(
+        (
+          screen.getByRole("button", {
+            name: /Edit model scope for CI Runner/i,
+          }) as HTMLButtonElement
+        ).disabled
+      ).toBe(true);
+    });
+
+    await act(async () => {
+      resolveSave();
+    });
+
+    await waitFor(() => {
+      expect(checkbox.disabled).toBe(false);
+      expect(
+        (
+          screen.getByRole("button", {
+            name: /Edit model scope for CI Runner/i,
+          }) as HTMLButtonElement
+        ).disabled
+      ).toBe(false);
+    });
+  });
+
+  it("F2: excludes revoked keys on load and reassigns selection after revoking the active key", async () => {
+    // 1. All keys revoked on initial load -> none selected, Save disabled
+    renderCapabilities({}, () =>
+      Promise.resolve({
+        ...SAMPLE_CAPABILITIES,
+        router_keys: [{ ...KEY_ALPHA, status: "revoked" }],
+      })
+    );
+    await screen.findByText(/Allowed \/v1\/models scope/i);
+    expect(
+      screen.queryByText(/Editing scope for "Workstation CLI"/i)
+    ).toBeNull();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: /Save model scope/i,
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+
+    // 2. Revoking currently selected active key switches editor to next active key
+    cleanup();
+    const onRevokeRouterKey = vi.fn().mockResolvedValue(undefined);
+    renderCapabilities({ onRevokeRouterKey });
+    await screen.findByText(/Editing scope for "Workstation CLI"/i);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Revoke router key Workstation CLI/i })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke key$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Editing scope for "CI Runner"/i)
+      ).toBeTruthy();
+    });
+    expect(screen.getByText("1 of 4 selected")).toBeTruthy();
+  });
+
+  it("F3: handles Go nil-slice null allowed_models and available_models without crashing", async () => {
+    renderCapabilities({}, () =>
+      Promise.resolve({
+        ...SAMPLE_CAPABILITIES,
+        available_models: null as unknown as string[],
+        router_keys: [
+          {
+            ...KEY_ALPHA,
+            allowed_models: null as unknown as string[],
+          },
+        ],
+      })
+    );
+
+    await screen.findByText(/No \/v1\/models available/i);
+    expect(screen.getByText("Workstation CLI")).toBeTruthy();
+    expect(screen.getByText("0 models")).toBeTruthy();
+  });
+
+  it("F5 & F6: handles uppercase HTTPS links and blocks creating a second key while oneTimeReveal is undismissed", async () => {
+    const onCreateRouterKey = vi.fn().mockResolvedValue({
+      key: {
+        key_id: "rk-f6-01",
+        label: "First Key",
+        allowed_models: ["deepseek/v4.1", "qwen/qwen3-coder"],
+        status: "active",
+        created_at: "2026-12-26T12:10:00Z",
+      },
+      plaintext_key: "anv_synth_first_key_000001",
+    });
+
+    renderCapabilities({ onCreateRouterKey }, () =>
+      Promise.resolve({
+        ...SAMPLE_CAPABILITIES,
+        account_url: "HTTPS://auth.example.test/settings",
+      })
+    );
+
+    await screen.findByLabelText(/New key label/i);
+    fireEvent.change(screen.getByLabelText(/New key label/i), {
+      target: { value: "First Key" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create API key/i }));
+
+    await screen.findByTestId("one-time-key-value");
+    fireEvent.change(screen.getByLabelText(/New key label/i), {
+      target: { value: "Second Key" },
+    });
+    const createBtn = screen.getByRole("button", {
+      name: /Create API key/i,
+    }) as HTMLButtonElement;
+    expect(createBtn.disabled).toBe(true);
+    expect(
+      screen.getByText(/Dismiss the current one-time key reveal above/i)
+    ).toBeTruthy();
+
+    // Switch to Account tab -> uppercase HTTPS link opens in new tab safely
+    fireEvent.click(screen.getByRole("tab", { name: /Account/i }));
+    const link = screen.getByRole("link", {
+      name: /Manage password & passkeys/i,
+    });
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+  });
 });
