@@ -3,7 +3,9 @@ package egress
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +15,14 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/fakoli/anvil-bench/internal/config"
 )
@@ -28,7 +33,27 @@ const (
 	TransportHostBridge = config.EgressTransportHostBridge // "host-bridge" (optional)
 
 	DefaultUnixSocketMode os.FileMode = 0o660
-	maxUnixSocketPathLen              = 107
+
+	// maxUnixSocketPathLen is the portable sun_path budget for configured
+	// socket paths (BSD/macOS sockaddr_un holds 104 bytes).
+	maxUnixSocketPathLen = 104
+	// linuxSunPathMax is the Linux sun_path limit (108 bytes incl. NUL) used
+	// only for internal staging paths.
+	linuxSunPathMax = 107
+	// unixSocketURLPrefix is the optional manifest scheme (unix:///abs/path).
+	unixSocketURLPrefix = "unix://"
+	// staleSocketProbeTimeout bounds the liveness probe of an existing socket.
+	staleSocketProbeTimeout = 250 * time.Millisecond
+
+	// DefaultMaxConcurrentTunnels bounds simultaneous CONNECT tunnels so a
+	// flood cannot exhaust file descriptors; saturation returns HTTP 503.
+	DefaultMaxConcurrentTunnels = 512
+	// MaxDialCandidates caps how many validated A/AAAA addresses are dialed
+	// for a single request, all within one overall DialTimeout budget.
+	MaxDialCandidates = 4
+
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = 1 * time.Second
 
 	DefaultDialTimeout           = 10 * time.Second
 	DefaultReadHeaderTimeout     = 10 * time.Second
@@ -62,6 +87,15 @@ type Config struct {
 	// Ignored in "unix-socket" mode where kernel 0660 permissions control access.
 	AllowedPeerIPs []string
 
+	// SocketGroup optionally names the Unix group (or numeric GID) granted
+	// access to the 0660 socket in "unix-socket" mode. The group is applied
+	// inside a 0700 staging directory before the socket is published.
+	SocketGroup string
+
+	// MaxConcurrentTunnels bounds simultaneous CONNECT tunnels (default 512).
+	// Requests beyond the limit fail fast with HTTP 503.
+	MaxConcurrentTunnels int
+
 	// Resolver injects DNS A/AAAA resolution (defaults to net.DefaultResolver).
 	Resolver Resolver
 
@@ -73,7 +107,8 @@ type Config struct {
 	// os.Stderr). Never includes query strings, tokens, cookies, or headers.
 	LogOutput io.Writer
 
-	// Optional timeout and header size bounds.
+	// Optional timeout and header size bounds. DialTimeout is the overall
+	// budget for dialing up to MaxDialCandidates addresses of one target.
 	DialTimeout           time.Duration
 	DNSLookupTimeout      time.Duration
 	ReadHeaderTimeout     time.Duration
@@ -124,12 +159,20 @@ type Proxy struct {
 	logMu  sync.Mutex
 	logOut io.Writer
 
-	mu            sync.Mutex
-	listener      net.Listener
-	createdSocket string
-	activeConns   map[net.Conn]struct{}
-	closed        bool
-	tunnelWG      sync.WaitGroup
+	// tunnelSem bounds concurrent CONNECT tunnels (MaxConcurrentTunnels).
+	tunnelSem chan struct{}
+
+	// lookupGroup and chownFn are injectable for tests.
+	lookupGroup func(name string) (int, error)
+	chownFn     func(path string, uid, gid int) error
+
+	mu                sync.Mutex
+	listener          net.Listener
+	createdSocket     string
+	createdSocketInfo os.FileInfo
+	activeConns       map[net.Conn]struct{}
+	closed            bool
+	tunnelWG          sync.WaitGroup
 }
 
 type dialTargetContextKey struct{}
@@ -167,8 +210,13 @@ func New(cfg Config) (*Proxy, error) {
 	var peerAllowlist *PeerAllowlist
 	switch cfg.Transport {
 	case TransportUnixSocket:
-		if err := validateUnixSocketPath(cfg.BindAddr); err != nil {
+		normalized, err := NormalizeUnixSocketPath(cfg.BindAddr)
+		if err != nil {
 			return nil, err
+		}
+		cfg.BindAddr = normalized
+		if cfg.SocketGroup != strings.TrimSpace(cfg.SocketGroup) || strings.ContainsAny(cfg.SocketGroup, "/:\x00") {
+			return nil, fmt.Errorf("%w: invalid socket group %q", ErrInvalidBindAddr, cfg.SocketGroup)
 		}
 	case TransportHostBridge:
 		if err := validateBridgeBindAddr(cfg.BindAddr); err != nil {
@@ -204,6 +252,9 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.MaxHeaderBytes <= 0 {
 		cfg.MaxHeaderBytes = DefaultMaxHeaderBytes
 	}
+	if cfg.MaxConcurrentTunnels <= 0 {
+		cfg.MaxConcurrentTunnels = DefaultMaxConcurrentTunnels
+	}
 
 	filter, err := NewFilter(cfg.AllowedPorts, cfg.Resolver, cfg.DNSLookupTimeout)
 	if err != nil {
@@ -230,6 +281,9 @@ func New(cfg Config) (*Proxy, error) {
 		peerAllowlist: peerAllowlist,
 		dialFn:        dialFn,
 		logOut:        logOut,
+		tunnelSem:     make(chan struct{}, cfg.MaxConcurrentTunnels),
+		lookupGroup:   lookupSocketGroupGID,
+		chownFn:       os.Lchown,
 		activeConns:   make(map[net.Conn]struct{}),
 	}
 
@@ -287,12 +341,13 @@ func (p *Proxy) Listen() (net.Listener, error) {
 
 	switch p.cfg.Transport {
 	case TransportUnixSocket:
-		ln, err := listenUnixSocket(p.cfg.BindAddr, DefaultUnixSocketMode)
+		ln, info, err := p.bindUnixSocket(p.cfg.BindAddr, DefaultUnixSocketMode)
 		if err != nil {
 			return nil, err
 		}
 		p.listener = ln
 		p.createdSocket = p.cfg.BindAddr
+		p.createdSocketInfo = info
 		return ln, nil
 
 	case TransportHostBridge:
@@ -356,6 +411,8 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
+	socketInfo := p.createdSocketInfo
+	p.createdSocketInfo = nil
 	p.mu.Unlock()
 
 	srvErr := p.server.Shutdown(ctx)
@@ -382,7 +439,7 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	}
 
 	if socketPath != "" {
-		removeSocketIfSocket(socketPath)
+		removeOwnedUnixSocket(socketPath, socketInfo)
 	}
 
 	if srvErr != nil {
@@ -403,6 +460,8 @@ func (p *Proxy) Close() error {
 	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
+	socketInfo := p.createdSocketInfo
+	p.createdSocketInfo = nil
 	p.mu.Unlock()
 
 	srvErr := p.server.Close()
@@ -417,12 +476,26 @@ func (p *Proxy) Close() error {
 	p.tunnelWG.Wait()
 
 	if socketPath != "" {
-		removeSocketIfSocket(socketPath)
+		removeOwnedUnixSocket(socketPath, socketInfo)
 	}
 	if srvErr != nil {
 		return srvErr
 	}
 	return lnErr
+}
+
+// tryAcquireTunnelSlot reserves one CONNECT tunnel slot without blocking.
+func (p *Proxy) tryAcquireTunnelSlot() bool {
+	select {
+	case p.tunnelSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Proxy) releaseTunnelSlot() {
+	<-p.tunnelSem
 }
 
 func (p *Proxy) beginTunnel(clientConn, upstreamConn net.Conn) bool {
@@ -480,6 +553,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, peer string, start time.Time) {
+	// Bound concurrent tunnels before any DNS lookup or upstream dial so a
+	// flood fails fast with 503 instead of exhausting file descriptors.
+	if !p.tryAcquireTunnelSlot() {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Connection", "close")
+		p.writeDeny(w, r.Method, peer, "", 0, http.StatusServiceUnavailable, DenyReasonTunnelLimit, start)
+		return
+	}
+	defer p.releaseTunnelSlot()
+
 	if r.URL == nil || r.URL.Scheme != "" || r.URL.User != nil || r.URL.Path != "" || r.URL.RawQuery != "" || r.URL.Fragment != "" {
 		p.writeDeny(w, r.Method, peer, "", 0, http.StatusBadRequest, DenyReasonInvalidRequest, start)
 		return
@@ -784,6 +867,11 @@ func (p *Proxy) dialValidatedFromContext(ctx context.Context, _, _ string) (net.
 
 // dialValidatedTarget dials ONLY the pre-validated public unicast IP literals
 // in target.ResolvedAddrs, never passing a DNS hostname to DialContext.
+//
+// At most MaxDialCandidates addresses are attempted, sequentially, within a
+// single overall DialTimeout budget: each attempt receives an equal share of
+// the remaining budget, so N blackholed records can never stall a request for
+// N * DialTimeout.
 func (p *Proxy) dialValidatedTarget(ctx context.Context, target *Target) (net.Conn, string, error) {
 	if target == nil || len(target.ResolvedAddrs) == 0 {
 		return nil, "", ErrDNSEmpty
@@ -792,12 +880,33 @@ func (p *Proxy) dialValidatedTarget(ctx context.Context, target *Target) (net.Co
 		return nil, "", ErrDisallowedPort
 	}
 
-	portStr := strconv.Itoa(target.Port)
-	var lastErr error
-	for _, addr := range target.ResolvedAddrs {
-		// Defense in depth: re-check before every dial attempt.
+	candidates := target.ResolvedAddrs
+	if len(candidates) > MaxDialCandidates {
+		candidates = candidates[:MaxDialCandidates]
+	}
+	// Defense in depth: re-check every candidate before dialing any of them.
+	for _, addr := range candidates {
 		if !IsPublicUnicastIP(addr) {
 			return nil, "", ErrDisallowedIP
+		}
+	}
+
+	budget := p.cfg.DialTimeout
+	if budget <= 0 {
+		budget = DefaultDialTimeout
+	}
+	budgetCtx, cancelBudget := context.WithTimeout(ctx, budget)
+	defer cancelBudget()
+	deadline, _ := budgetCtx.Deadline()
+
+	portStr := strconv.Itoa(target.Port)
+	var lastErr error
+	for i, addr := range candidates {
+		if err := budgetCtx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			break
 		}
 		network := "tcp4"
 		if addr.Is6() {
@@ -805,19 +914,23 @@ func (p *Proxy) dialValidatedTarget(ctx context.Context, target *Target) (net.Co
 		}
 		literalAddr := net.JoinHostPort(addr.String(), portStr)
 
-		dialCtx := ctx
-		var cancel context.CancelFunc
-		if p.cfg.DialTimeout > 0 {
-			dialCtx, cancel = context.WithTimeout(ctx, p.cfg.DialTimeout)
+		share := time.Until(deadline) / time.Duration(len(candidates)-i)
+		if share <= 0 {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
+			break
 		}
-		conn, err := p.dialFn(dialCtx, network, literalAddr)
-		if cancel != nil {
-			cancel()
-		}
+		attemptCtx, cancelAttempt := context.WithTimeout(budgetCtx, share)
+		conn, err := p.dialFn(attemptCtx, network, literalAddr)
+		cancelAttempt()
 		if err == nil {
 			return conn, addr.String(), nil
 		}
 		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
 	}
 	return nil, "", lastErr
 }
@@ -989,29 +1102,52 @@ func cloneAndStripHopByHop(src http.Header) http.Header {
 
 // --- Bind address validation & Unix socket setup ---
 
-func validateUnixSocketPath(p string) error {
-	trimmed := strings.TrimSpace(p)
-	if trimmed == "" || trimmed != p {
-		return fmt.Errorf("%w: unix socket path must be non-empty without surrounding whitespace", ErrInvalidBindAddr)
+// NormalizeUnixSocketPath accepts either an absolute filesystem path
+// ("/run/anvil-bench/egress/egress.sock") or the manifest URL form
+// ("unix:///run/anvil-bench/egress/egress.sock") and returns the canonical
+// absolute path. It fails closed (ErrInvalidBindAddr) on relative paths,
+// "unix://host/..." authorities, empty, "." or ".." segments, trailing
+// separators, whitespace, control bytes, '?', '#', '%', and paths longer than
+// the portable 104-byte sun_path budget.
+func NormalizeUnixSocketPath(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", fmt.Errorf("%w: unix socket path must be non-empty without surrounding whitespace", ErrInvalidBindAddr)
 	}
-	if strings.IndexByte(p, 0) >= 0 {
-		return fmt.Errorf("%w: unix socket path must not contain NUL bytes", ErrInvalidBindAddr)
-	}
-	if !filepath.IsAbs(p) {
-		return fmt.Errorf("%w: unix socket path %q must be absolute", ErrInvalidBindAddr, p)
-	}
-	if strings.HasSuffix(p, string(os.PathSeparator)) {
-		return fmt.Errorf("%w: unix socket path %q must not end with separator", ErrInvalidBindAddr, p)
-	}
-	if len(p) > maxUnixSocketPathLen {
-		return fmt.Errorf("%w: unix socket path length %d exceeds maximum %d bytes", ErrInvalidBindAddr, len(p), maxUnixSocketPathLen)
-	}
-	for _, seg := range strings.Split(p, string(os.PathSeparator)) {
-		if seg == ".." {
-			return fmt.Errorf("%w: unix socket path %q must not contain parent traversal", ErrInvalidBindAddr, p)
+	for i := 0; i < len(raw); i++ {
+		if c := raw[i]; c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("%w: unix socket path must not contain control or NUL bytes", ErrInvalidBindAddr)
 		}
 	}
-	return nil
+	p := raw
+	if len(p) >= len(unixSocketURLPrefix) && strings.EqualFold(p[:len(unixSocketURLPrefix)], unixSocketURLPrefix) {
+		p = p[len(unixSocketURLPrefix):]
+		if !strings.HasPrefix(p, "/") {
+			return "", fmt.Errorf("%w: unix socket URL %q must be unix:///absolute/path", ErrInvalidBindAddr, raw)
+		}
+	} else if strings.Contains(p, "://") {
+		return "", fmt.Errorf("%w: unsupported socket URL scheme in %q", ErrInvalidBindAddr, raw)
+	}
+	if strings.ContainsAny(p, "?#% \t") {
+		return "", fmt.Errorf("%w: unix socket path %q contains forbidden characters", ErrInvalidBindAddr, raw)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("%w: unix socket path %q must be absolute", ErrInvalidBindAddr, raw)
+	}
+	if strings.HasSuffix(p, "/") {
+		return "", fmt.Errorf("%w: unix socket path %q must not end with separator", ErrInvalidBindAddr, raw)
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		switch seg {
+		case "":
+			return "", fmt.Errorf("%w: unix socket path %q must not contain empty segments", ErrInvalidBindAddr, raw)
+		case ".", "..":
+			return "", fmt.Errorf("%w: unix socket path %q must not contain dot or parent traversal", ErrInvalidBindAddr, raw)
+		}
+	}
+	if len(p) > maxUnixSocketPathLen {
+		return "", fmt.Errorf("%w: unix socket path length %d exceeds maximum %d bytes", ErrInvalidBindAddr, len(p), maxUnixSocketPathLen)
+	}
+	return p, nil
 }
 
 func validateBridgeBindAddr(addr string) error {
@@ -1038,41 +1174,404 @@ func validateBridgeBindAddr(addr string) error {
 	return nil
 }
 
-func listenUnixSocket(socketPath string, mode os.FileMode) (net.Listener, error) {
-	info, err := os.Lstat(socketPath)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: refusing to replace symlink at %q", ErrInvalidBindAddr, socketPath)
-		}
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("%w: refusing to replace non-socket path %q", ErrInvalidBindAddr, socketPath)
-		}
-		if rmErr := os.Remove(socketPath); rmErr != nil {
-			return nil, fmt.Errorf("egress: remove stale socket %q: %w", socketPath, rmErr)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("egress: stat socket path %q: %w", socketPath, err)
-	}
+// socketUmaskMu serializes the process-wide umask change used by the
+// fallback bind path when no staging directory fits inside sun_path.
+var socketUmaskMu sync.Mutex
 
-	ln, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return nil, fmt.Errorf("egress: listen unix %q: %w", socketPath, err)
+// lookupSocketGroupGID resolves a group name (or numeric GID) to a GID.
+func lookupSocketGroupGID(name string) (int, error) {
+	if g, err := user.LookupGroup(name); err == nil {
+		return strconv.Atoi(g.Gid)
 	}
-	if err := os.Chmod(socketPath, mode); err != nil {
-		_ = ln.Close()
-		removeSocketIfSocket(socketPath)
-		return nil, fmt.Errorf("egress: chmod unix socket %q to %#o: %w", socketPath, mode, err)
+	if isAllDigits(name) {
+		gid, err := strconv.Atoi(name)
+		if err == nil && gid >= 0 {
+			return gid, nil
+		}
 	}
-	return ln, nil
+	return -1, fmt.Errorf("unknown group %q", name)
 }
 
-func removeSocketIfSocket(socketPath string) {
+// bindUnixSocket securely binds absPath (already normalized) with the given
+// mode and optional SocketGroup:
+//
+//  1. Every ancestor directory is opened from "/" with openat(O_NOFOLLOW|
+//     O_DIRECTORY), so a symlinked ancestor fails closed.
+//  2. An existing leaf is replaced only when it is a Unix socket whose
+//     liveness probe returns ECONNREFUSED; a live listener, symlink, regular
+//     file, or any other probe error fails closed without unlinking.
+//  3. The socket is bound inside a fresh 0700 staging directory, chowned to
+//     SocketGroup, chmodded to mode, and only then published at absPath with
+//     a no-replace link (so it is never world-accessible, never has the wrong
+//     group, and never clobbers a concurrently created socket).
+//
+// The returned FileInfo identifies the published inode for os.SameFile-checked
+// removal on shutdown.
+func (p *Proxy) bindUnixSocket(absPath string, mode os.FileMode) (*net.UnixListener, os.FileInfo, error) {
+	gid := -1
+	if group := p.cfg.SocketGroup; group != "" {
+		resolved, err := p.lookupGroup(group)
+		if err != nil || resolved < 0 {
+			return nil, nil, fmt.Errorf("%w: resolve socket group %q: %v", ErrInvalidBindAddr, group, err)
+		}
+		gid = resolved
+	}
+
+	dirFD, leaf, err := openVerifiedSocketParent(absPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = syscall.Close(dirFD) }()
+
+	existing, err := inspectSocketLeaf(dirFD, leaf, absPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if existing != nil {
+		if err := removeStaleSocket(dirFD, leaf, absPath, existing); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var randBuf [4]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return nil, nil, fmt.Errorf("egress: generate staging name: %w", err)
+	}
+	stageName := ".e" + hex.EncodeToString(randBuf[:])
+	parentDir := filepath.Dir(absPath)
+	stageDir := filepath.Join(parentDir, stageName)
+	stageSock := filepath.Join(stageDir, "s")
+
+	if len(stageSock) <= linuxSunPathMax {
+		return p.bindViaStagingDir(dirFD, leaf, absPath, stageName, stageSock, mode, gid)
+	}
+	return p.bindWithRestrictiveUmask(absPath, mode, gid)
+}
+
+func (p *Proxy) bindViaStagingDir(dirFD int, leaf, absPath, stageName, stageSock string, mode os.FileMode, gid int) (*net.UnixListener, os.FileInfo, error) {
+	if err := syscall.Mkdirat(dirFD, stageName, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("egress: create 0700 staging dir: %w", err)
+	}
+	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	stageFD, err := openatNoEINTR(dirFD, stageName, dirFlags)
+	if err != nil {
+		_ = unlinkatFlags(dirFD, stageName, atRemoveDir)
+		return nil, nil, fmt.Errorf("egress: open staging dir: %w", err)
+	}
+	// All staging cleanup is anchored to the verified directory fds.
+	cleanupStage := func() {
+		_ = unlinkatFlags(stageFD, "s", 0)
+		_ = syscall.Close(stageFD)
+		_ = unlinkatFlags(dirFD, stageName, atRemoveDir)
+	}
+	// umask can only narrow Mkdirat's mode; enforce exactly 0700.
+	if err := syscall.Fchmodat(dirFD, stageName, 0o700, 0); err != nil {
+		cleanupStage()
+		return nil, nil, fmt.Errorf("egress: chmod staging dir 0700: %w", err)
+	}
+
+	ul, err := listenUnixNoUnlink(stageSock)
+	if err != nil {
+		cleanupStage()
+		return nil, nil, err
+	}
+	fail := func(format string, err error) (*net.UnixListener, os.FileInfo, error) {
+		_ = ul.Close()
+		cleanupStage()
+		return nil, nil, fmt.Errorf(format, err)
+	}
+
+	if gid >= 0 {
+		if err := p.chownFn(stageSock, -1, gid); err != nil {
+			return fail("egress: chown staging socket group: %w", err)
+		}
+	}
+	if err := syscall.Fchmodat(stageFD, "s", uint32(mode.Perm()), 0); err != nil {
+		return fail("egress: chmod staging socket: %w", err)
+	}
+	stageInfo, err := os.Lstat(stageSock)
+	if err != nil {
+		return fail("egress: lstat staging socket: %w", err)
+	}
+
+	// Publish atomically without replacing: linkat(2) fails with EEXIST if
+	// anything appeared at the leaf after the stale check. Filesystems that
+	// cannot hard-link sockets fail closed rather than falling back to a
+	// replacing rename.
+	if err := linkatNoReplace(stageFD, "s", dirFD, leaf); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return fail("%w: socket path was created concurrently", ErrSocketInUse)
+		}
+		return fail("egress: publish socket (atomic no-replace link): %w", err)
+	}
+	cleanupStage()
+
+	info, err := verifyPublishedSocket(absPath, stageInfo, mode, gid)
+	if err != nil {
+		_ = ul.Close()
+		removeOwnedUnixSocket(absPath, stageInfo)
+		return nil, nil, err
+	}
+	return ul, info, nil
+}
+
+// atRemoveDir is Linux AT_REMOVEDIR (identical on every Linux architecture).
+const atRemoveDir = 0x200
+
+// linkatNoReplace hard-links olddirfd/oldname to newdirfd/newname without
+// following symlinks; it never replaces an existing newname (EEXIST).
+func linkatNoReplace(olddirfd int, oldname string, newdirfd int, newname string) error {
+	oldp, err := syscall.BytePtrFromString(oldname)
+	if err != nil {
+		return err
+	}
+	newp, err := syscall.BytePtrFromString(newname)
+	if err != nil {
+		return err
+	}
+	for {
+		_, _, errno := syscall.Syscall6(syscall.SYS_LINKAT,
+			uintptr(olddirfd), uintptr(unsafe.Pointer(oldp)),
+			uintptr(newdirfd), uintptr(unsafe.Pointer(newp)), 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+}
+
+// unlinkatFlags wraps unlinkat(2) with flags (0 or atRemoveDir).
+func unlinkatFlags(dirfd int, name string, flags int) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	for {
+		_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags))
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	}
+}
+
+// bindWithRestrictiveUmask binds directly at absPath under a serialized 0077
+// umask (socket born 0700) when sun_path leaves no room for a staging dir.
+func (p *Proxy) bindWithRestrictiveUmask(absPath string, mode os.FileMode, gid int) (*net.UnixListener, os.FileInfo, error) {
+	socketUmaskMu.Lock()
+	oldUmask := syscall.Umask(0o077)
+	ul, err := listenUnixNoUnlink(absPath)
+	syscall.Umask(oldUmask)
+	socketUmaskMu.Unlock()
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, fmt.Errorf("%w: %v", ErrSocketInUse, err)
+		}
+		return nil, nil, err
+	}
+	bound, err := os.Lstat(absPath)
+	if err != nil {
+		_ = ul.Close()
+		return nil, nil, fmt.Errorf("egress: lstat bound socket: %w", err)
+	}
+	fail := func(format string, err error) (*net.UnixListener, os.FileInfo, error) {
+		_ = ul.Close()
+		removeOwnedUnixSocket(absPath, bound)
+		return nil, nil, fmt.Errorf(format, err)
+	}
+	if gid >= 0 {
+		if err := p.chownFn(absPath, -1, gid); err != nil {
+			return fail("egress: chown socket group: %w", err)
+		}
+	}
+	if err := os.Chmod(absPath, mode); err != nil {
+		return fail("egress: chmod socket: %w", err)
+	}
+	info, err := verifyPublishedSocket(absPath, bound, mode, gid)
+	if err != nil {
+		return fail("%w", err)
+	}
+	return ul, info, nil
+}
+
+func listenUnixNoUnlink(path string) (*net.UnixListener, error) {
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("egress: listen unix %q: %w", path, err)
+	}
+	ul, ok := ln.(*net.UnixListener)
+	if !ok {
+		_ = ln.Close()
+		return nil, fmt.Errorf("%w: unexpected listener type %T", ErrInvalidBindAddr, ln)
+	}
+	// Removal is handled by removeOwnedUnixSocket with inode verification.
+	ul.SetUnlinkOnClose(false)
+	return ul, nil
+}
+
+func verifyPublishedSocket(absPath string, want os.FileInfo, mode os.FileMode, gid int) (os.FileInfo, error) {
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("egress: lstat published socket: %w", err)
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: published path %q is not a Unix socket", ErrInvalidBindAddr, absPath)
+	}
+	if want != nil && !os.SameFile(want, info) {
+		return nil, fmt.Errorf("%w: published socket inode mismatch at %q", ErrInvalidBindAddr, absPath)
+	}
+	if info.Mode().Perm() != mode {
+		return nil, fmt.Errorf("%w: published socket mode %#o != %#o", ErrInvalidBindAddr, info.Mode().Perm(), mode)
+	}
+	if gid >= 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Gid) != gid {
+			return nil, fmt.Errorf("%w: published socket gid %d != %d", ErrInvalidBindAddr, st.Gid, gid)
+		}
+	}
+	return info, nil
+}
+
+// openVerifiedSocketParent walks every directory segment of absPath from "/"
+// with openat(O_NOFOLLOW|O_DIRECTORY) and returns an fd for the parent
+// directory plus the leaf name. Any symlinked or non-directory ancestor
+// fails closed.
+func openVerifiedSocketParent(absPath string) (int, string, error) {
+	segs := strings.Split(strings.TrimPrefix(absPath, "/"), "/")
+	if len(segs) == 0 || segs[len(segs)-1] == "" {
+		return -1, "", fmt.Errorf("%w: empty socket leaf in %q", ErrInvalidBindAddr, absPath)
+	}
+	const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	dirFD, err := openatNoEINTR(-1, "/", dirFlags)
+	if err != nil {
+		return -1, "", fmt.Errorf("%w: open /: %v", ErrInvalidBindAddr, err)
+	}
+	for _, seg := range segs[:len(segs)-1] {
+		next, err := openatNoEINTR(dirFD, seg, dirFlags)
+		if err != nil {
+			symlink := errors.Is(err, syscall.ELOOP)
+			if !symlink && errors.Is(err, syscall.ENOTDIR) {
+				// Distinguish a symlink from a plain non-directory.
+				probe, probeErr := openatNoEINTR(dirFD, seg, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOCTTY)
+				if probeErr == nil {
+					_ = syscall.Close(probe)
+				}
+				symlink = errors.Is(probeErr, syscall.ELOOP)
+			}
+			_ = syscall.Close(dirFD)
+			if symlink {
+				return -1, "", fmt.Errorf("%w: %w: ancestor %q of %q", ErrInvalidBindAddr, ErrSymlinkInSocketPath, seg, absPath)
+			}
+			return -1, "", fmt.Errorf("%w: ancestor %q of %q: %v", ErrInvalidBindAddr, seg, absPath, err)
+		}
+		_ = syscall.Close(dirFD)
+		dirFD = next
+	}
+	return dirFD, segs[len(segs)-1], nil
+}
+
+// inspectSocketLeaf returns (nil, nil) when leaf is absent, the FileInfo when
+// leaf is an existing Unix socket, and an error for symlinks or any other
+// file type.
+func inspectSocketLeaf(dirFD int, leaf, absPath string) (os.FileInfo, error) {
+	fd, err := openatNoEINTR(dirFD, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOCTTY)
+	switch {
+	case err == nil:
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("%w: refusing to replace non-socket path %q", ErrInvalidBindAddr, absPath)
+	case errors.Is(err, syscall.ENOENT):
+		return nil, nil
+	case errors.Is(err, syscall.ELOOP):
+		return nil, fmt.Errorf("%w: %w: refusing to replace symlink at %q", ErrInvalidBindAddr, ErrSymlinkInSocketPath, absPath)
+	case errors.Is(err, syscall.ENXIO):
+		// open(2) on a Unix socket fails with ENXIO; confirm via lstat.
+		info, lerr := os.Lstat(absPath)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("%w: lstat %q: %v", ErrInvalidBindAddr, absPath, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %w: refusing to replace symlink at %q", ErrInvalidBindAddr, ErrSymlinkInSocketPath, absPath)
+		}
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%w: refusing to replace non-socket path %q", ErrInvalidBindAddr, absPath)
+		}
+		return info, nil
+	default:
+		return nil, fmt.Errorf("%w: inspect %q: %v", ErrInvalidBindAddr, absPath, err)
+	}
+}
+
+// removeStaleSocket unlinks an existing socket ONLY when a connect probe
+// returns ECONNREFUSED (no listener). A live listener returns ErrSocketInUse
+// and any other probe failure fails closed; neither unlinks anything.
+func removeStaleSocket(dirFD int, leaf, absPath string, existing os.FileInfo) error {
+	conn, err := net.DialTimeout("unix", absPath, staleSocketProbeTimeout)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("%w: %q has an active listener", ErrSocketInUse, absPath)
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return nil
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("%w: probe existing socket %q: %v", ErrSocketInUse, absPath, err)
+	}
+	current, lerr := os.Lstat(absPath)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%w: re-lstat stale socket %q: %v", ErrInvalidBindAddr, absPath, lerr)
+	}
+	if !os.SameFile(existing, current) || current.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("%w: socket %q changed during stale probe", ErrInvalidBindAddr, absPath)
+	}
+	if err := syscall.Unlinkat(dirFD, leaf); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("egress: remove stale socket %q: %w", absPath, err)
+	}
+	return nil
+}
+
+// removeOwnedUnixSocket unlinks socketPath only if it is still the exact
+// socket inode this process published (os.SameFile), so a socket created by
+// a successor process at the same path is never removed.
+func removeOwnedUnixSocket(socketPath string, owned os.FileInfo) {
+	if socketPath == "" || owned == nil {
+		return
+	}
 	info, err := os.Lstat(socketPath)
 	if err != nil {
 		return
 	}
-	if info.Mode()&os.ModeSocket != 0 && info.Mode()&os.ModeSymlink == 0 {
-		_ = os.Remove(socketPath)
+	if info.Mode()&os.ModeSocket == 0 || info.Mode()&os.ModeSymlink != 0 || !os.SameFile(owned, info) {
+		return
+	}
+	_ = os.Remove(socketPath)
+}
+
+// openatNoEINTR wraps openat(2), retrying on EINTR. dirFD -1 with an
+// absolute path opens relative to "/".
+func openatNoEINTR(dirFD int, name string, flags int) (int, error) {
+	for {
+		var fd int
+		var err error
+		if dirFD < 0 {
+			fd, err = syscall.Open(name, flags, 0)
+		} else {
+			fd, err = syscall.Openat(dirFD, name, flags, 0)
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return fd, err
 	}
 }
 
@@ -1168,6 +1667,7 @@ type LoopbackUDSRelay struct {
 	listener    net.Listener
 	activeConns map[net.Conn]struct{}
 	closed      bool
+	done        chan struct{} // closed by Close; wakes Accept backoff sleeps
 	wg          sync.WaitGroup
 }
 
@@ -1178,9 +1678,11 @@ func NewLoopbackUDSRelay(listenAddr, udsPath string) (*LoopbackUDSRelay, error) 
 	if err := validateLoopbackListenAddr(listenAddr); err != nil {
 		return nil, err
 	}
-	if err := validateUnixSocketPath(udsPath); err != nil {
+	normalizedUDS, err := NormalizeUnixSocketPath(udsPath)
+	if err != nil {
 		return nil, err
 	}
+	udsPath = normalizedUDS
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -1194,6 +1696,7 @@ func NewLoopbackUDSRelay(listenAddr, udsPath string) (*LoopbackUDSRelay, error) 
 		idleTimeout: DefaultTunnelIdleTimeout,
 		listener:    ln,
 		activeConns: make(map[net.Conn]struct{}),
+		done:        make(chan struct{}),
 	}, nil
 }
 
@@ -1224,8 +1727,13 @@ func (r *LoopbackUDSRelay) Serve(ctx context.Context) error {
 	}()
 	defer close(stopDone)
 
+	r.mu.Lock()
+	ln := r.listener
+	r.mu.Unlock()
+
+	var backoff time.Duration
 	for {
-		clientConn, err := r.listener.Accept()
+		clientConn, err := ln.Accept()
 		if err != nil {
 			r.mu.Lock()
 			closed := r.closed
@@ -1234,9 +1742,27 @@ func (r *LoopbackUDSRelay) Serve(ctx context.Context) error {
 				r.wg.Wait()
 				return nil
 			}
+			// Transient failures (EMFILE, ENFILE, ECONNABORTED, ...) must not
+			// kill the relay: back off exponentially (5ms..1s) and retry.
+			// Permanent errors stop the relay.
+			if !isTransientAcceptError(err) {
+				r.wg.Wait()
+				return err
+			}
+			backoff = nextAcceptBackoff(backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+			case <-r.done:
+			}
+			timer.Stop()
+			_ = r.Close()
 			r.wg.Wait()
-			return err
+			return nil
 		}
+		backoff = 0
 
 		// Defense in depth: ensure accepted peer is strictly loopback.
 		if !isLoopbackRemoteAddr(clientConn.RemoteAddr()) {
@@ -1284,6 +1810,9 @@ func (r *LoopbackUDSRelay) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.done != nil {
+		close(r.done)
+	}
 	ln := r.listener
 	conns := make([]net.Conn, 0, len(r.activeConns))
 	for c := range r.activeConns {
@@ -1299,6 +1828,49 @@ func (r *LoopbackUDSRelay) Close() error {
 		_ = c.Close()
 	}
 	return lnErr
+}
+
+// transientAcceptErrnos are accept(2) failures that clear on their own
+// (descriptor or memory pressure, aborted handshakes, interrupts).
+var transientAcceptErrnos = []syscall.Errno{
+	syscall.EMFILE,
+	syscall.ENFILE,
+	syscall.ECONNABORTED,
+	syscall.EAGAIN,
+	syscall.EWOULDBLOCK,
+	syscall.EINTR,
+	syscall.ENOBUFS,
+	syscall.ENOMEM,
+}
+
+// isTransientAcceptError reports whether an Accept error is worth retrying.
+func isTransientAcceptError(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, errno := range transientAcceptErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	var temporary interface{ Temporary() bool }
+	return errors.As(err, &temporary) && temporary.Temporary()
+}
+
+// nextAcceptBackoff doubles prev within [acceptBackoffMin, acceptBackoffMax].
+func nextAcceptBackoff(prev time.Duration) time.Duration {
+	if prev <= 0 {
+		return acceptBackoffMin
+	}
+	next := prev * 2
+	if next > acceptBackoffMax {
+		return acceptBackoffMax
+	}
+	return next
 }
 
 func (r *LoopbackUDSRelay) trackConn(c net.Conn) bool {

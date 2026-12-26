@@ -28,6 +28,7 @@ const (
 	DenyReasonUpstreamFailed      DenyReason = "upstream_failed"
 	DenyReasonProxyClosed         DenyReason = "proxy_closed"
 	DenyReasonTransferInterrupted DenyReason = "transfer_interrupted"
+	DenyReasonTunnelLimit         DenyReason = "tunnel_limit_exceeded"
 )
 
 // Sentinel errors returned by egress configuration and SSRF filtering.
@@ -42,6 +43,8 @@ var (
 	ErrDisallowedIP              = errors.New("egress: destination IP is not public unicast")
 	ErrDNSFailed                 = errors.New("egress: DNS resolution failed")
 	ErrDNSEmpty                  = errors.New("egress: DNS resolution returned no addresses")
+	ErrSocketInUse               = errors.New("egress: unix socket path is served by an active listener")
+	ErrSymlinkInSocketPath       = errors.New("egress: unix socket path traverses a symlink")
 )
 
 // Resolver abstracts DNS resolution for A/AAAA records so tests can inject
@@ -127,11 +130,12 @@ var ipv6GlobalUnicastPrefix = netip.MustParsePrefix("2000::/3")
 
 // Non-public / special-purpose / transition IPv6 prefixes carved out of 2000::/3.
 var deniedIPv6Prefixes = mustParsePrefixes(
-	"2001::/32",     // Teredo tunneling (RFC 4380)
-	"2001:2::/48",   // Benchmarking (RFC 5180)
-	"2001:10::/28",  // Deprecated ORCHID (RFC 4843)
-	"2001:20::/28",  // ORCHIDv2 (RFC 7343)
-	"2001:30::/28",  // Drone Remote ID (RFC 9374)
+	// IETF Protocol Assignments (RFC 2928 / RFC 6890). Covers Teredo
+	// 2001::/32 (RFC 4380), benchmarking 2001:2::/48 (RFC 5180), LISP EID
+	// 2001:5::/32 (RFC 9299), ORCHID 2001:10::/28 (RFC 4843), ORCHIDv2
+	// 2001:20::/28 (RFC 7343), Drone Remote ID 2001:30::/28 (RFC 9374), and
+	// every unallocated sub-block.
+	"2001::/23",
 	"2001:db8::/32", // Documentation (RFC 3849)
 	"2002::/16",     // 6to4 transition (RFC 3056)
 	"3fff::/20",     // Documentation (RFC 9637)
@@ -187,7 +191,8 @@ func buildAllowedPortSet(ports []int) (map[int]struct{}, error) {
 //   - ALL IPv4-mapped IPv6 addresses (::ffff:0:0/96), even when mapping a public IPv4
 //   - RFC1918 private, loopback, link-local/metadata (169.254/16, fe80::/10),
 //     CGNAT (100.64/10), unspecified (0.0.0.0/8, ::), multicast, reserved/TEST-NET/
-//     benchmarking, IPv6 ULA (fc00::/7), ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28),
+//     benchmarking, IPv6 ULA (fc00::/7), IETF protocol assignments (2001::/23,
+//     including EID space 2001:5::/32 and ORCHID/ORCHIDv2 2001:10::/28, 2001:20::/28),
 //     documentation (2001:db8::/32, 3fff::/20), and NAT64/6to4/Teredo transition ranges.
 func IsPublicUnicastIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
