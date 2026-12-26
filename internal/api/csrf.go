@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -500,21 +501,32 @@ func decodeStrictBool(raw json.RawMessage) (bool, error) {
 
 func decodeStrictInt64(raw json.RawMessage) (int64, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0, errors.New("must be an integer, not null")
 	}
-	// Reject floats like 1.5 or scientific notation that json.Unmarshal into int64 might reject inconsistently.
-	var num json.Number
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&num); err != nil {
+	// Accept strictly unquoted JSON integer literals (-?(0|[1-9][0-9]*)).
+	// Rejects quoted numeric strings ("3600"), floats (1.5), exponents (1e3), booleans, etc.
+	idx := 0
+	if trimmed[0] == '-' {
+		idx = 1
+	}
+	if idx >= len(trimmed) {
 		return 0, errors.New("must be an integer")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+	if trimmed[idx] == '0' {
+		if idx+1 != len(trimmed) {
+			return 0, errors.New("must be an integer")
+		}
+	} else if trimmed[idx] >= '1' && trimmed[idx] <= '9' {
+		for i := idx + 1; i < len(trimmed); i++ {
+			if trimmed[i] < '0' || trimmed[i] > '9' {
+				return 0, errors.New("must be an integer")
+			}
+		}
+	} else {
 		return 0, errors.New("must be an integer")
 	}
-	n, err := num.Int64()
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
 	if err != nil {
 		return 0, errors.New("must be an integer")
 	}

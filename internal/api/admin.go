@@ -227,21 +227,10 @@ func (p *ProbeHealthService) GetHealth(ctx context.Context, _ Caller) (AdminHeal
 	return resp, nil
 }
 
-// handleAdmin routes all /api/v1/admin/* requests with server-side role === "admin"
-// enforcement and strict CSRF validation on every mutation BEFORE touching any backend.
+// handleAdmin routes all /api/v1/admin/* requests.
+// Server-side role === "admin" and CSRF validation are enforced by serveAPI
+// before dispatch reaches handleAdmin.
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request, caller Caller) {
-	// Strict server-side authorization gate: non-admin callers ALWAYS receive 403
-	// with zero data leakage, regardless of method, path, or body.
-	if caller.Role != "admin" {
-		s.recordAudit(r.Context(), caller.Principal, "admin.access", "", "denied", map[string]any{
-			"method": r.Method,
-			"path":   r.URL.Path,
-			"reason": "admin_role_required",
-		})
-		writeAPIError(w, http.StatusForbidden, "admin_required", "administrator privileges are required")
-		return
-	}
-
 	rel := strings.TrimPrefix(r.URL.Path, apiBasePath+"/admin")
 
 	switch {
@@ -435,8 +424,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, c
 	}
 
 	// Allow 0 grants ONLY when disabling an existing user (or if already disabled),
-	// and also enforce operator/protected account guards from AdminService state.
-	needExisting := disablingOrDemoting || (req.HasGrant && len(req.Grants) == 0 && req.Disabled == nil)
+	// reject re-enabling a user whose resulting grants would be empty, and enforce
+	// operator/protected account guards from AdminService state.
+	reEnablingWithoutGrants := req.Disabled != nil && !*req.Disabled && !req.HasGrant
+	needExisting := disablingOrDemoting || (req.HasGrant && len(req.Grants) == 0 && req.Disabled == nil) || reEnablingWithoutGrants
 	if needExisting {
 		existing, getErr := s.adminService.GetUser(r.Context(), caller, principal)
 		if getErr != nil {
@@ -453,6 +444,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, c
 		}
 		if req.HasGrant && len(req.Grants) == 0 && req.Disabled == nil && !existing.Disabled {
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", "grants may only be empty when disabling an existing user")
+			return
+		}
+		if reEnablingWithoutGrants && len(existing.Grants) == 0 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", "cannot re-enable user with zero grants; supply at least 1 service in grants")
 			return
 		}
 	}

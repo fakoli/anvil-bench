@@ -623,10 +623,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 8. Serve embedded web/dist/ static files and SPA fallback.
-	if claims != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		_, _, _ = s.csrf.Attach(w, r, claims)
-	}
-	s.serveStatic(w, r)
+	// CSRF cookies/headers are attached strictly on non-cacheable HTML responses
+	// (never on publicly cacheable /assets/* responses).
+	s.serveStatic(w, r, claims)
 }
 
 func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, caller Caller) {
@@ -669,8 +668,9 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request, claims *crypto
 			return
 		}
 	} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// Expose signed CSRF token via header and cookie on safe GET requests (except SSE before streaming).
-		if !isSSERoute(r.URL.Path) {
+		// Expose signed CSRF token via header and cookie on safe GET requests
+		// (skip SSE routes and /me/session, which attaches once in handleMe).
+		if !isSSERoute(r.URL.Path) && r.URL.Path != apiBasePath+"/me/session" {
 			_, _, _ = s.csrf.Attach(w, r, claims)
 		}
 	}
@@ -903,7 +903,7 @@ func writeSSEEvent(w io.Writer, evt BenchEvent) error {
 	}
 
 	var buf bytes.Buffer
-	if id := strings.TrimSpace(evt.ID); id != "" && !strings.ContainsAny(id, "\r\n") {
+	if id, idErr := sanitizeLastEventID(evt.ID); idErr == nil && id != "" {
 		buf.WriteString("id: ")
 		buf.WriteString(id)
 		buf.WriteByte('\n')
@@ -1106,7 +1106,7 @@ func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, calle
 
 // serveStatic serves embedded web/dist/ assets with strict per-response nonce CSP
 // and SPA fallback to index.html for extensionless client-side routes.
-func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "static shell only supports GET and HEAD")
@@ -1118,14 +1118,14 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 
 	// Serve index.html directly for root path.
 	if relPath == "" || relPath == "index.html" {
-		s.serveIndexHTML(w, r)
+		s.serveIndexHTML(w, r, claims)
 		return
 	}
 
 	// Attempt to open exact static asset inside webFS.
 	if data, ok := s.readStaticFile(relPath); ok {
 		if strings.HasSuffix(strings.ToLower(relPath), ".html") {
-			s.writeHTMLWithNonceCSP(w, r, data)
+			s.writeHTMLWithNonceCSP(w, r, claims, data)
 			return
 		}
 		s.setStaticAssetHeaders(w, relPath)
@@ -1149,19 +1149,19 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// SPA fallback for extensionless client-side routes (e.g. /bench, /swarm, /operator).
-	s.serveIndexHTML(w, r)
+	s.serveIndexHTML(w, r, claims)
 }
 
-func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
 	data, ok := s.readStaticFile("index.html")
 	if !ok {
 		writeAPIError(w, http.StatusServiceUnavailable, "frontend_unavailable", "embedded frontend index.html is unavailable")
 		return
 	}
-	s.writeHTMLWithNonceCSP(w, r, data)
+	s.writeHTMLWithNonceCSP(w, r, claims, data)
 }
 
-func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, htmlBytes []byte) {
+func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, htmlBytes []byte) {
 	nonce, err := generateCSPNonce()
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "csp_nonce_error", "failed to generate CSP nonce")
@@ -1170,6 +1170,10 @@ func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, h
 
 	rendered := bytes.ReplaceAll(htmlBytes, []byte(cspNoncePlaceholder), []byte(nonce))
 	csp := buildHTMLCSP(nonce, s.runtimeOrigin)
+
+	if claims != nil {
+		_, _, _ = s.csrf.Attach(w, r, claims)
+	}
 
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/html; charset=utf-8")

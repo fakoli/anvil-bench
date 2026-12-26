@@ -768,6 +768,14 @@ func (h *testHarness) fetchCSRF(sub, role string) string {
 	if sess.CSRFToken != hdrTok {
 		h.t.Fatalf("session body csrf_token mismatch header")
 	}
+	// F3 regression check: /api/v1/me/session must emit exactly ONE Set-Cookie header matching body & header.
+	setCookies := rr.Header().Values("Set-Cookie")
+	if len(setCookies) != 1 {
+		h.t.Fatalf("expected exactly 1 Set-Cookie header on /api/v1/me/session, got %d: %v", len(setCookies), setCookies)
+	}
+	if !strings.HasPrefix(setCookies[0], CSRFCookieName+"="+hdrTok+";") {
+		h.t.Fatalf("Set-Cookie value mismatch: got %q, want prefix %q", setCookies[0], CSRFCookieName+"="+hdrTok+";")
+	}
 	return hdrTok
 }
 
@@ -1358,6 +1366,17 @@ func TestAdminEndpointsStrictJSONAndSafetyGuards(t *testing.T) {
 	if rr := adminReq(http.MethodPatch, "/api/v1/admin/users/"+testBobPrincipal, `{"grants":[],"disabled":true}`); rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 for empty grants when disabling user, got %d (%s)", rr.Code, rr.Body.String())
 	}
+	// F2 regression check: re-enabling a disabled user whose grants are empty without supplying grants must fail (400).
+	if rr := adminReq(http.MethodPatch, "/api/v1/admin/users/"+testBobPrincipal, `{"disabled":false}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when re-enabling disabled user with 0 grants, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	// Re-enabling WITH grants succeeds, and disabling again with 0 grants keeps cleanup path intact.
+	if rr := adminReq(http.MethodPatch, "/api/v1/admin/users/"+testBobPrincipal, `{"disabled":false,"grants":["bench:member"]}`); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 when re-enabling user with non-empty grants, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if rr := adminReq(http.MethodPatch, "/api/v1/admin/users/"+testBobPrincipal, `{"grants":[],"disabled":true}`); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 re-disabling bob with 0 grants, got %d (%s)", rr.Code, rr.Body.String())
+	}
 	// Prevent admin from disabling/demoting self -> 403.
 	if rr := adminReq(http.MethodPatch, "/api/v1/admin/users/"+testAdminPrincipal, `{"disabled":true}`); rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for self-disable, got %d", rr.Code)
@@ -1658,8 +1677,99 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 	if rrAsset.Code != http.StatusOK || !strings.Contains(rrAsset.Body.String(), `console.log("ok")`) {
 		t.Fatalf("expected 200 for existing asset, got %d", rrAsset.Code)
 	}
+	// F1 regression check: publicly cacheable /assets/* must NEVER carry session-specific CSRF headers or Set-Cookie.
+	if got := rrAsset.Header().Get(CSRFHeaderName); got != "" {
+		t.Fatalf("static asset response must not carry %s, got %q", CSRFHeaderName, got)
+	}
+	if cookies := rrAsset.Header().Values("Set-Cookie"); len(cookies) != 0 {
+		t.Fatalf("static asset response must not carry Set-Cookie, got %v", cookies)
+	}
+	// Non-cacheable HTML (index.html / SPA routes) DOES carry CSRF header & cookie + Cache-Control: no-store.
+	if rr1.Header().Get(CSRFHeaderName) == "" || len(rr1.Header().Values("Set-Cookie")) != 1 {
+		t.Fatalf("expected HTML response to carry CSRF header and 1 Set-Cookie, hdr=%q cookies=%v", rr1.Header().Get(CSRFHeaderName), rr1.Header().Values("Set-Cookie"))
+	}
 	if rrMissing := hCustomFS.do(hCustomFS.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/assets/missing.js", "")); rrMissing.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing asset, got %d", rrMissing.Code)
+	}
+}
+
+func TestStrictInt64AndSSEEventIDSanitization(t *testing.T) {
+	// F4 regression check: decodeStrictInt64 rejects quoted numeric strings, floats, exponents, booleans, null.
+	for _, raw := range []string{`"3600"`, `"0"`, `3600.0`, `3600.5`, `1e3`, `true`, `false`, `null`, `01`, `+5`, `""`, `{}`, `[]`} {
+		if _, err := decodeStrictInt64(json.RawMessage(raw)); err == nil {
+			t.Errorf("decodeStrictInt64(%s) expected error, got nil", raw)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{`0`, 0},
+		{`3600`, 3600},
+		{`-42`, -42},
+	} {
+		got, err := decodeStrictInt64(json.RawMessage(tc.raw))
+		if err != nil || got != tc.want {
+			t.Errorf("decodeStrictInt64(%s) = (%d, %v), want (%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	// End-to-end check on POST /api/v1/me/invites rejecting quoted numeric string ttl_seconds.
+	h := newTestHarness(t, 1000)
+	csrfTok := h.fetchCSRF(testAlicePrincipal, "member")
+	reqQuoted := h.newAuthReq(testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/invites", `{"ttl_seconds":"3600"}`)
+	reqQuoted.Header.Set(CSRFHeaderName, csrfTok)
+	if rr := h.do(reqQuoted); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for quoted ttl_seconds, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// F6 regression check: writeSSEEvent omits invalid/overlong/control-char IDs via sanitizeLastEventID.
+	var buf bytes.Buffer
+	if err := writeSSEEvent(&buf, BenchEvent{
+		ID:         strings.Repeat("x", maxLastEventIDLen+5),
+		Event:      "provisioning_progress",
+		SandboxID:  "alice",
+		Stage:      "starting_sandbox",
+		Step:       3,
+		TotalSteps: 6,
+		Message:    "overlong id omitted",
+	}); err != nil {
+		t.Fatalf("writeSSEEvent overlong id: %v", err)
+	}
+	if strings.Contains(buf.String(), "\nid:") || strings.HasPrefix(buf.String(), "id:") {
+		t.Fatalf("expected overlong SSE id to be omitted, got %q", buf.String())
+	}
+
+	buf.Reset()
+	if err := writeSSEEvent(&buf, BenchEvent{
+		ID:         "bad\x00id",
+		Event:      "provisioning_progress",
+		SandboxID:  "alice",
+		Stage:      "starting_sandbox",
+		Step:       4,
+		TotalSteps: 6,
+		Message:    "control char id omitted",
+	}); err != nil {
+		t.Fatalf("writeSSEEvent control char id: %v", err)
+	}
+	if strings.Contains(buf.String(), "id:") {
+		t.Fatalf("expected control-char SSE id to be omitted, got %q", buf.String())
+	}
+
+	buf.Reset()
+	if err := writeSSEEvent(&buf, BenchEvent{
+		ID:         "evt-ok-7",
+		Event:      "provisioning_progress",
+		SandboxID:  "alice",
+		Stage:      "ready",
+		Step:       6,
+		TotalSteps: 6,
+		Message:    "valid id emitted",
+	}); err != nil {
+		t.Fatalf("writeSSEEvent valid id: %v", err)
+	}
+	if !strings.HasPrefix(buf.String(), "id: evt-ok-7\n") {
+		t.Fatalf("expected valid SSE id emitted, got %q", buf.String())
 	}
 }
 
