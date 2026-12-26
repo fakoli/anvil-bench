@@ -28,8 +28,9 @@ var hygieneRules = []hygieneRule{
 }
 
 var (
-	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)`)
-	allowedMails = regexp.MustCompile(`(?i)(?:^|\.)(example\.(?:test|com|org|net)|invalid|test)$`)
+	versionLikeRe = regexp.MustCompile(`^\d+(\.\d+)+$`)
+	emailRe       = regexp.MustCompile(`[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)`)
+	allowedMails  = regexp.MustCompile(`(?i)(?:^|\.)(example\.(?:test|com|org|net)|invalid|test)$`)
 )
 
 // syntheticRe strips documented synthetic placeholders before scanning.
@@ -71,7 +72,7 @@ func scanHygiene(name string, data []byte) []string {
 		for _, m := range emailRe.FindAllStringSubmatch(line, -1) {
 			dom := m[1]
 			// Skip file-like tokens and npm-style scoped versions (e.g. pkg@1.2.3).
-			if allowedMails.MatchString(dom) || regexp.MustCompile(`^\d+(\.\d+)+$`).MatchString(dom) {
+			if allowedMails.MatchString(dom) || versionLikeRe.MatchString(dom) {
 				continue
 			}
 			out = append(out, name+":"+strconv.Itoa(i+1)+": non-synthetic email")
@@ -104,7 +105,11 @@ func TestHygieneTrackedFiles(t *testing.T) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(root, f))
-		if err != nil || !isText(data) {
+		if err != nil {
+			t.Errorf("read %s: %v", f, err)
+			continue
+		}
+		if !isText(data) {
 			continue
 		}
 		for _, finding := range scanHygiene(f, data) {
