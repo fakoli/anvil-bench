@@ -2,10 +2,12 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1085,7 +1087,225 @@ func TestForeignKeyEnforcementAndEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected updated owners mirror: %+v", mirror)
 	}
 	info, err := os.Lstat(mirrorPath)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("updated owners.json mode = %v (err=%v), want 0600", info.Mode().Perm(), err)
+	if err != nil {
+		t.Fatalf("lstat updated owners.json: %v", err)
 	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("updated owners.json mode = %#o, want 0600", perm)
+	}
+}
+
+func TestReviewRegressionF1ThroughF6AndF11(t *testing.T) {
+	ctx := context.Background()
+
+	// F1: user_version downgrade guard fails closed if DB version > SchemaVersion without mutating user_version.
+	t.Run("F1-schema-downgrade-guard", func(t *testing.T) {
+		st, dbPath := openTestStore(t)
+		if _, err := st.DB().ExecContext(ctx, "PRAGMA user_version = 99"); err != nil {
+			t.Fatalf("set user_version=99: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close store: %v", err)
+		}
+
+		if stBad, err := Open(dbPath); err == nil {
+			_ = stBad.Close()
+			t.Fatal("Open on newer user_version=99 succeeded, want downgrade error")
+		} else if !strings.Contains(err.Error(), "refusing downgrade") {
+			t.Fatalf("Open on user_version=99 err = %v, want downgrade message", err)
+		}
+
+		// Verify user_version was not overwritten back to SchemaVersion.
+		// Reset back to SchemaVersion using a raw check on a new file? Better: verify via sqlite directly.
+		// We can re-open via sql.Open("sqlite", ...) or verify another Open still sees 99.
+		if stBad2, err := Open(dbPath); err == nil || !strings.Contains(err.Error(), "version 99") {
+			if stBad2 != nil {
+				_ = stBad2.Close()
+			}
+			t.Fatalf("expected persisted user_version 99 after failed open, got err=%v", err)
+		}
+	})
+
+	// F2 & F11: quoted inline secrets, embedded JSON, multi-cookie, non-Bearer Auth, map keys, and Action scrubbing.
+	t.Run("F2-F11-extended-secret-scrubbing", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		leaks := []string{
+			"quoted-tok-1",
+			"single-quoted-sec-2",
+			"embedded-json-key-3",
+			"digest-resp-deadbeef",
+			"sid-cookie-4",
+			"second-cookie-5",
+			"set-cookie-val-6",
+			"map-key-secret-7",
+			"action-secret-8",
+		}
+
+		seq, err := st.AppendAuditEvent(ctx, AuditEvent{
+			Actor:   testAlicePrincipal,
+			Action:  "auth.verify token=" + leaks[8],
+			Outcome: "denied",
+			Detail: map[string]any{
+				"token=" + leaks[7]: "value",
+				"quoted":            `token="` + leaks[0] + `" secret='` + leaks[1] + `'`,
+				"embedded_json":     `{"api_key":"` + leaks[2] + `","ok":true}`,
+				"digest_header":     `Authorization: Digest username="alice", response="` + leaks[3] + `"`,
+				"req_header_log":    `Cookie: sid=` + leaks[4] + `; prefs=` + leaks[5],
+				"resp_header_log":   `Set-Cookie: session=` + leaks[6] + `; HttpOnly; Secure`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("AppendAuditEvent: %v", err)
+		}
+
+		var storedAction, storedDetail string
+		if err := st.DB().QueryRowContext(ctx, `SELECT action, detail_json FROM audit_events WHERE seq = ?`, seq).Scan(&storedAction, &storedDetail); err != nil {
+			t.Fatalf("select audit event: %v", err)
+		}
+		if strings.Contains(storedAction, leaks[8]) {
+			t.Fatalf("action leaked secret: %q", storedAction)
+		}
+		for _, leak := range leaks {
+			if strings.Contains(storedDetail, leak) {
+				t.Fatalf("detail_json leaked %q: %s", leak, storedDetail)
+			}
+		}
+		events, err := st.ListAuditEvents(ctx, 10)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("ListAuditEvents: (%+v, %v)", events, err)
+		}
+		if emb, ok := events[0].Detail["embedded_json"].(string); !ok || !strings.Contains(emb, `"ok":true`) {
+			t.Fatalf("non-secret embedded JSON field was unexpectedly dropped: %q", emb)
+		}
+		if reqLog, ok := events[0].Detail["req_header_log"].(string); !ok || reqLog != "Cookie: [REDACTED]" {
+			t.Fatalf("req_header_log = %q, want %q", reqLog, "Cookie: [REDACTED]")
+		}
+		if respLog, ok := events[0].Detail["resp_header_log"].(string); !ok || respLog != "Set-Cookie: [REDACTED]" {
+			t.Fatalf("resp_header_log = %q, want %q", respLog, "Set-Cookie: [REDACTED]")
+		}
+	})
+
+	// F3: 64-bit integer precision preserved via json.Number, non-object/trailing DetailJSON rejected, ListAuditEvents surfaces bad JSON.
+	t.Run("F3-json-number-and-strict-object", func(t *testing.T) {
+		st, _ := openTestStore(t)
+
+		const exactInt64 int64 = 9007199254740993 // 2^53 + 1 (loses precision in float64)
+		seq, err := st.AppendAuditEvent(ctx, AuditEvent{
+			Actor:   "operator",
+			Action:  "volume.quota",
+			Outcome: "ok",
+			Detail: map[string]any{
+				"exact_id": exactInt64,
+			},
+		})
+		if err != nil {
+			t.Fatalf("AppendAuditEvent exact int64: %v", err)
+		}
+
+		events, err := st.ListAuditEvents(ctx, 10)
+		if err != nil {
+			t.Fatalf("ListAuditEvents: %v", err)
+		}
+		if len(events) != 1 || events[0].Seq != seq {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+		num, ok := events[0].Detail["exact_id"].(json.Number)
+		if !ok || num.String() != "9007199254740993" {
+			t.Fatalf("exact_id = %#v (%T), want json.Number(\"9007199254740993\")", events[0].Detail["exact_id"], events[0].Detail["exact_id"])
+		}
+
+		// Reject non-object JSON and trailing tokens.
+		for _, badJSON := range []string{`[1,2,3]`, `"just-a-string"`, `null`, `{"a":1}{"b":2}`} {
+			if _, err := st.AppendAuditEvent(ctx, AuditEvent{
+				Actor:      "operator",
+				Action:     "bad.detail",
+				Outcome:    "ok",
+				DetailJSON: badJSON,
+			}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("DetailJSON=%s err = %v, want ErrInvalidInput", badJSON, err)
+			}
+		}
+
+		// Surface non-object detail_json already in DB on ListAuditEvents (instead of silently swallowing).
+		if _, err := st.DB().ExecContext(ctx, `
+			INSERT INTO audit_events (at, actor, action, outcome, detail_json)
+			VALUES ('2026-12-26T05:00:00Z', 'operator', 'legacy.array', 'ok', '[1,2,3]')
+		`); err != nil {
+			t.Fatalf("insert raw array detail_json: %v", err)
+		}
+		if _, err := st.ListAuditEvents(ctx, 10); err == nil {
+			t.Fatal("ListAuditEvents with non-object detail_json succeeded, want decode error")
+		}
+	})
+
+	// F4: ReadOwnersMirror rejects FIFOs without hanging.
+	t.Run("F4-read-owners-mirror-rejects-fifo", func(t *testing.T) {
+		fifoPath := filepath.Join(t.TempDir(), "owners.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if _, err := ReadOwnersMirror(fifoPath); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("ReadOwnersMirror(fifo) err = %v, want ErrInvalidPath", err)
+		}
+		if err := WriteOwnersMirror(fifoPath, map[string]string{"alice": testAlicePrincipal}); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("WriteOwnersMirror(fifo) err = %v, want ErrInvalidPath", err)
+		}
+	})
+
+	// F5: ReadOwnersMirror rejects trailing JSON tokens, untrimmed/>64-char sandbox_id with ErrInvalidInput, and invalid principal with ErrInvalidPrincipal.
+	t.Run("F5-read-owners-mirror-strict-validation", func(t *testing.T) {
+		dir := t.TempDir()
+
+		trailingPath := filepath.Join(dir, "trailing.json")
+		trailingContent := `{"schema":"anvil-bench-owners/v1","owners":{"alice":"` + testAlicePrincipal + `"}}{"extra":1}`
+		if err := os.WriteFile(trailingPath, []byte(trailingContent), 0o600); err != nil {
+			t.Fatalf("write trailing.json: %v", err)
+		}
+		if _, err := ReadOwnersMirror(trailingPath); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ReadOwnersMirror trailing err = %v, want ErrInvalidInput", err)
+		}
+
+		untrimmedPath := filepath.Join(dir, "untrimmed.json")
+		untrimmedContent := `{"schema":"anvil-bench-owners/v1","owners":{" alice ":"` + testAlicePrincipal + `"}}`
+		if err := os.WriteFile(untrimmedPath, []byte(untrimmedContent), 0o600); err != nil {
+			t.Fatalf("write untrimmed.json: %v", err)
+		}
+		if _, err := ReadOwnersMirror(untrimmedPath); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ReadOwnersMirror untrimmed sandbox_id err = %v, want ErrInvalidInput", err)
+		}
+
+		longID := strings.Repeat("a", 65)
+		longPath := filepath.Join(dir, "long.json")
+		longContent := `{"schema":"anvil-bench-owners/v1","owners":{"` + longID + `":"` + testAlicePrincipal + `"}}`
+		if err := os.WriteFile(longPath, []byte(longContent), 0o600); err != nil {
+			t.Fatalf("write long.json: %v", err)
+		}
+		if _, err := ReadOwnersMirror(longPath); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ReadOwnersMirror >64 sandbox_id err = %v, want ErrInvalidInput", err)
+		}
+
+		badPrincipalPath := filepath.Join(dir, "bad-principal.json")
+		badPrincipalContent := `{"schema":"anvil-bench-owners/v1","owners":{"alice":"human:bad"}}`
+		if err := os.WriteFile(badPrincipalPath, []byte(badPrincipalContent), 0o600); err != nil {
+			t.Fatalf("write bad-principal.json: %v", err)
+		}
+		if _, err := ReadOwnersMirror(badPrincipalPath); !errors.Is(err, ErrInvalidPrincipal) {
+			t.Fatalf("ReadOwnersMirror invalid principal err = %v, want ErrInvalidPrincipal", err)
+		}
+	})
+
+	// F6: WriteOwnersMirror rejects untrimmed keys preventing silent collision overwrites.
+	t.Run("F6-write-owners-mirror-untrimmed-key-rejection", func(t *testing.T) {
+		mirrorPath := filepath.Join(t.TempDir(), "owners.json")
+		err := WriteOwnersMirror(mirrorPath, map[string]string{
+			"alice":   testAlicePrincipal,
+			" alice ": testBobPrincipal,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("WriteOwnersMirror untrimmed key collision err = %v, want ErrInvalidInput", err)
+		}
+		if _, statErr := os.Lstat(mirrorPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("owners.json should not be created on rejected write, statErr=%v", statErr)
+		}
+	})
 }

@@ -771,10 +771,10 @@ func (s *Store) ListActiveRevocations(ctx context.Context, now time.Time) ([]Rev
 	return out, nil
 }
 
-// AppendAuditEvent scrubs secrets from event details and appends an immutable UTC RFC3339 audit record.
+// AppendAuditEvent scrubs secrets from event fields and details and appends an immutable UTC RFC3339 audit record.
 func (s *Store) AppendAuditEvent(ctx context.Context, evt AuditEvent) (int64, error) {
 	actor := scrubSecretString(strings.TrimSpace(evt.Actor))
-	action := strings.TrimSpace(evt.Action)
+	action := scrubSecretString(strings.TrimSpace(evt.Action))
 	sandboxIDStr := strings.TrimSpace(evt.SandboxID)
 	outcome := scrubSecretString(strings.TrimSpace(evt.Outcome))
 
@@ -856,10 +856,11 @@ func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]AuditEvent, e
 		if sandboxID.Valid {
 			evt.SandboxID = sandboxID.String
 		}
-		var detail map[string]any
-		if err := json.Unmarshal([]byte(evt.DetailJSON), &detail); err == nil {
-			evt.Detail = detail
+		detail, err := decodeStrictJSONObject(evt.DetailJSON)
+		if err != nil {
+			return nil, fmt.Errorf("decode audit event %d detail_json: %w", evt.Seq, err)
 		}
+		evt.Detail = detail
 		out = append(out, evt)
 	}
 	if err := rows.Err(); err != nil {
@@ -904,14 +905,13 @@ func WriteOwnersMirror(mirrorPath string, owners map[string]string) error {
 
 	normalizedOwners := make(map[string]string, len(owners))
 	for sandboxID, principalID := range owners {
-		trimmed := strings.TrimSpace(sandboxID)
-		if trimmed == "" || len(trimmed) > 64 {
-			return fmt.Errorf("%w: owners mirror sandbox_id %q is invalid", ErrInvalidInput, sandboxID)
+		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
+			return fmt.Errorf("%w: owners mirror sandbox_id %q must be canonical trimmed 1..64 characters", ErrInvalidInput, sandboxID)
 		}
 		if !IsValidPrincipalID(principalID) {
-			return fmt.Errorf("%w: owners mirror principal for %q: %q", ErrInvalidPrincipal, trimmed, principalID)
+			return fmt.Errorf("%w: owners mirror principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
 		}
-		normalizedOwners[trimmed] = principalID
+		normalizedOwners[sandboxID] = principalID
 	}
 
 	dir := filepath.Dir(absPath)
@@ -986,11 +986,19 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 		return OwnersMirror{}, err
 	}
 
-	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return OwnersMirror{}, fmt.Errorf("open owners mirror: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+
+	statInfo, err := f.Stat()
+	if err != nil {
+		return OwnersMirror{}, fmt.Errorf("stat owners mirror: %w", err)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return OwnersMirror{}, fmt.Errorf("%w: owners mirror %q is not a regular file", ErrInvalidPath, absPath)
+	}
 
 	data, err := io.ReadAll(f)
 	if err != nil {
@@ -1003,6 +1011,9 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 	if err := dec.Decode(&mirror); err != nil {
 		return OwnersMirror{}, fmt.Errorf("%w: decode owners mirror: %v", ErrInvalidInput, err)
 	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return OwnersMirror{}, fmt.Errorf("%w: trailing data in owners mirror", ErrInvalidInput)
+	}
 	if mirror.Schema != OwnersMirrorSchema {
 		return OwnersMirror{}, fmt.Errorf("%w: unexpected owners mirror schema %q", ErrInvalidInput, mirror.Schema)
 	}
@@ -1010,8 +1021,11 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 		mirror.Owners = make(map[string]string)
 	}
 	for sandboxID, principalID := range mirror.Owners {
-		if strings.TrimSpace(sandboxID) == "" || !IsValidPrincipalID(principalID) {
-			return OwnersMirror{}, fmt.Errorf("%w: invalid owners entry (%q -> %q)", ErrInvalidPrincipal, sandboxID, principalID)
+		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
+			return OwnersMirror{}, fmt.Errorf("%w: invalid owners mirror sandbox_id %q", ErrInvalidInput, sandboxID)
+		}
+		if !IsValidPrincipalID(principalID) {
+			return OwnersMirror{}, fmt.Errorf("%w: invalid owners principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
 		}
 	}
 	return mirror, nil
@@ -1159,18 +1173,11 @@ func IsUnsafeWALMountType(fsType string) bool {
 	if norm == "" {
 		return true
 	}
-	switch norm {
-	case "virtiofs", "fuse.virtiofs", "nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "9p", "9p2000":
-		return true
-	}
-	if strings.HasPrefix(norm, "nfs") ||
+	return strings.HasPrefix(norm, "nfs") ||
 		strings.HasPrefix(norm, "9p") ||
 		strings.HasPrefix(norm, "cifs") ||
 		strings.HasPrefix(norm, "smb") ||
-		strings.Contains(norm, "virtiofs") {
-		return true
-	}
-	return false
+		strings.Contains(norm, "virtiofs")
 }
 
 func validateWALMountType(fsType, targetPath string) error {
@@ -1201,7 +1208,7 @@ func validateFilePath(p string) (string, error) {
 		return "", fmt.Errorf("%w: resolve absolute path: %v", ErrInvalidPath, err)
 	}
 	base := filepath.Base(absPath)
-	if base == "." || base == ".." || base == string(filepath.Separator) {
+	if base == string(filepath.Separator) {
 		return "", fmt.Errorf("%w: path %q must name a file", ErrInvalidPath, p)
 	}
 	return absPath, nil
@@ -1234,6 +1241,9 @@ func rejectTargetSymlinkOrDir(filePath string) error {
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%w: target path %q is a directory", ErrInvalidPath, filePath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: target path %q is not a regular file", ErrInvalidPath, filePath)
 	}
 	return nil
 }
@@ -1436,6 +1446,21 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var currentVersion int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
+		return fmt.Errorf("read schema user_version: %w", err)
+	}
+	if currentVersion < 0 || currentVersion > SchemaVersion {
+		return fmt.Errorf(
+			"unsupported control store schema version %d (this binary supports up to %d): refusing downgrade",
+			currentVersion,
+			SchemaVersion,
+		)
+	}
+	if currentVersion == SchemaVersion {
+		return nil
+	}
+
 	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("apply control-plane schema: %w", err)
 	}
@@ -1491,37 +1516,59 @@ func classifyDBError(op string, err error) error {
 }
 
 var (
-	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reAuthScheme    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;}\]]+`)
-	reAnvilDotToken = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\.[A-Za-z0-9._~+/=-]+`)
-	reAnvilKVToken  = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\s*([:=])\s*[^\s"',;}\]]+`)
-	reRoamCookie    = regexp.MustCompile(`(?i)__Host-roam-target=[^\s"',;}\]]+`)
-	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
-	reInlineSecret  = regexp.MustCompile(`(?i)\b(key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|cookie|set-cookie)\s*([:=])\s*([^\s"',;}\]]+)`)
+	rePEMPrivateKey      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reAuthScheme         = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;}\]]+`)
+	reAnvilDotToken      = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\.[A-Za-z0-9._~+/=-]+`)
+	reAnvilKVToken       = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
+	reRoamCookie         = regexp.MustCompile(`(?i)__Host-roam-target=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
+	reJWT                = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
+	reQuotedInlineSecret = regexp.MustCompile(`(?i)((?:\\?["'])?\b(?:key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|x-anvil-connect-identity|x-anvil-roam-identity)(?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
+	reHeaderSecret       = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
+	reInlineSecret       = regexp.MustCompile(`(?i)\b(key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*([:=])\s*([^\s"',;}\]]+)`)
 )
+
+func decodeStrictJSONObject(raw string) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, fmt.Errorf("%w: invalid detail_json object: %v", ErrInvalidInput, err)
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("%w: detail_json must be a non-null JSON object", ErrInvalidInput)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing data in detail_json", ErrInvalidInput)
+	}
+	return obj, nil
+}
 
 func scrubAndMarshalDetail(detail map[string]any, rawDetailJSON string) (string, error) {
 	if detail == nil && strings.TrimSpace(rawDetailJSON) == "" {
 		return "{}", nil
 	}
 
-	var parsed any
+	var obj map[string]any
 	if detail != nil {
-		// Round-trip through JSON to handle typed slices/structs uniformly before recursive scrubbing.
+		// Round-trip through JSON with UseNumber to normalize typed slices/structs while preserving 64-bit integers.
 		b, err := json.Marshal(detail)
 		if err != nil {
 			return "", fmt.Errorf("%w: marshal audit detail: %v", ErrInvalidInput, err)
 		}
-		if err := json.Unmarshal(b, &parsed); err != nil {
-			return "", fmt.Errorf("%w: normalize audit detail: %v", ErrInvalidInput, err)
+		obj, err = decodeStrictJSONObject(string(b))
+		if err != nil {
+			return "", err
 		}
 	} else {
-		if err := json.Unmarshal([]byte(rawDetailJSON), &parsed); err != nil {
-			return "", fmt.Errorf("%w: invalid detail_json: %v", ErrInvalidInput, err)
+		var err error
+		obj, err = decodeStrictJSONObject(rawDetailJSON)
+		if err != nil {
+			return "", err
 		}
 	}
 
-	scrubbed := scrubAny(parsed)
+	scrubbed := scrubAny(obj)
 	out, err := json.Marshal(scrubbed)
 	if err != nil {
 		return "", fmt.Errorf("marshal scrubbed audit detail: %w", err)
@@ -1534,10 +1581,11 @@ func scrubAny(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, elem := range val {
-			if isSensitiveAuditKey(k) {
-				out[k] = redactedValue
-			} else {
-				out[k] = scrubAny(elem)
+			scrubbedKey := scrubSecretString(k)
+			if isSensitiveAuditKey(k) || isSensitiveAuditKey(scrubbedKey) {
+				out[scrubbedKey] = redactedValue
+			} else if existing, exists := out[scrubbedKey]; !exists || existing != redactedValue {
+				out[scrubbedKey] = scrubAny(elem)
 			}
 		}
 		return out
@@ -1565,9 +1613,7 @@ func isSensitiveAuditKey(key string) bool {
 		return false
 	}
 	switch norm {
-	case "key", "keys", "token", "tokens", "secret", "secrets",
-		"password", "passwd", "pwd", "authorization", "cookie", "set-cookie",
-		"credential", "credentials", "bearer", "acai1", "ari1", "hrt1",
+	case "key", "keys", "pwd",
 		"x-anvil-connect-identity", "x-anvil-roam-identity", "__host-roam-target":
 		return true
 	}
@@ -1593,22 +1639,43 @@ func scrubSecretString(s string) string {
 		return s
 	}
 	s = rePEMPrivateKey.ReplaceAllString(s, redactedValue)
+	s = reQuotedInlineSecret.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reQuotedInlineSecret.FindStringSubmatch(match)
+		if len(parts) < 3 {
+			return redactedValue
+		}
+		quote := parts[2]
+		switch {
+		case strings.HasPrefix(quote, `\"`):
+			return parts[1] + `\"` + redactedValue + `\"`
+		case strings.HasPrefix(quote, `"`):
+			return parts[1] + `"` + redactedValue + `"`
+		case strings.HasPrefix(quote, `'`):
+			return parts[1] + `'` + redactedValue + `'`
+		default:
+			return parts[1] + redactedValue
+		}
+	})
+	s = reHeaderSecret.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reHeaderSecret.FindStringSubmatch(match)
+		if len(parts) < 4 {
+			return redactedValue
+		}
+		// If the header value was already redacted as a quoted JSON string (e.g. "authorization":"[REDACTED]"),
+		// do not swallow subsequent JSON fields on the same line.
+		trimmedVal := strings.TrimSpace(parts[3])
+		if strings.HasPrefix(trimmedVal, `"`+redactedValue+`"`) ||
+			strings.HasPrefix(trimmedVal, `'`+redactedValue+`'`) ||
+			strings.HasPrefix(trimmedVal, `\"`+redactedValue+`\"`) {
+			return match
+		}
+		return parts[1] + parts[2] + " " + redactedValue
+	})
 	s = reAuthScheme.ReplaceAllString(s, "$1 "+redactedValue)
 	s = reAnvilDotToken.ReplaceAllString(s, "$1."+redactedValue)
 	s = reAnvilKVToken.ReplaceAllString(s, "$1$2"+redactedValue)
 	s = reRoamCookie.ReplaceAllString(s, "__Host-roam-target="+redactedValue)
 	s = reJWT.ReplaceAllString(s, redactedValue)
-	s = reInlineSecret.ReplaceAllStringFunc(s, func(match string) string {
-		parts := reInlineSecret.FindStringSubmatch(match)
-		if len(parts) < 4 {
-			return redactedValue
-		}
-		// Keep "Authorization: Bearer [REDACTED]" readable if reAuthScheme already redacted it.
-		if strings.EqualFold(parts[1], "authorization") &&
-			(strings.EqualFold(parts[3], "bearer") || strings.EqualFold(parts[3], "basic")) {
-			return match
-		}
-		return parts[1] + parts[2] + redactedValue
-	})
+	s = reInlineSecret.ReplaceAllString(s, "$1$2"+redactedValue)
 	return s
 }
