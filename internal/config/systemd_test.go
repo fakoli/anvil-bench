@@ -31,12 +31,10 @@ var expectedSystemdUnits = []string{
 type systemdEntry struct {
 	Key   string
 	Value string
-	Line  int
 }
 
 type systemdUnit struct {
 	sections map[string][]systemdEntry
-	order    []string
 }
 
 // parseSystemdUnit parses a systemd unit file per systemd.syntax(7):
@@ -78,7 +76,6 @@ func parseSystemdUnit(content string) (*systemdUnit, error) {
 			currentSection = sec
 			if _, exists := unit.sections[sec]; !exists {
 				unit.sections[sec] = nil
-				unit.order = append(unit.order, sec)
 			}
 			return nil
 		}
@@ -100,7 +97,6 @@ func parseSystemdUnit(content string) (*systemdUnit, error) {
 		unit.sections[currentSection] = append(unit.sections[currentSection], systemdEntry{
 			Key:   key,
 			Value: val,
-			Line:  lineNum,
 		})
 		return nil
 	}
@@ -281,8 +277,20 @@ var (
 	reSecretPatterns   = regexp.MustCompile(`(?i)(?:BEGIN [A-Z ]*PRIVATE KEY|\bacai1\.|\bari1\.|\bhrt1\.|\bsk-[a-z0-9]{8,}|\bghp_[a-z0-9]{8,}|\bxox[baprs]-[a-z0-9-]+)`)
 	reInlineSecretEnv  = regexp.MustCompile(`(?i)\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|API_KEY|PRIVATE_KEY|HMAC_KEY)\s*=\s*\S+`)
 	rePersonalHomePath = regexp.MustCompile(`(?:/home/|/Users/)[a-zA-Z0-9._-]+`)
-	reTailnetHost      = regexp.MustCompile(`(?i)\b[a-z0-9-]+\.ts\.net\b`)
+	reTailnetHost      = regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)+ts\.net\b`)
 )
+
+func hasConfigFlag(tokens []string, wantPath string) bool {
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i] == "--config" && i+1 < len(tokens) && tokens[i+1] == wantPath {
+			return true
+		}
+		if tokens[i] == "--config="+wantPath {
+			return true
+		}
+	}
+	return false
+}
 
 func validateSystemdUnits(units map[string]string) []string {
 	var violations []string
@@ -320,8 +328,10 @@ func validateSystemdUnits(units map[string]string) []string {
 		if rePersonalHomePath.MatchString(raw) {
 			addf(name, "must not contain personal home directory paths")
 		}
-		if m := reTailnetHost.FindString(raw); m != "" && !strings.HasSuffix(strings.ToLower(m), ".example.ts.net") {
-			addf(name, "must not contain non-synthetic tailnet host %q", m)
+		for _, m := range reTailnetHost.FindAllString(raw, -1) {
+			if !strings.HasSuffix(strings.ToLower(m), ".example.ts.net") {
+				addf(name, "must not contain non-synthetic tailnet host %q", m)
+			}
 		}
 		for _, match := range reHTTPURL.FindAllString(raw, -1) {
 			parsedURL, err := url.Parse(match)
@@ -413,8 +423,7 @@ func validateSystemdUnits(units map[string]string) []string {
 			tokens := splitSystemdTokens(execStart)
 			if len(tokens) < 2 || tokens[0] != "/usr/local/bin/anvil-bench" || tokens[1] != exp.subcommand {
 				addf(name, "ExecStart=%q must invoke /usr/local/bin/anvil-bench %s", execStart, exp.subcommand)
-			}
-			if !strings.Contains(execStart, "--config /etc/anvil-bench/manifest.json") {
+			} else if !hasConfigFlag(tokens[2:], "/etc/anvil-bench/manifest.json") {
 				addf(name, "ExecStart=%q must pass --config /etc/anvil-bench/manifest.json", execStart)
 			}
 		}
@@ -470,6 +479,20 @@ func validateSystemdUnits(units map[string]string) []string {
 	// 1. anvil-bench-proxy.service
 	proxyUnit := parsed[unitProxy]
 	checkLoopbackOnlyNetwork(unitProxy, proxyUnit)
+	requireScalar(proxyUnit, unitProxy, "RuntimeDirectory", "anvil-bench/proxy", addf)
+	requireScalar(proxyUnit, unitProxy, "RuntimeDirectoryMode", "0750", addf)
+	requireScalar(proxyUnit, unitProxy, "RuntimeDirectoryPreserve", "yes", addf)
+	if after := proxyUnit.effectiveList("Unit", "After"); !slices.Contains(after, unitProvisioner) {
+		addf(unitProxy, "[Unit] After must include %s to prevent /run/anvil-bench/provisioner race, got %v", unitProvisioner, after)
+	}
+	if wants := proxyUnit.effectiveList("Unit", "Wants"); !slices.Contains(wants, unitProvisioner) {
+		addf(unitProxy, "[Unit] Wants must include %s, got %v", unitProvisioner, wants)
+	}
+	for _, downstream := range []string{unitEgress, unitAPI} {
+		if after := proxyUnit.effectiveList("Unit", "After"); slices.Contains(after, downstream) {
+			addf(unitProxy, "[Unit] After must not create ordering cycle with %s", downstream)
+		}
+	}
 	if envFiles := proxyUnit.effectiveSingleValues("Service", "EnvironmentFile"); len(envFiles) != 0 {
 		addf(unitProxy, "bench-proxy must read 0640 key files under /etc/anvil-bench/proxy/, not EnvironmentFile=%v", envFiles)
 	}
@@ -478,7 +501,7 @@ func validateSystemdUnits(units map[string]string) []string {
 		addf(unitProxy, "ReadOnlyPaths must include /etc/anvil-bench/proxy, got %v", proxyRO)
 	}
 	proxyInaccessible := proxyUnit.effectiveList("Service", "InaccessiblePaths")
-	for _, forbidden := range []string{"/etc/anvil-bench/api", "/etc/anvil-bench/provisioner"} {
+	for _, forbidden := range []string{"/etc/anvil-bench/api", "/etc/anvil-bench/provisioner", "/var/lib/anvil-bench/volumes"} {
 		if !pathCovered(proxyInaccessible, forbidden) {
 			addf(unitProxy, "InaccessiblePaths must cover %s, got %v", forbidden, proxyInaccessible)
 		}
@@ -486,6 +509,17 @@ func validateSystemdUnits(units map[string]string) []string {
 
 	// 2. anvil-bench-egress.service
 	egressUnit := parsed[unitEgress]
+	requireScalar(egressUnit, unitEgress, "RuntimeDirectory", "anvil-bench/egress", addf)
+	requireScalar(egressUnit, unitEgress, "RuntimeDirectoryMode", "0750", addf)
+	requireScalar(egressUnit, unitEgress, "RuntimeDirectoryPreserve", "yes", addf)
+	for _, dep := range []string{unitProxy, unitProvisioner} {
+		if after := egressUnit.effectiveList("Unit", "After"); !slices.Contains(after, dep) {
+			addf(unitEgress, "[Unit] After must include %s to prevent cross-unit /run namespace race, got %v", dep, after)
+		}
+		if wants := egressUnit.effectiveList("Unit", "Wants"); !slices.Contains(wants, dep) {
+			addf(unitEgress, "[Unit] Wants must include %s, got %v", dep, wants)
+		}
+	}
 	if deny := egressUnit.effectiveList("Service", "IPAddressDeny"); slices.Contains(deny, "any") {
 		addf(unitEgress, "bench-egress must not set IPAddressDeny=any (needs outbound public 80/443 filtered by Go SSRF dialer)")
 	}
@@ -509,6 +543,17 @@ func validateSystemdUnits(units map[string]string) []string {
 	// 3. anvil-bench-api.service
 	apiUnit := parsed[unitAPI]
 	checkLoopbackOnlyNetwork(unitAPI, apiUnit)
+	requireScalar(apiUnit, unitAPI, "RuntimeDirectory", "anvil-bench/api", addf)
+	requireScalar(apiUnit, unitAPI, "RuntimeDirectoryMode", "0750", addf)
+	requireScalar(apiUnit, unitAPI, "RuntimeDirectoryPreserve", "yes", addf)
+	for _, dep := range []string{unitProxy, unitProvisioner} {
+		if after := apiUnit.effectiveList("Unit", "After"); !slices.Contains(after, dep) {
+			addf(unitAPI, "[Unit] After must include %s to prevent cross-unit /run namespace race, got %v", dep, after)
+		}
+		if wants := apiUnit.effectiveList("Unit", "Wants"); !slices.Contains(wants, dep) {
+			addf(unitAPI, "[Unit] Wants must include %s, got %v", dep, wants)
+		}
+	}
 	apiEnvFiles := apiUnit.effectiveSingleValues("Service", "EnvironmentFile")
 	const wantAPIEnvFile = "/etc/anvil-bench/api/bench-api-identity.env"
 	if len(apiEnvFiles) != 1 || apiEnvFiles[0] != wantAPIEnvFile {
@@ -531,6 +576,27 @@ func validateSystemdUnits(units map[string]string) []string {
 	provUnit := parsed[unitProvisioner]
 	requireScalar(provUnit, unitProvisioner, "RuntimeDirectory", "anvil-bench/provisioner", addf)
 	requireScalar(provUnit, unitProvisioner, "RuntimeDirectoryMode", "0750", addf)
+	requireScalar(provUnit, unitProvisioner, "RuntimeDirectoryPreserve", "yes", addf)
+	provStateDirs := provUnit.effectiveList("Service", "StateDirectory")
+	if slices.Contains(provStateDirs, "anvil-bench") {
+		addf(unitProvisioner, "StateDirectory must not claim bare anvil-bench (0750 root:root blocks bench-api traversal), got %v", provStateDirs)
+	}
+	for _, wantDir := range []string{"anvil-bench/provisioner", "anvil-bench/volumes"} {
+		if !slices.Contains(provStateDirs, wantDir) {
+			addf(unitProvisioner, "StateDirectory must include %s, got %v", wantDir, provStateDirs)
+		}
+	}
+	requireScalar(provUnit, unitProvisioner, "StateDirectoryMode", "0750", addf)
+	provExecPre := provUnit.effectiveSingleValues("Service", "ExecStartPre")
+	const wantChgrp = "+/usr/bin/chgrp bench-proxy /run/anvil-bench/provisioner"
+	if !slices.Contains(provExecPre, wantChgrp) {
+		addf(unitProvisioner, "ExecStartPre must include %q so bench-proxy can traverse /run/anvil-bench/provisioner, got %v", wantChgrp, provExecPre)
+	}
+	for _, downstream := range []string{unitProxy, unitEgress, unitAPI} {
+		if after := provUnit.effectiveList("Unit", "After"); slices.Contains(after, downstream) {
+			addf(unitProvisioner, "[Unit] After must not create ordering cycle with %s", downstream)
+		}
+	}
 	requireScalar(provUnit, unitProvisioner, "NoNewPrivileges", "true", addf)
 	requireScalar(provUnit, unitProvisioner, "ProtectHome", "true", addf)
 	requireScalar(provUnit, unitProvisioner, "PrivateTmp", "true", addf)
@@ -594,6 +660,15 @@ func TestSystemdUnitTemplatesHardeningInvariants(t *testing.T) {
 		t.Fatalf("systemd hardening guard failed with %d violation(s):\n  - %s",
 			len(violations), strings.Join(violations, "\n  - "))
 	}
+
+	t.Run("synthetic router.example.ts.net host is allowed", func(t *testing.T) {
+		mutated := cloneUnits(units)
+		mutated[unitEgress] += "\n# Synthetic upstream example: router.example.ts.net\n"
+		if violations := validateSystemdUnits(mutated); len(violations) > 0 {
+			t.Fatalf("expected synthetic router.example.ts.net to be allowed, got violations:\n  - %s",
+				strings.Join(violations, "\n  - "))
+		}
+	})
 }
 
 func TestSystemdParserEdgeCases(t *testing.T) {
@@ -978,6 +1053,106 @@ func TestSystemdHardeningGuardCatchesViolations(t *testing.T) {
 			},
 			wantUnitKey: unitAPI,
 			wantSubstr:  "disallowed non-loopback IPv4 literal",
+		},
+		{
+			name: "disallowed tailnet host after allowed router.example.ts.net rejected",
+			mutate: func(u map[string]string) {
+				u[unitEgress] += "\n# router.example.ts.net -> prod.private-net.ts.net\n"
+			},
+			wantUnitKey: unitEgress,
+			wantSubstr:  `non-synthetic tailnet host "prod.private-net.ts.net"`,
+		},
+		{
+			name: "bare example.ts.net without subdomain rejected",
+			mutate: func(u map[string]string) {
+				u[unitEgress] += "\n# example.ts.net\n"
+			},
+			wantUnitKey: unitEgress,
+			wantSubstr:  `non-synthetic tailnet host "example.ts.net"`,
+		},
+		{
+			name: "provisioner bare StateDirectory=anvil-bench rejected",
+			mutate: func(u map[string]string) {
+				u[unitProvisioner] = strings.Replace(
+					u[unitProvisioner],
+					"StateDirectory=anvil-bench/provisioner anvil-bench/volumes",
+					"StateDirectory=anvil-bench",
+					1,
+				)
+			},
+			wantUnitKey: unitProvisioner,
+			wantSubstr:  "must not claim bare anvil-bench",
+		},
+		{
+			name: "provisioner missing bench-proxy chgrp ExecStartPre rejected",
+			mutate: func(u map[string]string) {
+				u[unitProvisioner] = strings.Replace(
+					u[unitProvisioner],
+					"ExecStartPre=+/usr/bin/chgrp bench-proxy /run/anvil-bench/provisioner\n",
+					"",
+					1,
+				)
+			},
+			wantUnitKey: unitProvisioner,
+			wantSubstr:  "ExecStartPre must include",
+		},
+		{
+			name: "provisioner missing RuntimeDirectoryPreserve=yes rejected",
+			mutate: func(u map[string]string) {
+				u[unitProvisioner] = strings.Replace(u[unitProvisioner], "RuntimeDirectoryPreserve=yes\n", "", 1)
+			},
+			wantUnitKey: unitProvisioner,
+			wantSubstr:  `RuntimeDirectoryPreserve="", want "yes"`,
+		},
+		{
+			name: "proxy missing After=anvil-bench-provisioner.service rejected",
+			mutate: func(u map[string]string) {
+				u[unitProxy] = strings.Replace(u[unitProxy], "After=network-online.target anvil-bench-provisioner.service", "After=network-online.target", 1)
+			},
+			wantUnitKey: unitProxy,
+			wantSubstr:  "After must include anvil-bench-provisioner.service",
+		},
+		{
+			name: "egress missing After=anvil-bench-proxy.service rejected",
+			mutate: func(u map[string]string) {
+				u[unitEgress] = strings.Replace(u[unitEgress], " anvil-bench-proxy.service", "", 1)
+			},
+			wantUnitKey: unitEgress,
+			wantSubstr:  "After must include anvil-bench-proxy.service",
+		},
+		{
+			name: "api missing After=anvil-bench-provisioner.service rejected",
+			mutate: func(u map[string]string) {
+				u[unitAPI] = strings.Replace(u[unitAPI], " anvil-bench-provisioner.service", "", 1)
+			},
+			wantUnitKey: unitAPI,
+			wantSubstr:  "After must include anvil-bench-provisioner.service",
+		},
+		{
+			name: "ExecStart config path suffix spoofing rejected",
+			mutate: func(u map[string]string) {
+				u[unitProxy] = strings.Replace(
+					u[unitProxy],
+					"--config /etc/anvil-bench/manifest.json",
+					"--config /etc/anvil-bench/manifest.json.evil",
+					1,
+				)
+			},
+			wantUnitKey: unitProxy,
+			wantSubstr:  "must pass --config /etc/anvil-bench/manifest.json",
+		},
+		{
+			name: "ExecStart missing subcommand rejected without panic",
+			mutate: func(u map[string]string) {
+				u[unitProxy] = strings.Replace(
+					u[unitProxy],
+					"ExecStart=/usr/local/bin/anvil-bench proxy --config /etc/anvil-bench/manifest.json --listen 127.0.0.1:18470",
+					"ExecStart=/usr/local/bin/anvil-bench",
+					1,
+				)
+			},
+			wantUnitKey: unitProxy,
+			wantSubstr:  "must invoke /usr/local/bin/anvil-bench proxy",
 		},
 	}
 
