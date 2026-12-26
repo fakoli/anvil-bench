@@ -341,12 +341,24 @@ var (
 )
 
 // hasFlagValue reports whether flagName appears at least once in tokens and
-// every occurrence carries wantValue (preventing trailing flag-override smuggling).
+// every occurrence (including Go flag single-dash aliases when flagName starts
+// with "--") carries wantValue, preventing trailing flag-override smuggling.
 func hasFlagValue(tokens []string, flagName, wantValue string) bool {
-	prefix := flagName + "="
+	aliases := []string{flagName}
+	if strings.HasPrefix(flagName, "--") {
+		aliases = append(aliases, strings.TrimPrefix(flagName, "-"))
+	}
 	found := false
 	for i := 0; i < len(tokens); i++ {
-		if tokens[i] == flagName {
+		tok := tokens[i]
+		matchedExact := false
+		for _, alias := range aliases {
+			if tok == alias {
+				matchedExact = true
+				break
+			}
+		}
+		if matchedExact {
 			if i+1 >= len(tokens) || tokens[i+1] != wantValue {
 				return false
 			}
@@ -354,11 +366,15 @@ func hasFlagValue(tokens []string, flagName, wantValue string) bool {
 			i++
 			continue
 		}
-		if strings.HasPrefix(tokens[i], prefix) {
-			if tokens[i] != prefix+wantValue {
-				return false
+		for _, alias := range aliases {
+			prefix := alias + "="
+			if strings.HasPrefix(tok, prefix) {
+				if tok != prefix+wantValue {
+					return false
+				}
+				found = true
+				break
 			}
-			found = true
 		}
 	}
 	return found
@@ -418,11 +434,17 @@ func validateSystemdHygiene(name, raw string, u *systemdUnit, addf func(string, 
 			addf(name, "Environment directive must not embed literal secrets (%q)", envEntry.Value)
 		}
 	}
-	if setCreds := u.effectiveSingleValues("Service", "SetCredential"); len(setCreds) != 0 {
-		addf(name, "must not embed inline secrets via SetCredential")
+	for _, entry := range u.entries("Service", "SetCredential") {
+		if strings.TrimSpace(entry.Value) != "" {
+			addf(name, "must not embed inline secrets via SetCredential")
+			break
+		}
 	}
-	if setEncCreds := u.effectiveSingleValues("Service", "SetCredentialEncrypted"); len(setEncCreds) != 0 {
-		addf(name, "must not embed inline secrets via SetCredentialEncrypted")
+	for _, entry := range u.entries("Service", "SetCredentialEncrypted") {
+		if strings.TrimSpace(entry.Value) != "" {
+			addf(name, "must not embed inline secrets via SetCredentialEncrypted")
+			break
+		}
 	}
 }
 

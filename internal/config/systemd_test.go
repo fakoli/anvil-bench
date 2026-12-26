@@ -686,6 +686,22 @@ func TestSystemdHardeningGuardCatchesViolations(t *testing.T) {
 			wantSubstr:  "must not embed inline secrets via SetCredential",
 		},
 		{
+			name: "inline SetCredential secret followed by empty reset still rejected",
+			mutate: func(u map[string]string) {
+				u[SystemdUnitBackup] += "\nSetCredential=backup.key:synthetic-inline-secret\nSetCredential=\n"
+			},
+			wantUnitKey: SystemdUnitBackup,
+			wantSubstr:  "must not embed inline secrets via SetCredential",
+		},
+		{
+			name: "inline SetCredentialEncrypted followed by empty reset still rejected",
+			mutate: func(u map[string]string) {
+				u[SystemdUnitBackup] += "\nSetCredentialEncrypted=backup.key:synthetic-inline-blob\nSetCredentialEncrypted=\n"
+			},
+			wantUnitKey: SystemdUnitBackup,
+			wantSubstr:  "must not embed inline secrets via SetCredentialEncrypted",
+		},
+		{
 			name: "bench-provisioner ProtectHome=read-only rejected",
 			mutate: func(u map[string]string) {
 				u[SystemdUnitProvisioner] = strings.Replace(u[SystemdUnitProvisioner], "\nInaccessiblePaths=/root\n", "\nProtectHome=read-only\nInaccessiblePaths=/root\n", 1)
@@ -705,6 +721,32 @@ func TestSystemdHardeningGuardCatchesViolations(t *testing.T) {
 			},
 			wantUnitKey: SystemdUnitProxy,
 			wantSubstr:  "must pass --config /etc/anvil-bench/manifest.json",
+		},
+		{
+			name: "single-dash -config override rejected",
+			mutate: func(u map[string]string) {
+				u[SystemdUnitProxy] = strings.Replace(
+					u[SystemdUnitProxy],
+					"--config /etc/anvil-bench/manifest.json",
+					"--config /etc/anvil-bench/manifest.json -config /tmp/override.json",
+					1,
+				)
+			},
+			wantUnitKey: SystemdUnitProxy,
+			wantSubstr:  "must pass --config /etc/anvil-bench/manifest.json",
+		},
+		{
+			name: "single-dash -password-file override rejected",
+			mutate: func(u map[string]string) {
+				u[SystemdUnitBackup] = strings.Replace(
+					u[SystemdUnitBackup],
+					"--password-file %d/backup.key",
+					"--password-file %d/backup.key -password-file=/etc/anvil-bench/proxy/ed25519.key",
+					1,
+				)
+			},
+			wantUnitKey: SystemdUnitBackup,
+			wantSubstr:  "must pass --password-file %d/backup.key",
 		},
 		{
 			name: "backup service enables PrivateTmp=true",
