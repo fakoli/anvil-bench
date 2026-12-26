@@ -645,7 +645,17 @@ func safeRetryHref(r *http.Request) string {
 	if !isSafeRelativePath(p) {
 		return backToBenchesHref
 	}
-	if strings.HasPrefix(p, "/_anvil/") && p != RouteMine {
+	decoded := r.URL.Path
+	if decoded == "" {
+		decoded = p
+	}
+	// Classify /_anvil control-route exclusions against the decoded path
+	// (matching ServeHTTP dispatch) so percent-encoded variants such as
+	// /%5Fanvil/switch/<id> cannot bypass the exclusion.
+	if decoded == "/_anvil" || (strings.HasPrefix(decoded, "/_anvil/") && decoded != RouteMine) {
+		return backToBenchesHref
+	}
+	if p == "/_anvil" || (strings.HasPrefix(p, "/_anvil/") && p != RouteMine) {
 		return backToBenchesHref
 	}
 	return p

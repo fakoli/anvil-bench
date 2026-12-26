@@ -570,6 +570,21 @@ func TestInterstitialXSSEscapingAndOpenRedirectGuards(t *testing.T) {
 				want: backToBenchesHref,
 			},
 			{
+				name: "percent-encoded anvil switch falls back to benches",
+				req:  httptest.NewRequest(http.MethodGet, "/%5Fanvil/switch/bob", nil),
+				want: backToBenchesHref,
+			},
+			{
+				name: "percent-encoded anvil join falls back to benches",
+				req:  httptest.NewRequest(http.MethodGet, "/%5fanvil/join/bob/inv_tok_1", nil),
+				want: backToBenchesHref,
+			},
+			{
+				name: "percent-encoded anvil root falls back to benches",
+				req:  httptest.NewRequest(http.MethodGet, "/%5Fanvil", nil),
+				want: backToBenchesHref,
+			},
+			{
 				name: "anvil mine allowed",
 				req:  httptest.NewRequest(http.MethodGet, RouteMine, nil),
 				want: RouteMine,
@@ -791,6 +806,21 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 		assertInterstitialHTMLContract(t, htmlEncRR, http.StatusServiceUnavailable)
 		if !strings.Contains(htmlEncRR.Body.String(), `href="/files/c%23-notes%3Fv%251"`) {
 			t.Fatalf("503 HTML corrupted encoded retry href; body=%s", htmlEncRR.Body.String())
+		}
+
+		// Browser hits 503 on percent-encoded /%5Fanvil/switch/bob -> must NOT render switch as retry href.
+		encSwitchReq := newOriginRequest(http.MethodGet, "/%5Fanvil/switch/bob")
+		encSwitchReq.Header.Set(crypto.ACAI1HeaderName, fSat.signACAI(t, aliceSub, "member", http.MethodGet, "/%5Fanvil/switch/bob"))
+		encSwitchReq.Header.Set("Accept", browserAccept)
+		encSwitchRR := httptest.NewRecorder()
+		pSat.ServeHTTP(encSwitchRR, encSwitchReq)
+		assertInterstitialHTMLContract(t, encSwitchRR, http.StatusServiceUnavailable)
+		encSwitchBody := encSwitchRR.Body.String()
+		if strings.Contains(encSwitchBody, "/%5Fanvil/switch/bob") || strings.Contains(encSwitchBody, "/_anvil/switch/bob") {
+			t.Fatalf("503 HTML leaked percent-encoded /_anvil/switch/ path into retry link; body=%s", encSwitchBody)
+		}
+		if !strings.Contains(encSwitchBody, `<a class="btn btn-primary" href="/#benches">Back to Benches</a>`) {
+			t.Fatalf("503 percent-encoded /_anvil/switch/ should fall back to Back to Benches; body=%s", encSwitchBody)
 		}
 
 		// Browser hits 503 on non-GET POST -> primary action relabeled Back to Benches (not Try again).
