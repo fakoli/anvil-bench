@@ -705,17 +705,24 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 		Cutoff:        cutoff,
 	}
 
-	// Storeless pruning fallback when no SQLite store is supplied.
+	// Storeless pruning: enumerate sandbox-owned snapshots with timestamps and enforce
+	// the exact Now - retention_days cutoff (never relative --keep-within, F10).
 	if req.Store == nil {
 		switch method {
 		case BackupMethodRestic:
-			if err := m.pruneResticRepoByWindow(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
+			pruned, kept, err := m.pruneResticRepoByCutoff(ctx, absTargetDir, req.SandboxID, passwordFile, cutoff)
+			if err != nil {
 				return res, err
 			}
+			res.Pruned = pruned
+			res.Kept = kept
 		case BackupMethodBorg:
-			if err := m.pruneBorgRepoByNamespace(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
+			pruned, kept, err := m.pruneBorgRepoByCutoff(ctx, absTargetDir, req.SandboxID, passwordFile, cutoff)
+			if err != nil {
 				return res, err
 			}
+			res.Pruned = pruned
+			res.Kept = kept
 		case BackupMethodXFSReflink:
 			pruned, kept, err := pruneXFSReflinkDirByMTime(absTargetDir, req.SandboxID, cutoff)
 			if err != nil {
@@ -1328,20 +1335,62 @@ func (m *Manager) forgetResticSnapshots(ctx context.Context, repoDir, passwordFi
 	return nil
 }
 
-func (m *Manager) pruneResticRepoByWindow(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
-	keepWithin := strconv.Itoa(retentionDays) + "d"
-	if _, err := m.runRestic(
-		ctx,
-		passwordFile,
-		"-r", repoDir,
-		"forget",
-		"--tag", "sandbox:"+sandboxID,
-		"--keep-within", keepWithin,
-		"--prune",
-	); err != nil {
-		return fmt.Errorf("prune restic snapshots for %q: %w", sandboxID, err)
+func (m *Manager) pruneResticRepoByCutoff(
+	ctx context.Context,
+	repoDir, sandboxID, passwordFile string,
+	cutoff time.Time,
+) (pruned, kept []string, err error) {
+	tag := "sandbox:" + sandboxID
+	out, err := m.runRestic(ctx, passwordFile, "-r", repoDir, "snapshots", "--json", "--tag", tag)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list restic snapshots for %q: %w", sandboxID, err)
 	}
-	return nil
+
+	var entries []struct {
+		ID      string   `json:"id"`
+		ShortID string   `json:"short_id"`
+		Time    string   `json:"time"`
+		Tags    []string `json:"tags"`
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, nil, fmt.Errorf("%w: parse restic snapshots JSON: %v", ErrInvalidInput, err)
+		}
+	}
+
+	var expiredIDs []string
+	for _, entry := range entries {
+		if len(entry.Tags) > 0 && !slices.Contains(entry.Tags, tag) {
+			continue
+		}
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			id = strings.TrimSpace(entry.ShortID)
+		}
+		if !isValidSnapshotID(id) {
+			return nil, nil, fmt.Errorf("%w: restic snapshots JSON returned invalid snapshot id %q", ErrInvalidInput, id)
+		}
+		ts, parseErr := parseSnapshotTimestamp(entry.Time)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("%w: restic snapshot %q has invalid timestamp %q: %v", ErrInvalidInput, id, entry.Time, parseErr)
+		}
+		if ts.Before(cutoff) {
+			expiredIDs = append(expiredIDs, id)
+		} else {
+			kept = append(kept, id)
+		}
+	}
+
+	slices.Sort(expiredIDs)
+	slices.Sort(kept)
+	if len(expiredIDs) == 0 {
+		return nil, kept, nil
+	}
+	if err := m.forgetResticSnapshots(ctx, repoDir, passwordFile, expiredIDs); err != nil {
+		return nil, kept, err
+	}
+	return expiredIDs, kept, nil
 }
 
 func (m *Manager) deleteBorgArchive(ctx context.Context, repoDir, passwordFile, snapshotID string) error {
@@ -1352,23 +1401,68 @@ func (m *Manager) deleteBorgArchive(ctx context.Context, repoDir, passwordFile, 
 	return nil
 }
 
-func (m *Manager) pruneBorgRepoByNamespace(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
-	keepWithin := strconv.Itoa(retentionDays) + "d"
+func (m *Manager) pruneBorgRepoByCutoff(
+	ctx context.Context,
+	repoDir, sandboxID, passwordFile string,
+	cutoff time.Time,
+) (pruned, kept []string, err error) {
 	// ":" is disallowed in SandboxID, so "sbx:<sandboxID>:*" cannot match sibling
 	// hyphenated sandboxes such as "alice" vs "alice-dev".
-	globPattern := borgSandboxPrefix + sandboxID + ":*"
-	if _, err := m.runBorg(
-		ctx,
-		passwordFile,
-		"prune",
-		"--glob-archives", globPattern,
-		"--keep-within", keepWithin,
-		"--",
-		repoDir,
-	); err != nil {
-		return fmt.Errorf("prune borg snapshots for %q: %w", sandboxID, err)
+	wantPrefix := borgSandboxPrefix + sandboxID + ":"
+	globPattern := wantPrefix + "*"
+	out, err := m.runBorg(ctx, passwordFile, "list", "--json", "--glob-archives", globPattern, "--", repoDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list borg archives for %q: %w", sandboxID, err)
 	}
-	return nil
+
+	var payload struct {
+		Archives []struct {
+			Name    string `json:"name"`
+			Archive string `json:"archive"`
+			Start   string `json:"start"`
+			Time    string `json:"time"`
+		} `json:"archives"`
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &payload); err != nil {
+			return nil, nil, fmt.Errorf("%w: parse borg list JSON: %v", ErrInvalidInput, err)
+		}
+	}
+
+	var expiredIDs []string
+	for _, a := range payload.Archives {
+		name := strings.TrimSpace(a.Name)
+		if name == "" {
+			name = strings.TrimSpace(a.Archive)
+		}
+		if !strings.HasPrefix(name, wantPrefix) || !isValidSnapshotID(name) {
+			continue
+		}
+		rawTime := strings.TrimSpace(a.Time)
+		if rawTime == "" {
+			rawTime = strings.TrimSpace(a.Start)
+		}
+		ts, parseErr := parseSnapshotTimestamp(rawTime)
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("%w: borg archive %q has invalid timestamp %q: %v", ErrInvalidInput, name, rawTime, parseErr)
+		}
+		if ts.Before(cutoff) {
+			expiredIDs = append(expiredIDs, name)
+		} else {
+			kept = append(kept, name)
+		}
+	}
+
+	slices.Sort(expiredIDs)
+	slices.Sort(kept)
+	for _, id := range expiredIDs {
+		if err := m.deleteBorgArchive(ctx, repoDir, passwordFile, id); err != nil {
+			return pruned, kept, err
+		}
+		pruned = append(pruned, id)
+	}
+	return pruned, kept, nil
 }
 
 // runRestic invokes restic passing credentials strictly via RESTIC_PASSWORD_FILE in env
@@ -1468,12 +1562,26 @@ func normalizeBackupRequest(req BackupRequest) (BackupRequest, error) {
 
 	// F3: restic assigns its own content-addressed snapshot_id; reject caller-supplied
 	// SnapshotID for restic so callers cannot assume an unrestorable custom ID was persisted.
+	// F4: every newly created Borg archive MUST carry the sandbox namespace prefix
+	// "sbx:<sandboxID>:" so shared repositories maintain strict tenant isolation across
+	// both Store-backed and storeless retention pruning.
 	if req.SnapshotID != "" {
 		if req.Method == BackupMethodRestic {
 			return BackupRequest{}, fmt.Errorf("%w: snapshot_id must be omitted for restic backups (restic assigns its own snapshot_id)", ErrInvalidInput)
 		}
 		if !isValidSnapshotID(req.SnapshotID) {
 			return BackupRequest{}, fmt.Errorf("%w: invalid snapshot_id %q", ErrInvalidInput, req.SnapshotID)
+		}
+		if req.Method == BackupMethodBorg {
+			wantPrefix := borgSandboxPrefix + req.SandboxID + ":"
+			if !strings.HasPrefix(req.SnapshotID, wantPrefix) || len(req.SnapshotID) == len(wantPrefix) {
+				return BackupRequest{}, fmt.Errorf(
+					"%w: borg snapshot_id %q must carry sandbox namespace prefix %q",
+					ErrInvalidInput,
+					req.SnapshotID,
+					wantPrefix,
+				)
+			}
 		}
 	}
 
@@ -1704,6 +1812,21 @@ func parseResticSummarySnapshotID(stdout []byte) string {
 	return ""
 }
 
+func parseSnapshotTimestamp(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return ts.UTC(), nil
+	}
+	// Borg list --json may emit naive UTC ISO-8601 timestamps without timezone suffix.
+	if ts, err := time.Parse("2006-01-02T15:04:05.999999999", trimmed); err == nil {
+		return ts.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("unrecognized timestamp %q", raw)
+}
+
 func hashRegularFile(filePath string) (string, int64, error) {
 	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -1881,7 +2004,7 @@ func extractTarSafely(tarPath, destDir string) error {
 			if err := ensureSecureDir(outPath, 0o700); err != nil {
 				return err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			if hdr.Size < 0 || hdr.Size > maxTarExtractBytes {
 				return fmt.Errorf("%w: tar entry %q has invalid size %d", ErrRestoreTargetUnsafe, hdr.Name, hdr.Size)
 			}
@@ -1910,9 +2033,48 @@ func extractTarSafely(tarPath, destDir string) error {
 			if err := ensureSecureDir(filepath.Dir(outPath), 0o700); err != nil {
 				return err
 			}
+			if err := rejectTargetSymlinkOrDir(outPath); err != nil {
+				return err
+			}
 			if err := os.Symlink(hdr.Linkname, outPath); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			// F9: Preserve hard links safely with strict in-tree target containment and
+			// non-symlink regular-file verification.
+			cleanTarget := filepath.Clean(strings.TrimPrefix(hdr.Linkname, "/"))
+			if cleanTarget == "." || cleanTarget == "" || cleanTarget == ".." || strings.HasPrefix(cleanTarget, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("%w: tar hardlink %q target %q escapes restore root", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			targetPath := filepath.Join(destDir, cleanTarget)
+			if !isStrictSubpath(targetPath, destDir) {
+				return fmt.Errorf("%w: tar hardlink %q target %q escapes restore root", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			if err := rejectSymlinkDir(filepath.Dir(targetPath)); err != nil {
+				return err
+			}
+			targetInfo, err := os.Lstat(targetPath)
+			if err != nil {
+				return fmt.Errorf("%w: tar hardlink %q target %q missing: %v", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname, err)
+			}
+			if targetInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: tar hardlink %q target %q is a symlink", ErrSymlinkPath, hdr.Name, hdr.Linkname)
+			}
+			if !targetInfo.Mode().IsRegular() {
+				return fmt.Errorf("%w: tar hardlink %q target %q is not a regular file", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			if err := ensureSecureDir(filepath.Dir(outPath), 0o700); err != nil {
+				return err
+			}
+			if err := rejectTargetSymlinkOrDir(outPath); err != nil {
+				return err
+			}
+			if err := os.Link(targetPath, outPath); err != nil {
+				return fmt.Errorf("create tar hardlink %q -> %q: %w", outPath, targetPath, err)
+			}
+		default:
+			// F9: Fail closed on any unsupported/unknown tar entry type rather than silently dropping it.
+			return fmt.Errorf("%w: unsupported tar entry type %q for %q", ErrRestoreTargetUnsafe, hdr.Typeflag, hdr.Name)
 		}
 	}
 }

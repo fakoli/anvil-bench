@@ -804,7 +804,7 @@ func TestBackupVolumeRollsBackUntrackedSnapshotOnDBFailure(t *testing.T) {
 		seedMountedTreeFixture(t, mountTarget)
 		store := openTestBackupStore(t, root, baseTime)
 		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
-			SnapshotID: "borg-dup-f7",
+			SnapshotID: "sbx:alice:dup-f7",
 			SandboxID:  "alice",
 			Method:     BackupMethodBorg,
 			CreatedAt:  baseTime,
@@ -842,13 +842,13 @@ func TestBackupVolumeRollsBackUntrackedSnapshotOnDBFailure(t *testing.T) {
 			MountTarget:  mountTarget,
 			TargetDir:    repoDir,
 			PasswordFile: passwordFile,
-			SnapshotID:   "borg-dup-f7",
+			SnapshotID:   "sbx:alice:dup-f7",
 			Store:        store,
 		})
 		if !errors.Is(err, db.ErrConflict) {
 			t.Fatalf("expected wrapped db.ErrConflict, got %v", err)
 		}
-		wantSpec := repoDir + "::borg-dup-f7"
+		wantSpec := repoDir + "::sbx:alice:dup-f7"
 		if !slices.Equal(deletedSpecs, []string{wantSpec}) {
 			t.Fatalf("expected rollback borg delete for %q, got %v", wantSpec, deletedSpecs)
 		}
@@ -1519,7 +1519,7 @@ func TestBackupVolumeBorgBackupAndRestoreVerify(t *testing.T) {
 		MountTarget:  mountTarget,
 		TargetDir:    repoDir,
 		PasswordFile: passwordFile,
-		SnapshotID:   "daily-01",
+		SnapshotID:   "sbx:alice:daily-01",
 		Store:        store,
 		Now:          func() time.Time { return baseTime },
 	})
@@ -1545,6 +1545,28 @@ func TestBackupVolumeBorgBackupAndRestoreVerify(t *testing.T) {
 	}
 	if restoreRes.Checksum != res.Checksum {
 		t.Fatalf("borg restore checksum = %s, want %s", restoreRes.Checksum, res.Checksum)
+	}
+
+	// F4 regression: reject custom Borg SnapshotIDs outside sbx:<sandboxID>: namespace
+	// (including unprefixed IDs and cross-sandbox IDs like sbx:alice-dev:manual).
+	for _, badID := range []string{"daily-01", "sbx:alice:", "sbx:alice-dev:manual", "sbx:bob:01"} {
+		sysBad := newFakeBackupSystemOps()
+		sysBad.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		mgrBad := NewManager(sysBad)
+		_, err := mgrBad.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodBorg,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			SnapshotID:   badID,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("bad borg SnapshotID %q err = %v, want ErrInvalidInput", badID, err)
+		}
+		if sysBad.totalCommandCount() != 0 {
+			t.Fatalf("bad borg SnapshotID %q executed commands unexpectedly", badID)
+		}
 	}
 
 	// Plain SystemOps without EnvCommandRunner must fail closed for borg (never leak passphrase into argv).
@@ -2297,30 +2319,121 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		if err != nil || len(devSnaps) != 2 {
 			t.Fatalf("alice-dev snapshots unexpectedly modified: %+v err=%v", devSnaps, err)
 		}
+	})
 
-		// Storeless borg prune MUST use colon-delimited namespace glob sbx:alice:* (cannot match sbx:alice-dev:*).
-		sys2 := newFakeBackupSystemOps()
-		var gotGlob string
-		sys2.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
-			idx := slices.Index(args, "--glob-archives")
-			if idx >= 0 && idx+1 < len(args) {
-				gotGlob = args[idx+1]
-			}
-			return nil, nil
+	// F10 regression: storeless restic and borg pruning MUST enforce the exact cutoff
+	// (req.Now - retentionDays) rather than relative --keep-within, even when the newest
+	// snapshot in the repository is already stale.
+	t.Run("storeless restic and borg pruning enforce exact Now - retentionDays cutoff (F10)", func(t *testing.T) {
+		root := t.TempDir()
+		resticRepo := filepath.Join(root, "backups", "restic-storeless")
+		borgRepo := filepath.Join(root, "backups", "borg-storeless")
+		if err := os.MkdirAll(resticRepo, 0o700); err != nil {
+			t.Fatalf("mkdir resticRepo: %v", err)
 		}
-		mgr2 := NewManager(sys2)
-		if _, err := mgr2.PruneSnapshots(ctx, PruneSnapshotsRequest{
+		if err := os.MkdirAll(borgRepo, 0o700); err != nil {
+			t.Fatalf("mkdir borgRepo: %v", err)
+		}
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f10-secret")
+
+		// Restic storeless: newest snapshot is 20 days old (stale under retention_days=14)
+		// and older snapshot is 40 days old — BOTH must be pruned (relative --keep-within
+		// would have wrongly retained the 20-day-old snapshot).
+		var resticForgot []string
+		sysRestic := newFakeBackupSystemOps()
+		sysRestic.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
+			if name != "restic" {
+				return nil, fmt.Errorf("unexpected cmd %q", name)
+			}
+			if slices.Contains(args, "--keep-within") {
+				return nil, fmt.Errorf("storeless restic prune must not use relative --keep-within: %v", args)
+			}
+			if slices.Contains(args, "snapshots") {
+				return []byte(`[
+					{"id":"restic-stale-oldest","time":"2026-11-16T15:00:00Z","tags":["anvil-bench","sandbox:alice"]},
+					{"id":"restic-stale-newest","time":"2026-12-06T15:00:00Z","tags":["anvil-bench","sandbox:alice"]},
+					{"id":"restic-other-tenant","time":"2026-11-01T15:00:00Z","tags":["anvil-bench","sandbox:alice-dev"]}
+				]`), nil
+			}
+			if slices.Contains(args, "forget") {
+				sepIdx := slices.Index(args, "--")
+				if sepIdx >= 0 {
+					resticForgot = append(resticForgot, args[sepIdx+1:]...)
+				}
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected restic args: %v", args)
+		}
+
+		resRestic, err := NewManager(sysRestic).PruneSnapshots(ctx, PruneSnapshotsRequest{
 			SandboxID:     "alice",
-			Method:        BackupMethodBorg,
-			TargetDir:     repoDir,
+			Method:        BackupMethodRestic,
+			TargetDir:     resticRepo,
 			PasswordFile:  passwordFile,
 			RetentionDays: 14,
 			Now:           func() time.Time { return now },
-		}); err != nil {
+		})
+		if err != nil {
+			t.Fatalf("storeless restic prune failed: %v", err)
+		}
+		wantResticPruned := []string{"restic-stale-newest", "restic-stale-oldest"}
+		if !slices.Equal(resRestic.Pruned, wantResticPruned) || len(resRestic.Kept) != 0 {
+			t.Fatalf("storeless restic prune = (%v, %v), want (%v, [])", resRestic.Pruned, resRestic.Kept, wantResticPruned)
+		}
+		if !slices.Equal(resticForgot, wantResticPruned) {
+			t.Fatalf("restic forgot IDs = %v, want %v", resticForgot, wantResticPruned)
+		}
+
+		// Borg storeless: newest alice archive is 20 days old (stale under retention_days=14)
+		// and one sibling alice-dev archive is returned — ONLY expired sbx:alice:* is deleted.
+		var borgDeleted []string
+		var gotGlob string
+		sysBorg := newFakeBackupSystemOps()
+		sysBorg.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
+			if name != "borg" {
+				return nil, fmt.Errorf("unexpected cmd %q", name)
+			}
+			if slices.Contains(args, "--keep-within") {
+				return nil, fmt.Errorf("storeless borg prune must not use relative --keep-within: %v", args)
+			}
+			switch args[0] {
+			case "list":
+				idx := slices.Index(args, "--glob-archives")
+				if idx >= 0 && idx+1 < len(args) {
+					gotGlob = args[idx+1]
+				}
+				return []byte(`{"archives":[
+					{"name":"sbx:alice:20261206T150000Z-aaaa1111","time":"2026-12-06T15:00:00.000000"},
+					{"name":"sbx:alice-dev:20261101T000000Z-bbbb2222","time":"2026-11-01T00:00:00.000000"}
+				]}`), nil
+			case "delete":
+				borgDeleted = append(borgDeleted, args[len(args)-1])
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected borg args: %v", args)
+			}
+		}
+
+		resBorg, err := NewManager(sysBorg).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodBorg,
+			TargetDir:     borgRepo,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
 			t.Fatalf("storeless borg prune failed: %v", err)
 		}
 		if gotGlob != "sbx:alice:*" {
-			t.Fatalf("storeless borg --glob-archives = %q, want %q", gotGlob, "sbx:alice:*")
+			t.Fatalf("storeless borg list --glob-archives = %q, want %q", gotGlob, "sbx:alice:*")
+		}
+		wantBorgPruned := []string{"sbx:alice:20261206T150000Z-aaaa1111"}
+		if !slices.Equal(resBorg.Pruned, wantBorgPruned) || len(resBorg.Kept) != 0 {
+			t.Fatalf("storeless borg prune = (%v, %v), want (%v, [])", resBorg.Pruned, resBorg.Kept, wantBorgPruned)
+		}
+		if !slices.Equal(borgDeleted, []string{borgRepo + "::sbx:alice:20261206T150000Z-aaaa1111"}) {
+			t.Fatalf("borg deleted = %v, want only sbx:alice:* archive", borgDeleted)
 		}
 	})
 
@@ -2549,6 +2662,182 @@ func TestOSSystemOpsRunCommandWithEnvStripsAmbientSecrets(t *testing.T) {
 	}
 }
 
+// F9 regression: extractTarSafely must preserve validated in-tree tar.TypeLink hard links
+// and fail closed on escaping/symlinked hard-link targets or unsupported tar entry types.
+func TestExtractTarSafelyHardLinksAndUnsupportedTypesF9(t *testing.T) {
+	writeCustomTar := func(t *testing.T, tarPath string, entries []struct {
+		hdr  tar.Header
+		body []byte
+	}) {
+		t.Helper()
+		f, err := os.Create(tarPath)
+		if err != nil {
+			t.Fatalf("create tar %q: %v", tarPath, err)
+		}
+		defer func() { _ = f.Close() }()
+		tw := tar.NewWriter(f)
+		for _, e := range entries {
+			h := e.hdr
+			if h.Typeflag == tar.TypeReg {
+				h.Size = int64(len(e.body))
+			}
+			if err := tw.WriteHeader(&h); err != nil {
+				t.Fatalf("write tar header %q: %v", h.Name, err)
+			}
+			if len(e.body) > 0 {
+				if _, err := tw.Write(e.body); err != nil {
+					t.Fatalf("write tar body %q: %v", h.Name, err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatalf("close tar: %v", err)
+		}
+	}
+
+	t.Run("preserves valid in-tree hard link through Borg backup and RestoreAndVerify", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "borg-f9")
+		restoreTarget := filepath.Join(root, "verify", "alice-f9-hardlink")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f9-borg-secret")
+		if err := os.MkdirAll(filepath.Join(mountTarget, "workspace"), 0o700); err != nil {
+			t.Fatalf("mkdir mountTarget: %v", err)
+		}
+		origPath := filepath.Join(mountTarget, "workspace", "orig.txt")
+		linkPath := filepath.Join(mountTarget, "workspace", "hardlink.txt")
+		if err := os.WriteFile(origPath, []byte("shared hardlink payload\n"), 0o600); err != nil {
+			t.Fatalf("write orig.txt: %v", err)
+		}
+		if err := os.Link(origPath, linkPath); err != nil {
+			t.Fatalf("os.Link: %v", err)
+		}
+
+		expectedSum, expectedSize, err := hashDirectoryTree(mountTarget)
+		if err != nil {
+			t.Fatalf("hashDirectoryTree: %v", err)
+		}
+
+		baseTime := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+		store := openTestBackupStore(t, root, baseTime)
+		prefix := strings.Trim(filepath.ToSlash(mountTarget), "/")
+
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch args[0] {
+			case "init":
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte("[repository]\n"), 0o600)
+			case "create":
+				return nil, nil
+			case "export-tar":
+				writeCustomTar(t, args[len(args)-1], []struct {
+					hdr  tar.Header
+					body []byte
+				}{
+					{hdr: tar.Header{Name: prefix + "/workspace/", Mode: 0o700, Typeflag: tar.TypeDir}},
+					{hdr: tar.Header{Name: prefix + "/workspace/orig.txt", Mode: 0o600, Typeflag: tar.TypeReg}, body: []byte("shared hardlink payload\n")},
+					{hdr: tar.Header{Name: prefix + "/workspace/hardlink.txt", Linkname: prefix + "/workspace/orig.txt", Typeflag: tar.TypeLink}},
+				})
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected borg args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		backupRes, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodBorg,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+			Now:          func() time.Time { return baseTime },
+		})
+		if err != nil {
+			t.Fatalf("BackupVolume borg with hardlink failed: %v", err)
+		}
+		if backupRes.Checksum != expectedSum || backupRes.SizeBytes != expectedSize {
+			t.Fatalf("borg hardlink digest (%s, %d) != expected (%s, %d)", backupRes.Checksum, backupRes.SizeBytes, expectedSum, expectedSize)
+		}
+
+		if _, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:       "alice",
+			SnapshotID:      backupRes.SnapshotID,
+			TargetDir:       repoDir,
+			RestoreTarget:   restoreTarget,
+			LiveMountTarget: mountTarget,
+			PasswordFile:    passwordFile,
+			Store:           store,
+		}); err != nil {
+			t.Fatalf("RestoreAndVerify borg hardlink failed: %v", err)
+		}
+
+		restoredLink := filepath.Join(restoreTarget, "restored", strings.TrimPrefix(mountTarget, "/"), "workspace", "hardlink.txt")
+		got, err := os.ReadFile(restoredLink)
+		if err != nil || string(got) != "shared hardlink payload\n" {
+			t.Fatalf("restored hardlink content = %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("rejects escaping hard link target", func(t *testing.T) {
+		root := t.TempDir()
+		tarPath := filepath.Join(root, "escape-link.tar")
+		destDir := filepath.Join(root, "dest")
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		writeCustomTar(t, tarPath, []struct {
+			hdr  tar.Header
+			body []byte
+		}{
+			{hdr: tar.Header{Name: "evil.txt", Linkname: "../../etc/passwd", Typeflag: tar.TypeLink}},
+		})
+		if err := extractTarSafely(tarPath, destDir); !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("escaping hardlink err = %v, want ErrRestoreTargetUnsafe", err)
+		}
+	})
+
+	t.Run("rejects hard link targeting a symlink", func(t *testing.T) {
+		root := t.TempDir()
+		tarPath := filepath.Join(root, "sym-link.tar")
+		destDir := filepath.Join(root, "dest")
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		writeCustomTar(t, tarPath, []struct {
+			hdr  tar.Header
+			body []byte
+		}{
+			{hdr: tar.Header{Name: "sym", Linkname: "/etc/hosts", Typeflag: tar.TypeSymlink}},
+			{hdr: tar.Header{Name: "hl", Linkname: "sym", Typeflag: tar.TypeLink}},
+		})
+		if err := extractTarSafely(tarPath, destDir); !errors.Is(err, ErrSymlinkPath) {
+			t.Fatalf("symlink hardlink target err = %v, want ErrSymlinkPath", err)
+		}
+	})
+
+	t.Run("fails closed on unsupported tar entry types such as FIFO", func(t *testing.T) {
+		root := t.TempDir()
+		tarPath := filepath.Join(root, "fifo.tar")
+		destDir := filepath.Join(root, "dest")
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		writeCustomTar(t, tarPath, []struct {
+			hdr  tar.Header
+			body []byte
+		}{
+			{hdr: tar.Header{Name: "pipe", Mode: 0o600, Typeflag: tar.TypeFifo}},
+		})
+		if err := extractTarSafely(tarPath, destDir); !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("unsupported tar FIFO err = %v, want ErrRestoreTargetUnsafe", err)
+		}
+	})
+}
+
 func TestSystemdBackupTimerStaticValidation(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -2619,8 +2908,8 @@ func TestSystemdBackupTimerStaticValidation(t *testing.T) {
 	if got := sections["Install"]["WantedBy"]; got != "timers.target" {
 		t.Fatalf("[Install] WantedBy = %q, want %q", got, "timers.target")
 	}
-	if !strings.Contains(raw, "anvil-bench backup") {
-		t.Fatal("anvil-bench-backup.timer should document companion anvil-bench-backup.service invoking anvil-bench backup")
+	if !strings.Contains(raw, "anvil-bench backup") || !strings.Contains(raw, "--output") {
+		t.Fatal("anvil-bench-backup.timer should document companion anvil-bench-backup.service invoking anvil-bench backup with --config and --output")
 	}
 
 	// Strict public-safe hygiene checks.
