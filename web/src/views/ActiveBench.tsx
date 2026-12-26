@@ -519,7 +519,10 @@ export function ActiveBench({
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(initialDrawerOpen);
   const [streamGeneration, setStreamGeneration] = useState<number>(0);
-  const [localReady, setLocalReady] = useState<boolean>(false);
+  const [localReadyState, setLocalReadyState] = useState<{
+    sandboxId: string;
+    status: string;
+  } | null>(null);
   const [currentStep, setCurrentStep] = useState<number>(() =>
     resolveStageStep(bench?.provisioning_stage)
   );
@@ -549,8 +552,15 @@ export function ActiveBench({
 
   const sandboxId = bench?.sandbox_id ?? null;
   const normalizedBenchStatus = (bench?.status ?? "").trim().toLowerCase();
+  const normalizedBenchStatusRef = useRef<string>(normalizedBenchStatus);
+  normalizedBenchStatusRef.current = normalizedBenchStatus;
   const benchStatusReady = isReadyStatus(bench?.status);
   const prevBenchStatusRef = useRef<string>(normalizedBenchStatus);
+  const localReady =
+    localReadyState !== null &&
+    sandboxId !== null &&
+    localReadyState.sandboxId === sandboxId &&
+    localReadyState.status === normalizedBenchStatus;
   const effectiveReady = benchStatusReady || localReady;
 
   // Strict HTTPS origin validation for embedded viewport
@@ -588,7 +598,7 @@ export function ActiveBench({
     lastEventIdRef.current = null;
     reconnectAttemptRef.current = 0;
     refreshTriggeredRef.current = false;
-    setLocalReady(false);
+    setLocalReadyState(null);
     setCurrentStep(resolveStageStep(initialStage));
     setStageMessages({});
     setStreamError(null);
@@ -604,7 +614,7 @@ export function ActiveBench({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sandboxId, resetProvisioningState]);
 
-  // Clear localReady once backend status catches up to ready; reset provisioning
+  // Clear localReadyState once backend status catches up to ready; reset provisioning
   // state on same-sandbox status transitions to non-ready (including direct
   // provisioning+localReady -> upgrading/error without an intervening ready snapshot).
   useEffect(() => {
@@ -612,22 +622,22 @@ export function ActiveBench({
     prevBenchStatusRef.current = normalizedBenchStatus;
 
     if (benchStatusReady) {
-      if (localReady) {
-        setLocalReady(false);
+      if (localReadyState !== null) {
+        setLocalReadyState(null);
       }
       return;
     }
 
     if (
       normalizedBenchStatus !== prevStatus &&
-      (prevStatus === "ready" || localReady)
+      (prevStatus === "ready" || localReadyState !== null)
     ) {
       resetProvisioningState(bench?.provisioning_stage);
     }
   }, [
     normalizedBenchStatus,
     benchStatusReady,
-    localReady,
+    localReadyState,
     bench?.provisioning_stage,
     resetProvisioningState,
   ]);
@@ -931,7 +941,10 @@ export function ActiveBench({
 
             if (isTerminalReady) {
               setCurrentStep(PROVISIONING_STAGES.length);
-              setLocalReady(true);
+              setLocalReadyState({
+                sandboxId,
+                status: normalizedBenchStatusRef.current,
+              });
               activeSub?.close();
               activeController?.abort();
               if (!refreshTriggeredRef.current) {

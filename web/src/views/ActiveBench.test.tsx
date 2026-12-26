@@ -692,6 +692,96 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     expect(screen.getByText("Upgrading your bench runtime")).toBeTruthy();
     expect(calls).toHaveLength(2);
   });
+
+  it("synchronously invalidates localReady on direct provisioning -> upgrading with pending deep-link so outgoing iframe receives zero bridge calls (r4 F1)", () => {
+    const calls: Array<{ handlers: BenchEventStreamHandlers }> = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ handlers }) => {
+      calls.push({ handlers });
+      return { close: vi.fn() };
+    });
+
+    const sharedApi = new AnvilApiClient();
+    const sharedRefresh = vi.fn().mockResolvedValue(undefined);
+    const onOpenConversation = vi.fn();
+
+    const { rerender } = render(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "provisioning" }),
+        })}
+        sseFactory={factory}
+        onOpenConversation={onOpenConversation}
+      />
+    );
+
+    // SSE completes -> localReady bound to { sandboxId: "alice", status: "provisioning" }
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "alice",
+          stage: "ready",
+          step: 6,
+          total_steps: 6,
+          message: "Bench ready",
+        },
+        "evt-6"
+      );
+    });
+
+    const iframe = screen.getByTitle("Hermes Runtime runtime viewport") as HTMLIFrameElement;
+    const postMessageSpy = vi.fn();
+    const mockWindow = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(iframe, "contentWindow", {
+      value: mockWindow,
+      configurable: true,
+    });
+
+    // Complete runtime:ready handshake on the locally-ready iframe
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: mockWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "hermes",
+              version: "2.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+    postMessageSpy.mockClear();
+
+    // Direct transition provisioning -> upgrading in the SAME render as a new pendingConversationKey & pendingWorktree
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({
+            status: "upgrading",
+            provisioning_stage: "allocating_sandbox",
+          }),
+        })}
+        sseFactory={factory}
+        onOpenConversation={onOpenConversation}
+        pendingConversationKey="conv-should-not-fire"
+        pendingWorktree={{ path: "web/src/views", branch: "agent/t503" }}
+      />
+    );
+
+    // Outgoing iframe must have unmounted immediately with ZERO deep-link calls
+    expect(screen.queryByTitle("Hermes Runtime runtime viewport")).toBeNull();
+    expect(postMessageSpy).not.toHaveBeenCalled();
+    expect(onOpenConversation).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(2);
+  });
 });
 
 describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge", () => {
