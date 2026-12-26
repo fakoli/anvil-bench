@@ -574,6 +574,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeAPIError(w, http.StatusServiceUnavailable, "replay_cache_full", "identity replay protection temporarily saturated")
 				return
 			}
+			if errors.Is(err, crypto.ErrReplayScopeQuotaExceeded) {
+				w.Header().Set("Retry-After", "5")
+				writeAPIError(w, http.StatusTooManyRequests, "replay_quota_exceeded", "too many live identity assertions for this subject")
+				return
+			}
 			writeAPIError(w, http.StatusUnauthorized, "invalid_identity", "identity verification failed")
 			return
 		}

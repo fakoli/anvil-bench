@@ -90,7 +90,7 @@
       "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
       "owner_principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
       "owner_username": { "type": "string", "minLength": 1, "maxLength": 64 },
-      "public_origin": { "type": "string", "const": "https://bench.example.test" },
+      "public_origin": { "type": "string", "pattern": "^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" },
       "admin_only": { "type": "boolean" }
     }
   }
