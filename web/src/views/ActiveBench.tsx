@@ -329,7 +329,7 @@ export function parseBenchEventPayload(
     return {
       event: resolvedEvent,
       sandbox_id:
-        typeof parsed.sandbox_id === "string" ? parsed.sandbox_id : "",
+        typeof parsed.sandbox_id === "string" ? parsed.sandbox_id.trim() : "",
       stage: parsed.stage.trim(),
       step: Math.max(0, Math.floor(parsed.step)),
       total_steps: Math.floor(parsed.total_steps),
@@ -532,6 +532,7 @@ export function ActiveBench({
 
   // Dynamic runtime state driven by origin-pinned postMessage bridge
   const [runtimeReadyInfo, setRuntimeReadyInfo] = useState<{
+    runtimeKey: string;
     adapter: string;
     version: string;
     capabilities: Partial<RuntimeCapabilityFlags>;
@@ -548,6 +549,7 @@ export function ActiveBench({
 
   const sandboxId = bench?.sandbox_id ?? null;
   const benchStatusReady = isReadyStatus(bench?.status);
+  const prevBenchStatusReadyRef = useRef<boolean>(benchStatusReady);
   const effectiveReady = benchStatusReady || localReady;
 
   // Strict HTTPS origin validation for embedded viewport
@@ -561,20 +563,54 @@ export function ActiveBench({
     : null;
   const validatedEmbedUrl = embedValidation.valid ? embedValidation.url : null;
 
-  // Reset provisioning state only when switching to a different sandboxId
-  useEffect(() => {
+  const currentRuntimeKey = useMemo(
+    () =>
+      [sandboxId ?? "", bench?.runtime?.adapter ?? "", validatedEmbedUrl ?? ""].join(
+        "::"
+      ),
+    [sandboxId, bench?.runtime?.adapter, validatedEmbedUrl]
+  );
+
+  const activeRuntimeReady =
+    runtimeReadyInfo?.runtimeKey === currentRuntimeKey ? runtimeReadyInfo : null;
+
+  const resetProvisioningState = useCallback((initialStage?: string) => {
     lastEventIdRef.current = null;
     reconnectAttemptRef.current = 0;
     refreshTriggeredRef.current = false;
     setLocalReady(false);
-    setCurrentStep(resolveStageStep(bench?.provisioning_stage));
+    setCurrentStep(resolveStageStep(initialStage));
     setStageMessages({});
     setStreamError(null);
     setNextRetrySeconds(null);
     setElapsedSeconds(0);
+  }, []);
+
+  // Reset provisioning state when switching to a different sandboxId
+  useEffect(() => {
+    prevBenchStatusReadyRef.current = benchStatusReady;
+    resetProvisioningState(bench?.provisioning_stage);
     // Intentionally keyed only on sandboxId so prop refreshes do not wipe SSE state
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sandboxId]);
+  }, [sandboxId, resetProvisioningState]);
+
+  // Clear localReady once backend status catches up to ready; reset provisioning
+  // state on same-sandbox ready -> non-ready transitions (e.g. upgrade cycles).
+  useEffect(() => {
+    const wasReady = prevBenchStatusReadyRef.current;
+    prevBenchStatusReadyRef.current = benchStatusReady;
+
+    if (benchStatusReady) {
+      if (localReady) {
+        setLocalReady(false);
+      }
+      return;
+    }
+
+    if (wasReady && !benchStatusReady) {
+      resetProvisioningState(bench?.provisioning_stage);
+    }
+  }, [benchStatusReady, localReady, bench?.provisioning_stage, resetProvisioningState]);
 
   // Monotonically advance step if prop refreshes report a later provisioning_stage
   useEffect(() => {
@@ -589,7 +625,7 @@ export function ActiveBench({
     setRuntimeReadyInfo(null);
     setActiveContext(null);
     setConnectionState("connecting");
-  }, [sandboxId, bench?.runtime?.adapter, validatedEmbedUrl]);
+  }, [currentRuntimeKey]);
 
   // Resolve active owner label dynamically (supports guest sessions)
   const activeBenchOwner = useMemo(() => {
@@ -610,30 +646,30 @@ export function ActiveBench({
   // Dynamic runtime adapter label — NEVER hardcoded to any specific runtime brand
   const runtimeDisplayName = useMemo(() => {
     if (
-      runtimeReadyInfo?.adapter &&
+      activeRuntimeReady?.adapter &&
       bench?.runtime?.adapter &&
-      runtimeReadyInfo.adapter !== bench.runtime.adapter
+      activeRuntimeReady.adapter !== bench.runtime.adapter
     ) {
-      return runtimeReadyInfo.adapter;
+      return activeRuntimeReady.adapter;
     }
     const uiName = bench?.runtime?.ui?.display_name?.trim();
     if (uiName) return uiName;
-    if (runtimeReadyInfo?.adapter) return runtimeReadyInfo.adapter;
+    if (activeRuntimeReady?.adapter) return activeRuntimeReady.adapter;
     if (bench?.runtime?.adapter) return bench.runtime.adapter;
     return "Connecting…";
   }, [
     bench?.runtime?.ui?.display_name,
     bench?.runtime?.adapter,
-    runtimeReadyInfo?.adapter,
+    activeRuntimeReady?.adapter,
   ]);
 
   const runtimeVersion = useMemo(() => {
-    if (runtimeReadyInfo?.version) return runtimeReadyInfo.version;
+    if (activeRuntimeReady?.version) return activeRuntimeReady.version;
     if (bench?.runtime?.ui?.version) return bench.runtime.ui.version;
     if (bench?.runtime?.version) return bench.runtime.version;
     return "";
   }, [
-    runtimeReadyInfo?.version,
+    activeRuntimeReady?.version,
     bench?.runtime?.ui?.version,
     bench?.runtime?.version,
   ]);
@@ -695,7 +731,7 @@ export function ActiveBench({
     if (
       !effectiveReady ||
       !embedValidation.valid ||
-      !runtimeReadyInfo ||
+      !activeRuntimeReady ||
       !pendingConversationKey
     ) {
       return;
@@ -704,7 +740,7 @@ export function ActiveBench({
   }, [
     effectiveReady,
     embedValidation.valid,
-    runtimeReadyInfo,
+    activeRuntimeReady,
     pendingConversationKey,
     sendOpenConversation,
   ]);
@@ -713,7 +749,7 @@ export function ActiveBench({
     if (
       !effectiveReady ||
       !embedValidation.valid ||
-      !runtimeReadyInfo ||
+      !activeRuntimeReady ||
       !pendingWorktree
     ) {
       return;
@@ -722,7 +758,7 @@ export function ActiveBench({
   }, [
     effectiveReady,
     embedValidation.valid,
-    runtimeReadyInfo,
+    activeRuntimeReady,
     pendingWorktree,
     sendFocusWorktree,
   ]);
@@ -747,7 +783,10 @@ export function ActiveBench({
 
       switch (parsed.type) {
         case "runtime:ready":
-          setRuntimeReadyInfo(parsed.payload);
+          setRuntimeReadyInfo({
+            runtimeKey: currentRuntimeKey,
+            ...parsed.payload,
+          });
           setConnectionState("connected");
           sendThemeToRuntime(theme);
           break;
@@ -762,7 +801,13 @@ export function ActiveBench({
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [effectiveReady, expectedRuntimeOrigin, sendThemeToRuntime, theme]);
+  }, [
+    effectiveReady,
+    expectedRuntimeOrigin,
+    currentRuntimeKey,
+    sendThemeToRuntime,
+    theme,
+  ]);
 
   // Close right drawer on Escape key and restore focus to toggle button
   useEffect(() => {
@@ -779,16 +824,16 @@ export function ActiveBench({
 
   // Elapsed provisioning timer while not ready
   useEffect(() => {
-    if (!bench || effectiveReady) return;
+    if (!sandboxId || effectiveReady) return;
     const intervalId = window.setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(intervalId);
-  }, [bench, effectiveReady]);
+  }, [sandboxId, effectiveReady]);
 
   // Live 6-step SSE provisioning stream with Last-Event-ID and capped exponential backoff
   useEffect(() => {
-    if (!bench || effectiveReady) return;
+    if (!sandboxId || effectiveReady) return;
 
     let disposed = false;
     let retryTimer: number | null = null;
@@ -813,7 +858,7 @@ export function ActiveBench({
           },
           onEvent: (evt, eventId) => {
             if (disposed) return;
-            if (evt.sandbox_id && evt.sandbox_id !== bench.sandbox_id) {
+            if (!evt.sandbox_id || evt.sandbox_id !== sandboxId) {
               return;
             }
 
@@ -912,7 +957,7 @@ export function ActiveBench({
     };
   }, [
     api,
-    bench,
+    sandboxId,
     effectiveReady,
     effectiveSseFactory,
     reconnectBaseMs,
@@ -1355,6 +1400,7 @@ export function ActiveBench({
           ) : (
             <div className="ab-viewport-wrap">
               <iframe
+                key={currentRuntimeKey}
                 ref={iframeRef}
                 className="ab-iframe"
                 src={embedValidation.url}

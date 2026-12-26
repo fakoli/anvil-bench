@@ -450,7 +450,7 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     expect(calls).toHaveLength(4);
   });
 
-  it("ignores mismatched sandbox_id and malformed total_steps <= 0 SSE events, and preserves SSE state across same-sandbox prop refresh (F3, F6)", () => {
+  it("ignores empty/mismatched sandbox_id and malformed total_steps <= 0 SSE events, and keeps live SSE across same-sandbox prop refresh (F3, F6, F12, F13)", () => {
     vi.useFakeTimers();
     const calls: Array<{ lastEventId: string | null; handlers: BenchEventStreamHandlers }> = [];
     const factory: BenchEventsStreamFactory = vi.fn(({ lastEventId, handlers }) => {
@@ -458,7 +458,11 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
       return { close: vi.fn() };
     });
 
+    const sharedApi = new AnvilApiClient();
+    const sharedRefresh = vi.fn().mockResolvedValue(undefined);
     const context = makeContext({
+      api: sharedApi,
+      refreshBench: sharedRefresh,
       bench: makeBench({ status: "provisioning", provisioning_stage: "allocating_sandbox" }),
     });
 
@@ -481,6 +485,22 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
       );
     });
     expect(screen.getByText("Volume ready for alice")).toBeTruthy();
+
+    // Empty/omitted sandbox_id must fail closed (F12)
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "",
+          stage: "ready",
+          step: 6,
+          total_steps: 6,
+          message: "Empty sandbox ready",
+        },
+        "evt-empty"
+      );
+    });
+    expect(screen.queryByTitle(/runtime viewport/i)).toBeNull();
 
     // Mismatched sandbox_id "bob" with stage "ready" must be ignored
     act(() => {
@@ -514,10 +534,12 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     });
     expect(screen.queryByTitle(/runtime viewport/i)).toBeNull();
 
-    // Same-sandbox prop refresh updating provisioning_stage must NOT wipe stageMessages or lastEventId
+    // Same-sandbox prop refresh updating provisioning_stage must keep the live SSE stream open
     rerender(
       <ActiveBench
         context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
           bench: makeBench({
             status: "provisioning",
             provisioning_stage: "mounting_toolchains",
@@ -527,13 +549,90 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
         reconnectBaseMs={1000}
       />
     );
+    expect(calls).toHaveLength(1);
     expect(screen.getByText("Volume ready for alice")).toBeTruthy();
 
+    // Trigger error on active connection calls[0] and verify timer-driven reconnect (F13)
     act(() => {
       calls[0].handlers.onError(new Error("Drop"));
+    });
+    expect(calls).toHaveLength(1);
+    act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(calls[calls.length - 1].lastEventId).toBe("evt-2");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].lastEventId).toBe("evt-2");
+  });
+
+  it("re-enters 6-step SSE provisioning when same sandbox transitions ready -> upgrading after prior SSE ready (F10)", () => {
+    const calls: Array<{ handlers: BenchEventStreamHandlers }> = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ handlers }) => {
+      calls.push({ handlers });
+      return { close: vi.fn() };
+    });
+
+    const sharedApi = new AnvilApiClient();
+    const sharedRefresh = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "provisioning" }),
+        })}
+        sseFactory={factory}
+      />
+    );
+    expect(calls).toHaveLength(1);
+
+    // Complete initial provisioning via SSE
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "alice",
+          stage: "ready",
+          step: 6,
+          total_steps: 6,
+          message: "Bench ready",
+        },
+        "evt-6"
+      );
+    });
+    expect(screen.getByTitle("Hermes Runtime runtime viewport")).toBeTruthy();
+
+    // Backend status catches up to "ready"
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "ready" }),
+        })}
+        sseFactory={factory}
+      />
+    );
+    expect(screen.getByTitle("Hermes Runtime runtime viewport")).toBeTruthy();
+
+    // Later same-sandbox upgrade cycle transitions status back to "upgrading"
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({
+            status: "upgrading",
+            provisioning_stage: "mounting_toolchains",
+          }),
+        })}
+        sseFactory={factory}
+      />
+    );
+
+    expect(screen.queryByTitle("Hermes Runtime runtime viewport")).toBeNull();
+    expect(screen.getByText("Upgrading your bench runtime")).toBeTruthy();
+    expect(calls).toHaveLength(2);
   });
 });
 
@@ -727,6 +826,131 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
       DEFAULT_RUNTIME_ORIGIN
     );
     expect(onOpenConversation).toHaveBeenCalledWith("conv-early");
+  });
+
+  it("does not dispatch pending deep-links during adapter swap commit until new runtime:ready arrives (F11)", () => {
+    const onOpenConversation = vi.fn();
+    const firstContext = makeContext({
+      bench: makeBench({
+        runtime: {
+          adapter: "adapter-a",
+          version: "1.0.0",
+          image_current: true,
+          toolchains: [],
+          ui: {
+            adapter: "adapter-a",
+            display_name: "Adapter A",
+            version: "1.0.0",
+            embed_url: "https://runtime.bench.example.test/a",
+            capabilities: {
+              embedded_viewport: true,
+              deep_link_conversation: true,
+              native_swarm_board: true,
+              guest_invites: true,
+              theme_sync: true,
+            },
+          },
+        },
+      }),
+    });
+
+    const { rerender } = render(
+      <ActiveBench context={firstContext} onOpenConversation={onOpenConversation} />
+    );
+
+    const firstIframe = screen.getByTitle("Adapter A runtime viewport") as HTMLIFrameElement;
+    const firstPostMessage = vi.fn();
+    const firstWindow = { postMessage: firstPostMessage } as unknown as Window;
+    Object.defineProperty(firstIframe, "contentWindow", {
+      value: firstWindow,
+      configurable: true,
+    });
+
+    // Complete runtime:ready on Adapter A
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: firstWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "adapter-a",
+              version: "1.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+
+    // Swap to Adapter B simultaneously with a new pendingConversationKey
+    const secondContext = makeContext({
+      bench: makeBench({
+        runtime: {
+          adapter: "adapter-b",
+          version: "2.0.0",
+          image_current: true,
+          toolchains: [],
+          ui: {
+            adapter: "adapter-b",
+            display_name: "Adapter B",
+            version: "2.0.0",
+            embed_url: "https://runtime.bench.example.test/b",
+            capabilities: {
+              embedded_viewport: true,
+              deep_link_conversation: true,
+              native_swarm_board: true,
+              guest_invites: true,
+              theme_sync: true,
+            },
+          },
+        },
+      }),
+    });
+
+    rerender(
+      <ActiveBench
+        context={secondContext}
+        onOpenConversation={onOpenConversation}
+        pendingConversationKey="conv-b"
+      />
+    );
+
+    const secondIframe = screen.getByTitle("Adapter B runtime viewport") as HTMLIFrameElement;
+    expect(secondIframe).not.toBe(firstIframe);
+    expect(onOpenConversation).not.toHaveBeenCalled();
+
+    const secondPostMessage = vi.fn();
+    const secondWindow = { postMessage: secondPostMessage } as unknown as Window;
+    Object.defineProperty(secondIframe, "contentWindow", {
+      value: secondWindow,
+      configurable: true,
+    });
+
+    // Once Adapter B emits runtime:ready, conv-b dispatches to Adapter B
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: secondWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "adapter-b",
+              version: "2.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+
+    expect(secondPostMessage).toHaveBeenCalledWith(
+      { type: "anvil:open-conversation", payload: { conversationKey: "conv-b" } },
+      DEFAULT_RUNTIME_ORIGIN
+    );
+    expect(onOpenConversation).toHaveBeenCalledWith("conv-b");
   });
 
   it("handles partial runtime.ui payload without capabilities without crashing (F7)", () => {
