@@ -89,17 +89,36 @@ func TestInitYesDryRunJSONDefaults(t *testing.T) {
 		t.Fatalf("expected 127.0.0.1 loopback router_url, got %q", res.Manifest.AIEngines.RouterURL)
 	}
 
-	// Verify four distinct-UID systemd units.
-	if len(res.RenderedUnits) != 4 {
-		t.Fatalf("expected 4 rendered units, got %d", len(res.RenderedUnits))
+	if res.Manifest.Runtime.CPUs != 2 {
+		t.Fatalf("expected runtime.cpus=2, got %d", res.Manifest.Runtime.CPUs)
+	}
+	if res.Manifest.Storage.MinHostFreeBytes != 24*1024*1024*1024 {
+		t.Fatalf("expected storage.min_host_free_bytes=24 GiB, got %d", res.Manifest.Storage.MinHostFreeBytes)
+	}
+	if res.Manifest.Storage.TmpSizeBytes != 256*1024*1024 {
+		t.Fatalf("expected storage.tmp_size_bytes=256 MiB, got %d", res.Manifest.Storage.TmpSizeBytes)
+	}
+	if res.Manifest.Edge.Cloudflare == nil || res.Manifest.Edge.Cloudflare.TokenCredentialName != "cloudflare-tunnel-token" {
+		t.Fatalf("expected default token_credential_name=cloudflare-tunnel-token, got %+v", res.Manifest.Edge.Cloudflare)
+	}
+	if res.Manifest.Backup.TargetDir != "/var/backups/anvil-bench" {
+		t.Fatalf("expected backup.target_dir=/var/backups/anvil-bench, got %q", res.Manifest.Backup.TargetDir)
+	}
+
+	// Verify all 7 canonical systemd units (4 isolated-UID daemons + backup service/timer + forward@ template).
+	if len(res.RenderedUnits) != 7 {
+		t.Fatalf("expected 7 rendered units, got %d", len(res.RenderedUnits))
 	}
 	expectedUsers := map[string]string{
-		UnitProxy:       "bench-proxy",
-		UnitEgress:      "bench-egress",
-		UnitAPI:         "bench-api",
-		UnitProvisioner: "root",
+		UnitProxy:           "bench-proxy",
+		UnitEgress:          "bench-egress",
+		UnitAPI:             "bench-api",
+		UnitProvisioner:     "root",
+		UnitBackup:          "root",
+		UnitBackupTimer:     "root",
+		UnitForwardTemplate: "",
 	}
-	seenUsers := make(map[string]bool)
+	seenDaemonUsers := make(map[string]bool)
 	for _, u := range res.RenderedUnits {
 		wantUser, ok := expectedUsers[u.Name]
 		if !ok {
@@ -108,28 +127,32 @@ func TestInitYesDryRunJSONDefaults(t *testing.T) {
 		if u.User != wantUser {
 			t.Fatalf("unit %s: expected User=%q, got %q", u.Name, wantUser, u.User)
 		}
-		if seenUsers[u.User] {
-			t.Fatalf("duplicate UID/user %q across rendered units", u.User)
+		if u.Name == UnitProxy || u.Name == UnitEgress || u.Name == UnitAPI || u.Name == UnitProvisioner {
+			if seenDaemonUsers[u.User] {
+				t.Fatalf("duplicate UID/user %q across core daemon units", u.User)
+			}
+			seenDaemonUsers[u.User] = true
 		}
-		seenUsers[u.User] = true
 		if !strings.HasPrefix(u.Path, filepath.Join(tmpDir, "systemd")) {
 			t.Fatalf("unit %s: expected path under %s, got %q", u.Name, filepath.Join(tmpDir, "systemd"), u.Path)
 		}
-		if !strings.Contains(u.Content, "User="+wantUser) {
+		if wantUser != "" && u.Name != UnitBackupTimer && !strings.Contains(u.Content, "User="+wantUser) {
 			t.Fatalf("unit %s content missing User=%s", u.Name, wantUser)
 		}
 	}
 
 	// Verify security & public-safety invariants across the entire JSON payload.
+	// Note: IPAddressAllow=localhost in systemd units is permitted; localhost URLs are forbidden.
 	rawOut := stdout.String()
-	for _, forbidden := range []string{"localhost", "gateway.env", "BEGIN PRIVATE KEY", "BEGIN OPENSSH PRIVATE KEY"} {
+	for _, forbidden := range []string{"://localhost", "gateway.env", "BEGIN PRIVATE KEY", "BEGIN OPENSSH PRIVATE KEY"} {
 		if strings.Contains(rawOut, forbidden) {
 			t.Fatalf("output contains forbidden string %q", forbidden)
 		}
 	}
 
-	// Verify bench-api uses per-resource 0600 HMAC env file and bench-egress has zero secret refs.
-	var foundAPIEnv bool
+	// Verify bench-api uses per-resource 0600 HMAC env file, backup.key ref is present,
+	// and bench-egress has zero secret refs.
+	var foundAPIEnv, foundBackupKey, foundCFToken bool
 	for _, ref := range res.SecretReferences {
 		if ref.Service == UnitEgress {
 			t.Fatalf("bench-egress must not have any secret references, found %+v", ref)
@@ -137,9 +160,21 @@ func TestInitYesDryRunJSONDefaults(t *testing.T) {
 		if ref.Service == UnitAPI && ref.Mode == "0600" && strings.Contains(ref.Path, "bench-api-identity.env") {
 			foundAPIEnv = true
 		}
+		if ref.Service == UnitBackup && ref.Mode == "0600" && ref.Path == DefaultBackupKeyPath {
+			foundBackupKey = true
+		}
+		if ref.Name == "cloudflare-tunnel-token" && ref.Mode == "0600" && ref.Path == "/etc/anvil-bench/edge/cloudflare-tunnel-token" {
+			foundCFToken = true
+		}
 	}
 	if !foundAPIEnv {
 		t.Fatalf("expected per-resource 0600 bench-api-identity.env secret reference, got %+v", res.SecretReferences)
+	}
+	if !foundBackupKey {
+		t.Fatalf("expected 0600 backup.key secret reference, got %+v", res.SecretReferences)
+	}
+	if !foundCFToken {
+		t.Fatalf("expected 0600 cloudflare-tunnel-token secret reference, got %+v", res.SecretReferences)
 	}
 }
 
@@ -175,7 +210,7 @@ func TestInitWritesAtomicFilesAndRefusesOverwriteWithoutForce(t *testing.T) {
 		t.Fatalf("expected manifest mode 0644, got %04o", got)
 	}
 
-	for _, unitName := range []string{UnitProxy, UnitEgress, UnitAPI, UnitProvisioner} {
+	for _, unitName := range allUnitNames() {
 		up := filepath.Join(tmpDir, "systemd", unitName)
 		uinfo, err := os.Stat(up)
 		if err != nil {
@@ -308,8 +343,8 @@ func TestInteractiveWizardDirectACMEAndSharedConnect(t *testing.T) {
 	if res.Manifest.Backup.Method != config.BackupMethodBorg {
 		t.Fatalf("unexpected backup.method: %q", res.Manifest.Backup.Method)
 	}
-	if len(res.WrittenFiles) != 5 {
-		t.Fatalf("expected 5 written files (manifest + 4 units), got %d", len(res.WrittenFiles))
+	if len(res.WrittenFiles) != 8 {
+		t.Fatalf("expected 8 written files (manifest + 7 units), got %d", len(res.WrittenFiles))
 	}
 
 	// Verify written manifest parses cleanly via internal/config.
@@ -322,18 +357,25 @@ func TestInteractiveWizardRejectsLocalhostViaConfigValidator(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
-	// Accept defaults for prompts 1..18, provide localhost router URL at prompt 19;
-	// wizard must fail closed via internal/config validation and write zero files.
-	answers := strings.Repeat("\n", 18) + "http://localhost:18480\n" + strings.Repeat("\n", 4) + "yes\n"
+	// Accept defaults for prompts 1..18, provide localhost router URL 3 times at prompt 19;
+	// immediate per-prompt validation must reject all 3 attempts and write zero files.
+	answers := strings.Repeat("\n", 18) +
+		"http://localhost:18480\n" +
+		"http://localhost:18480\n" +
+		"http://localhost:18480\n"
 
+	var stdout bytes.Buffer
 	_, err := Run(Options{
 		OutputDir: tmpDir,
 		Stdin:     strings.NewReader(answers),
-		Stdout:    &bytes.Buffer{},
+		Stdout:    &stdout,
 		Stderr:    &bytes.Buffer{},
 	})
-	if !errors.Is(err, ErrValidationFailed) {
-		t.Fatalf("expected ErrValidationFailed for localhost router URL, got %v", err)
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput after 3 invalid localhost router URL attempts, got %v", err)
+	}
+	if !strings.Contains(stdout.String(), "invalid value:") {
+		t.Fatalf("expected immediate inline validation feedback, got:\n%s", stdout.String())
 	}
 	entries, readErr := os.ReadDir(tmpDir)
 	if readErr != nil {
@@ -341,6 +383,17 @@ func TestInteractiveWizardRejectsLocalhostViaConfigValidator(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected zero files written when validation fails, found %d", len(entries))
+	}
+
+	// Non-interactive --yes with --router-url localhost must also fail closed via ErrValidationFailed.
+	_, err = Run(Options{
+		OutputDir: tmpDir,
+		RouterURL: "http://localhost:18480",
+		Yes:       true,
+		DryRun:    true,
+	})
+	if !errors.Is(err, ErrValidationFailed) {
+		t.Fatalf("expected ErrValidationFailed for --yes localhost router URL, got %v", err)
 	}
 }
 
@@ -447,8 +500,33 @@ func TestSystemdUnitsHardeningInvariants(t *testing.T) {
 	}
 
 	byName := make(map[string]RenderedUnit, len(units))
+	unitMap := make(map[string]string, len(units))
 	for _, u := range units {
 		byName[u.Name] = u
+		unitMap[u.Name] = u.Content
+	}
+
+	// Rendered units must pass the exact shared ValidateSystemdUnitMap hardening suite.
+	if err := config.ValidateSystemdUnitMap(unitMap); err != nil {
+		t.Fatalf("ValidateSystemdUnitMap failed on RenderSystemdUnits output:\n%v", err)
+	}
+
+	// Verify encrypted backup.key password_file renders LoadCredentialEncrypted and still passes ValidateSystemdUnitMap.
+	mEnc := cloneManifest(m)
+	mEnc.Backup.PasswordFile = "/etc/credstore.encrypted/backup.key"
+	encUnits, err := RenderSystemdUnits(mEnc, "/etc/anvil-bench/manifest.json", "/etc/systemd/system", DefaultBinaryPath)
+	if err != nil {
+		t.Fatalf("RenderSystemdUnits (encrypted backup key): %v", err)
+	}
+	encMap := make(map[string]string, len(encUnits))
+	for _, u := range encUnits {
+		encMap[u.Name] = u.Content
+	}
+	if !strings.Contains(encMap[UnitBackup], "LoadCredentialEncrypted=backup.key:/etc/credstore.encrypted/backup.key") {
+		t.Fatalf("expected LoadCredentialEncrypted for /etc/credstore.encrypted/backup.key, got:\n%s", encMap[UnitBackup])
+	}
+	if err := config.ValidateSystemdUnitMap(encMap); err != nil {
+		t.Fatalf("ValidateSystemdUnitMap failed with LoadCredentialEncrypted:\n%v", err)
 	}
 
 	if !strings.Contains(byName[UnitProxy].Content, "IPAddressDeny=any") {
@@ -519,8 +597,8 @@ func TestInteractiveWizardEOFAbortsWithoutWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected non-empty final line without trailing newline to succeed, got %v", err)
 	}
-	if len(res.WrittenFiles) != 5 {
-		t.Fatalf("expected 5 written files, got %d", len(res.WrittenFiles))
+	if len(res.WrittenFiles) != 8 {
+		t.Fatalf("expected 8 written files, got %d", len(res.WrittenFiles))
 	}
 }
 
@@ -625,6 +703,9 @@ func TestRelativePathsResolvedAndPercentSpecifiersRejected(t *testing.T) {
 	}
 	wantBin := filepath.Join(tmpDir, "bin", "anvil-bench")
 	for _, u := range res.RenderedUnits {
+		if u.Name == UnitBackupTimer || u.Name == UnitForwardTemplate {
+			continue
+		}
 		if !strings.Contains(u.Content, "ExecStart="+wantBin+" ") {
 			t.Fatalf("unit %s ExecStart did not use resolved absolute binary path %q:\n%s", u.Name, wantBin, u.Content)
 		}
@@ -766,5 +847,181 @@ func TestNewParentDirectoriesChmoddedUnderRestrictiveUmask(t *testing.T) {
 		if got := info.Mode().Perm(); got != 0o755 {
 			t.Fatalf("dir %s: expected 0755 despite umask 0077, got %04o", dir, got)
 		}
+	}
+}
+
+func TestExplicitDefaultConfigKeepsSystemdUnitDir(t *testing.T) {
+	t.Parallel()
+
+	manifestPath, unitDir, err := resolveOutputPaths(DefaultConfigPath, "", "")
+	if err != nil {
+		t.Fatalf("resolveOutputPaths(%q): %v", DefaultConfigPath, err)
+	}
+	if manifestPath != DefaultConfigPath {
+		t.Fatalf("expected manifest_path=%q, got %q", DefaultConfigPath, manifestPath)
+	}
+	if unitDir != DefaultSystemdDir {
+		t.Fatalf("expected unit_dir=%q when --config %s is passed without --systemd-dir, got %q", DefaultSystemdDir, DefaultConfigPath, unitDir)
+	}
+
+	// Passing --systemd-dir explicitly overrides the default unit_dir.
+	customUnits := filepath.Join(t.TempDir(), "custom-units")
+	manifestPath, unitDir, err = resolveOutputPaths(DefaultConfigPath, "", customUnits)
+	if err != nil {
+		t.Fatalf("resolveOutputPaths with --systemd-dir: %v", err)
+	}
+	if manifestPath != DefaultConfigPath || unitDir != customUnits {
+		t.Fatalf("unexpected paths: manifest=%q unit_dir=%q", manifestPath, unitDir)
+	}
+}
+
+func TestInteractiveStep1InvalidPromptRetriesImmediately(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	// Attempt 1 on Step 1 prompt 1 is invalid ("http://not-https.example.test");
+	// Attempt 2 supplies a valid HTTPS origin, followed by defaults for the remaining 22 prompts and "yes".
+	answers := "http://not-https.example.test\nhttps://retry-ok.example.test\n" +
+		strings.Repeat("\n", 22) + "yes\n"
+
+	var stdout bytes.Buffer
+	res, err := Run(Options{
+		OutputDir: tmpDir,
+		Stdin:     strings.NewReader(answers),
+		Stdout:    &stdout,
+		Stderr:    &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("expected Step 1 retry to succeed, got %v\nstdout=%s", err, stdout.String())
+	}
+	if res.Manifest.PublicOrigin != "https://retry-ok.example.test" {
+		t.Fatalf("expected retried public_origin, got %q", res.Manifest.PublicOrigin)
+	}
+	out := stdout.String()
+	idxInvalid := strings.Index(out, "invalid value:")
+	idxStep2 := strings.Index(out, "[Step 2/5]")
+	if idxInvalid < 0 || idxStep2 < 0 || idxInvalid > idxStep2 {
+		t.Fatalf("expected Step 1 invalid value feedback BEFORE Step 2, got:\n%s", out)
+	}
+}
+
+func TestSystemdDirAndYesOverrideFlags(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "etc", "manifest.json")
+	sysDir := filepath.Join(tmpDir, "units")
+
+	var stdout, stderr bytes.Buffer
+	code := RunArgs([]string{
+		"--config", cfgPath,
+		"--systemd-dir", sysDir,
+		"--public-origin", "https://override.example.test",
+		"--auth-origin", "https://login.example.test",
+		"--cloudflare-zone", "example.test",
+		"--cloudflare-account-id", "11111111111111111111111111111111",
+		"--cloudflare-tunnel-id", "11111111-2222-4333-8444-555555555555",
+		"--data-root", "/var/lib/custom-bench",
+		"--router-url", "http://127.0.0.1:19999",
+		"--default-model", "anvil/llm.override",
+		"--backup-target", "/var/backups/custom-bench",
+		"--yes",
+		"--json",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("RunArgs with overrides failed (exit %d): %s", code, stderr.String())
+	}
+
+	var res Result
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal result: %v", err)
+	}
+	if res.ManifestPath != cfgPath || res.UnitDir != sysDir {
+		t.Fatalf("unexpected paths: manifest=%q unit_dir=%q", res.ManifestPath, res.UnitDir)
+	}
+	if res.Manifest.PublicOrigin != "https://override.example.test" ||
+		res.Manifest.Identity.AuthOrigin != "https://login.example.test" ||
+		res.Manifest.Edge.Cloudflare.AccountID != "11111111111111111111111111111111" ||
+		res.Manifest.Edge.Cloudflare.TunnelID != "11111111-2222-4333-8444-555555555555" ||
+		res.Manifest.Storage.DataRoot != "/var/lib/custom-bench" ||
+		res.Manifest.AIEngines.RouterURL != "http://127.0.0.1:19999" ||
+		res.Manifest.AIEngines.DefaultModel != "anvil/llm.override" ||
+		res.Manifest.Backup.TargetDir != "/var/backups/custom-bench" {
+		t.Fatalf("overrides not applied: %+v", res.Manifest)
+	}
+	for _, name := range allUnitNames() {
+		if _, err := os.Stat(filepath.Join(sysDir, name)); err != nil {
+			t.Fatalf("expected unit %s in --systemd-dir %s: %v", name, sysDir, err)
+		}
+	}
+
+	// Cloudflare override flags must fail closed in direct-acme mode.
+	_, err := Run(Options{
+		OutputDir:      t.TempDir(),
+		EdgeMode:       config.EdgeModeDirectACME,
+		CloudflareZone: "example.test",
+		Yes:            true,
+		DryRun:         true,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for cloudflare override in direct-acme mode, got %v", err)
+	}
+}
+
+func TestMidWriteFailureRollsBackOnlyNewlyWrittenFiles(t *testing.T) {
+	// Not parallel because it swaps package-level writeFileHook.
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "manifest.json")
+	sysDir := filepath.Join(tmpDir, "systemd")
+	if err := os.MkdirAll(sysDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// Pre-create one existing unit file; rollback must NOT delete pre-existing files.
+	preExistingPath := filepath.Join(sysDir, UnitProxy)
+	if err := os.WriteFile(preExistingPath, []byte("# pre-existing\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile pre-existing: %v", err)
+	}
+
+	origHook := writeFileHook
+	t.Cleanup(func() { writeFileHook = origHook })
+
+	injectedErr := errors.New("simulated mid-write disk failure")
+	writeCount := 0
+	writeFileHook = func(targetPath string, data []byte, fileMode uint32, force bool) error {
+		writeCount++
+		// Let manifest.json (1), UnitProxy (2, pre-existing), and UnitEgress (3, new) succeed,
+		// then fail on UnitAPI (4).
+		if writeCount == 4 {
+			return &Error{
+				Code:    "io_error",
+				Message: "simulated failure",
+				Path:    targetPath,
+				cause:   injectedErr,
+			}
+		}
+		return origHook(targetPath, data, fileMode, force)
+	}
+
+	_, err := Run(Options{
+		ConfigPath: cfgPath,
+		SystemdDir: sysDir,
+		Yes:        true,
+		Force:      true,
+	})
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("expected injected write error, got %v", err)
+	}
+
+	// Newly written manifest.json and UnitEgress must be rolled back (removed).
+	for _, rolledBack := range []string{cfgPath, filepath.Join(sysDir, UnitEgress)} {
+		if _, statErr := os.Lstat(rolledBack); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected newly written file %s to be rolled back, statErr=%v", rolledBack, statErr)
+		}
+	}
+
+	// Pre-existing UnitProxy must NOT have been deleted by rollback.
+	if _, statErr := os.Lstat(preExistingPath); statErr != nil {
+		t.Fatalf("expected pre-existing file %s to survive rollback, statErr=%v", preExistingPath, statErr)
 	}
 }

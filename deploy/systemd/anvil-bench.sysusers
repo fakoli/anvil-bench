@@ -1,0 +1,13 @@
+# Anvil Bench four-UID service users and runtime access groups.
+# Install to /usr/lib/sysusers.d/anvil-bench.conf and apply with `systemd-sysusers`.
+
+# Dedicated service groups and egress client socket access group.
+g bench-proxy -
+g bench-egress -
+g bench-egress-clients -
+g bench-api -
+
+# Isolated non-root service accounts (bench-provisioner and backup run as root).
+u bench-proxy - "Anvil Bench HTTP/WebSocket SSO Proxy" /nonexistent /usr/sbin/nologin
+u bench-egress - "Anvil Bench SSRF-Hardened Outbound Egress Proxy" /nonexistent /usr/sbin/nologin
+u bench-api - "Anvil Bench Control-Plane API and Embedded Web UI" /nonexistent /usr/sbin/nologin

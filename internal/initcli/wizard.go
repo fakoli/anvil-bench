@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,7 +32,7 @@ const (
 	DefaultCloudflareAccountID      = "00000000000000000000000000000000"
 	DefaultCloudflareTunnelID       = "00000000-0000-4000-8000-000000000000"
 	DefaultCloudflareCAPoolPath     = "/etc/anvil-bench/edge/cloudflare-origin-ca.pem"
-	DefaultCloudflareTokenCredName  = "cloudflared-tunnel-token"
+	DefaultCloudflareTokenCredName  = "cloudflare-tunnel-token"
 	DefaultCloudflareCaddyListen    = "127.0.0.1:19443"
 	DefaultDirectACMECaddyListen    = ":443"
 	DefaultBundledConnectManifest   = "/etc/anvil-bench/connect/manifest.json"
@@ -46,8 +47,8 @@ const (
 
 	defaultVolumeSizeBytes  int64 = 16 * 1024 * 1024 * 1024 // 16 GiB
 	defaultVolumeInodeLimit int64 = 524288
-	defaultTmpSizeBytes     int64 = 512 * 1024 * 1024       // 512 MiB
-	defaultMinHostFreeBytes int64 = 20 * 1024 * 1024 * 1024 // 20 GiB
+	defaultTmpSizeBytes     int64 = 256 * 1024 * 1024       // 256 MiB
+	defaultMinHostFreeBytes int64 = 24 * 1024 * 1024 * 1024 // 24 GiB
 	defaultMaxSandboxes     int   = 16
 	defaultPortMin          int   = 19000
 	defaultPortMax          int   = 19127
@@ -57,6 +58,9 @@ const (
 
 	maxPromptAttempts = 3
 )
+
+// writeFileHook allows deterministic rollback testing of mid-write failures.
+var writeFileHook = writeFileAtomicNoSymlink
 
 // Error represents a structured init wizard error suitable for JSON and CLI output.
 type Error struct {
@@ -92,18 +96,28 @@ type jsonErrorEnvelope struct {
 
 // Options configures a single invocation of the interactive init wizard.
 type Options struct {
-	ConfigPath   string
-	OutputDir    string
-	BinaryPath   string
-	EdgeMode     string
-	IdentityMode string
-	Yes          bool
-	DryRun       bool
-	JSON         bool
-	Force        bool
-	Stdin        io.Reader
-	Stdout       io.Writer
-	Stderr       io.Writer
+	ConfigPath          string
+	OutputDir           string
+	SystemdDir          string
+	BinaryPath          string
+	EdgeMode            string
+	IdentityMode        string
+	PublicOrigin        string
+	AuthOrigin          string
+	CloudflareZone      string
+	CloudflareAccountID string
+	CloudflareTunnelID  string
+	DataRoot            string
+	RouterURL           string
+	DefaultModel        string
+	BackupTarget        string
+	Yes                 bool
+	DryRun              bool
+	JSON                bool
+	Force               bool
+	Stdin               io.Reader
+	Stdout              io.Writer
+	Stderr              io.Writer
 }
 
 // Result holds the validated manifest, rendered four-UID systemd units, and
@@ -227,7 +241,7 @@ func Run(opts Options) (*Result, error) {
 		opts.BinaryPath = absBin
 	}
 
-	manifestPath, unitDir, err := resolveOutputPaths(opts.ConfigPath, opts.OutputDir)
+	manifestPath, unitDir, err := resolveOutputPaths(opts.ConfigPath, opts.OutputDir, opts.SystemdDir)
 	if err != nil {
 		return nil, err
 	}
@@ -236,12 +250,15 @@ func Run(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := applyOptionOverrides(manifest, opts); err != nil {
+		return nil, err
+	}
 
 	// Fail closed upfront on symlinked paths or existing targets without --force.
 	if err := checkTargetPathSafe(manifestPath, !opts.Force); err != nil {
 		return nil, err
 	}
-	for _, unitName := range []string{UnitProxy, UnitEgress, UnitAPI, UnitProvisioner} {
+	for _, unitName := range allUnitNames() {
 		if err := checkTargetPathSafe(filepath.Join(unitDir, unitName), !opts.Force); err != nil {
 			return nil, err
 		}
@@ -270,15 +287,34 @@ func Run(opts Options) (*Result, error) {
 
 	writtenFiles := make([]string, 0, 1+len(units))
 	if !opts.DryRun {
-		if err := writeFileAtomicNoSymlink(manifestPath, manifestBytes, manifestFileMode, opts.Force); err != nil {
-			return nil, err
+		type writeJob struct {
+			path string
+			data []byte
+			mode uint32
 		}
-		writtenFiles = append(writtenFiles, manifestPath)
+		jobs := make([]writeJob, 0, 1+len(units))
+		jobs = append(jobs, writeJob{path: manifestPath, data: manifestBytes, mode: manifestFileMode})
 		for _, u := range units {
-			if err := writeFileAtomicNoSymlink(u.Path, []byte(u.Content), unitFileMode, opts.Force); err != nil {
+			jobs = append(jobs, writeJob{path: u.Path, data: []byte(u.Content), mode: unitFileMode})
+		}
+
+		newlyWritten := make([]string, 0, len(jobs))
+		rollback := func() {
+			for i := len(newlyWritten) - 1; i >= 0; i-- {
+				_ = os.Remove(newlyWritten[i])
+			}
+		}
+
+		for _, job := range jobs {
+			existedBefore := fileExistsNoFollow(job.path)
+			if err := writeFileHook(job.path, job.data, job.mode, opts.Force); err != nil {
+				rollback()
 				return nil, err
 			}
-			writtenFiles = append(writtenFiles, u.Path)
+			if !existedBefore {
+				newlyWritten = append(newlyWritten, job.path)
+			}
+			writtenFiles = append(writtenFiles, job.path)
 		}
 	}
 
@@ -335,9 +371,19 @@ func RunArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.ConfigPath, "config", "", "Path to write the deployment manifest")
 	fs.StringVar(&opts.OutputDir, "output-dir", "", "Directory for rendered deployment artifacts")
+	fs.StringVar(&opts.SystemdDir, "systemd-dir", "", "Directory for rendered systemd unit files")
 	fs.StringVar(&opts.BinaryPath, "binary-path", DefaultBinaryPath, "Path to the anvil-bench binary for rendered systemd units")
 	fs.StringVar(&opts.EdgeMode, "edge-mode", config.DefaultEdgeMode, "Edge ingress mode: cloudflare or direct-acme")
 	fs.StringVar(&opts.IdentityMode, "identity-mode", config.DefaultIdentityMode, "Identity mode: bundled-connect or shared-connect")
+	fs.StringVar(&opts.PublicOrigin, "public-origin", "", "Override public HTTPS origin (useful with --yes)")
+	fs.StringVar(&opts.AuthOrigin, "auth-origin", "", "Override authentication HTTPS origin (useful with --yes)")
+	fs.StringVar(&opts.CloudflareZone, "cloudflare-zone", "", "Override Cloudflare DNS zone name (useful with --yes)")
+	fs.StringVar(&opts.CloudflareAccountID, "cloudflare-account-id", "", "Override Cloudflare account ID (useful with --yes)")
+	fs.StringVar(&opts.CloudflareTunnelID, "cloudflare-tunnel-id", "", "Override Cloudflare tunnel UUID (useful with --yes)")
+	fs.StringVar(&opts.DataRoot, "data-root", "", "Override storage data root path (useful with --yes)")
+	fs.StringVar(&opts.RouterURL, "router-url", "", "Override AI router URL (useful with --yes)")
+	fs.StringVar(&opts.DefaultModel, "default-model", "", "Override default AI model identifier (useful with --yes)")
+	fs.StringVar(&opts.BackupTarget, "backup-target", "", "Override crash-consistent backup target directory (useful with --yes)")
 	fs.BoolVar(&opts.Yes, "yes", false, "Accept defaults non-interactively")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "Validate and render without writing files")
 	fs.BoolVar(&opts.JSON, "json", false, "Emit machine-readable JSON output")
@@ -432,38 +478,90 @@ func resolveAbsoluteArgPath(field, raw string) (string, error) {
 	return abs, nil
 }
 
-func resolveOutputPaths(configPath, outputDir string) (manifestPath, unitDir string, err error) {
+func applyOptionOverrides(m *config.Manifest, opts Options) error {
+	if v := strings.TrimSpace(opts.PublicOrigin); v != "" {
+		m.PublicOrigin = v
+	}
+	if v := strings.TrimSpace(opts.AuthOrigin); v != "" {
+		m.Identity.AuthOrigin = v
+	}
+	if v := strings.TrimSpace(opts.DataRoot); v != "" {
+		m.Storage.DataRoot = v
+	}
+	if v := strings.TrimSpace(opts.RouterURL); v != "" {
+		m.AIEngines.RouterURL = v
+	}
+	if v := strings.TrimSpace(opts.DefaultModel); v != "" {
+		m.AIEngines.DefaultModel = v
+	}
+	if v := strings.TrimSpace(opts.BackupTarget); v != "" {
+		m.Backup.TargetDir = v
+	}
+
+	cfZone := strings.TrimSpace(opts.CloudflareZone)
+	cfAcct := strings.TrimSpace(opts.CloudflareAccountID)
+	cfTunnel := strings.TrimSpace(opts.CloudflareTunnelID)
+	if cfZone != "" || cfAcct != "" || cfTunnel != "" {
+		if m.Edge.Cloudflare == nil {
+			return &Error{
+				Code:    "invalid_input",
+				Message: "cloudflare override flags cannot be used when edge mode is not cloudflare",
+				cause:   ErrInvalidInput,
+			}
+		}
+		if cfZone != "" {
+			m.Edge.Cloudflare.ZoneName = cfZone
+		}
+		if cfAcct != "" {
+			m.Edge.Cloudflare.AccountID = cfAcct
+		}
+		if cfTunnel != "" {
+			m.Edge.Cloudflare.TunnelID = cfTunnel
+		}
+	}
+	return nil
+}
+
+func fileExistsNoFollow(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func resolveOutputPaths(configPath, outputDir, systemdDir string) (manifestPath, unitDir string, err error) {
 	cfg := strings.TrimSpace(configPath)
 	out := strings.TrimSpace(outputDir)
+	sysDir := strings.TrimSpace(systemdDir)
+
+	var absOut string
+	if out != "" {
+		absOut, err = resolveAbsoluteArgPath("output_dir", out)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	if cfg != "" {
+		manifestPath, err = resolveAbsoluteArgPath("manifest_path", cfg)
+		if err != nil {
+			return "", "", err
+		}
+	} else if absOut != "" {
+		manifestPath = filepath.Join(absOut, "manifest.json")
+	} else {
+		manifestPath = DefaultConfigPath
+	}
 
 	switch {
-	case out != "" && cfg == "":
-		absOut, absErr := resolveAbsoluteArgPath("output_dir", out)
-		if absErr != nil {
-			return "", "", absErr
+	case sysDir != "":
+		unitDir, err = resolveAbsoluteArgPath("systemd_dir", sysDir)
+		if err != nil {
+			return "", "", err
 		}
-		manifestPath = filepath.Join(absOut, "manifest.json")
+	case absOut != "":
 		unitDir = filepath.Join(absOut, "systemd")
-	case out != "" && cfg != "":
-		absCfg, absErr := resolveAbsoluteArgPath("manifest_path", cfg)
-		if absErr != nil {
-			return "", "", absErr
-		}
-		absOut, absErr := resolveAbsoluteArgPath("output_dir", out)
-		if absErr != nil {
-			return "", "", absErr
-		}
-		manifestPath = absCfg
-		unitDir = filepath.Join(absOut, "systemd")
-	case out == "" && cfg != "":
-		absCfg, absErr := resolveAbsoluteArgPath("manifest_path", cfg)
-		if absErr != nil {
-			return "", "", absErr
-		}
-		manifestPath = absCfg
-		unitDir = filepath.Join(filepath.Dir(absCfg), "systemd")
+	case cfg != "" && manifestPath != DefaultConfigPath:
+		unitDir = filepath.Join(filepath.Dir(manifestPath), "systemd")
 	default:
-		manifestPath = DefaultConfigPath
 		unitDir = DefaultSystemdDir
 	}
 
@@ -490,7 +588,7 @@ func checkOutputPathCollisions(manifestPath, unitDir string) error {
 			cause:   ErrInvalidInput,
 		}
 	}
-	for _, unitName := range []string{UnitProxy, UnitEgress, UnitAPI, UnitProvisioner} {
+	for _, unitName := range allUnitNames() {
 		unitPath := filepath.Join(unitDir, unitName)
 		if manifestPath == unitPath {
 			return &Error{
@@ -502,6 +600,40 @@ func checkOutputPathCollisions(manifestPath, unitDir string) error {
 		}
 	}
 	return nil
+}
+
+func cloneManifest(m *config.Manifest) *config.Manifest {
+	cp := *m
+	if m.Edge.Cloudflare != nil {
+		cf := *m.Edge.Cloudflare
+		cp.Edge.Cloudflare = &cf
+	}
+	if m.Egress.AllowedPorts != nil {
+		cp.Egress.AllowedPorts = append([]int(nil), m.Egress.AllowedPorts...)
+	}
+	return &cp
+}
+
+func validatePromptField(m *config.Manifest, field string, apply func(*config.Manifest)) error {
+	candidate := cloneManifest(m)
+	apply(candidate)
+	err := candidate.Validate()
+	if err == nil {
+		return nil
+	}
+	var valErr *config.ValidationError
+	if errors.As(err, &valErr) {
+		for _, issue := range valErr.Issues {
+			if issue.Field == field || strings.HasPrefix(issue.Field, field+".") || strings.HasPrefix(issue.Field, field+"[") {
+				return errors.New(issue.Message)
+			}
+		}
+		if m.Validate() == nil && len(valErr.Issues) > 0 {
+			return errors.New(valErr.Issues[0].Message)
+		}
+		return nil
+	}
+	return err
 }
 
 func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRun bool) error {
@@ -516,7 +648,9 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 
 	// Step 1: Public Origin & Edge Ingress
 	fmt.Fprintln(out, "\n[Step 1/5] Public Origin & Edge Ingress")
-	pubOrigin, err := p.promptString("Public HTTPS origin", m.PublicOrigin, nil)
+	pubOrigin, err := p.promptString("Public HTTPS origin", m.PublicOrigin, func(v string) error {
+		return validatePromptField(m, "public_origin", func(c *config.Manifest) { c.PublicOrigin = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -534,32 +668,42 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 	}
 
 	if m.Edge.Mode == config.EdgeModeCloudflare {
-		zoneName, err := p.promptString("Cloudflare DNS zone name", m.Edge.Cloudflare.ZoneName, nil)
+		zoneName, err := p.promptString("Cloudflare DNS zone name", m.Edge.Cloudflare.ZoneName, func(v string) error {
+			return validatePromptField(m, "edge.cloudflare.zone_name", func(c *config.Manifest) { c.Edge.Cloudflare.ZoneName = v })
+		})
 		if err != nil {
 			return err
 		}
 		m.Edge.Cloudflare.ZoneName = zoneName
 
-		accountID, err := p.promptString("Cloudflare account ID (32 lowercase hex)", m.Edge.Cloudflare.AccountID, nil)
+		accountID, err := p.promptString("Cloudflare account ID (32 lowercase hex)", m.Edge.Cloudflare.AccountID, func(v string) error {
+			return validatePromptField(m, "edge.cloudflare.account_id", func(c *config.Manifest) { c.Edge.Cloudflare.AccountID = v })
+		})
 		if err != nil {
 			return err
 		}
 		m.Edge.Cloudflare.AccountID = accountID
 
-		tunnelID, err := p.promptString("Cloudflare tunnel ID (36-char UUID)", m.Edge.Cloudflare.TunnelID, nil)
+		tunnelID, err := p.promptString("Cloudflare tunnel ID (36-char UUID)", m.Edge.Cloudflare.TunnelID, func(v string) error {
+			return validatePromptField(m, "edge.cloudflare.tunnel_id", func(c *config.Manifest) { c.Edge.Cloudflare.TunnelID = v })
+		})
 		if err != nil {
 			return err
 		}
 		m.Edge.Cloudflare.TunnelID = tunnelID
 
-		credName, err := p.promptString("Cloudflare tunnel token systemd credential name (reference only)", m.Edge.Cloudflare.TokenCredentialName, nil)
+		credName, err := p.promptString("Cloudflare tunnel token systemd credential name (reference only)", m.Edge.Cloudflare.TokenCredentialName, func(v string) error {
+			return validatePromptField(m, "edge.cloudflare.token_credential_name", func(c *config.Manifest) { c.Edge.Cloudflare.TokenCredentialName = v })
+		})
 		if err != nil {
 			return err
 		}
 		m.Edge.Cloudflare.TokenCredentialName = credName
 	}
 
-	caddyListen, err := p.promptString("Caddy listen address", m.Edge.CaddyListen, nil)
+	caddyListen, err := p.promptString("Caddy listen address", m.Edge.CaddyListen, func(v string) error {
+		return validatePromptField(m, "edge.caddy_listen", func(c *config.Manifest) { c.Edge.CaddyListen = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -583,19 +727,25 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 		}
 	}
 
-	authOrigin, err := p.promptString("Authentication HTTPS origin", m.Identity.AuthOrigin, nil)
+	authOrigin, err := p.promptString("Authentication HTTPS origin", m.Identity.AuthOrigin, func(v string) error {
+		return validatePromptField(m, "identity.auth_origin", func(c *config.Manifest) { c.Identity.AuthOrigin = v })
+	})
 	if err != nil {
 		return err
 	}
 	m.Identity.AuthOrigin = authOrigin
 
-	connectPath, err := p.promptString("Anvil Connect manifest path", m.Identity.ConnectManifestPath, nil)
+	connectPath, err := p.promptString("Anvil Connect manifest path", m.Identity.ConnectManifestPath, func(v string) error {
+		return validatePromptField(m, "identity.connect_manifest_path", func(c *config.Manifest) { c.Identity.ConnectManifestPath = v })
+	})
 	if err != nil {
 		return err
 	}
 	m.Identity.ConnectManifestPath = connectPath
 
-	adminPrincipal, err := p.promptString("Optional admin host principal (human:<64-hex>, blank to skip)", m.Identity.AdminHostPrincipal, nil)
+	adminPrincipal, err := p.promptString("Optional admin host principal (human:<64-hex>, blank to skip)", m.Identity.AdminHostPrincipal, func(v string) error {
+		return validatePromptField(m, "identity.admin_host_principal", func(c *config.Manifest) { c.Identity.AdminHostPrincipal = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -619,7 +769,9 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 		}
 	}
 
-	egressBind, err := p.promptString("Egress bind address", m.Egress.BindAddr, nil)
+	egressBind, err := p.promptString("Egress bind address", m.Egress.BindAddr, func(v string) error {
+		return validatePromptField(m, "egress.bind_addr", func(c *config.Manifest) { c.Egress.BindAddr = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -652,7 +804,9 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 	}
 	m.Runtime.SandboxBackend = backend
 
-	dataRoot, err := p.promptString("Storage data root", m.Storage.DataRoot, nil)
+	dataRoot, err := p.promptString("Storage data root", m.Storage.DataRoot, func(v string) error {
+		return validatePromptField(m, "storage.data_root", func(c *config.Manifest) { c.Storage.DataRoot = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -664,13 +818,17 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 	}
 	m.Storage.MaxSandboxes = maxSandboxes
 
-	routerURL, err := p.promptString("AI router URL (use 127.0.0.1 for loopback)", m.AIEngines.RouterURL, nil)
+	routerURL, err := p.promptString("AI router URL (use 127.0.0.1 for loopback)", m.AIEngines.RouterURL, func(v string) error {
+		return validatePromptField(m, "ai_engines.router_url", func(c *config.Manifest) { c.AIEngines.RouterURL = v })
+	})
 	if err != nil {
 		return err
 	}
 	m.AIEngines.RouterURL = routerURL
 
-	defaultModel, err := p.promptString("Default AI model", m.AIEngines.DefaultModel, nil)
+	defaultModel, err := p.promptString("Default AI model", m.AIEngines.DefaultModel, func(v string) error {
+		return validatePromptField(m, "ai_engines.default_model", func(c *config.Manifest) { c.AIEngines.DefaultModel = v })
+	})
 	if err != nil {
 		return err
 	}
@@ -694,7 +852,9 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 	}
 	m.Backup.Method = backupMethod
 
-	backupTarget, err := p.promptString("Backup target directory", m.Backup.TargetDir, nil)
+	backupTarget, err := p.promptString("Backup target directory", m.Backup.TargetDir, func(v string) error {
+		return validatePromptField(m, "backup.target_dir", func(c *config.Manifest) { c.Backup.TargetDir = v })
+	})
 	if err != nil {
 		return err
 	}
