@@ -1308,4 +1308,69 @@ func TestReviewRegressionF1ThroughF6AndF11(t *testing.T) {
 			t.Fatalf("owners.json should not be created on rejected write, statErr=%v", statErr)
 		}
 	})
+
+	// Round 2 F1 & F2: trailing headers on same line after quoted header, escaped quotes in escaped JSON,
+	// and underscore-prefixed credential names without false-positive on "monkey=".
+	t.Run("R2-F1-F2-trailing-headers-escaped-json-and-compound-keys", func(t *testing.T) {
+		st, _ := openTestStore(t)
+		leaks := []string{
+			"r2-auth-val-1",
+			"r2-cookie-sid-2",
+			"r2-cookie-prefs-3",
+			"r2-escaped-quote-partA",
+			"r2-escaped-quote-partB",
+			"r2-escaped-bslash-val",
+			"r2-access-tok-4",
+			"r2-provider-key-5",
+			"r2-db-pass-6",
+			"r2-custom-key-7",
+		}
+
+		seq, err := st.AppendAuditEvent(ctx, AuditEvent{
+			Actor:   testAlicePrincipal,
+			Action:  "audit.r2.scrub",
+			Outcome: "ok",
+			Detail: map[string]any{
+				"same_line_headers": `authorization="Bearer ` + leaks[0] + `" Cookie: sid=` + leaks[1] + `; prefs=` + leaks[2],
+				"escaped_json_q":    `{\"api_key\":\"` + leaks[3] + `\\\"` + leaks[4] + `\",\"ok\":true}`,
+				"escaped_json_bs":   `{\"api_key\":\"` + leaks[5] + `\\\\\",\"ok\":true}`,
+				"compound_keys": `access_token="` + leaks[6] + `" PROVIDER_API_KEY="` + leaks[7] +
+					`" db_password=` + leaks[8] + ` custom_api_key=` + leaks[9] + ` monkey=banana`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("AppendAuditEvent r2: %v", err)
+		}
+
+		var storedDetail string
+		if err := st.DB().QueryRowContext(ctx, `SELECT detail_json FROM audit_events WHERE seq = ?`, seq).Scan(&storedDetail); err != nil {
+			t.Fatalf("select detail_json: %v", err)
+		}
+		for _, leak := range leaks {
+			if strings.Contains(storedDetail, leak) {
+				t.Fatalf("r2 detail_json leaked %q: %s", leak, storedDetail)
+			}
+		}
+
+		events, err := st.ListAuditEvents(ctx, 10)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("ListAuditEvents: (%+v, %v)", events, err)
+		}
+		sameLine, _ := events[0].Detail["same_line_headers"].(string)
+		if sameLine != `authorization="[REDACTED]" Cookie: [REDACTED]` {
+			t.Fatalf("same_line_headers = %q, want %q", sameLine, `authorization="[REDACTED]" Cookie: [REDACTED]`)
+		}
+		escapedQ, _ := events[0].Detail["escaped_json_q"].(string)
+		if escapedQ != `{\"api_key\":\"[REDACTED]\",\"ok\":true}` {
+			t.Fatalf("escaped_json_q = %q, want %q", escapedQ, `{\"api_key\":\"[REDACTED]\",\"ok\":true}`)
+		}
+		escapedBS, _ := events[0].Detail["escaped_json_bs"].(string)
+		if escapedBS != `{\"api_key\":\"[REDACTED]\",\"ok\":true}` {
+			t.Fatalf("escaped_json_bs = %q, want %q", escapedBS, `{\"api_key\":\"[REDACTED]\",\"ok\":true}`)
+		}
+		compound, _ := events[0].Detail["compound_keys"].(string)
+		if !strings.Contains(compound, "monkey=banana") {
+			t.Fatalf("non-secret monkey=banana was unexpectedly scrubbed: %q", compound)
+		}
+	})
 }

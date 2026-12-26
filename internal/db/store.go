@@ -1522,9 +1522,9 @@ var (
 	reAnvilKVToken       = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
 	reRoamCookie         = regexp.MustCompile(`(?i)__Host-roam-target=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
 	reJWT                = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
-	reQuotedInlineSecret = regexp.MustCompile(`(?i)((?:\\?["'])?\b(?:key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|x-anvil-connect-identity|x-anvil-roam-identity)(?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
-	reHeaderSecret       = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
-	reInlineSecret       = regexp.MustCompile(`(?i)\b(key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*([:=])\s*([^\s"',;}\]]+)`)
+	reQuotedInlineSecret = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9]|_)(?:\\?["'])?(?:key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|x-anvil-connect-identity|x-anvil-roam-identity)(?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
+	reHeaderSecret       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9]|_)(authorization|proxy-authorization|cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
+	reInlineSecret       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9]|_)(key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*([:=])\s*([^\s"',;}\]]+)`)
 )
 
 func decodeStrictJSONObject(raw string) (map[string]any, error) {
@@ -1582,7 +1582,7 @@ func scrubAny(v any) any {
 		out := make(map[string]any, len(val))
 		for k, elem := range val {
 			scrubbedKey := scrubSecretString(k)
-			if isSensitiveAuditKey(k) || isSensitiveAuditKey(scrubbedKey) {
+			if isSensitiveAuditKey(k) {
 				out[scrubbedKey] = redactedValue
 			} else if existing, exists := out[scrubbedKey]; !exists || existing != redactedValue {
 				out[scrubbedKey] = scrubAny(elem)
@@ -1656,26 +1656,42 @@ func scrubSecretString(s string) string {
 			return parts[1] + redactedValue
 		}
 	})
-	s = reHeaderSecret.ReplaceAllStringFunc(s, func(match string) string {
-		parts := reHeaderSecret.FindStringSubmatch(match)
-		if len(parts) < 4 {
-			return redactedValue
-		}
-		// If the header value was already redacted as a quoted JSON string (e.g. "authorization":"[REDACTED]"),
-		// do not swallow subsequent JSON fields on the same line.
-		trimmedVal := strings.TrimSpace(parts[3])
-		if strings.HasPrefix(trimmedVal, `"`+redactedValue+`"`) ||
-			strings.HasPrefix(trimmedVal, `'`+redactedValue+`'`) ||
-			strings.HasPrefix(trimmedVal, `\"`+redactedValue+`\"`) {
-			return match
-		}
-		return parts[1] + parts[2] + " " + redactedValue
-	})
+	s = scrubHeaderSecrets(s)
 	s = reAuthScheme.ReplaceAllString(s, "$1 "+redactedValue)
 	s = reAnvilDotToken.ReplaceAllString(s, "$1."+redactedValue)
 	s = reAnvilKVToken.ReplaceAllString(s, "$1$2"+redactedValue)
 	s = reRoamCookie.ReplaceAllString(s, "__Host-roam-target="+redactedValue)
 	s = reJWT.ReplaceAllString(s, redactedValue)
-	s = reInlineSecret.ReplaceAllString(s, "$1$2"+redactedValue)
+	s = reInlineSecret.ReplaceAllString(s, "$1$2$3"+redactedValue)
 	return s
+}
+
+func scrubHeaderSecrets(s string) string {
+	return reHeaderSecret.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reHeaderSecret.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return redactedValue
+		}
+		prefix := parts[1] + parts[2] + parts[3]
+		val := parts[4]
+		trimmed := strings.TrimLeft(val, " \t")
+		leadingWS := val[:len(val)-len(trimmed)]
+
+		// If the leading header value was already redacted as a quoted token by reQuotedInlineSecret,
+		// preserve that redacted token and recursively scrub any trailing headers on the same line.
+		for _, tok := range []string{
+			`"` + redactedValue + `"`,
+			`'` + redactedValue + `'`,
+			`\"` + redactedValue + `\"`,
+		} {
+			if strings.HasPrefix(trimmed, tok) {
+				rest := trimmed[len(tok):]
+				return prefix + leadingWS + tok + scrubHeaderSecrets(rest)
+			}
+		}
+		if parts[3] == ":" {
+			return prefix + " " + redactedValue
+		}
+		return prefix + redactedValue
+	})
 }
