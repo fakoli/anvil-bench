@@ -4,7 +4,7 @@
       "transport": "streamable-http",
       "url": "${ANVIL_MEMORY_BASE_URL}",
       "headers": {
-        "Authorization": "Bearer ${ANVIL_MEMORY_API_KEY}"
+        "Authorization": "Bearer ${ANVIL_MEMORY_KEY}"
       }
     }
   }

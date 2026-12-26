@@ -30,6 +30,29 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]*\}$")
 BEARER_PLACEHOLDER_RE = re.compile(r"^Bearer \$\{[A-Z][A-Z0-9_]*\}$")
 
+VALID_DOCKERFILE_INSTRUCTIONS = frozenset(
+    {
+        "ADD",
+        "ARG",
+        "CMD",
+        "COPY",
+        "ENTRYPOINT",
+        "ENV",
+        "EXPOSE",
+        "FROM",
+        "HEALTHCHECK",
+        "LABEL",
+        "MAINTAINER",
+        "ONBUILD",
+        "RUN",
+        "SHELL",
+        "STOPSIGNAL",
+        "USER",
+        "VOLUME",
+        "WORKDIR",
+    }
+)
+
 
 def _extract_args(text: str) -> dict[str, str]:
     args: dict[str, str] = {}
@@ -46,6 +69,48 @@ def _strip_comments(text: str) -> str:
     )
 
 
+def _validate_dockerfile_syntax(path: pathlib.Path) -> list[str]:
+    """Check that every top-level Dockerfile statement starts with a valid instruction
+    and that no shell lines leak outside a RUN/heredoc block."""
+    errors: list[str] = []
+    in_continuation = False
+    heredoc_delim: str | None = None
+
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+
+        if heredoc_delim is not None:
+            if stripped == heredoc_delim:
+                heredoc_delim = None
+                in_continuation = False
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_continuation:
+            token = stripped.split(None, 1)[0].upper()
+            if token not in VALID_DOCKERFILE_INSTRUCTIONS:
+                errors.append(
+                    f"{path.name}:{lineno}: unexpected top-level token {token!r} (outside RUN/instruction)"
+                )
+
+        # Detect BuildKit or shell heredoc opener (e.g. <<'EOF' or <<-EOF)
+        heredoc_match = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", stripped)
+        if heredoc_match:
+            heredoc_delim = heredoc_match.group(1)
+            in_continuation = False
+            continue
+
+        in_continuation = stripped.endswith("\\")
+
+    if heredoc_delim is not None:
+        errors.append(f"{path.name}: unterminated heredoc {heredoc_delim!r}")
+    if in_continuation:
+        errors.append(f"{path.name}: dangling trailing line continuation")
+    return errors
+
+
 class TestGuestImagesContract(unittest.TestCase):
     """Validates R005/T304 static invariants for PiRoamRuntime guest artifacts."""
 
@@ -53,15 +118,29 @@ class TestGuestImagesContract(unittest.TestCase):
         for path in ALL_GUEST_FILES:
             self.assertTrue(path.is_file(), f"missing guest artifact: {path}")
 
+    def test_dockerfiles_have_valid_instruction_syntax(self) -> None:
+        for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
+            errors = _validate_dockerfile_syntax(dockerfile)
+            self.assertEqual(errors, [], f"Dockerfile syntax errors: {errors}")
+
     def test_layer1_toolchain_digest_and_versions(self) -> None:
         text = DOCKERFILE_TOOLCHAIN.read_text(encoding="utf-8")
-        self.assertRegex(
-            text,
-            r"(?m)^FROM\s+ubuntu:26\.04@sha256:[0-9a-f]{64}\s*$",
-            "Layer 1 must pin ubuntu:26.04 by 64-hex sha256 digest",
-        )
+        non_comment = _strip_comments(text)
+
+        # Base image digest must be overridable via ARG UBUNTU_BASE_IMAGE before FROM
+        arg_pos = non_comment.find("ARG UBUNTU_BASE_IMAGE=")
+        from_pos = non_comment.find("FROM ${UBUNTU_BASE_IMAGE}")
+        self.assertNotEqual(arg_pos, -1, "Layer 1 must declare ARG UBUNTU_BASE_IMAGE")
+        self.assertNotEqual(from_pos, -1, "Layer 1 must use FROM ${UBUNTU_BASE_IMAGE}")
+        self.assertLess(arg_pos, from_pos, "ARG UBUNTU_BASE_IMAGE must precede FROM")
 
         args = _extract_args(text)
+        self.assertRegex(
+            args.get("UBUNTU_BASE_IMAGE", ""),
+            r"^ubuntu:26\.04@sha256:[0-9a-f]{64}$",
+            "UBUNTU_BASE_IMAGE default must pin ubuntu:26.04 by 64-hex sha256 digest",
+        )
+
         expected_versions = {
             "RUST_VERSION": "1.101.0",
             "ZIG_VERSION": "0.17.1",
@@ -82,12 +161,11 @@ class TestGuestImagesContract(unittest.TestCase):
             self.assertRegex(val, SHA256_HEX_RE, f"{key} must be a 64-hex SHA-256")
             self.assertIn(
                 f'echo "${{{key}}}',
-                text,
+                non_comment,
                 f"{key} must be verified with sha256sum -c -",
             )
 
         # Every curl download must have a corresponding sha256sum -c - check
-        non_comment = _strip_comments(text)
         curl_count = len(re.findall(r"\bcurl\s+-fsSL\b", non_comment))
         sha_check_count = len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment))
         self.assertEqual(curl_count, 4, "expected 4 toolchain archive downloads")
@@ -96,6 +174,15 @@ class TestGuestImagesContract(unittest.TestCase):
             curl_count,
             "every downloaded archive must be verified via sha256sum -c -",
         )
+
+        # Chrome ldd check must NOT use negated `! ldd` (errexit exemption) and must fail closed
+        self.assertNotRegex(
+            non_comment,
+            r"!\s+ldd\b",
+            "Chrome ldd check must not negate ldd under set -e",
+        )
+        self.assertIn('ldd_out="$(ldd /opt/chrome/chrome-linux64/chrome)"', non_comment)
+        self.assertIn("exit 1;", non_comment)
 
         # Headless Chrome wrapper flags + v2 Firecracker hardening note
         for flag in (
@@ -109,7 +196,7 @@ class TestGuestImagesContract(unittest.TestCase):
 
         # C/C++/Python/CLI tools
         for pkg in ("build-essential", "cmake", "python3", "git", "jq", "ripgrep"):
-            self.assertIn(pkg, text, f"Layer 1 missing base tool {pkg}")
+            self.assertIn(pkg, non_comment, f"Layer 1 missing base tool {pkg}")
 
     def test_layer2_runtime_offline_and_env_contract(self) -> None:
         text = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
@@ -134,18 +221,29 @@ class TestGuestImagesContract(unittest.TestCase):
         for key, expected in expected_versions.items():
             self.assertEqual(args.get(key), expected, f"{key} must be {expected}")
 
-        for key in ("NODE_SHA256", "PI_ROAM_SHA256", "UV_SHA256", "GH_SHA256"):
+        for key in (
+            "LIBATOMIC_SHA256",
+            "NODE_SHA256",
+            "PI_ROAM_SHA256",
+            "UV_SHA256",
+            "GH_SHA256",
+        ):
             self.assertRegex(
                 args.get(key, ""),
                 SHA256_HEX_RE,
                 f"Layer 2 {key} must be a 64-hex SHA-256",
             )
-            self.assertIn(f'echo "${{{key}}}', text)
+            self.assertIn(f'echo "${{{key}}}', non_comment)
 
         self.assertEqual(
             len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment)),
-            4,
-            "all 4 Layer 2 staged archives must be verified with sha256sum -c -",
+            5,
+            "all 5 Layer 2 staged artifacts (including libatomic.so.1) must be verified with sha256sum -c -",
+        )
+        self.assertIn(
+            'test "$(/opt/node/bin/node --version)" = "${NODE_VERSION}"',
+            non_comment,
+            "Layer 2 build must verify node --version succeeds and matches NODE_VERSION",
         )
 
         # Mandatory PI_ROAM_MODEL_CATALOG=disabled (NEVER empty string)
@@ -180,18 +278,20 @@ class TestGuestImagesContract(unittest.TestCase):
         for env_pair in required_envs:
             self.assertIn(env_pair, non_comment, f"missing persistent env {env_pair}")
 
-        # In-container loopback-to-UDS egress relay targeting 127.0.0.1
+        # In-container loopback-to-UDS egress relay targeting 127.0.0.1 with single port source of truth
         for proxy_setting in (
             "ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock",
-            "ANVIL_EGRESS_LISTEN=127.0.0.1:18469",
+            "ANVIL_EGRESS_PORT=18469",
+            "ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT}",
             "ANVIL_ALLOW_DIRECT_REGISTRIES=false",
-            "HTTP_PROXY=http://127.0.0.1:18469",
-            "HTTPS_PROXY=http://127.0.0.1:18469",
+            "HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
+            "HTTPS_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
+            "ALL_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
             "NODE_USE_ENV_PROXY=1",
         ):
             self.assertIn(proxy_setting, non_comment, f"missing egress env {proxy_setting}")
-        self.assertIn("bind=127.0.0.1", non_comment)
-        self.assertIn("UNIX-CONNECT:", non_comment)
+        self.assertIn("TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1", non_comment)
+        self.assertIn("UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}", non_comment)
 
         # Immutable /etc/pi/ ownership & permissions and non-root runtime user
         self.assertIn("chown -R root:root /etc/pi", non_comment)
@@ -225,6 +325,23 @@ class TestGuestImagesContract(unittest.TestCase):
         )
         self.assertIn('"/opt/node/bin/node"', non_comment)
 
+        # Inference and personal memory credentials must be strictly separated by route
+        inference_match = re.search(
+            r"- name: inference\n(.*?)(?=- name: memory_user)", non_comment, re.DOTALL
+        )
+        memory_match = re.search(
+            r"- name: memory_user\n(.*?)(?=guest_egress_proxy:)", non_comment, re.DOTALL
+        )
+        self.assertIsNotNone(inference_match, "policy.yaml must define inference route")
+        self.assertIsNotNone(memory_match, "policy.yaml must define memory_user route")
+        inference_block = inference_match.group(1)
+        memory_block = memory_match.group(1)
+
+        self.assertIn("${ANVIL_ROUTER_KEY}", inference_block)
+        self.assertNotIn("${ANVIL_MEMORY_KEY}", inference_block)
+        self.assertIn("${ANVIL_MEMORY_KEY}", memory_block)
+        self.assertNotIn("${ANVIL_ROUTER_KEY}", memory_block)
+
         # Strict deny on RFC1918, metadata/link-local, CGNAT, ULA, IPv4-mapped IPv6
         for cidr in (
             "10.0.0.0/8",
@@ -252,12 +369,12 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertRegex(models_cfg["defaultModel"], PLACEHOLDER_RE)
         router = models_cfg["providers"]["anvil-router"]
         self.assertRegex(router["baseUrl"], PLACEHOLDER_RE)
-        self.assertRegex(router["apiKey"], PLACEHOLDER_RE)
+        self.assertEqual(router["apiKey"], "${ANVIL_ROUTER_KEY}")
 
         mcp_cfg = json.loads(MCP_JSON.read_text(encoding="utf-8"))
         memory = mcp_cfg["mcpServers"]["memory_user"]
         self.assertRegex(memory["url"], PLACEHOLDER_RE)
-        self.assertRegex(memory["headers"]["Authorization"], BEARER_PLACEHOLDER_RE)
+        self.assertEqual(memory["headers"]["Authorization"], "Bearer ${ANVIL_MEMORY_KEY}")
 
     def test_zero_secrets_tailnet_localhost_or_legacy_anvil_paths(self) -> None:
         forbidden_patterns = (

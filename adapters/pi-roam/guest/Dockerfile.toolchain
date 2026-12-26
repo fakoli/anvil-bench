@@ -5,8 +5,8 @@
 # - Base image and every downloaded upstream archive are pinned by 64-hex SHA-256
 #   digests and verified with `sha256sum -c -` before extraction.
 # - Placeholder digests below use deterministic synthetic 64-hex values; CI/release
-#   pipelines replace them with verified upstream release SHA-256 digests and fail
-#   closed on any checksum mismatch.
+#   pipelines override them via `--build-arg` with verified upstream release SHA-256
+#   digests and fail closed on any checksum mismatch.
 # - Headless Chrome wrapper passes `--no-sandbox --no-zygote --disable-dev-shm-usage
 #   --disable-gpu` for OpenShell v1 shared-kernel compatibility. This is acceptable
 #   for invited/trusted collaborators in v1.0 and is explicitly slated for v2
@@ -14,13 +14,14 @@
 # - `/tmp` inside OpenShell containers is mounted `noexec` (256 MiB tmpfs); runnable
 #   user binaries and build artifacts belong under `/sandbox/data`.
 
-# Placeholder digest — replace with verified upstream ubuntu:26.04 release digest in CI
-FROM ubuntu:26.04@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# Placeholder digest — override via --build-arg UBUNTU_BASE_IMAGE=ubuntu:26.04@sha256:<verified> in CI
+ARG UBUNTU_BASE_IMAGE=ubuntu:26.04@sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM ${UBUNTU_BASE_IMAGE}
 
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Pinned toolchain versions and SHA-256 checksums
-# Placeholder digests — replace with verified upstream release SHA-256 in CI
+# Placeholder digests — override via --build-arg with verified upstream release SHA-256 in CI
 ARG RUST_VERSION=1.101.0
 ARG RUST_SHA256=1111111111111111111111111111111111111111111111111111111111111111
 
@@ -116,28 +117,33 @@ RUN set -eux; \
     chmod 0755 /opt/pixi/bin/pixi; \
     rm -rf /tmp/pixi-stage
 
-# Headless Chrome 159.0.8154.112 -> /opt/chrome with ldd check and OpenShell wrapper
+# Headless Chrome 159.0.8154.112 -> /opt/chrome with fail-closed ldd check and OpenShell wrapper
 RUN set -eux; \
     mkdir -p /opt/chrome/bin /tmp/chrome-stage; \
     curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
         -o /tmp/chrome-stage/chrome-linux64.zip; \
     echo "${CHROME_SHA256}  /tmp/chrome-stage/chrome-linux64.zip" | sha256sum -c -; \
     unzip -q /tmp/chrome-stage/chrome-linux64.zip -d /opt/chrome; \
-    ! ldd /opt/chrome/chrome-linux64/chrome | grep -q "not found"; \
-    cat <<'EOF' > /opt/chrome/bin/google-chrome
-#!/usr/bin/env bash
-# OpenShell v1 shared-kernel compatibility wrapper.
-# Hardening note: `--no-sandbox --no-zygote` is required inside unprivileged
-# OpenShell containers in v1.0; v2 Firecracker/Kata VM isolation will restore
-# full guest-kernel sandboxing.
-exec /opt/chrome/chrome-linux64/chrome \
-    --headless=new \
-    --no-sandbox \
-    --no-zygote \
-    --disable-dev-shm-usage \
-    --disable-gpu \
-    "$@"
-EOF
+    ldd_out="$(ldd /opt/chrome/chrome-linux64/chrome)"; \
+    if printf '%s\n' "${ldd_out}" | grep -q "not found"; then \
+        echo "Missing shared libraries for Chrome:" >&2; \
+        printf '%s\n' "${ldd_out}" | grep "not found" >&2; \
+        exit 1; \
+    fi; \
+    printf '%s\n' \
+        '#!/usr/bin/env bash' \
+        '# OpenShell v1 shared-kernel compatibility wrapper.' \
+        '# Hardening note: `--no-sandbox --no-zygote` is required inside unprivileged' \
+        '# OpenShell containers in v1.0; v2 Firecracker/Kata VM isolation will restore' \
+        '# full guest-kernel sandboxing.' \
+        'exec /opt/chrome/chrome-linux64/chrome \' \
+        '    --headless=new \' \
+        '    --no-sandbox \' \
+        '    --no-zygote \' \
+        '    --disable-dev-shm-usage \' \
+        '    --disable-gpu \' \
+        '    "$@"' \
+        > /opt/chrome/bin/google-chrome; \
     chmod 0755 /opt/chrome/bin/google-chrome; \
     rm -rf /tmp/chrome-stage
 

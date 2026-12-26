@@ -4,7 +4,8 @@
 # - Zero hardcoded tailnet hostnames.
 # - Inference and personal Hindsight memory traverse host-local 127.0.0.1
 #   endpoints via L7 credential injection (`protocol: rest`, `enforcement: enforce`)
-#   restricted strictly to `/opt/node/bin/node`.
+#   restricted strictly to `/opt/node/bin/node`, with strictly separated
+#   path-scoped credentials (`ANVIL_ROUTER_KEY` vs `ANVIL_MEMORY_KEY`).
 # - Outbound internet access traverses the SSRF-hardened host egress proxy via
 #   the in-container loopback-to-UDS relay (`127.0.0.1:18469` -> `/run/anvil-bench/egress.sock`)
 #   with `allow_direct_registries: false`.
@@ -49,15 +50,20 @@ egress:
       enforcement: enforce
       binaries:
         - "/opt/node/bin/node"
-      paths:
-        - "/v1/models"
-        - "/v1/chat/completions"
-        - "/v1/responses"
-        - "/v1/memory"
-        - "/v1/memory/mcp"
-      inject_headers:
-        Authorization: "Bearer ${ANVIL_ROUTER_API_KEY}"
-        X-Anvil-Memory-Key: "${ANVIL_MEMORY_API_KEY}"
+      routes:
+        - name: inference
+          paths:
+            - "/v1/models"
+            - "/v1/chat/completions"
+            - "/v1/responses"
+          inject_headers:
+            Authorization: "Bearer ${ANVIL_ROUTER_KEY}"
+        - name: memory_user
+          paths:
+            - "/v1/memory"
+            - "/v1/memory/mcp"
+          inject_headers:
+            Authorization: "Bearer ${ANVIL_MEMORY_KEY}"
 
     guest_egress_proxy:
       host: "127.0.0.1"

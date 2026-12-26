@@ -11,17 +11,18 @@
 # - `/etc/pi/` is root-owned and immutable (`0555` dirs, `0444` files) and MUST
 #   NOT contain raw router keys, memory keys, HMAC secrets, or Ed25519 private keys.
 # - Outbound internet traffic flows strictly through the in-container loopback-to-UDS
-#   egress relay (`127.0.0.1:18469` -> `/run/anvil-bench/egress.sock`) with
-#   `allow_direct_registries: false`.
+#   egress relay (`127.0.0.1:${ANVIL_EGRESS_PORT}` -> `/run/anvil-bench/egress.sock`)
+#   with `allow_direct_registries: false`.
 
-# Placeholder digest — replace with Layer 1 build output digest in CI
+# Placeholder digest — override via --build-arg TOOLCHAIN_IMAGE=<layer1>@sha256:<verified> in CI
 ARG TOOLCHAIN_IMAGE=anvil-bench-toolchain:v1@sha256:5555555555555555555555555555555555555555555555555555555555555555
 FROM ${TOOLCHAIN_IMAGE}
 
 # Pinned Layer 2 versions and offline-staged archive SHA-256 digests
-# Placeholder digests — replace with verified upstream release SHA-256 in CI
+# Placeholder digests — override via --build-arg with verified upstream release SHA-256 in CI
 ARG NODE_VERSION=v26.15.1
 ARG NODE_SHA256=6666666666666666666666666666666666666666666666666666666666666666
+ARG LIBATOMIC_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 ARG PI_ROAM_VERSION=1.11.0
 ARG PI_ROAM_SHA256=7777777777777777777777777777777777777777777777777777777777777777
@@ -32,27 +33,23 @@ ARG UV_SHA256=8888888888888888888888888888888888888888888888888888888888888888
 ARG GH_VERSION=2.100.0
 ARG GH_SHA256=9999999999999999999999999999999999999999999999999999999999999999
 
-# Install pre-staged offline artifacts (verified with sha256sum -c -)
+# Install pre-staged offline artifacts (all verified with sha256sum -c -)
 RUN --mount=type=bind,source=offline-stage,target=/stage,readonly \
     set -eux; \
-    # Node.js v26.15.1 -> /opt/node (plus host-staged libatomic.so.1 if provided)
+    echo "${LIBATOMIC_SHA256}  /stage/libatomic.so.1" | sha256sum -c -; \
+    install -m 0644 /stage/libatomic.so.1 /usr/local/lib/libatomic.so.1; \
+    ldconfig; \
     echo "${NODE_SHA256}  /stage/node-${NODE_VERSION}-linux-x64.tar.xz" | sha256sum -c -; \
     mkdir -p /opt/node; \
     tar -xJf "/stage/node-${NODE_VERSION}-linux-x64.tar.xz" -C /opt/node --strip-components=1; \
-    if [ -f /stage/libatomic.so.1 ]; then \
-        install -m 0644 /stage/libatomic.so.1 /usr/local/lib/libatomic.so.1; \
-        ldconfig; \
-    fi; \
-    # pi-roam 1.11.0 offline bundle -> /opt/pi-roam
+    test "$(/opt/node/bin/node --version)" = "${NODE_VERSION}"; \
     echo "${PI_ROAM_SHA256}  /stage/pi-roam-${PI_ROAM_VERSION}-offline.tar.gz" | sha256sum -c -; \
     mkdir -p /opt/pi-roam; \
     tar -xzf "/stage/pi-roam-${PI_ROAM_VERSION}-offline.tar.gz" -C /opt/pi-roam --strip-components=1; \
-    # uv / uvx 0.12.10 -> /opt/uv/bin
     echo "${UV_SHA256}  /stage/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | sha256sum -c -; \
     mkdir -p /opt/uv/bin; \
     tar -xzf "/stage/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C /opt/uv/bin --strip-components=1; \
     chmod 0755 /opt/uv/bin/uv /opt/uv/bin/uvx; \
-    # GitHub CLI gh 2.100.0 -> /opt/gh/bin/gh
     echo "${GH_SHA256}  /stage/gh_${GH_VERSION}_linux_amd64.tar.gz" | sha256sum -c -; \
     mkdir -p /opt/gh; \
     tar -xzf "/stage/gh_${GH_VERSION}_linux_amd64.tar.gz" -C /opt/gh --strip-components=1; \
@@ -68,32 +65,29 @@ RUN chown -R root:root /etc/pi \
     && chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json
 
 # In-container loopback-to-UDS egress relay + entrypoint
-# Forwards 127.0.0.1:18469 -> /run/anvil-bench/egress.sock (allow_direct_registries: false)
-RUN cat <<'EOF' > /opt/pi-roam/entrypoint.sh
-#!/usr/bin/env bash
-set -euo pipefail
-
-mkdir -p \
-    /sandbox/data/h/.local/bin \
-    /sandbox/data/cfg \
-    /sandbox/data/d \
-    /sandbox/data/s \
-    /sandbox/data/c \
-    /sandbox/data/r \
-    /sandbox/data/npm-global \
-    /sandbox/data/workspace
-
-EGRESS_SOCK="${ANVIL_EGRESS_SOCKET:-/run/anvil-bench/egress.sock}"
-EGRESS_PORT="${ANVIL_EGRESS_PORT:-18469}"
-
-if [ -S "${EGRESS_SOCK}" ]; then
-    socat "TCP-LISTEN:${EGRESS_PORT},bind=127.0.0.1,reuseaddr,fork" \
-        "UNIX-CONNECT:${EGRESS_SOCK}" &
-fi
-
-exec "$@"
-EOF
-RUN chown root:root /opt/pi-roam/entrypoint.sh \
+# Forwards 127.0.0.1:${ANVIL_EGRESS_PORT} -> ${ANVIL_EGRESS_SOCKET} (allow_direct_registries: false)
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    '' \
+    'mkdir -p \' \
+    '    /sandbox/data/h/.local/bin \' \
+    '    /sandbox/data/cfg \' \
+    '    /sandbox/data/d \' \
+    '    /sandbox/data/s \' \
+    '    /sandbox/data/c \' \
+    '    /sandbox/data/r \' \
+    '    /sandbox/data/npm-global \' \
+    '    /sandbox/data/workspace' \
+    '' \
+    'if [ -S "${ANVIL_EGRESS_SOCKET}" ]; then' \
+    '    socat "TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1,reuseaddr,fork" \' \
+    '        "UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}" &' \
+    'fi' \
+    '' \
+    'exec "$@"' \
+    > /opt/pi-roam/entrypoint.sh \
+    && chown root:root /opt/pi-roam/entrypoint.sh \
     && chmod 0555 /opt/pi-roam/entrypoint.sh
 
 # Ensure non-root runtime user UID/GID 1000 exists and owns mount point
@@ -129,13 +123,14 @@ ENV CARGO_HOME=/sandbox/data/h/.cargo \
     ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig \
     GOPATH=/sandbox/data/d/go
 
-# In-container loopback-to-UDS egress relay (allow_direct_registries: false)
+# In-container loopback-to-UDS egress relay (single source of truth for port; allow_direct_registries: false)
 ENV ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock \
-    ANVIL_EGRESS_LISTEN=127.0.0.1:18469 \
+    ANVIL_EGRESS_PORT=18469
+ENV ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT} \
     ANVIL_ALLOW_DIRECT_REGISTRIES=false \
-    HTTP_PROXY=http://127.0.0.1:18469 \
-    HTTPS_PROXY=http://127.0.0.1:18469 \
-    ALL_PROXY=http://127.0.0.1:18469 \
+    HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
+    HTTPS_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
+    ALL_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
     NODE_USE_ENV_PROXY=1 \
     NO_PROXY=127.0.0.1,::1
 
