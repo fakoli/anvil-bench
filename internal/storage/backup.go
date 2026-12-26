@@ -7,13 +7,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -73,6 +76,18 @@ const (
 	// in SandboxID), guaranteeing sbx:<sandboxID>:* never matches sibling hyphenated sandboxes
 	// such as "alice" vs "alice-dev".
 	borgSandboxPrefix = "sbx:"
+
+	// BackupMethodLocal writes a verified crash-consistent control-plane snapshot directory.
+	BackupMethodLocal = "local"
+
+	// defaultResticRetryLock waits up to 5 minutes for concurrent repository locks to clear.
+	defaultResticRetryLock = "5m"
+
+	// defaultBorgLockWaitSeconds waits up to 300 seconds for concurrent repository locks to clear.
+	defaultBorgLockWaitSeconds = "300"
+
+	freezeLockPrefix = ".freeze-"
+	freezeLockSuffix = ".lock"
 )
 
 var (
@@ -109,12 +124,14 @@ type EnvCommandRunner interface {
 	RunCommandWithEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
 }
 
-// RunCommandWithEnv runs name directly via exec.CommandContext with explicit argv (never a shell)
-// and explicit environment variables overriding any conflicting ambient backup credentials.
-func (o *OSSystemOps) RunCommandWithEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+// StreamCommandRunner is an optional extension to SystemOps that streams a host binary's
+// standard output directly to an io.Writer so backup digests and restores avoid staging
+// multi-gigabyte archives in /tmp or temporary files on disk.
+type StreamCommandRunner interface {
+	RunCommandWithEnvStream(ctx context.Context, env []string, stdout io.Writer, name string, args ...string) error
+}
+
+func prepareEnvCommand(env []string, name string, args []string) ([]string, error) {
 	if strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
 		return nil, fmt.Errorf("%w: invalid command binary name", ErrInvalidInput)
 	}
@@ -147,7 +164,6 @@ func (o *OSSystemOps) RunCommandWithEnv(ctx context.Context, env []string, name 
 		overrideKeys[k] = struct{}{}
 	}
 
-	cmd := exec.CommandContext(ctx, name, args...)
 	baseEnv := os.Environ()
 	mergedEnv := make([]string, 0, len(baseEnv)+len(env))
 	for _, kv := range baseEnv {
@@ -159,6 +175,24 @@ func (o *OSSystemOps) RunCommandWithEnv(ctx context.Context, env []string, name 
 		mergedEnv = append(mergedEnv, kv)
 	}
 	mergedEnv = append(mergedEnv, env...)
+	return mergedEnv, nil
+}
+
+// RunCommandWithEnv runs name directly via exec.CommandContext with explicit argv (never a shell)
+// and explicit environment variables overriding any conflicting ambient backup credentials.
+func (o *OSSystemOps) RunCommandWithEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mergedEnv, err := prepareEnvCommand(env, name, args)
+	if err != nil {
+		return nil, err
+	}
+	if o.cmdRunner != nil {
+		return o.cmdRunner(ctx, env, nil, name, args...)
+	}
+
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = mergedEnv
 
 	var stdout, stderr bytes.Buffer
@@ -174,6 +208,39 @@ func (o *OSSystemOps) RunCommandWithEnv(ctx context.Context, env []string, name 
 	return stdout.Bytes(), nil
 }
 
+// RunCommandWithEnvStream runs name directly via exec.CommandContext with explicit argv
+// and streams stdout directly into stdout without buffering the full output in memory or /tmp.
+func (o *OSSystemOps) RunCommandWithEnvStream(ctx context.Context, env []string, stdout io.Writer, name string, args ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if stdout == nil {
+		return fmt.Errorf("%w: stream stdout writer is required", ErrInvalidInput)
+	}
+	mergedEnv, err := prepareEnvCommand(env, name, args)
+	if err != nil {
+		return err
+	}
+	if o.cmdRunner != nil {
+		_, err := o.cmdRunner(ctx, env, stdout, name, args...)
+		return err
+	}
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = mergedEnv
+	cmd.Stdout = stdout
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return fmt.Errorf("run %s: %w: %s", name, err, errMsg)
+		}
+		return fmt.Errorf("run %s: %w", name, err)
+	}
+	return nil
+}
+
 // BackupRequest configures a crash-consistent guest volume backup.
 type BackupRequest struct {
 	SandboxID        string
@@ -182,6 +249,7 @@ type BackupRequest struct {
 	ImagePath        string
 	SourcePath       string
 	TargetDir        string
+	StagingDir       string
 	PasswordFile     string
 	SnapshotID       string
 	AllowRawLiveCopy bool
@@ -253,6 +321,37 @@ type PruneSnapshotsRequest struct {
 	Now           func() time.Time
 }
 
+// ControlPlaneBackupRequest configures a crash-consistent online backup of the
+// control-plane SQLite database (via VACUUM INTO) and owners.json custody mirror.
+type ControlPlaneBackupRequest struct {
+	Store        *db.Store
+	DBPath       string
+	OwnersPath   string
+	TargetDir    string
+	StagingDir   string
+	Method       string
+	PasswordFile string
+	SnapshotID   string
+	Now          func() time.Time
+}
+
+// ControlPlaneBackupResult summarizes a completed control-plane backup snapshot.
+type ControlPlaneBackupResult struct {
+	SnapshotID       string    `json:"snapshot_id"`
+	Method           string    `json:"method"`
+	CreatedAt        time.Time `json:"created_at"`
+	ArtifactPath     string    `json:"artifact_path"`
+	DBBackupPath     string    `json:"db_backup_path,omitempty"`
+	OwnersBackupPath string    `json:"owners_backup_path,omitempty"`
+	DBChecksum       string    `json:"db_checksum"`
+	DBSizeBytes      int64     `json:"db_size_bytes"`
+	OwnersChecksum   string    `json:"owners_checksum,omitempty"`
+	OwnersSizeBytes  int64     `json:"owners_size_bytes,omitempty"`
+	OwnersIncluded   bool      `json:"owners_included"`
+	Checksum         string    `json:"checksum"`
+	SizeBytes        int64     `json:"size_bytes"`
+}
+
 // PruneSnapshotsResult summarizes snapshots pruned vs retained.
 type PruneSnapshotsResult struct {
 	SandboxID     string    `json:"sandbox_id"`
@@ -306,6 +405,11 @@ func (m *Manager) BackupVolume(ctx context.Context, req BackupRequest) (BackupRe
 			return BackupResult{}, err
 		}
 	}
+	if norm.StagingDir != "" {
+		if err := rejectSymlinkDir(norm.StagingDir); err != nil {
+			return BackupResult{}, err
+		}
+	}
 
 	if pathsOverlap(norm.TargetDir, norm.MountTarget) {
 		return BackupResult{}, fmt.Errorf(
@@ -325,6 +429,12 @@ func (m *Manager) BackupVolume(ctx context.Context, req BackupRequest) (BackupRe
 	// under restic/borg or via an explicit raw SourcePath.
 	if err := guardNoRawLiveCopy(norm, mountInfo); err != nil {
 		return BackupResult{}, err
+	}
+
+	// Recover any stale .freeze-<id>.lock left behind by a SIGKILL during a prior fsfreeze -f
+	// before starting the next backup.
+	if _, recErr := m.recoverStaleFreezeUnlocked(ctx, norm.MountTarget, norm.SandboxID); recErr != nil {
+		return BackupResult{}, recErr
 	}
 
 	createdAt := norm.Now().UTC()
@@ -549,10 +659,10 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("create isolated restore staging dir in %q: %w", parentDir, err)
 	}
-	promoted := false
+	removeStaging := true
 	defer func() {
-		if !promoted {
-			_ = os.RemoveAll(stagingDir)
+		if removeStaging {
+			_ = removeAllForce(stagingDir)
 		}
 	}()
 	if err := os.Chmod(stagingDir, 0o700); err != nil {
@@ -560,17 +670,18 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 	}
 
 	var (
+		promoteDir     string
 		actualChecksum string
 		actualSize     int64
 	)
 
 	switch method {
 	case BackupMethodRestic:
-		actualChecksum, actualSize, err = m.restoreResticToStaging(ctx, absTargetDir, req.SnapshotID, passwordFile, absLiveMount, stagingDir)
+		promoteDir, actualChecksum, actualSize, err = m.restoreResticToStaging(ctx, absTargetDir, req.SnapshotID, passwordFile, absLiveMount, stagingDir)
 	case BackupMethodXFSReflink:
-		actualChecksum, actualSize, err = m.restoreXFSReflinkToStaging(ctx, absTargetDir, req.SandboxID, req.SnapshotID, stagingDir)
+		promoteDir, actualChecksum, actualSize, err = m.restoreXFSReflinkToStaging(ctx, absTargetDir, req.SandboxID, req.SnapshotID, stagingDir)
 	case BackupMethodBorg:
-		actualChecksum, actualSize, err = m.restoreBorgToStaging(ctx, absTargetDir, req.SnapshotID, passwordFile, absLiveMount, stagingDir)
+		promoteDir, actualChecksum, actualSize, err = m.restoreBorgToStaging(ctx, absTargetDir, req.SnapshotID, passwordFile, absLiveMount, stagingDir)
 	default:
 		return RestoreResult{}, fmt.Errorf("%w: %q", ErrBackupMethodUnsupported, method)
 	}
@@ -597,7 +708,8 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 		)
 	}
 
-	// Atomically promote verified staging directory into RestoreTarget.
+	// Atomically promote verified restore root (normalized uniformly to the volume root for
+	// both restic and borg, or the staging directory for xfs-reflink) into RestoreTarget.
 	if restoreTargetExistedEmpty {
 		if err := os.Remove(absRestoreTarget); err != nil {
 			return RestoreResult{}, fmt.Errorf("replace empty restore_target %q: %w", absRestoreTarget, err)
@@ -606,10 +718,12 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 	if err := rejectSymlinkTargetOrDir(absRestoreTarget); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := os.Rename(stagingDir, absRestoreTarget); err != nil {
+	if err := os.Rename(promoteDir, absRestoreTarget); err != nil {
 		return RestoreResult{}, fmt.Errorf("promote verified restore to %q: %w", absRestoreTarget, err)
 	}
-	promoted = true
+	if filepath.Clean(promoteDir) == filepath.Clean(stagingDir) {
+		removeStaging = false
+	}
 	if err := syncDir(parentDir); err != nil {
 		return RestoreResult{}, fmt.Errorf("sync restore parent directory %q: %w", parentDir, err)
 	}
@@ -764,7 +878,7 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 		for i, snap := range expired {
 			expiredIDs[i] = snap.SnapshotID
 		}
-		if err := m.forgetResticSnapshots(ctx, absTargetDir, passwordFile, expiredIDs); err != nil {
+		if err := m.forgetResticSnapshotsIdempotent(ctx, absTargetDir, passwordFile, expiredIDs); err != nil {
 			return res, err
 		}
 		for _, snap := range expired {
@@ -775,7 +889,7 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 		}
 	case BackupMethodBorg:
 		for _, snap := range expired {
-			if err := m.deleteBorgArchive(ctx, absTargetDir, passwordFile, snap.SnapshotID); err != nil {
+			if err := m.deleteBorgArchiveIdempotent(ctx, absTargetDir, passwordFile, snap.SnapshotID); err != nil {
 				return res, err
 			}
 			if err := deleteBackupSnapshotRow(ctx, req.Store, req.SandboxID, snap.SnapshotID); err != nil {
@@ -796,6 +910,383 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 	}
 
 	return res, nil
+}
+
+// BackupControlPlane executes an online crash-consistent backup of control.db via
+// SQLite VACUUM INTO alongside the validated owners.json custody mirror, staging
+// strictly off /tmp.
+func (m *Manager) BackupControlPlane(ctx context.Context, req ControlPlaneBackupRequest) (ControlPlaneBackupResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ControlPlaneBackupResult{}, err
+	}
+
+	if req.Store == nil && strings.TrimSpace(req.DBPath) == "" {
+		return ControlPlaneBackupResult{}, fmt.Errorf("%w: either store or db_path is required for control-plane backup", ErrInvalidInput)
+	}
+
+	absTargetDir, err := validateNonRootDirPath(req.TargetDir, "target_dir")
+	if err != nil {
+		return ControlPlaneBackupResult{}, err
+	}
+
+	var absDBPath string
+	if strings.TrimSpace(req.DBPath) != "" {
+		absDBPath, err = validateFilePath(req.DBPath)
+		if err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("db_path: %w", err)
+		}
+	}
+
+	var absOwnersPath string
+	if strings.TrimSpace(req.OwnersPath) != "" {
+		absOwnersPath, err = validateFilePath(req.OwnersPath)
+		if err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("owners_path: %w", err)
+		}
+	}
+
+	var absStagingRoot string
+	if strings.TrimSpace(req.StagingDir) != "" {
+		absStagingRoot, err = validateNonRootDirPath(req.StagingDir, "staging_dir")
+		if err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+	}
+
+	method := strings.ToLower(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = BackupMethodLocal
+	}
+	if isForbiddenRawBackupMethod(method) {
+		return ControlPlaneBackupResult{}, fmt.Errorf("%w: backup method %q is forbidden", ErrRawLiveCopyForbidden, req.Method)
+	}
+	switch method {
+	case BackupMethodLocal, BackupMethodRestic, BackupMethodBorg:
+	default:
+		return ControlPlaneBackupResult{}, fmt.Errorf("%w: %q (expected local, restic, or borg)", ErrBackupMethodUnsupported, req.Method)
+	}
+
+	var passwordFile string
+	if method == BackupMethodRestic || method == BackupMethodBorg {
+		passwordFile, err = validatePasswordFile(req.PasswordFile)
+		if err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+	}
+
+	nowFn := req.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	createdAt := nowFn().UTC()
+
+	snapshotID := strings.TrimSpace(req.SnapshotID)
+	if snapshotID != "" {
+		if method == BackupMethodRestic {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: snapshot_id must be omitted for restic control-plane backups", ErrInvalidInput)
+		}
+		if !isValidSnapshotID(snapshotID) {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: invalid snapshot_id %q", ErrInvalidInput, snapshotID)
+		}
+	} else if method != BackupMethodRestic {
+		var nonce [4]byte
+		if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("generate control-plane snapshot nonce: %w", err)
+		}
+		if method == BackupMethodBorg {
+			snapshotID = fmt.Sprintf("control-plane:%s-%s", createdAt.Format("20060102T150405Z"), hex.EncodeToString(nonce[:]))
+		} else {
+			snapshotID = fmt.Sprintf("cp-%s-%s", createdAt.Format("20060102T150405Z"), hex.EncodeToString(nonce[:]))
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := rejectSymlinkDir(absTargetDir); err != nil {
+		return ControlPlaneBackupResult{}, err
+	}
+	if absDBPath != "" {
+		if pathsOverlap(absTargetDir, absDBPath) {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: target_dir %q must not overlap db_path %q", ErrInvalidInput, absTargetDir, absDBPath)
+		}
+		if err := rejectSymlinkTargetAndDir(absDBPath, filepath.Dir(absDBPath)); err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+		exists, existErr := regularFileExistsNoSymlink(absDBPath)
+		if existErr != nil {
+			return ControlPlaneBackupResult{}, existErr
+		}
+		if !exists {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: control.db %q does not exist", ErrInvalidInput, absDBPath)
+		}
+	}
+	if absOwnersPath != "" {
+		if pathsOverlap(absTargetDir, absOwnersPath) {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: target_dir %q must not overlap owners_path %q", ErrInvalidInput, absTargetDir, absOwnersPath)
+		}
+		if err := rejectSymlinkTargetAndDir(absOwnersPath, filepath.Dir(absOwnersPath)); err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+	}
+	if absStagingRoot != "" {
+		if err := rejectSymlinkDir(absStagingRoot); err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+	}
+
+	if err := ensureSecureDir(absTargetDir, 0o700); err != nil {
+		return ControlPlaneBackupResult{}, err
+	}
+
+	var stagingDir string
+	if method == BackupMethodLocal {
+		cpDir := filepath.Join(absTargetDir, "control-plane")
+		if err := ensureSecureDir(cpDir, 0o700); err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+		destDir := filepath.Join(cpDir, snapshotID)
+		if _, statErr := os.Lstat(destDir); statErr == nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: control-plane snapshot %q already exists", ErrInvalidInput, destDir)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return ControlPlaneBackupResult{}, fmt.Errorf("lstat control-plane snapshot %q: %w", destDir, statErr)
+		}
+		stagingDir, err = os.MkdirTemp(cpDir, ".anvil-control-plane-*")
+		if err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("create control-plane staging dir in %q: %w", cpDir, err)
+		}
+	} else {
+		stagingDir, err = createOffTmpStagingDir(absTargetDir, absStagingRoot, ".anvil-control-plane-*")
+		if err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+	}
+	removeStaging := true
+	defer func() {
+		if removeStaging {
+			_ = removeAllForce(stagingDir)
+		}
+	}()
+	if err := os.Chmod(stagingDir, 0o700); err != nil {
+		return ControlPlaneBackupResult{}, fmt.Errorf("chmod control-plane staging dir %q: %w", stagingDir, err)
+	}
+
+	// Step 1: Online crash-consistent SQLite VACUUM INTO stagingDir/control.db.
+	stagedDBPath := filepath.Join(stagingDir, "control.db")
+	if err := vacuumSQLiteInto(ctx, req.Store, absDBPath, stagedDBPath); err != nil {
+		return ControlPlaneBackupResult{}, err
+	}
+	if err := os.Chmod(stagedDBPath, 0o600); err != nil {
+		return ControlPlaneBackupResult{}, fmt.Errorf("chmod backed up control.db %q: %w", stagedDBPath, err)
+	}
+	if err := syncFile(stagedDBPath); err != nil {
+		return ControlPlaneBackupResult{}, fmt.Errorf("fsync backed up control.db %q: %w", stagedDBPath, err)
+	}
+	dbChecksum, dbSizeBytes, err := hashRegularFile(stagedDBPath)
+	if err != nil {
+		return ControlPlaneBackupResult{}, fmt.Errorf("hash backed up control.db %q: %w", stagedDBPath, err)
+	}
+
+	// Step 2: Validate and copy owners.json when provided and present.
+	var (
+		ownersIncluded  bool
+		ownersChecksum  string
+		ownersSizeBytes int64
+	)
+	if absOwnersPath != "" {
+		exists, existErr := regularFileExistsNoSymlink(absOwnersPath)
+		if existErr != nil {
+			return ControlPlaneBackupResult{}, existErr
+		}
+		if exists {
+			if _, readErr := db.ReadOwnersMirror(absOwnersPath); readErr != nil {
+				if errors.Is(readErr, db.ErrSymlinkPath) {
+					return ControlPlaneBackupResult{}, fmt.Errorf("%w: %v", ErrSymlinkPath, readErr)
+				}
+				return ControlPlaneBackupResult{}, fmt.Errorf("validate owners.json for control-plane backup: %w", readErr)
+			}
+			rawOwners, readErr := readRegularBounded(absOwnersPath, 16<<20)
+			if readErr != nil {
+				return ControlPlaneBackupResult{}, fmt.Errorf("read owners.json for control-plane backup: %w", readErr)
+			}
+			stagedOwnersPath := filepath.Join(stagingDir, "owners.json")
+			if err := writeAtomicFile(stagedOwnersPath, rawOwners, 0o600); err != nil {
+				return ControlPlaneBackupResult{}, fmt.Errorf("stage owners.json backup: %w", err)
+			}
+			ownersChecksum, ownersSizeBytes, err = hashRegularFile(stagedOwnersPath)
+			if err != nil {
+				return ControlPlaneBackupResult{}, fmt.Errorf("hash staged owners.json: %w", err)
+			}
+			ownersIncluded = true
+		}
+	}
+
+	treeChecksum, totalSizeBytes, err := hashDirectoryTree(stagingDir)
+	if err != nil {
+		return ControlPlaneBackupResult{}, fmt.Errorf("hash staged control-plane snapshot: %w", err)
+	}
+
+	result := ControlPlaneBackupResult{
+		SnapshotID:      snapshotID,
+		Method:          method,
+		CreatedAt:       createdAt,
+		DBChecksum:      dbChecksum,
+		DBSizeBytes:     dbSizeBytes,
+		OwnersChecksum:  ownersChecksum,
+		OwnersSizeBytes: ownersSizeBytes,
+		OwnersIncluded:  ownersIncluded,
+		Checksum:        treeChecksum,
+		SizeBytes:       totalSizeBytes,
+	}
+
+	switch method {
+	case BackupMethodLocal:
+		cpDir := filepath.Join(absTargetDir, "control-plane")
+		destDir := filepath.Join(cpDir, snapshotID)
+		if err := syncDir(stagingDir); err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("sync control-plane staging dir %q: %w", stagingDir, err)
+		}
+		if err := rejectSymlinkTargetOrDir(destDir); err != nil {
+			return ControlPlaneBackupResult{}, err
+		}
+		if err := os.Rename(stagingDir, destDir); err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("commit control-plane snapshot %q: %w", destDir, err)
+		}
+		removeStaging = false
+		if err := syncDir(cpDir); err != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("sync control-plane snapshot dir %q: %w", cpDir, err)
+		}
+		result.ArtifactPath = destDir
+		result.DBBackupPath = filepath.Join(destDir, "control.db")
+		if ownersIncluded {
+			result.OwnersBackupPath = filepath.Join(destDir, "owners.json")
+		}
+	case BackupMethodRestic:
+		repoConfig := filepath.Join(absTargetDir, "config")
+		hasConfig, cfgErr := regularFileExistsNoSymlink(repoConfig)
+		if cfgErr != nil {
+			return ControlPlaneBackupResult{}, cfgErr
+		}
+		if !hasConfig {
+			if _, initErr := m.runRestic(ctx, passwordFile, "-r", absTargetDir, "init"); initErr != nil {
+				return ControlPlaneBackupResult{}, fmt.Errorf("initialize restic repository %q: %w", absTargetDir, initErr)
+			}
+		}
+		out, bkErr := m.runRestic(
+			ctx,
+			passwordFile,
+			"-r", absTargetDir,
+			"backup",
+			"--json",
+			"--tag", "anvil-bench",
+			"--tag", "control-plane",
+			"--",
+			stagingDir,
+		)
+		if bkErr != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("run restic control-plane backup: %w", bkErr)
+		}
+		resticSnapID := parseResticSummarySnapshotID(out)
+		if !isValidSnapshotID(resticSnapID) {
+			return ControlPlaneBackupResult{}, fmt.Errorf("%w: restic control-plane backup JSON summary missing valid snapshot_id", ErrInvalidInput)
+		}
+		result.SnapshotID = resticSnapID
+		result.ArtifactPath = absTargetDir
+	case BackupMethodBorg:
+		repoConfig := filepath.Join(absTargetDir, "config")
+		hasConfig, cfgErr := regularFileExistsNoSymlink(repoConfig)
+		if cfgErr != nil {
+			return ControlPlaneBackupResult{}, cfgErr
+		}
+		if !hasConfig {
+			if _, initErr := m.runBorg(ctx, passwordFile, "init", "--encryption=repokey-blake2", "--", absTargetDir); initErr != nil {
+				return ControlPlaneBackupResult{}, fmt.Errorf("initialize borg repository %q: %w", absTargetDir, initErr)
+			}
+		}
+		archiveSpec := absTargetDir + "::" + snapshotID
+		if _, bkErr := m.runBorg(ctx, passwordFile, "create", "--stats", "--", archiveSpec, stagingDir); bkErr != nil {
+			return ControlPlaneBackupResult{}, fmt.Errorf("run borg control-plane backup: %w", bkErr)
+		}
+		result.ArtifactPath = archiveSpec
+	}
+
+	return result, nil
+}
+
+// RecoverStaleFreeze checks for a stale .freeze-<sandboxID>.lock marker left beside
+// mountTarget after a SIGKILL during fsfreeze -f, issues an idempotent fsfreeze -u
+// (ignoring EINVAL when the filesystem is already unfrozen), and removes the lock file.
+func (m *Manager) RecoverStaleFreeze(ctx context.Context, mountTarget, sandboxID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !IsValidSandboxID(sandboxID) {
+		return false, fmt.Errorf("%w: invalid sandbox_id %q", ErrInvalidInput, sandboxID)
+	}
+	absMount, err := validateNonRootDirPath(mountTarget, "mount_target")
+	if err != nil {
+		return false, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.recoverStaleFreezeUnlocked(ctx, absMount, sandboxID)
+}
+
+// RecoverStaleFreezes scans mountsDir for any stale .freeze-<id>.lock markers left by
+// a prior SIGKILL during fsfreeze -f and recovers each with idempotent fsfreeze -u
+// (ignoring EINVAL). Returns the sorted list of recovered sandbox IDs.
+func (m *Manager) RecoverStaleFreezes(ctx context.Context, mountsDir string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	absDir, err := validateNonRootDirPath(mountsDir, "mounts_dir")
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectSymlinkDir(absDir); err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entries, err := os.ReadDir(absDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read mounts dir %q for stale freeze locks: %w", absDir, err)
+	}
+
+	var (
+		recovered []string
+		recErrs   []error
+	)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return recovered, err
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, freezeLockPrefix) || !strings.HasSuffix(name, freezeLockSuffix) {
+			continue
+		}
+		sandboxID := strings.TrimSuffix(strings.TrimPrefix(name, freezeLockPrefix), freezeLockSuffix)
+		if !IsValidSandboxID(sandboxID) {
+			continue
+		}
+		mountTarget := filepath.Join(absDir, sandboxID)
+		didRecover, recErr := m.recoverStaleFreezeUnlocked(ctx, mountTarget, sandboxID)
+		if recErr != nil {
+			recErrs = append(recErrs, recErr)
+			continue
+		}
+		if didRecover {
+			recovered = append(recovered, sandboxID)
+		}
+	}
+	slices.Sort(recovered)
+	return recovered, errors.Join(recErrs...)
 }
 
 func (m *Manager) backupRestic(
@@ -852,8 +1343,8 @@ func (m *Manager) backupRestic(
 	}
 
 	// F2: Compute SHA-256 checksum & size from the immutable captured snapshot itself
-	// (isolated restore into a private temp directory), never from the mutable live MountTarget.
-	checksum, totalBytes, err := m.digestCapturedResticSnapshot(ctx, req.TargetDir, snapshotID, req.PasswordFile, req.MountTarget)
+	// (stream-hashed via restic dump or staged strictly off /tmp), never from the mutable live MountTarget.
+	checksum, totalBytes, err := m.digestCapturedResticSnapshot(ctx, req.TargetDir, req.StagingDir, snapshotID, req.PasswordFile, req.MountTarget)
 	if err != nil {
 		digestErr := fmt.Errorf("digest captured restic snapshot %q: %w", snapshotID, err)
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultUnfreezeTimeout)
@@ -1061,10 +1552,12 @@ func (m *Manager) verifyXFSReflinkBacking(ctx context.Context, req BackupRequest
 	return nil
 }
 
-// copyReflinkCrashConsistent executes fsfreeze -f <mountTarget> -> cp --reflink=always
-// <imagePath> <dstPath> -> guaranteed fsfreeze -u <mountTarget> in defer using
-// context.WithoutCancel(ctx) with a bounded timeout so guest writes are always unfrozen
-// even on copy failure or caller cancellation.
+// copyReflinkCrashConsistent executes .freeze-<id>.lock creation -> fsfreeze -f <mountTarget>
+// -> cp --reflink=always <imagePath> <dstPath> -> guaranteed fsfreeze -u <mountTarget> + lock
+// removal in defer using context.WithoutCancel(ctx) with a bounded timeout so guest writes are
+// always unfrozen even on copy failure or caller cancellation. If SIGKILL interrupts the process
+// while frozen, the persisted .freeze-<id>.lock triggers idempotent fsfreeze -u recovery on the
+// next startup or backup.
 func (m *Manager) copyReflinkCrashConsistent(
 	ctx context.Context,
 	req BackupRequest,
@@ -1083,24 +1576,44 @@ func (m *Manager) copyReflinkCrashConsistent(
 	freezeCtx, freezeCancel := context.WithTimeout(ctx, freezeTimeout)
 	defer freezeCancel()
 
+	lockPath := freezeLockPath(req.MountTarget, req.SandboxID)
+	lockCreated := false
 	frozen := false
 	defer func() {
 		if !frozen {
+			if lockCreated {
+				_ = removeFreezeLock(lockPath)
+			}
 			return
 		}
 		unfreezeCtx, unfreezeCancel := context.WithTimeout(context.WithoutCancel(ctx), unfreezeTimeout)
 		defer unfreezeCancel()
-		if _, unfreezeErr := m.sys.RunCommand(unfreezeCtx, "fsfreeze", "-u", req.MountTarget); unfreezeErr != nil {
+		if _, unfreezeErr := m.sys.RunCommand(unfreezeCtx, "fsfreeze", "-u", req.MountTarget); unfreezeErr != nil && !isEINVALError(unfreezeErr) {
 			wrapped := fmt.Errorf("%w: fsfreeze -u %q: %v", ErrUnfreezeFailed, req.MountTarget, unfreezeErr)
 			if retErr != nil {
 				retErr = errors.Join(retErr, wrapped)
 			} else {
 				retErr = wrapped
 			}
+			// Preserve .freeze-<id>.lock when unfreeze fails so startup/next backup retries recovery.
+			return
+		}
+		if lockCreated {
+			if rmErr := removeFreezeLock(lockPath); rmErr != nil {
+				if retErr != nil {
+					retErr = errors.Join(retErr, rmErr)
+				} else {
+					retErr = rmErr
+				}
+			}
 		}
 	}()
 
 	if isMounted {
+		if err := writeFreezeLock(lockPath, req.SandboxID, req.MountTarget, req.Now().UTC()); err != nil {
+			return fmt.Errorf("write freeze lock %q: %w", lockPath, err)
+		}
+		lockCreated = true
 		if _, err := m.sys.RunCommand(freezeCtx, "fsfreeze", "-f", req.MountTarget); err != nil {
 			return fmt.Errorf("fsfreeze -f %q: %w", req.MountTarget, err)
 		}
@@ -1149,8 +1662,8 @@ func (m *Manager) backupBorg(
 	}
 
 	// F2: Compute SHA-256 checksum & size from the immutable captured Borg archive itself
-	// (isolated export-tar + extract), never from the mutable live MountTarget.
-	checksum, totalBytes, err := m.digestCapturedBorgSnapshot(ctx, req.TargetDir, snapshotID, req.PasswordFile, req.MountTarget)
+	// (stream-hashed via borg export-tar - or staged strictly off /tmp), never from the mutable live MountTarget.
+	checksum, totalBytes, err := m.digestCapturedBorgSnapshot(ctx, req.TargetDir, req.StagingDir, snapshotID, req.PasswordFile, req.MountTarget)
 	if err != nil {
 		digestErr := fmt.Errorf("digest captured borg snapshot %q: %w", snapshotID, err)
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultUnfreezeTimeout)
@@ -1176,37 +1689,90 @@ func (m *Manager) backupBorg(
 func (m *Manager) digestCapturedResticSnapshot(
 	ctx context.Context,
 	repoDir string,
+	stagingRoot string,
 	snapshotID string,
 	passwordFile string,
 	mountTarget string,
 ) (string, int64, error) {
-	stagingDir, err := os.MkdirTemp("", "anvil-restic-digest-*")
+	if _, ok := m.sys.(StreamCommandRunner); ok {
+		return m.streamHashTarCommand(ctx, mountTarget, func(cmdCtx context.Context, pw io.Writer) error {
+			return m.runResticStream(cmdCtx, passwordFile, pw, "-r", repoDir, "dump", "--archive", "tar", "--", snapshotID, "/")
+		})
+	}
+	stagingDir, err := createOffTmpStagingDir(repoDir, stagingRoot, ".anvil-restic-digest-*")
 	if err != nil {
 		return "", 0, fmt.Errorf("create restic digest staging dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
+	defer func() { _ = removeAllForce(stagingDir) }()
 	if err := os.Chmod(stagingDir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("chmod restic digest staging dir: %w", err)
 	}
-	return m.restoreResticToStaging(ctx, repoDir, snapshotID, passwordFile, mountTarget, stagingDir)
+	_, checksum, totalBytes, err := m.restoreResticToStaging(ctx, repoDir, snapshotID, passwordFile, mountTarget, stagingDir)
+	return checksum, totalBytes, err
 }
 
 func (m *Manager) digestCapturedBorgSnapshot(
 	ctx context.Context,
 	repoDir string,
+	stagingRoot string,
 	snapshotID string,
 	passwordFile string,
 	mountTarget string,
 ) (string, int64, error) {
-	stagingDir, err := os.MkdirTemp("", "anvil-borg-digest-*")
+	archiveSpec := repoDir + "::" + snapshotID
+	if _, ok := m.sys.(StreamCommandRunner); ok {
+		return m.streamHashTarCommand(ctx, mountTarget, func(cmdCtx context.Context, pw io.Writer) error {
+			return m.runBorgStream(cmdCtx, passwordFile, pw, "export-tar", "--", archiveSpec, "-")
+		})
+	}
+	stagingDir, err := createOffTmpStagingDir(repoDir, stagingRoot, ".anvil-borg-digest-*")
 	if err != nil {
 		return "", 0, fmt.Errorf("create borg digest staging dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
+	defer func() { _ = removeAllForce(stagingDir) }()
 	if err := os.Chmod(stagingDir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("chmod borg digest staging dir: %w", err)
 	}
-	return m.restoreBorgToStaging(ctx, repoDir, snapshotID, passwordFile, mountTarget, stagingDir)
+	tarPath := filepath.Join(stagingDir, ".borg-digest.tar")
+	if _, err := m.runBorg(ctx, passwordFile, "export-tar", "--", archiveSpec, tarPath); err != nil {
+		return "", 0, fmt.Errorf("borg export-tar %q: %w", snapshotID, err)
+	}
+	return hashTarFile(tarPath, mountTarget)
+}
+
+func (m *Manager) streamHashTarCommand(
+	ctx context.Context,
+	mountTarget string,
+	runStream func(cmdCtx context.Context, stdout io.Writer) error,
+) (string, int64, error) {
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+
+	pr, pw := io.Pipe()
+	streamErrCh := make(chan error, 1)
+	go func() {
+		err := runStream(cmdCtx, pw)
+		_ = pw.CloseWithError(err)
+		streamErrCh <- err
+	}()
+
+	checksum, totalBytes, hashErr := hashTarStream(pr, mountTarget)
+	if hashErr != nil {
+		cmdCancel()
+	}
+	_ = pr.Close()
+	streamErr := <-streamErrCh
+
+	if hashErr != nil {
+		if streamErr != nil && !errors.Is(hashErr, ErrRestoreTargetUnsafe) && !errors.Is(hashErr, ErrSymlinkPath) && !errors.Is(streamErr, context.Canceled) {
+			return "", 0, streamErr
+		}
+		return "", 0, hashErr
+	}
+	if streamErr != nil {
+		return "", 0, streamErr
+	}
+	return checksum, totalBytes, nil
 }
 
 // rollbackCapturedSnapshot removes a newly captured snapshot when SQLite registration fails
@@ -1246,7 +1812,7 @@ func (m *Manager) restoreResticToStaging(
 	passwordFile string,
 	liveMountTarget string,
 	stagingDir string,
-) (string, int64, error) {
+) (string, string, int64, error) {
 	if _, err := m.runRestic(
 		ctx,
 		passwordFile,
@@ -1254,14 +1820,18 @@ func (m *Manager) restoreResticToStaging(
 		"restore", snapshotID,
 		"--target", stagingDir,
 	); err != nil {
-		return "", 0, fmt.Errorf("restic restore %q: %w", snapshotID, err)
+		return "", "", 0, fmt.Errorf("restic restore %q: %w", snapshotID, err)
 	}
 
 	treeRoot, err := resolveRestoredTreeRoot(stagingDir, liveMountTarget)
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
-	return hashDirectoryTree(treeRoot)
+	checksum, sizeBytes, err := hashDirectoryTree(treeRoot)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return treeRoot, checksum, sizeBytes, nil
 }
 
 func (m *Manager) restoreXFSReflinkToStaging(
@@ -1270,24 +1840,28 @@ func (m *Manager) restoreXFSReflinkToStaging(
 	sandboxID string,
 	snapshotID string,
 	stagingDir string,
-) (string, int64, error) {
+) (string, string, int64, error) {
 	srcPath := filepath.Join(targetDir, sandboxID, snapshotID+".ext4")
 	if err := rejectSymlinkTargetAndDir(srcPath, filepath.Dir(srcPath)); err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	exists, err := regularFileExistsNoSymlink(srcPath)
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
 	if !exists {
-		return "", 0, fmt.Errorf("%w: snapshot file %q", ErrSnapshotNotFound, srcPath)
+		return "", "", 0, fmt.Errorf("%w: snapshot file %q", ErrSnapshotNotFound, srcPath)
 	}
 
 	dstPath := filepath.Join(stagingDir, snapshotID+".ext4")
 	if _, err := m.sys.RunCommand(ctx, "cp", "--reflink=auto", srcPath, dstPath); err != nil {
-		return "", 0, fmt.Errorf("restore xfs-reflink snapshot %q: %w", snapshotID, err)
+		return "", "", 0, fmt.Errorf("restore xfs-reflink snapshot %q: %w", snapshotID, err)
 	}
-	return hashRegularFile(dstPath)
+	checksum, sizeBytes, err := hashRegularFile(dstPath)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return stagingDir, checksum, sizeBytes, nil
 }
 
 func (m *Manager) restoreBorgToStaging(
@@ -1297,29 +1871,62 @@ func (m *Manager) restoreBorgToStaging(
 	passwordFile string,
 	liveMountTarget string,
 	stagingDir string,
-) (string, int64, error) {
+) (string, string, int64, error) {
 	archiveSpec := repoDir + "::" + snapshotID
-	tarPath := filepath.Join(stagingDir, ".borg-restore.tar")
-	if _, err := m.runBorg(ctx, passwordFile, "export-tar", "--", archiveSpec, tarPath); err != nil {
-		return "", 0, fmt.Errorf("borg export-tar %q: %w", snapshotID, err)
-	}
-
 	extractDir := filepath.Join(stagingDir, "restored")
 	if err := ensureSecureDir(extractDir, 0o700); err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
-	if err := extractTarSafely(tarPath, extractDir); err != nil {
-		return "", 0, fmt.Errorf("extract borg restore archive %q: %w", snapshotID, err)
-	}
-	if err := os.Remove(tarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, fmt.Errorf("cleanup temporary borg archive %q: %w", tarPath, err)
+
+	if _, ok := m.sys.(StreamCommandRunner); ok {
+		cmdCtx, cmdCancel := context.WithCancel(ctx)
+		defer cmdCancel()
+
+		pr, pw := io.Pipe()
+		streamErrCh := make(chan error, 1)
+		go func() {
+			err := m.runBorgStream(cmdCtx, passwordFile, pw, "export-tar", "--", archiveSpec, "-")
+			_ = pw.CloseWithError(err)
+			streamErrCh <- err
+		}()
+
+		extractErr := extractTarReaderSafely(pr, extractDir, liveMountTarget)
+		if extractErr != nil {
+			cmdCancel()
+		}
+		_ = pr.Close()
+		streamErr := <-streamErrCh
+		if extractErr != nil {
+			if streamErr != nil && !errors.Is(extractErr, ErrRestoreTargetUnsafe) && !errors.Is(extractErr, ErrSymlinkPath) && !errors.Is(streamErr, context.Canceled) {
+				return "", "", 0, fmt.Errorf("borg export-tar %q: %w", snapshotID, streamErr)
+			}
+			return "", "", 0, fmt.Errorf("extract borg restore archive %q: %w", snapshotID, extractErr)
+		}
+		if streamErr != nil {
+			return "", "", 0, fmt.Errorf("borg export-tar %q: %w", snapshotID, streamErr)
+		}
+	} else {
+		tarPath := filepath.Join(stagingDir, ".borg-restore.tar")
+		if _, err := m.runBorg(ctx, passwordFile, "export-tar", "--", archiveSpec, tarPath); err != nil {
+			return "", "", 0, fmt.Errorf("borg export-tar %q: %w", snapshotID, err)
+		}
+		if err := extractTarSafelyWithSubtree(tarPath, extractDir, liveMountTarget); err != nil {
+			return "", "", 0, fmt.Errorf("extract borg restore archive %q: %w", snapshotID, err)
+		}
+		if err := os.Remove(tarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", "", 0, fmt.Errorf("cleanup temporary borg archive %q: %w", tarPath, err)
+		}
 	}
 
 	treeRoot, err := resolveRestoredTreeRoot(extractDir, liveMountTarget)
 	if err != nil {
-		return "", 0, err
+		return "", "", 0, err
 	}
-	return hashDirectoryTree(treeRoot)
+	checksum, sizeBytes, err := hashDirectoryTree(treeRoot)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return treeRoot, checksum, sizeBytes, nil
 }
 
 func (m *Manager) forgetResticSnapshots(ctx context.Context, repoDir, passwordFile string, snapshotIDs []string) error {
@@ -1331,6 +1938,32 @@ func (m *Manager) forgetResticSnapshots(ctx context.Context, repoDir, passwordFi
 	args = append(args, snapshotIDs...)
 	if _, err := m.runRestic(ctx, passwordFile, args...); err != nil {
 		return fmt.Errorf("forget restic snapshots %v: %w", snapshotIDs, err)
+	}
+	return nil
+}
+
+// forgetResticSnapshotsIdempotent forgets expired snapshots while treating snapshots
+// already missing remotely as idempotent success (never masking missing repositories
+// or transport/lock errors).
+func (m *Manager) forgetResticSnapshotsIdempotent(ctx context.Context, repoDir, passwordFile string, snapshotIDs []string) error {
+	if len(snapshotIDs) == 0 {
+		return nil
+	}
+	err := m.forgetResticSnapshots(ctx, repoDir, passwordFile, snapshotIDs)
+	if err == nil {
+		return nil
+	}
+	if !isResticSnapshotNotFoundErr(err) {
+		return err
+	}
+	if len(snapshotIDs) == 1 {
+		return nil
+	}
+	for _, id := range snapshotIDs {
+		singleErr := m.forgetResticSnapshots(ctx, repoDir, passwordFile, []string{id})
+		if singleErr != nil && !isResticSnapshotNotFoundErr(singleErr) {
+			return singleErr
+		}
 	}
 	return nil
 }
@@ -1401,6 +2034,14 @@ func (m *Manager) deleteBorgArchive(ctx context.Context, repoDir, passwordFile, 
 	return nil
 }
 
+func (m *Manager) deleteBorgArchiveIdempotent(ctx context.Context, repoDir, passwordFile, snapshotID string) error {
+	err := m.deleteBorgArchive(ctx, repoDir, passwordFile, snapshotID)
+	if err != nil && isBorgArchiveNotFoundErr(err) {
+		return nil
+	}
+	return err
+}
+
 func (m *Manager) pruneBorgRepoByCutoff(
 	ctx context.Context,
 	repoDir, sandboxID, passwordFile string,
@@ -1457,7 +2098,7 @@ func (m *Manager) pruneBorgRepoByCutoff(
 	slices.Sort(expiredIDs)
 	slices.Sort(kept)
 	for _, id := range expiredIDs {
-		if err := m.deleteBorgArchive(ctx, repoDir, passwordFile, id); err != nil {
+		if err := m.deleteBorgArchiveIdempotent(ctx, repoDir, passwordFile, id); err != nil {
 			return pruned, kept, err
 		}
 		pruned = append(pruned, id)
@@ -1465,40 +2106,84 @@ func (m *Manager) pruneBorgRepoByCutoff(
 	return pruned, kept, nil
 }
 
-// runRestic invokes restic passing credentials strictly via RESTIC_PASSWORD_FILE in env
-// when SystemOps implements EnvCommandRunner, or via --password-file=<path> reference
-// (never placing any password secret in argv).
+// runRestic invokes restic with --retry-lock, passing credentials strictly via
+// RESTIC_PASSWORD_FILE in env when SystemOps implements EnvCommandRunner, or via
+// --password-file=<path> reference (never placing any password secret in argv).
 func (m *Manager) runRestic(ctx context.Context, passwordFile string, args ...string) ([]byte, error) {
+	lockArgs := make([]string, 0, len(args)+2)
+	lockArgs = append(lockArgs, "--retry-lock", defaultResticRetryLock)
+	lockArgs = append(lockArgs, args...)
+
 	if runner, ok := m.sys.(EnvCommandRunner); ok {
 		env := []string{"RESTIC_PASSWORD_FILE=" + passwordFile}
-		return runner.RunCommandWithEnv(ctx, env, "restic", args...)
+		return runner.RunCommandWithEnv(ctx, env, "restic", lockArgs...)
 	}
-	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs := make([]string, 0, len(lockArgs)+2)
 	fullArgs = append(fullArgs, "--password-file", passwordFile)
-	fullArgs = append(fullArgs, args...)
+	fullArgs = append(fullArgs, lockArgs...)
 	return m.sys.RunCommand(ctx, "restic", fullArgs...)
 }
 
-// runBorg invokes borg passing BORG_PASSPHRASE strictly via process environment (never argv).
-func (m *Manager) runBorg(ctx context.Context, passwordFile string, args ...string) ([]byte, error) {
-	runner, ok := m.sys.(EnvCommandRunner)
+func (m *Manager) runResticStream(ctx context.Context, passwordFile string, stdout io.Writer, args ...string) error {
+	runner, ok := m.sys.(StreamCommandRunner)
 	if !ok {
-		return nil, fmt.Errorf("%w: borg requires EnvCommandRunner so passphrases are never placed in CLI argv", ErrBackupPasswordRequired)
+		return fmt.Errorf("%w: streaming restic command requires StreamCommandRunner", ErrInvalidInput)
 	}
+	lockArgs := make([]string, 0, len(args)+2)
+	lockArgs = append(lockArgs, "--retry-lock", defaultResticRetryLock)
+	lockArgs = append(lockArgs, args...)
+	env := []string{"RESTIC_PASSWORD_FILE=" + passwordFile}
+	return runner.RunCommandWithEnvStream(ctx, env, stdout, "restic", lockArgs...)
+}
+
+func borgEnvAndArgs(passwordFile string, args []string) ([]string, []string, error) {
 	raw, err := readRegularBounded(passwordFile, maxBackupPasswordFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read borg password file: %v", ErrBackupPasswordRequired, err)
+		return nil, nil, fmt.Errorf("%w: read borg password file: %v", ErrBackupPasswordRequired, err)
 	}
 	passphrase := strings.TrimRight(string(raw), "\r\n")
 	if passphrase == "" {
-		return nil, fmt.Errorf("%w: borg password file %q is empty", ErrBackupPasswordRequired, passwordFile)
+		return nil, nil, fmt.Errorf("%w: borg password file %q is empty", ErrBackupPasswordRequired, passwordFile)
 	}
 	env := []string{
 		"BORG_PASSPHRASE=" + passphrase,
 		"BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=no",
 		"BORG_RELOCATED_REPO_ACCESS_IS_OK=no",
 	}
-	return runner.RunCommandWithEnv(ctx, env, "borg", args...)
+	fullArgs := make([]string, 0, len(args)+2)
+	if len(args) > 0 {
+		fullArgs = append(fullArgs, args[0], "--lock-wait", defaultBorgLockWaitSeconds)
+		fullArgs = append(fullArgs, args[1:]...)
+	} else {
+		fullArgs = append(fullArgs, "--lock-wait", defaultBorgLockWaitSeconds)
+	}
+	return env, fullArgs, nil
+}
+
+// runBorg invokes borg with --lock-wait, passing BORG_PASSPHRASE strictly via process
+// environment (never argv).
+func (m *Manager) runBorg(ctx context.Context, passwordFile string, args ...string) ([]byte, error) {
+	runner, ok := m.sys.(EnvCommandRunner)
+	if !ok {
+		return nil, fmt.Errorf("%w: borg requires EnvCommandRunner so passphrases are never placed in CLI argv", ErrBackupPasswordRequired)
+	}
+	env, fullArgs, err := borgEnvAndArgs(passwordFile, args)
+	if err != nil {
+		return nil, err
+	}
+	return runner.RunCommandWithEnv(ctx, env, "borg", fullArgs...)
+}
+
+func (m *Manager) runBorgStream(ctx context.Context, passwordFile string, stdout io.Writer, args ...string) error {
+	runner, ok := m.sys.(StreamCommandRunner)
+	if !ok {
+		return fmt.Errorf("%w: streaming borg command requires StreamCommandRunner", ErrBackupPasswordRequired)
+	}
+	env, fullArgs, err := borgEnvAndArgs(passwordFile, args)
+	if err != nil {
+		return err
+	}
+	return runner.RunCommandWithEnvStream(ctx, env, stdout, "borg", fullArgs...)
 }
 
 func normalizeBackupRequest(req BackupRequest) (BackupRequest, error) {
@@ -1550,6 +2235,14 @@ func normalizeBackupRequest(req BackupRequest) (BackupRequest, error) {
 			return BackupRequest{}, fmt.Errorf("source_path: %w", err)
 		}
 		req.SourcePath = srcPath
+	}
+
+	if strings.TrimSpace(req.StagingDir) != "" {
+		stagingDir, err := validateNonRootDirPath(req.StagingDir, "staging_dir")
+		if err != nil {
+			return BackupRequest{}, err
+		}
+		req.StagingDir = stagingDir
 	}
 
 	if req.Method == BackupMethodRestic || req.Method == BackupMethodBorg {
@@ -1853,8 +2546,9 @@ func hashRegularFile(filePath string) (string, int64, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// hashDirectoryTree computes a deterministic SHA-256 digest and regular-file byte total
-// over root without following symlinks.
+// hashDirectoryTree computes a canonical, order-independent SHA-256 digest and
+// regular-file byte total over root without following symlinks. Its per-entry record
+// format matches hashTarStream bit-for-bit so streaming tar digests equal restored trees.
 func hashDirectoryTree(root string) (string, int64, error) {
 	if err := rejectSymlinkDir(root); err != nil {
 		return "", 0, err
@@ -1867,7 +2561,7 @@ func hashDirectoryTree(root string) (string, int64, error) {
 		return "", 0, fmt.Errorf("%w: %q is not a directory", ErrInvalidInput, root)
 	}
 
-	h := sha256.New()
+	recordsByPath := make(map[string]string)
 	var totalBytes int64
 
 	var walk func(dir, relPrefix string) error
@@ -1895,9 +2589,9 @@ func hashDirectoryTree(root string) (string, int64, error) {
 				if err != nil {
 					return fmt.Errorf("readlink %q: %w", fullPath, err)
 				}
-				_, _ = io.WriteString(h, "L\x00"+relPath+"\x00"+target+"\x00")
+				recordsByPath[relPath] = "L\x00" + relPath + "\x00" + target + "\x00"
 			case linfo.IsDir():
-				_, _ = io.WriteString(h, "D\x00"+relPath+"\x00")
+				recordsByPath[relPath] = "D\x00" + relPath + "\x00"
 				if err := walk(fullPath, relPath); err != nil {
 					return err
 				}
@@ -1915,8 +2609,8 @@ func hashDirectoryTree(root string) (string, int64, error) {
 					_ = f.Close()
 					return fmt.Errorf("%w: %q changed from regular file during backup hash", ErrInvalidInput, fullPath)
 				}
-				_, _ = io.WriteString(h, "F\x00"+relPath+"\x00"+strconv.FormatInt(fstat.Size(), 10)+"\x00")
-				n, copyErr := io.Copy(h, f)
+				fh := sha256.New()
+				n, copyErr := io.Copy(fh, f)
 				closeErr := f.Close()
 				if copyErr != nil {
 					return fmt.Errorf("hash %q: %w", fullPath, copyErr)
@@ -1924,9 +2618,10 @@ func hashDirectoryTree(root string) (string, int64, error) {
 				if closeErr != nil {
 					return fmt.Errorf("close %q: %w", fullPath, closeErr)
 				}
+				recordsByPath[relPath] = "F\x00" + relPath + "\x00" + strconv.FormatInt(n, 10) + "\x00" + hex.EncodeToString(fh.Sum(nil)) + "\x00"
 				totalBytes += n
 			default:
-				_, _ = io.WriteString(h, "S\x00"+relPath+"\x00")
+				recordsByPath[relPath] = "S\x00" + relPath + "\x00"
 			}
 		}
 		return nil
@@ -1935,7 +2630,183 @@ func hashDirectoryTree(root string) (string, int64, error) {
 	if err := walk(root, ""); err != nil {
 		return "", 0, err
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), totalBytes, nil
+	return finalizeTreeDigest(recordsByPath), totalBytes, nil
+}
+
+func finalizeTreeDigest(recordsByPath map[string]string) string {
+	paths := make([]string, 0, len(recordsByPath))
+	for p := range recordsByPath {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		_, _ = io.WriteString(h, recordsByPath[p])
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+type tarRegularDigest struct {
+	size       int64
+	contentHex string
+}
+
+func hashTarFile(tarPath, liveMountTarget string) (string, int64, error) {
+	f, err := os.OpenFile(tarPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return "", 0, fmt.Errorf("%w: %q", ErrSymlinkPath, tarPath)
+		}
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	return hashTarStream(f, liveMountTarget)
+}
+
+// hashTarStream computes the exact same canonical SHA-256 digest and regular-file byte total
+// as hashDirectoryTree directly from a streaming tar archive without extracting files to disk
+// or staging bytes in /tmp.
+func hashTarStream(r io.Reader, liveMountTarget string) (string, int64, error) {
+	if strings.TrimSpace(liveMountTarget) == "" {
+		return "", 0, fmt.Errorf("%w: live_mount_target is required to stream-hash snapshot archive", ErrInvalidInput)
+	}
+	relMount := strings.Trim(filepath.ToSlash(filepath.Clean(liveMountTarget)), "/")
+	if relMount == "" || relMount == "." {
+		return "", 0, fmt.Errorf("%w: invalid live_mount_target %q", ErrInvalidInput, liveMountTarget)
+	}
+	mountPrefix := relMount + "/"
+
+	recordsByPath := make(map[string]string)
+	regMeta := make(map[string]tarRegularDigest)
+	var (
+		totalBytes    int64
+		seenMountRoot bool
+	)
+
+	recordParents := func(relPath string) error {
+		for dir := path.Dir(relPath); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
+			if existing, exists := recordsByPath[dir]; exists {
+				if strings.HasPrefix(existing, "L\x00") {
+					return fmt.Errorf("%w: tar archive entry %q traverses symlinked parent %q", ErrSymlinkPath, relPath, dir)
+				}
+				if !strings.HasPrefix(existing, "D\x00") {
+					return fmt.Errorf("%w: tar archive entry %q traverses non-directory parent %q", ErrRestoreTargetUnsafe, relPath, dir)
+				}
+				continue
+			}
+			recordsByPath[dir] = "D\x00" + dir + "\x00"
+		}
+		return nil
+	}
+
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", 0, err
+		}
+
+		// PAX global extended headers ('g') carry archive-wide metadata, not filesystem entries.
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+
+		if strings.ContainsRune(hdr.Name, '\x00') || strings.ContainsRune(hdr.Linkname, '\x00') {
+			return "", 0, fmt.Errorf("%w: tar archive entry %q contains NUL byte", ErrRestoreTargetUnsafe, hdr.Name)
+		}
+
+		cleanName := normalizeTarEntryPath(hdr.Name)
+		if cleanName == "." || cleanName == "" {
+			continue
+		}
+		if cleanName == ".." || strings.HasPrefix(cleanName, "../") {
+			return "", 0, fmt.Errorf("%w: tar archive entry %q escapes archive root", ErrRestoreTargetUnsafe, hdr.Name)
+		}
+
+		if cleanName == relMount {
+			if hdr.Typeflag != tar.TypeDir {
+				return "", 0, fmt.Errorf("%w: restored mount subpath %q is not a directory", ErrRestoreTargetUnsafe, relMount)
+			}
+			seenMountRoot = true
+			continue
+		}
+		if !strings.HasPrefix(cleanName, mountPrefix) {
+			continue
+		}
+
+		seenMountRoot = true
+		relPath := strings.TrimPrefix(cleanName, mountPrefix)
+		if relPath == "" || relPath == "." {
+			continue
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := recordParents(relPath); err != nil {
+				return "", 0, err
+			}
+			recordsByPath[relPath] = "D\x00" + relPath + "\x00"
+		case tar.TypeReg, tar.TypeRegA:
+			if hdr.Size < 0 || hdr.Size > maxTarExtractBytes {
+				return "", 0, fmt.Errorf("%w: tar entry %q has invalid size %d", ErrRestoreTargetUnsafe, hdr.Name, hdr.Size)
+			}
+			fh := sha256.New()
+			n, copyErr := io.Copy(fh, io.LimitReader(tr, hdr.Size+1))
+			if copyErr != nil {
+				return "", 0, copyErr
+			}
+			if n != hdr.Size {
+				return "", 0, fmt.Errorf("%w: tar entry %q size mismatch (%d != %d)", ErrRestoreTargetUnsafe, hdr.Name, n, hdr.Size)
+			}
+			contentHex := hex.EncodeToString(fh.Sum(nil))
+			regMeta[cleanName] = tarRegularDigest{size: n, contentHex: contentHex}
+			if err := recordParents(relPath); err != nil {
+				return "", 0, err
+			}
+			recordsByPath[relPath] = "F\x00" + relPath + "\x00" + strconv.FormatInt(n, 10) + "\x00" + contentHex + "\x00"
+			totalBytes += n
+		case tar.TypeSymlink:
+			if err := recordParents(relPath); err != nil {
+				return "", 0, err
+			}
+			recordsByPath[relPath] = "L\x00" + relPath + "\x00" + hdr.Linkname + "\x00"
+		case tar.TypeFifo:
+			if err := recordParents(relPath); err != nil {
+				return "", 0, err
+			}
+			recordsByPath[relPath] = "S\x00" + relPath + "\x00"
+		case tar.TypeLink:
+			cleanTarget := normalizeTarEntryPath(hdr.Linkname)
+			if cleanTarget == "." || cleanTarget == "" || cleanTarget == ".." || strings.HasPrefix(cleanTarget, "../") || !strings.HasPrefix(cleanTarget, mountPrefix) {
+				return "", 0, fmt.Errorf("%w: tar hardlink %q target %q escapes mount subtree", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			meta, ok := regMeta[cleanTarget]
+			if !ok {
+				return "", 0, fmt.Errorf("%w: tar hardlink %q target %q is missing or not a regular file", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			regMeta[cleanName] = meta
+			if err := recordParents(relPath); err != nil {
+				return "", 0, err
+			}
+			recordsByPath[relPath] = "F\x00" + relPath + "\x00" + strconv.FormatInt(meta.size, 10) + "\x00" + meta.contentHex + "\x00"
+			totalBytes += meta.size
+		default:
+			return "", 0, fmt.Errorf("%w: unsupported tar entry type %q for %q", ErrRestoreTargetUnsafe, hdr.Typeflag, hdr.Name)
+		}
+	}
+
+	if !seenMountRoot {
+		return "", 0, fmt.Errorf("%w: restored mount subpath %q missing in snapshot archive", ErrRestoreTargetUnsafe, relMount)
+	}
+	return finalizeTreeDigest(recordsByPath), totalBytes, nil
+}
+
+func normalizeTarEntryPath(raw string) string {
+	trimmed := strings.TrimPrefix(filepath.ToSlash(raw), "/")
+	return path.Clean(trimmed)
 }
 
 // resolveRestoredTreeRoot strictly resolves the restored mount subtree inside stagingDir
@@ -1970,20 +2841,61 @@ func resolveRestoredTreeRoot(stagingDir, liveMountTarget string) (string, error)
 }
 
 func extractTarSafely(tarPath, destDir string) error {
+	return extractTarSafelyWithSubtree(tarPath, destDir, "")
+}
+
+func extractTarSafelyWithSubtree(tarPath, destDir, isolateMountTarget string) error {
 	f, err := os.OpenFile(tarPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("%w: %q", ErrSymlinkPath, tarPath)
+		}
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	return extractTarReaderSafely(f, destDir, isolateMountTarget)
+}
 
-	tr := tar.NewReader(f)
+func sanitizeTarMode(rawMode int64, defaultPerm os.FileMode) os.FileMode {
+	if rawMode == 0 {
+		return defaultPerm
+	}
+	return os.FileMode(rawMode) & 0o777
+}
+
+func extractTarReaderSafely(r io.Reader, destDir, isolateMountTarget string) error {
+	var isolateRoot string
+	if strings.TrimSpace(isolateMountTarget) != "" {
+		relMount := strings.TrimPrefix(filepath.Clean(isolateMountTarget), string(filepath.Separator))
+		if relMount != "" && relMount != "." {
+			isolateRoot = filepath.Join(destDir, relMount)
+		}
+	}
+
+	type deferredDirMode struct {
+		path string
+		perm os.FileMode
+	}
+	var dirModes []deferredDirMode
+	extractedRegular := make(map[string]struct{})
+
+	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
+		}
+
+		// PAX global extended headers ('g') carry archive-wide attributes, not files.
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
+
+		if strings.ContainsRune(hdr.Name, '\x00') || strings.ContainsRune(hdr.Linkname, '\x00') {
+			return fmt.Errorf("%w: tar archive entry %q contains NUL byte", ErrRestoreTargetUnsafe, hdr.Name)
 		}
 
 		cleanName := filepath.Clean(strings.TrimPrefix(hdr.Name, "/"))
@@ -2003,6 +2915,12 @@ func extractTarSafely(tarPath, destDir string) error {
 		case tar.TypeDir:
 			if err := ensureSecureDir(outPath, 0o700); err != nil {
 				return err
+			}
+			if hdr.Mode != 0 {
+				dirModes = append(dirModes, deferredDirMode{
+					path: outPath,
+					perm: sanitizeTarMode(hdr.Mode, 0o700),
+				})
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			if hdr.Size < 0 || hdr.Size > maxTarExtractBytes {
@@ -2029,6 +2947,11 @@ func extractTarSafely(tarPath, destDir string) error {
 			if n != hdr.Size {
 				return fmt.Errorf("%w: tar entry %q size mismatch (%d != %d)", ErrRestoreTargetUnsafe, hdr.Name, n, hdr.Size)
 			}
+			perm := sanitizeTarMode(hdr.Mode, 0o600)
+			if err := os.Chmod(outPath, perm); err != nil {
+				return fmt.Errorf("chmod extracted file %q (%#o): %w", outPath, perm, err)
+			}
+			extractedRegular[outPath] = struct{}{}
 		case tar.TypeSymlink:
 			if err := ensureSecureDir(filepath.Dir(outPath), 0o700); err != nil {
 				return err
@@ -2039,9 +2962,23 @@ func extractTarSafely(tarPath, destDir string) error {
 			if err := os.Symlink(hdr.Linkname, outPath); err != nil {
 				return err
 			}
+		case tar.TypeFifo:
+			if err := ensureSecureDir(filepath.Dir(outPath), 0o700); err != nil {
+				return err
+			}
+			if err := rejectTargetSymlinkOrDir(outPath); err != nil {
+				return err
+			}
+			perm := sanitizeTarMode(hdr.Mode, 0o600)
+			if err := syscall.Mkfifo(outPath, uint32(perm)); err != nil {
+				return fmt.Errorf("create tar fifo %q: %w", outPath, err)
+			}
+			if err := os.Chmod(outPath, perm); err != nil {
+				return fmt.Errorf("chmod tar fifo %q (%#o): %w", outPath, perm, err)
+			}
 		case tar.TypeLink:
-			// F9: Preserve hard links safely with strict in-tree target containment and
-			// non-symlink regular-file verification.
+			// Preserve hard links safely with strict in-tree & subtree containment,
+			// non-symlink regular-file verification, and archive-origin isolation.
 			cleanTarget := filepath.Clean(strings.TrimPrefix(hdr.Linkname, "/"))
 			if cleanTarget == "." || cleanTarget == "" || cleanTarget == ".." || strings.HasPrefix(cleanTarget, ".."+string(filepath.Separator)) {
 				return fmt.Errorf("%w: tar hardlink %q target %q escapes restore root", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
@@ -2049,6 +2986,12 @@ func extractTarSafely(tarPath, destDir string) error {
 			targetPath := filepath.Join(destDir, cleanTarget)
 			if !isStrictSubpath(targetPath, destDir) {
 				return fmt.Errorf("%w: tar hardlink %q target %q escapes restore root", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			if isolateRoot != "" && isStrictSubpath(outPath, isolateRoot) && !isStrictSubpath(targetPath, isolateRoot) {
+				return fmt.Errorf("%w: tar hardlink %q target %q escapes isolated mount subtree", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
+			if targetPath == outPath {
+				return fmt.Errorf("%w: tar hardlink %q targets itself", ErrRestoreTargetUnsafe, hdr.Name)
 			}
 			if err := rejectSymlinkDir(filepath.Dir(targetPath)); err != nil {
 				return err
@@ -2063,6 +3006,9 @@ func extractTarSafely(tarPath, destDir string) error {
 			if !targetInfo.Mode().IsRegular() {
 				return fmt.Errorf("%w: tar hardlink %q target %q is not a regular file", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
 			}
+			if _, ok := extractedRegular[targetPath]; !ok {
+				return fmt.Errorf("%w: tar hardlink %q target %q was not extracted from this archive", ErrRestoreTargetUnsafe, hdr.Name, hdr.Linkname)
+			}
 			if err := ensureSecureDir(filepath.Dir(outPath), 0o700); err != nil {
 				return err
 			}
@@ -2072,11 +3018,208 @@ func extractTarSafely(tarPath, destDir string) error {
 			if err := os.Link(targetPath, outPath); err != nil {
 				return fmt.Errorf("create tar hardlink %q -> %q: %w", outPath, targetPath, err)
 			}
+			extractedRegular[outPath] = struct{}{}
 		default:
-			// F9: Fail closed on any unsupported/unknown tar entry type rather than silently dropping it.
+			// Fail closed on any unsupported/unknown tar entry type (such as device nodes).
 			return fmt.Errorf("%w: unsupported tar entry type %q for %q", ErrRestoreTargetUnsafe, hdr.Typeflag, hdr.Name)
 		}
 	}
+
+	// Apply recorded directory permissions deepest-first so child directories are always
+	// chmodded before restrictive ancestors (e.g. 0555 Go module cache) regardless of tar order.
+	slices.SortFunc(dirModes, func(a, b deferredDirMode) int {
+		depthA := strings.Count(filepath.ToSlash(a.path), "/")
+		depthB := strings.Count(filepath.ToSlash(b.path), "/")
+		if depthA != depthB {
+			return depthB - depthA
+		}
+		return len(b.path) - len(a.path)
+	})
+	for _, dm := range dirModes {
+		if err := os.Chmod(dm.path, dm.perm); err != nil {
+			return fmt.Errorf("chmod extracted directory %q (%#o): %w", dm.path, dm.perm, err)
+		}
+	}
+	return nil
+}
+
+type freezeLockPayload struct {
+	SandboxID   string `json:"sandbox_id"`
+	MountTarget string `json:"mount_target"`
+	PID         int    `json:"pid"`
+	FrozenAt    string `json:"frozen_at"`
+}
+
+func freezeLockPath(mountTarget, sandboxID string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(mountTarget)), freezeLockPrefix+sandboxID+freezeLockSuffix)
+}
+
+func writeFreezeLock(lockPath, sandboxID, mountTarget string, now time.Time) error {
+	if err := rejectSymlinkTargetAndDir(lockPath, filepath.Dir(lockPath)); err != nil {
+		return err
+	}
+	payload := freezeLockPayload{
+		SandboxID:   sandboxID,
+		MountTarget: filepath.Clean(mountTarget),
+		PID:         os.Getpid(),
+		FrozenAt:    now.UTC().Format(canonicalBackupTimeLayout),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile(lockPath, append(raw, '\n'), 0o600)
+}
+
+func removeFreezeLock(lockPath string) error {
+	if err := rejectSymlinkTargetAndDir(lockPath, filepath.Dir(lockPath)); err != nil {
+		return err
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove freeze lock %q: %w", lockPath, err)
+	}
+	return syncDir(filepath.Dir(lockPath))
+}
+
+func (m *Manager) recoverStaleFreezeUnlocked(ctx context.Context, mountTarget, sandboxID string) (bool, error) {
+	if err := rejectSymlinkDir(mountTarget); err != nil {
+		return false, err
+	}
+	lockPath := freezeLockPath(mountTarget, sandboxID)
+	info, err := os.Lstat(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lstat freeze lock %q: %w", lockPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: freeze lock %q is a symlink", ErrSymlinkPath, lockPath)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: freeze lock %q is not a regular file", ErrInvalidInput, lockPath)
+	}
+
+	targetToUnfreeze := filepath.Clean(mountTarget)
+	unfreezeCtx, cancel := context.WithTimeout(ctx, defaultUnfreezeTimeout)
+	defer cancel()
+	if _, unfreezeErr := m.sys.RunCommand(unfreezeCtx, "fsfreeze", "-u", targetToUnfreeze); unfreezeErr != nil && !isEINVALError(unfreezeErr) {
+		return false, fmt.Errorf("%w: stale freeze recovery fsfreeze -u %q: %v", ErrUnfreezeFailed, targetToUnfreeze, unfreezeErr)
+	}
+	if err := removeFreezeLock(lockPath); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func isEINVALError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EINVAL) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid argument") || strings.Contains(lower, "einval")
+}
+
+func isResticSnapshotNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "repository does not exist") || strings.Contains(lower, "is there a repository at") {
+		return false
+	}
+	return strings.Contains(lower, "no matching id found") ||
+		(strings.Contains(lower, "snapshot") && (strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")))
+}
+
+func isBorgArchiveNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "repository") && (strings.Contains(lower, "does not exist") || strings.Contains(lower, "not found")) {
+		return false
+	}
+	return strings.Contains(lower, "archive") && (strings.Contains(lower, "does not exist") || strings.Contains(lower, "not found"))
+}
+
+// createOffTmpStagingDir allocates a private 0700 staging directory strictly off /tmp
+// (preferring explicit stagingRoot, then sibling of repoDir, then inside repoDir if the
+// parent directory is read-only under ProtectSystem=strict).
+func createOffTmpStagingDir(repoDir, stagingRoot, pattern string) (string, error) {
+	if stagingRoot != "" {
+		if err := ensureSecureDir(stagingRoot, 0o700); err != nil {
+			return "", err
+		}
+		return os.MkdirTemp(stagingRoot, pattern)
+	}
+	parentDir := filepath.Dir(filepath.Clean(repoDir))
+	if parentDir != "" && parentDir != string(filepath.Separator) {
+		if dir, err := os.MkdirTemp(parentDir, pattern); err == nil {
+			return dir, nil
+		}
+	}
+	if err := ensureSecureDir(repoDir, 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(repoDir, pattern)
+}
+
+// removeAllForce removes a temporary staging directory even when extracted subdirectories
+// carry read-only permissions (such as 0555 Go module cache directories).
+func removeAllForce(dir string) error {
+	if err := os.RemoveAll(dir); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
+}
+
+func vacuumSQLiteInto(ctx context.Context, store *db.Store, dbPath, destPath string) error {
+	if store != nil {
+		if _, err := store.DB().ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
+			return fmt.Errorf("sqlite VACUUM INTO %q: %w", destPath, err)
+		}
+		return nil
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: "_pragma=busy_timeout(5000)",
+	}).String()
+	sqlDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("open sqlite %q for backup: %w", dbPath, err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	if _, err := sqlDB.ExecContext(ctx, `VACUUM INTO ?`, destPath); err != nil {
+		return fmt.Errorf("sqlite VACUUM INTO %q from %q: %w", destPath, dbPath, err)
+	}
+	return nil
+}
+
+func syncFile(filePath string) error {
+	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func findRecordedSnapshot(ctx context.Context, store *db.Store, sandboxID, snapshotID string) (db.BackupSnapshot, bool, error) {

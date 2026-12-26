@@ -3,6 +3,7 @@ package storage
 import (
 	"archive/tar"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -434,8 +436,8 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 		t.Fatalf("VerifiedAt = %v, want %v", restoreRes.VerifiedAt, verifyTime)
 	}
 
-	// Verify restored content exists at RestoreTarget.
-	restoredFile := filepath.Join(restoreTarget, strings.TrimPrefix(mountTarget, "/"), "workspace", "hello.txt")
+	// Verify restored content exists directly at normalized RestoreTarget root (matching borg layout).
+	restoredFile := filepath.Join(restoreTarget, "workspace", "hello.txt")
 	gotBytes, err := os.ReadFile(restoredFile)
 	if err != nil || string(gotBytes) != "hello anvil bench\n" {
 		t.Fatalf("restored file content = %q err=%v", string(gotBytes), err)
@@ -2160,7 +2162,7 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		}
 
 		cmds := sys.envCommands()
-		wantArgs := []string{"-r", repoDir, "forget", "--prune", "--", "snap-restic-old-1", "snap-restic-old-2"}
+		wantArgs := []string{"--retry-lock", defaultResticRetryLock, "-r", repoDir, "forget", "--prune", "--", "snap-restic-old-1", "snap-restic-old-2"}
 		if len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantArgs) {
 			t.Fatalf("restic forget args = %+v, want %v", cmds, wantArgs)
 		}
@@ -2277,10 +2279,10 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		var deletedArchives []string
 		sys := newFakeBackupSystemOps()
 		sys.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
-			if name != "borg" || len(args) != 3 || args[0] != "delete" || args[1] != "--" {
+			if name != "borg" || len(args) != 5 || args[0] != "delete" || args[1] != "--lock-wait" || args[2] != defaultBorgLockWaitSeconds || args[3] != "--" {
 				return nil, fmt.Errorf("unexpected borg prune cmd: %s %v", name, args)
 			}
-			deletedArchives = append(deletedArchives, args[2])
+			deletedArchives = append(deletedArchives, args[4])
 			return nil, nil
 		}
 
@@ -2858,7 +2860,7 @@ func TestExtractTarSafelyHardLinksAndUnsupportedTypesF9(t *testing.T) {
 			t.Fatalf("RestoreAndVerify borg hardlink failed: %v", err)
 		}
 
-		restoredLink := filepath.Join(restoreTarget, "restored", strings.TrimPrefix(mountTarget, "/"), "workspace", "hardlink.txt")
+		restoredLink := filepath.Join(restoreTarget, "workspace", "hardlink.txt")
 		got, err := os.ReadFile(restoredLink)
 		if err != nil || string(got) != "shared hardlink payload\n" {
 			t.Fatalf("restored hardlink content = %q err=%v", string(got), err)
@@ -2902,23 +2904,922 @@ func TestExtractTarSafelyHardLinksAndUnsupportedTypesF9(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed on unsupported tar entry types such as FIFO", func(t *testing.T) {
+	t.Run("extracts FIFOs safely and fails closed on unsupported device node tar entry types", func(t *testing.T) {
 		root := t.TempDir()
-		tarPath := filepath.Join(root, "fifo.tar")
+		fifoTarPath := filepath.Join(root, "fifo.tar")
 		destDir := filepath.Join(root, "dest")
 		if err := os.MkdirAll(destDir, 0o700); err != nil {
 			t.Fatalf("mkdir destDir: %v", err)
 		}
-		writeCustomTar(t, tarPath, []struct {
+		writeCustomTar(t, fifoTarPath, []struct {
 			hdr  tar.Header
 			body []byte
 		}{
-			{hdr: tar.Header{Name: "pipe", Mode: 0o600, Typeflag: tar.TypeFifo}},
+			{hdr: tar.Header{Name: "pipe", Mode: 0o640, Typeflag: tar.TypeFifo}},
 		})
-		if err := extractTarSafely(tarPath, destDir); !errors.Is(err, ErrRestoreTargetUnsafe) {
-			t.Fatalf("unsupported tar FIFO err = %v, want ErrRestoreTargetUnsafe", err)
+		if err := extractTarSafely(fifoTarPath, destDir); err != nil {
+			t.Fatalf("extractTarSafely FIFO failed: %v", err)
+		}
+		info, err := os.Lstat(filepath.Join(destDir, "pipe"))
+		if err != nil {
+			t.Fatalf("lstat extracted FIFO: %v", err)
+		}
+		if info.Mode()&os.ModeNamedPipe == 0 || info.Mode().Perm() != 0o640 {
+			t.Fatalf("extracted FIFO mode = %v (%#o), want named pipe 0640", info.Mode(), info.Mode().Perm())
+		}
+
+		// Character/block device nodes MUST still fail closed with ErrRestoreTargetUnsafe.
+		devTarPath := filepath.Join(root, "char-dev.tar")
+		writeCustomTar(t, devTarPath, []struct {
+			hdr  tar.Header
+			body []byte
+		}{
+			{hdr: tar.Header{Name: "null-dev", Mode: 0o666, Typeflag: tar.TypeChar}},
+		})
+		if err := extractTarSafely(devTarPath, destDir); !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("unsupported tar TypeChar err = %v, want ErrRestoreTargetUnsafe", err)
 		}
 	})
+}
+
+type fakeStreamingBackupSystemOps struct {
+	*fakeBackupSystemOps
+	streamMu      sync.Mutex
+	streamCmds    []recordedEnvCmd
+	streamHandler func(ctx context.Context, env []string, stdout io.Writer, name string, args []string) error
+}
+
+func newFakeStreamingBackupSystemOps() *fakeStreamingBackupSystemOps {
+	return &fakeStreamingBackupSystemOps{
+		fakeBackupSystemOps: newFakeBackupSystemOps(),
+	}
+}
+
+func (f *fakeStreamingBackupSystemOps) RunCommandWithEnvStream(ctx context.Context, env []string, stdout io.Writer, name string, args ...string) error {
+	f.streamMu.Lock()
+	f.streamCmds = append(f.streamCmds, recordedEnvCmd{
+		Name:        name,
+		Args:        append([]string(nil), args...),
+		Env:         append([]string(nil), env...),
+		CtxCanceled: ctx.Err() != nil,
+	})
+	f.streamMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.streamHandler != nil {
+		return f.streamHandler(ctx, env, stdout, name, args)
+	}
+	return fmt.Errorf("unexpected stream command %q %v", name, args)
+}
+
+func writeTarToWriter(t *testing.T, w io.Writer, srcRoot, archivePrefix string) error {
+	t.Helper()
+	tw := tar.NewWriter(w)
+	prefix := strings.Trim(filepath.ToSlash(archivePrefix), "/")
+	if prefix != "" {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     prefix + "/",
+			Mode:     0o755,
+			Typeflag: tar.TypeDir,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := filepath.WalkDir(srcRoot, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		entryName := filepath.ToSlash(rel)
+		if prefix != "" {
+			entryName = prefix + "/" + entryName
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return tw.WriteHeader(&tar.Header{
+				Name:     entryName + "/",
+				Mode:     int64(info.Mode().Perm()),
+				Typeflag: tar.TypeDir,
+			})
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     entryName,
+			Mode:     int64(info.Mode().Perm()),
+			Size:     int64(len(raw)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			return err
+		}
+		_, err = tw.Write(raw)
+		return err
+	}); err != nil {
+		return err
+	}
+	return tw.Close()
+}
+
+func TestBackupZeroTmpStagingAndStreamingDigestParity(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 26, 16, 30, 0, 0, time.UTC)
+
+	assertDirEmpty := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %q: %v", dir, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected ZERO bytes/entries staged in TMPDIR %q, found %v", dir, entries)
+		}
+	}
+
+	t.Run("streaming restic dump and borg export-tar stage zero bytes in TMPDIR and match hashDirectoryTree", func(t *testing.T) {
+		root := t.TempDir()
+		isolatedTmp := filepath.Join(root, "forbidden-tmp")
+		if err := os.MkdirAll(isolatedTmp, 0o700); err != nil {
+			t.Fatalf("mkdir isolatedTmp: %v", err)
+		}
+		t.Setenv("TMPDIR", isolatedTmp)
+
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		seedMountedTreeFixture(t, mountTarget)
+		// Add an executable script to verify mode preservation and parity.
+		scriptPath := filepath.Join(mountTarget, "workspace", "run.sh")
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+			t.Fatalf("write run.sh: %v", err)
+		}
+
+		expectedSum, expectedSize, err := hashDirectoryTree(mountTarget)
+		if err != nil {
+			t.Fatalf("hashDirectoryTree: %v", err)
+		}
+
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-stream-secret")
+		resticRepo := filepath.Join(root, "backups", "restic-stream")
+		borgRepo := filepath.Join(root, "backups", "borg-stream")
+		resticRestore := filepath.Join(root, "verify", "restic-uniform")
+		borgRestore := filepath.Join(root, "verify", "borg-uniform")
+
+		sys := newFakeStreamingBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
+			switch name {
+			case "restic":
+				if !slices.Contains(args, "--retry-lock") {
+					return nil, fmt.Errorf("restic missing --retry-lock: %v", args)
+				}
+				switch {
+				case slices.Contains(args, "init"):
+					return nil, os.WriteFile(filepath.Join(resticRepo, "config"), []byte(`{}`), 0o600)
+				case slices.Contains(args, "backup"):
+					return []byte(`{"message_type":"summary","snapshot_id":"restic-stream-01"}` + "\n"), nil
+				case slices.Contains(args, "restore"):
+					idx := slices.Index(args, "--target")
+					dst := filepath.Join(args[idx+1], strings.TrimPrefix(mountTarget, "/"))
+					copyTreeForTest(t, mountTarget, dst)
+					return nil, nil
+				}
+			case "borg":
+				if !slices.Contains(args, "--lock-wait") {
+					return nil, fmt.Errorf("borg missing --lock-wait: %v", args)
+				}
+				switch args[0] {
+				case "init":
+					return nil, os.WriteFile(filepath.Join(borgRepo, "config"), []byte("[repository]\n"), 0o600)
+				case "create":
+					return nil, nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected env cmd %s %v", name, args)
+		}
+		sys.streamHandler = func(_ context.Context, _ []string, stdout io.Writer, name string, args []string) error {
+			switch name {
+			case "restic":
+				if !slices.Contains(args, "--retry-lock") || !slices.Contains(args, "dump") {
+					return fmt.Errorf("unexpected restic stream args: %v", args)
+				}
+				return writeTarToWriter(t, stdout, mountTarget, strings.TrimPrefix(mountTarget, "/"))
+			case "borg":
+				if len(args) < 1 || args[0] != "export-tar" || !slices.Contains(args, "--lock-wait") || args[len(args)-1] != "-" {
+					return fmt.Errorf("unexpected borg stream args: %v", args)
+				}
+				return writeTarToWriter(t, stdout, mountTarget, strings.TrimPrefix(mountTarget, "/"))
+			default:
+				return fmt.Errorf("unexpected stream cmd %s %v", name, args)
+			}
+		}
+
+		mgr := NewManager(sys)
+
+		// Restic backup (streaming dump digest) + restore.
+		rRes, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    resticRepo,
+			PasswordFile: passwordFile,
+			Now:          func() time.Time { return baseTime },
+		})
+		if err != nil {
+			t.Fatalf("streaming restic BackupVolume: %v", err)
+		}
+		if rRes.Checksum != expectedSum || rRes.SizeBytes != expectedSize {
+			t.Fatalf("streaming restic digest (%s, %d) != expected (%s, %d)", rRes.Checksum, rRes.SizeBytes, expectedSum, expectedSize)
+		}
+		assertDirEmpty(t, isolatedTmp)
+
+		// Borg backup (streaming export-tar - digest) + streaming restore.
+		bRes, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodBorg,
+			MountTarget:  mountTarget,
+			TargetDir:    borgRepo,
+			PasswordFile: passwordFile,
+			Now:          func() time.Time { return baseTime },
+		})
+		if err != nil {
+			t.Fatalf("streaming borg BackupVolume: %v", err)
+		}
+		if bRes.Checksum != expectedSum || bRes.SizeBytes != expectedSize {
+			t.Fatalf("streaming borg digest (%s, %d) != expected (%s, %d)", bRes.Checksum, bRes.SizeBytes, expectedSum, expectedSize)
+		}
+		assertDirEmpty(t, isolatedTmp)
+
+		// Uniform normalized restore root layout: BOTH restic and borg restore directly under RestoreTarget.
+		if _, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:         "alice",
+			SnapshotID:        rRes.SnapshotID,
+			Method:            BackupMethodRestic,
+			TargetDir:         resticRepo,
+			RestoreTarget:     resticRestore,
+			LiveMountTarget:   mountTarget,
+			PasswordFile:      passwordFile,
+			ExpectedChecksum:  rRes.Checksum,
+			ExpectedSizeBytes: rRes.SizeBytes,
+		}); err != nil {
+			t.Fatalf("RestoreAndVerify restic: %v", err)
+		}
+		if _, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:         "alice",
+			SnapshotID:        bRes.SnapshotID,
+			Method:            BackupMethodBorg,
+			TargetDir:         borgRepo,
+			RestoreTarget:     borgRestore,
+			LiveMountTarget:   mountTarget,
+			PasswordFile:      passwordFile,
+			ExpectedChecksum:  bRes.Checksum,
+			ExpectedSizeBytes: bRes.SizeBytes,
+		}); err != nil {
+			t.Fatalf("RestoreAndVerify borg: %v", err)
+		}
+		assertDirEmpty(t, isolatedTmp)
+
+		for _, dir := range []string{resticRestore, borgRestore} {
+			raw, err := os.ReadFile(filepath.Join(dir, "workspace", "hello.txt"))
+			if err != nil || string(raw) != "hello anvil bench\n" {
+				t.Fatalf("uniform restored file missing at %q: content=%q err=%v", dir, string(raw), err)
+			}
+		}
+		// Borg streaming restore must preserve +x script mode.
+		scriptInfo, err := os.Lstat(filepath.Join(borgRestore, "workspace", "run.sh"))
+		if err != nil || scriptInfo.Mode().Perm() != 0o755 {
+			t.Fatalf("borg restored run.sh mode = %v err=%v, want 0755", scriptInfo, err)
+		}
+	})
+
+	t.Run("non-streaming fallback also stages zero bytes in TMPDIR", func(t *testing.T) {
+		root := t.TempDir()
+		isolatedTmp := filepath.Join(root, "forbidden-tmp-fallback")
+		if err := os.MkdirAll(isolatedTmp, 0o700); err != nil {
+			t.Fatalf("mkdir isolatedTmp: %v", err)
+		}
+		t.Setenv("TMPDIR", isolatedTmp)
+
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		seedMountedTreeFixture(t, mountTarget)
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-fallback-secret")
+		repoDir := filepath.Join(root, "backups", "restic-fallback")
+
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "init"):
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte(`{}`), 0o600)
+			case slices.Contains(args, "backup"):
+				return []byte(`{"message_type":"summary","snapshot_id":"snap-no-tmp"}` + "\n"), nil
+			case slices.Contains(args, "restore"):
+				idx := slices.Index(args, "--target")
+				target := args[idx+1]
+				if strings.HasPrefix(target, isolatedTmp) {
+					return nil, fmt.Errorf("staging dir %q illegally created inside TMPDIR %q", target, isolatedTmp)
+				}
+				copyTreeForTest(t, mountTarget, filepath.Join(target, strings.TrimPrefix(mountTarget, "/")))
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected restic args: %v", args)
+			}
+		}
+
+		if _, err := NewManager(sys).BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+		}); err != nil {
+			t.Fatalf("fallback restic BackupVolume: %v", err)
+		}
+		assertDirEmpty(t, isolatedTmp)
+	})
+}
+
+func TestExtractTarSafelyPAXGlobalFIFOHardlinkIsolationAndModes(t *testing.T) {
+	root := t.TempDir()
+	tarPath := filepath.Join(root, "rich.tar")
+	destDir := filepath.Join(root, "dest")
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		t.Fatalf("mkdir destDir: %v", err)
+	}
+	t.Cleanup(func() { _ = removeAllForce(destDir) })
+
+	// Create a tar with PAX global 'g' header, +x script, setuid bit (must be stripped),
+	// read-only 0555 dir containing a 0444 file, a FIFO, and a valid in-tree hardlink.
+	f, err := os.Create(tarPath)
+	if err != nil {
+		t.Fatalf("create tar: %v", err)
+	}
+	tw := tar.NewWriter(f)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:       "pax_global_header",
+		Typeflag:   tar.TypeXGlobalHeader,
+		PAXRecords: map[string]string{"comment": "synthetic-pax-global"},
+	}); err != nil {
+		t.Fatalf("write PAX global header: %v", err)
+	}
+	for _, entry := range []struct {
+		hdr  tar.Header
+		body []byte
+	}{
+		{hdr: tar.Header{Name: "bin/", Mode: 0o755, Typeflag: tar.TypeDir}},
+		{hdr: tar.Header{Name: "bin/tool.sh", Mode: 0o4755, Typeflag: tar.TypeReg}, body: []byte("#!/bin/sh\nexit 0\n")},
+		{hdr: tar.Header{Name: "bin/tool-link.sh", Linkname: "bin/tool.sh", Typeflag: tar.TypeLink}},
+		{hdr: tar.Header{Name: "rodir/", Mode: 0o555, Typeflag: tar.TypeDir}},
+		{hdr: tar.Header{Name: "rodir/const.txt", Mode: 0o444, Typeflag: tar.TypeReg}, body: []byte("immutable\n")},
+		{hdr: tar.Header{Name: "events.fifo", Mode: 0o640, Typeflag: tar.TypeFifo}},
+	} {
+		h := entry.hdr
+		if h.Typeflag == tar.TypeReg {
+			h.Size = int64(len(entry.body))
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatalf("write header %q: %v", h.Name, err)
+		}
+		if len(entry.body) > 0 {
+			if _, err := tw.Write(entry.body); err != nil {
+				t.Fatalf("write body %q: %v", h.Name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close tar file: %v", err)
+	}
+
+	if err := extractTarSafely(tarPath, destDir); err != nil {
+		t.Fatalf("extractTarSafely rich tar failed: %v", err)
+	}
+
+	// Verify +x script preserved 0755 AND stripped setuid (04000).
+	toolInfo, err := os.Lstat(filepath.Join(destDir, "bin", "tool.sh"))
+	if err != nil {
+		t.Fatalf("lstat tool.sh: %v", err)
+	}
+	if toolInfo.Mode()&os.ModeSetuid != 0 {
+		t.Fatalf("setuid bit must be stripped on extracted file: %v", toolInfo.Mode())
+	}
+	if toolInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("tool.sh perm = %#o, want 0755", toolInfo.Mode().Perm())
+	}
+
+	// Verify read-only directory (0555) and child file (0444) extracted & chmodded cleanly.
+	roDirInfo, err := os.Lstat(filepath.Join(destDir, "rodir"))
+	if err != nil || roDirInfo.Mode().Perm() != 0o555 {
+		t.Fatalf("rodir perm = %v err=%v, want 0555", roDirInfo, err)
+	}
+	roFileInfo, err := os.Lstat(filepath.Join(destDir, "rodir", "const.txt"))
+	if err != nil || roFileInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("rodir/const.txt perm = %v err=%v, want 0444", roFileInfo, err)
+	}
+
+	// Verify FIFO extracted cleanly.
+	fifoInfo, err := os.Lstat(filepath.Join(destDir, "events.fifo"))
+	if err != nil || fifoInfo.Mode()&os.ModeNamedPipe == 0 || fifoInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("events.fifo mode = %v err=%v, want named pipe 0640", fifoInfo, err)
+	}
+
+	// Hardlink isolation: reject hardlink pointing to a pre-existing file not extracted from archive,
+	// and reject hardlink crossing out of isolated mount subtree.
+	t.Run("rejects hardlink to pre-existing host file in destDir", func(t *testing.T) {
+		isoDest := filepath.Join(root, "iso-dest")
+		if err := os.MkdirAll(isoDest, 0o700); err != nil {
+			t.Fatalf("mkdir isoDest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(isoDest, "preexisting.txt"), []byte("secret"), 0o600); err != nil {
+			t.Fatalf("write preexisting.txt: %v", err)
+		}
+		badTar := filepath.Join(root, "preexist-link.tar")
+		bf, err := os.Create(badTar)
+		if err != nil {
+			t.Fatalf("create badTar: %v", err)
+		}
+		btw := tar.NewWriter(bf)
+		_ = btw.WriteHeader(&tar.Header{Name: "stolen.txt", Linkname: "preexisting.txt", Typeflag: tar.TypeLink})
+		_ = btw.Close()
+		_ = bf.Close()
+
+		if err := extractTarSafely(badTar, isoDest); !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("hardlink to pre-existing file err = %v, want ErrRestoreTargetUnsafe", err)
+		}
+	})
+
+	t.Run("rejects hardlink crossing out of isolated mount subtree", func(t *testing.T) {
+		subDest := filepath.Join(root, "sub-dest")
+		if err := os.MkdirAll(subDest, 0o700); err != nil {
+			t.Fatalf("mkdir subDest: %v", err)
+		}
+		crossTar := filepath.Join(root, "cross-subtree.tar")
+		cf, err := os.Create(crossTar)
+		if err != nil {
+			t.Fatalf("create crossTar: %v", err)
+		}
+		ctw := tar.NewWriter(cf)
+		body := []byte("other-tenant-secret")
+		_ = ctw.WriteHeader(&tar.Header{Name: "data/mounts/bob/secret.txt", Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		_, _ = ctw.Write(body)
+		_ = ctw.WriteHeader(&tar.Header{Name: "data/mounts/alice/stolen.txt", Linkname: "data/mounts/bob/secret.txt", Typeflag: tar.TypeLink})
+		_ = ctw.Close()
+		_ = cf.Close()
+
+		if err := extractTarSafelyWithSubtree(crossTar, subDest, "/data/mounts/alice"); !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("cross-subtree hardlink err = %v, want ErrRestoreTargetUnsafe", err)
+		}
+	})
+
+	t.Run("deferred directory chmod sorts deepest-first when child precedes restrictive parent in tar", func(t *testing.T) {
+		deepDest := filepath.Join(root, "deep-dest")
+		if err := os.MkdirAll(deepDest, 0o700); err != nil {
+			t.Fatalf("mkdir deepDest: %v", err)
+		}
+		t.Cleanup(func() { _ = removeAllForce(deepDest) })
+
+		deepTar := filepath.Join(root, "child-before-parent.tar")
+		df, err := os.Create(deepTar)
+		if err != nil {
+			t.Fatalf("create deepTar: %v", err)
+		}
+		dtw := tar.NewWriter(df)
+		// Child directory header appears BEFORE restrictive 0500 parent directory header in tar stream.
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/nested/leaf/", Mode: 0o755, Typeflag: tar.TypeDir})
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/nested/", Mode: 0o555, Typeflag: tar.TypeDir})
+		_ = dtw.WriteHeader(&tar.Header{Name: "restricted/", Mode: 0o500, Typeflag: tar.TypeDir})
+		_ = dtw.Close()
+		_ = df.Close()
+
+		if err := extractTarSafely(deepTar, deepDest); err != nil {
+			t.Fatalf("extractTarSafely child-before-parent failed: %v", err)
+		}
+		for _, tc := range []struct {
+			rel  string
+			want os.FileMode
+		}{
+			{"restricted/nested/leaf", 0o755},
+			{"restricted/nested", 0o555},
+			{"restricted", 0o500},
+		} {
+			info, err := os.Lstat(filepath.Join(deepDest, tc.rel))
+			if err != nil || info.Mode().Perm() != tc.want {
+				t.Fatalf("%s perm = %v err=%v, want %#o", tc.rel, info, err, tc.want)
+			}
+		}
+	})
+}
+
+func TestStaleFreezeLockRecoveryAfterSIGKILL(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	mountsDir := filepath.Join(root, "mounts")
+	mountTarget := filepath.Join(mountsDir, "alice")
+	imagePath := filepath.Join(root, "volumes", "alice.ext4")
+	targetDir := filepath.Join(root, "backups", "xfs")
+	if err := os.MkdirAll(mountTarget, 0o750); err != nil {
+		t.Fatalf("mkdir mountTarget: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(imagePath), 0o700); err != nil {
+		t.Fatalf("mkdir volumes: %v", err)
+	}
+	if err := os.WriteFile(imagePath, []byte("ext4-payload"), 0o600); err != nil {
+		t.Fatalf("write imagePath: %v", err)
+	}
+
+	lockPath := freezeLockPath(mountTarget, "alice")
+
+	// 1. Startup RecoverStaleFreezes ignores EINVAL (already unfrozen) idempotently and removes lock.
+	if err := writeFreezeLock(lockPath, "alice", mountTarget, time.Now().UTC()); err != nil {
+		t.Fatalf("seed stale freeze lock: %v", err)
+	}
+	sysEinval := newFakeBackupSystemOps()
+	sysEinval.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+		if name == "fsfreeze" && slices.Equal(args, []string{"-u", mountTarget}) {
+			return nil, fmt.Errorf("run fsfreeze: %w: fsfreeze: %s: unfreeze failed: Invalid argument", syscall.EINVAL, mountTarget)
+		}
+		return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+	}
+	recovered, err := NewManager(sysEinval).RecoverStaleFreezes(ctx, mountsDir)
+	if err != nil {
+		t.Fatalf("RecoverStaleFreezes on EINVAL failed: %v", err)
+	}
+	if !slices.Equal(recovered, []string{"alice"}) {
+		t.Fatalf("recovered = %v, want [alice]", recovered)
+	}
+	if _, statErr := os.Lstat(lockPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stale freeze lock %q should be removed after EINVAL recovery, statErr=%v", lockPath, statErr)
+	}
+
+	// 2. Real non-EINVAL unfreeze failure preserves lock file and fails closed with ErrUnfreezeFailed.
+	if err := writeFreezeLock(lockPath, "alice", mountTarget, time.Now().UTC()); err != nil {
+		t.Fatalf("seed stale freeze lock: %v", err)
+	}
+	sysEIO := newFakeBackupSystemOps()
+	sysEIO.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+		if name == "fsfreeze" && slices.Equal(args, []string{"-u", mountTarget}) {
+			return nil, errors.New("EIO: kernel io error")
+		}
+		return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+	}
+	if _, err := NewManager(sysEIO).RecoverStaleFreeze(ctx, mountTarget, "alice"); !errors.Is(err, ErrUnfreezeFailed) {
+		t.Fatalf("non-EINVAL stale freeze recovery err = %v, want ErrUnfreezeFailed", err)
+	}
+	if _, statErr := os.Lstat(lockPath); statErr != nil {
+		t.Fatalf("freeze lock %q must be preserved on non-EINVAL recovery failure: %v", lockPath, statErr)
+	}
+
+	// 3. Next BackupVolume automatically recovers the stale lock with fsfreeze -u BEFORE taking a new snapshot,
+	// writes a fresh lock during fsfreeze -f, and removes it cleanly after fsfreeze -u.
+	sysNext := newFakeBackupSystemOps()
+	sysNext.loopBackFile["/dev/loop0"] = imagePath
+	sysNext.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+	sawLockDuringFreeze := false
+	sysNext.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+		switch name {
+		case "losetup":
+			return handleFakeLosetup(sysNext.loopBackFile, args)
+		case "fsfreeze":
+			if len(args) == 2 && args[0] == "-f" {
+				if _, err := os.Lstat(lockPath); err == nil {
+					sawLockDuringFreeze = true
+				}
+			}
+			return nil, nil
+		case "cp":
+			return nil, copyRegularFile(args[1], args[2])
+		default:
+			return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+		}
+	}
+	if _, err := NewManager(sysNext).BackupVolume(ctx, BackupRequest{
+		SandboxID:   "alice",
+		Method:      BackupMethodXFSReflink,
+		MountTarget: mountTarget,
+		ImagePath:   imagePath,
+		TargetDir:   targetDir,
+		SnapshotID:  "snap-after-sigkill",
+	}); err != nil {
+		t.Fatalf("BackupVolume after SIGKILL stale freeze failed: %v", err)
+	}
+	if !sawLockDuringFreeze {
+		t.Fatal("expected .freeze-alice.lock to exist on disk BEFORE fsfreeze -f ran")
+	}
+	if _, statErr := os.Lstat(lockPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("freeze lock %q should be removed after clean unfreeze, statErr=%v", lockPath, statErr)
+	}
+	// First command MUST be stale recovery fsfreeze -u before losetup/fsfreeze -f/cp/fsfreeze -u!
+	wantOrder := []string{"fsfreeze", "losetup", "losetup", "fsfreeze", "cp", "fsfreeze"}
+	if got := sysNext.commandNames(); !slices.Equal(got, wantOrder) {
+		t.Fatalf("command order = %v, want %v", got, wantOrder)
+	}
+	if !slices.Equal(sysNext.cmds[0].Args, []string{"-u", mountTarget}) {
+		t.Fatalf("first command = %+v, want stale recovery fsfreeze -u %s", sysNext.cmds[0], mountTarget)
+	}
+}
+
+func TestPruneSnapshotsIdempotentWhenAlreadyMissingRemotely(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 17, 0, 0, 0, time.UTC)
+
+	t.Run("restic prune succeeds when one expired snapshot is already missing remotely", func(t *testing.T) {
+		root := t.TempDir()
+		repoDir := filepath.Join(root, "backups", "restic-idemp")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-idemp-restic")
+		store := openTestBackupStore(t, root, now)
+
+		for _, id := range []string{"snap-missing-remote", "snap-still-present"} {
+			if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+				SnapshotID: id,
+				SandboxID:  "alice",
+				Method:     BackupMethodRestic,
+				CreatedAt:  now.Add(-30 * 24 * time.Hour),
+				SizeBytes:  64,
+				Checksum:   "sha256:00000000000000000000000000000000000000000000000000000000000000aa",
+				Status:     BackupStatusVerified,
+			}); err != nil {
+				t.Fatalf("RecordBackupSnapshot(%s): %v", id, err)
+			}
+		}
+
+		var forgotPresent bool
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			sep := slices.Index(args, "--")
+			ids := args[sep+1:]
+			if slices.Contains(ids, "snap-missing-remote") {
+				return nil, errors.New(`no matching ID found for prefix "snap-missing-remote"`)
+			}
+			if slices.Equal(ids, []string{"snap-still-present"}) {
+				forgotPresent = true
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unexpected ids: %v", ids)
+		}
+
+		res, err := NewManager(sys).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodRestic,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Store:         store,
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("idempotent restic prune failed: %v", err)
+		}
+		if !forgotPresent {
+			t.Fatal("expected remaining remote snapshot to still be forgotten")
+		}
+		if len(res.Pruned) != 2 {
+			t.Fatalf("Pruned = %v, want 2 snapshots cleaned up", res.Pruned)
+		}
+		rem, err := store.ListBackupSnapshots(ctx, "alice")
+		if err != nil || len(rem) != 0 {
+			t.Fatalf("expected 0 SQLite rows remaining, got %+v err=%v", rem, err)
+		}
+	})
+
+	t.Run("restic missing repository still fails closed without deleting SQLite rows", func(t *testing.T) {
+		root := t.TempDir()
+		repoDir := filepath.Join(root, "backups", "restic-missing-repo")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-repo-missing")
+		store := openTestBackupStore(t, root, now)
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "snap-keep-on-repo-err",
+			SandboxID:  "alice",
+			Method:     BackupMethodRestic,
+			CreatedAt:  now.Add(-30 * 24 * time.Hour),
+			SizeBytes:  64,
+			Checksum:   "sha256:00000000000000000000000000000000000000000000000000000000000000bb",
+			Status:     BackupStatusVerified,
+		}); err != nil {
+			t.Fatalf("RecordBackupSnapshot: %v", err)
+		}
+
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, _ string, _ []string) ([]byte, error) {
+			return nil, errors.New("Fatal: unable to open config file: stat /repo/config: repository does not exist")
+		}
+		if _, err := NewManager(sys).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodRestic,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Store:         store,
+			Now:           func() time.Time { return now },
+		}); err == nil {
+			t.Fatal("expected error when repository itself does not exist")
+		}
+		rem, err := store.ListBackupSnapshots(ctx, "alice")
+		if err != nil || len(rem) != 1 {
+			t.Fatalf("SQLite row must be preserved when repository is missing, got %+v err=%v", rem, err)
+		}
+	})
+
+	t.Run("borg prune succeeds idempotently when expired archive is already missing remotely", func(t *testing.T) {
+		root := t.TempDir()
+		repoDir := filepath.Join(root, "backups", "borg-idemp")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-idemp-borg")
+		store := openTestBackupStore(t, root, now)
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "sbx:alice:already-gone",
+			SandboxID:  "alice",
+			Method:     BackupMethodBorg,
+			CreatedAt:  now.Add(-30 * 24 * time.Hour),
+			SizeBytes:  64,
+			Checksum:   "sha256:00000000000000000000000000000000000000000000000000000000000000cc",
+			Status:     BackupStatusVerified,
+		}); err != nil {
+			t.Fatalf("RecordBackupSnapshot: %v", err)
+		}
+
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, _ string, _ []string) ([]byte, error) {
+			return nil, errors.New("Archive sbx:alice:already-gone does not exist.")
+		}
+		res, err := NewManager(sys).PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodBorg,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Store:         store,
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("idempotent borg prune failed: %v", err)
+		}
+		if !slices.Equal(res.Pruned, []string{"sbx:alice:already-gone"}) {
+			t.Fatalf("Pruned = %v, want [sbx:alice:already-gone]", res.Pruned)
+		}
+		rem, err := store.ListBackupSnapshots(ctx, "alice")
+		if err != nil || len(rem) != 0 {
+			t.Fatalf("expected 0 SQLite rows remaining, got %+v err=%v", rem, err)
+		}
+	})
+}
+
+func TestBackupControlPlaneVacuumIntoAndOwnersMirror(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 26, 18, 0, 0, 0, time.UTC)
+
+	root := t.TempDir()
+	isolatedTmp := filepath.Join(root, "forbidden-tmp-cp")
+	if err := os.MkdirAll(isolatedTmp, 0o700); err != nil {
+		t.Fatalf("mkdir isolatedTmp: %v", err)
+	}
+	t.Setenv("TMPDIR", isolatedTmp)
+
+	store := openTestBackupStore(t, root, baseTime)
+	ownersPath := filepath.Join(root, "provisioner", "owners.json")
+	if err := db.WriteOwnersMirror(ownersPath, map[string]string{
+		"alice": testAlicePrincipal,
+	}); err != nil {
+		t.Fatalf("WriteOwnersMirror: %v", err)
+	}
+	targetDir := filepath.Join(root, "backups", "control-plane-local")
+
+	mgr := NewManager(newFakeBackupSystemOps())
+	res, err := mgr.BackupControlPlane(ctx, ControlPlaneBackupRequest{
+		Store:      store,
+		OwnersPath: ownersPath,
+		TargetDir:  targetDir,
+		SnapshotID: "cp-drill-01",
+		Now:        func() time.Time { return baseTime },
+	})
+	if err != nil {
+		t.Fatalf("BackupControlPlane local failed: %v", err)
+	}
+	if res.Method != BackupMethodLocal || res.SnapshotID != "cp-drill-01" || !res.OwnersIncluded {
+		t.Fatalf("unexpected ControlPlaneBackupResult: %+v", res)
+	}
+	if !isValidSHA256Checksum(res.DBChecksum) || !isValidSHA256Checksum(res.OwnersChecksum) || !isValidSHA256Checksum(res.Checksum) {
+		t.Fatalf("invalid checksums in ControlPlaneBackupResult: %+v", res)
+	}
+
+	// Zero bytes staged in TMPDIR.
+	if tmpEntries, err := os.ReadDir(isolatedTmp); err != nil || len(tmpEntries) != 0 {
+		t.Fatalf("BackupControlPlane staged files in TMPDIR: %v err=%v", tmpEntries, err)
+	}
+
+	// Verify backed up control.db is 0600, passes SQLite integrity_check, and contains alice's bench.
+	dbInfo, err := os.Lstat(res.DBBackupPath)
+	if err != nil || dbInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("backed up control.db mode = %v err=%v, want 0600", dbInfo, err)
+	}
+	backedDB, err := sql.Open("sqlite", res.DBBackupPath)
+	if err != nil {
+		t.Fatalf("open backed up control.db: %v", err)
+	}
+	defer func() { _ = backedDB.Close() }()
+	var integrity string
+	if err := backedDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("backed up control.db integrity_check = %q err=%v, want ok", integrity, err)
+	}
+	var benchCount int
+	if err := backedDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM benches WHERE sandbox_id = 'alice'`).Scan(&benchCount); err != nil || benchCount != 1 {
+		t.Fatalf("backed up control.db alice bench count = %d err=%v, want 1", benchCount, err)
+	}
+
+	// Verify owners.json backup is 0600 and matches live mirror.
+	ownersInfo, err := os.Lstat(res.OwnersBackupPath)
+	if err != nil || ownersInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("backed up owners.json mode = %v err=%v, want 0600", ownersInfo, err)
+	}
+	backedMirror, err := db.ReadOwnersMirror(res.OwnersBackupPath)
+	if err != nil || backedMirror.Owners["alice"] != testAlicePrincipal {
+		t.Fatalf("backed up owners.json = %+v err=%v", backedMirror, err)
+	}
+
+	// DBPath-only backup (Store == nil) with absent owners.json succeeds with OwnersIncluded == false.
+	resPathOnly, err := mgr.BackupControlPlane(ctx, ControlPlaneBackupRequest{
+		DBPath:     filepath.Join(root, "state", "control.db"),
+		OwnersPath: filepath.Join(root, "provisioner", "absent-owners.json"),
+		TargetDir:  targetDir,
+		SnapshotID: "cp-drill-02",
+		Now:        func() time.Time { return baseTime },
+	})
+	if err != nil {
+		t.Fatalf("BackupControlPlane DBPath-only failed: %v", err)
+	}
+	if resPathOnly.OwnersIncluded || resPathOnly.DBSizeBytes <= 0 {
+		t.Fatalf("unexpected DBPath-only result: %+v", resPathOnly)
+	}
+
+	// Restic control-plane backup passes --retry-lock and control-plane tag, with zero TMPDIR usage.
+	resticRepo := filepath.Join(root, "backups", "cp-restic")
+	passwordFile := writeTestPasswordFile(t, root, "synthetic-cp-restic")
+	sysRestic := newFakeBackupSystemOps()
+	var sawControlPlaneFiles bool
+	sysRestic.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
+		if name != "restic" || !slices.Contains(args, "--retry-lock") {
+			return nil, fmt.Errorf("unexpected restic cmd: %s %v", name, args)
+		}
+		if slices.Contains(args, "init") {
+			return nil, os.WriteFile(filepath.Join(resticRepo, "config"), []byte(`{}`), 0o600)
+		}
+		if slices.Contains(args, "backup") {
+			staged := args[len(args)-1]
+			if strings.HasPrefix(staged, isolatedTmp) {
+				return nil, fmt.Errorf("control-plane staging dir %q illegally inside TMPDIR", staged)
+			}
+			_, errDB := os.Lstat(filepath.Join(staged, "control.db"))
+			_, errOwners := os.Lstat(filepath.Join(staged, "owners.json"))
+			if errDB == nil && errOwners == nil && slices.Contains(args, "control-plane") {
+				sawControlPlaneFiles = true
+			}
+			return []byte(`{"message_type":"summary","snapshot_id":"cp-restic-snap-1"}` + "\n"), nil
+		}
+		return nil, fmt.Errorf("unexpected restic args: %v", args)
+	}
+	cpResticRes, err := NewManager(sysRestic).BackupControlPlane(ctx, ControlPlaneBackupRequest{
+		Store:        store,
+		OwnersPath:   ownersPath,
+		TargetDir:    resticRepo,
+		Method:       BackupMethodRestic,
+		PasswordFile: passwordFile,
+		Now:          func() time.Time { return baseTime },
+	})
+	if err != nil {
+		t.Fatalf("BackupControlPlane restic failed: %v", err)
+	}
+	if !sawControlPlaneFiles || cpResticRes.SnapshotID != "cp-restic-snap-1" {
+		t.Fatalf("unexpected restic control-plane result: %+v sawFiles=%v", cpResticRes, sawControlPlaneFiles)
+	}
+
+	// Corrupt owners.json fails closed.
+	corruptOwners := filepath.Join(root, "provisioner", "corrupt-owners.json")
+	if err := os.WriteFile(corruptOwners, []byte(`{"schema":"bad/v0","owners":{}`), 0o600); err != nil {
+		t.Fatalf("write corrupt owners.json: %v", err)
+	}
+	if _, err := mgr.BackupControlPlane(ctx, ControlPlaneBackupRequest{
+		Store:      store,
+		OwnersPath: corruptOwners,
+		TargetDir:  targetDir,
+		SnapshotID: "cp-drill-corrupt",
+	}); err == nil {
+		t.Fatal("expected corrupt owners.json to fail closed")
+	}
 }
 
 func TestSystemdBackupTimerStaticValidation(t *testing.T) {
