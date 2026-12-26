@@ -1104,4 +1104,282 @@ describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and sn
         err instanceof SwarmStoreError && err.code === "REQUEST_ID_CONFLICT",
     );
   });
+
+  it("F1–F8 regressions: policy/snapshot consistency, __proto__ round-trip, atomic budget alerts, non-suppressible alerts, seeded model checks, fallback lock, raw input validation, and listener isolation", () => {
+    let clock = 1700000000000;
+    const listenerErrors: Array<{ err: unknown; type: string }> = [];
+    const store = new SwarmStore({
+      now: () => (clock += 1000),
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil", "openrouter"],
+        meteredProviders: ["openrouter"],
+        requireOptInForMetered: true,
+        maxWorkers: 3,
+        defaultOnLimit: "pause",
+      },
+      onListenerError: (err, event) => {
+        listenerErrors.push({ err, type: event.type });
+      },
+    });
+
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        budget: {
+          allowedProviders: ["anvil", "openrouter"],
+          maxTokens: 100,
+          onLimit: "pause",
+        },
+      }),
+    );
+
+    // F2: __proto__ role and board IDs survive exportSnapshot -> JSON round-trip -> fromSnapshot
+    store.putRole(makeRole({ roleId: "__proto__", title: "Proto Role" }));
+    store.createBoard({ boardId: "__proto__", goal: "Proto board" });
+    const protoRoundTrip = SwarmStore.fromSnapshot(
+      JSON.parse(JSON.stringify(store.exportSnapshot())),
+    );
+    assert.equal(protoRoundTrip.getRole("__proto__")?.title, "Proto Role");
+    assert.equal(protoRoundTrip.getBoard("__proto__")?.goal, "Proto board");
+
+    // F1: setPolicy rejects lowering maxWorkers below any existing board's active count
+    store.createBoard({ boardId: "b-reg" });
+    store.hireMember({ boardId: "b-reg", name: "impl-1", roleId: "implementer" });
+    store.hireMember({
+      boardId: "b-reg",
+      name: "impl-2",
+      roleId: "implementer",
+      model: "openrouter/model-a",
+      meteredOptIn: true,
+      budget: {
+        allowedProviders: ["anvil", "openrouter"],
+        maxTokens: 100,
+        onLimit: "fallback-local",
+      },
+    });
+    assert.throws(
+      () => store.updatePolicy({ maxWorkers: 1 }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "MAX_WORKERS_EXCEEDED",
+    );
+    assert.equal(store.getPolicy().maxWorkers, 3);
+
+    // F1/F5: setPolicy rejects removing a provider currently used by an active member
+    assert.throws(
+      () => store.updatePolicy({ allowedProviders: ["anvil"] }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "PROVIDER_NOT_ALLOWED",
+    );
+    // Snapshot with legitimately opted-in metered member still round-trips cleanly
+    const meteredRoundTrip = SwarmStore.fromSnapshot(
+      JSON.parse(JSON.stringify(store.exportSnapshot())),
+    );
+    assert.equal(
+      meteredRoundTrip.getMember("b-reg", "impl-2")?.model,
+      "openrouter/model-a",
+    );
+
+    // F3: failed alert validation (at: -1) leaves tokensUsed / paused / budget completely unmutated
+    assert.throws(
+      () =>
+        store.recordUsage({
+          boardId: "b-reg",
+          memberName: "impl-1",
+          deltaTokens: 100,
+          at: -1,
+        }),
+      ContractValidationError,
+    );
+    assert.equal(store.getMember("b-reg", "impl-1")?.tokensUsed, 0);
+    assert.equal(store.getMember("b-reg", "impl-1")?.paused, false);
+    assert.equal(store.getPosts("b-reg").length, 0);
+
+    // Also test atomic rollback on updateMemberBudget when at: -1
+    store.recordUsage({ boardId: "b-reg", memberName: "impl-1", deltaTokens: 60 });
+    assert.throws(
+      () =>
+        store.updateMemberBudget({
+          boardId: "b-reg",
+          memberName: "impl-1",
+          budget: { maxTokens: 50 },
+          at: -1,
+        }),
+      ContractValidationError,
+    );
+    assert.equal(store.getMember("b-reg", "impl-1")?.budget.maxTokens, 100);
+    assert.equal(store.getMember("b-reg", "impl-1")?.paused, false);
+
+    // F4: an ordinary post using a "budget:..." requestId CANNOT suppress the required kind:"budget" alert
+    store.postMessage({
+      boardId: "b-reg",
+      from: "operator",
+      kind: "message",
+      body: "ordinary post with budget-shaped requestId",
+      requestId: "budget:impl-1:pause:100",
+    });
+    const hitF4 = store.recordUsage({
+      boardId: "b-reg",
+      memberName: "impl-1",
+      deltaTokens: 40,
+    });
+    assert.equal(hitF4.limitReached, true);
+    assert.equal(hitF4.member.paused, true);
+    assert.ok(hitF4.alertPost !== null);
+    assert.equal(hitF4.alertPost.kind, "budget");
+
+    // F5: createBoard and fromSnapshot reject seeded active members using disallowed or unopted metered providers
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-bad-provider",
+          members: [
+            makeMember({
+              name: "rogue-1",
+              model: "other/test",
+              budget: { allowedProviders: ["other"], maxTokens: 100, onLimit: "pause" },
+            }),
+          ],
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "PROVIDER_NOT_ALLOWED",
+    );
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-unopted-metered",
+          members: [
+            makeMember({
+              name: "metered-1",
+              model: "openrouter/model-a",
+              budget: { allowedProviders: ["openrouter"], maxTokens: 100, onLimit: "pause" },
+            }),
+          ],
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "METERED_PROVIDER_OPT_IN_REQUIRED",
+    );
+    assert.throws(
+      () =>
+        SwarmStore.fromSnapshot({
+          schemaVersion: 1,
+          policy: createDefaultPolicyConfig(),
+          roles: {},
+          boards: {
+            "b-snap-bad": {
+              goal: "",
+              status: "active",
+              members: [
+                makeMember({
+                  name: "rogue-2",
+                  model: "other/test",
+                  budget: { allowedProviders: ["other"], maxTokens: 100, onLimit: "pause" },
+                }),
+              ],
+              posts: [],
+            },
+          },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "PROVIDER_NOT_ALLOWED",
+    );
+
+    // F6: setMemberModel refuses to leave fallback-local while tokensUsed >= effectiveLimit
+    const hitFallback = store.recordUsage({
+      boardId: "b-reg",
+      memberName: "impl-2",
+      deltaTokens: 100,
+    });
+    assert.equal(hitFallback.member.fallbackActive, true);
+    assert.equal(hitFallback.member.model, "anvil/llm.primary");
+
+    assert.throws(
+      () =>
+        store.setMemberModel({
+          boardId: "b-reg",
+          memberName: "impl-2",
+          model: "anvil/llm.secondary",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "BUDGET_EXCEEDED",
+    );
+    assert.equal(store.getMember("b-reg", "impl-2")?.fallbackActive, true);
+    assert.equal(store.getMember("b-reg", "impl-2")?.model, "anvil/llm.primary");
+
+    // After increasing budget above tokensUsed, switching model succeeds and clears fallbackActive
+    store.updateMemberBudget({
+      boardId: "b-reg",
+      memberName: "impl-2",
+      budget: { maxTokens: 500 },
+    });
+    const switched = store.setMemberModel({
+      boardId: "b-reg",
+      memberName: "impl-2",
+      model: "anvil/llm.secondary",
+    });
+    assert.equal(switched.model, "anvil/llm.secondary");
+    assert.equal(switched.fallbackActive, false);
+
+    // F7: createBoard validates raw nested records BEFORE cloning (rejects string mentions & unknown properties)
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-malformed-post",
+          posts: [
+            {
+              ...makePost(),
+              mentions: "abc" as unknown as string[],
+            },
+          ],
+        }),
+      ContractValidationError,
+    );
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-extra-prop",
+          members: [
+            {
+              ...makeMember(),
+              unexpectedProp: true,
+            } as unknown as SwarmMember,
+          ],
+        }),
+      ContractValidationError,
+    );
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-extra-link",
+          stateLink: {
+            ...makeStateLink(),
+            extra: 1,
+          } as unknown as AnvilStateLink,
+        }),
+      ContractValidationError,
+    );
+
+    // F8: throwing subscriber is isolated so remaining listeners run and recordUsage returns committed result
+    const observedByHealthy: string[] = [];
+    store.subscribe(() => {
+      throw new Error("boom-subscriber");
+    });
+    store.subscribe((ev) => {
+      observedByHealthy.push(ev.type);
+    });
+
+    const usageAfterThrow = store.recordUsage({
+      boardId: "b-reg",
+      memberName: "impl-2",
+      deltaTokens: 25,
+    });
+    assert.equal(usageAfterThrow.member.tokensUsed, 125);
+    assert.ok(observedByHealthy.includes("member.updated"));
+    assert.ok(listenerErrors.some((e) => e.type === "member.updated"));
+  });
 });

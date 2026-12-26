@@ -159,9 +159,6 @@ export function extractModelProvider(model: string): string | null {
   if (provider.trim() !== provider || modelId.trim() !== modelId) {
     return null;
   }
-  if (provider.length === 0 || modelId.length === 0) {
-    return null;
-  }
   return provider;
 }
 

@@ -89,6 +89,7 @@ export interface SwarmStoreOptions {
   policy?: PolicyConfig;
   roles?: readonly RoleSpec[];
   now?: () => number;
+  onListenerError?: (error: unknown, event: SwarmStoreEvent) => void;
 }
 
 export interface CreateBoardInput {
@@ -98,6 +99,7 @@ export interface CreateBoardInput {
   members?: readonly SwarmMember[];
   posts?: readonly BoardPost[];
   stateLink?: AnvilStateLink;
+  meteredOptIn?: boolean;
 }
 
 export interface UpdateBoardInput {
@@ -152,6 +154,7 @@ export interface UpdateMemberBudgetInput extends MemberTargetInput {
 export interface SetMemberModelInput extends MemberTargetInput {
   model: string | null;
   meteredOptIn?: boolean;
+  force?: boolean;
 }
 
 export interface RecordUsageInput extends MemberTargetInput {
@@ -172,6 +175,8 @@ export interface SwarmStoreSnapshot {
   policy: ResolvedPolicyConfig;
   roles: Record<string, RoleSpec>;
   boards: Record<string, SwarmBoard>;
+  budgetAlertLatches?: Record<string, string[]>;
+  meteredOptInMembers?: Record<string, string[]>;
 }
 
 export type SwarmStoreEvent =
@@ -197,9 +202,23 @@ export type SwarmStoreListener = (event: SwarmStoreEvent) => void;
 interface StoredBoard {
   board: SwarmBoard;
   postsByRequestId: Map<string, BoardPost>;
+  budgetAlertLatches: Set<string>;
+  meteredOptInMembers: Set<string>;
 }
 
 const MAX_BOARD_ID_LEN = 128;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function createNullRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
 
 function cloneBudget(budget: RoleBudget): RoleBudget {
   return {
@@ -323,12 +342,12 @@ function assertMemberName(name: string): void {
   }
 }
 
-function buildBudgetAlertRequestId(
+function buildBudgetAlertLatchKey(
   memberName: string,
   action: "pause" | "fallback-local",
   limit: number,
 ): string {
-  return `budget:${memberName}:${action}:${limit}`;
+  return `${memberName}:${action}:${limit}`;
 }
 
 export class SwarmStore {
@@ -337,9 +356,11 @@ export class SwarmStore {
   #boards = new Map<string, StoredBoard>();
   #listeners = new Set<SwarmStoreListener>();
   #now: () => number;
+  #onListenerError?: (error: unknown, event: SwarmStoreEvent) => void;
 
   constructor(options: SwarmStoreOptions = {}) {
     this.#now = options.now ?? (() => Date.now());
+    this.#onListenerError = options.onListenerError;
     this.#policy = options.policy
       ? assertPolicyEnforceable(options.policy)
       : createDefaultPolicyConfig();
@@ -359,8 +380,18 @@ export class SwarmStore {
   }
 
   #emit(event: SwarmStoreEvent): void {
-    for (const listener of this.#listeners) {
-      listener(event);
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(event);
+      } catch (err) {
+        if (this.#onListenerError) {
+          try {
+            this.#onListenerError(err, event);
+          } catch {
+            // Isolate listener error handler failures from committed state.
+          }
+        }
+      }
     }
   }
 
@@ -374,6 +405,27 @@ export class SwarmStore {
 
   setPolicy(policy: PolicyConfig): ResolvedPolicyConfig {
     const resolved = assertPolicyEnforceable(policy);
+
+    for (const [boardId, entry] of this.#boards.entries()) {
+      const activeWorkers = this.#countActiveWorkers(entry.board);
+      if (activeWorkers > resolved.maxWorkers) {
+        throw new PolicyViolationError(
+          "MAX_WORKERS_EXCEEDED",
+          `Cannot lower maxWorkers to ${resolved.maxWorkers}: board "${boardId}" already has ${activeWorkers} active workers`,
+        );
+      }
+      for (const member of entry.board.members) {
+        if (!member.archived && member.model !== null) {
+          const isFallbackLocal =
+            member.fallbackActive && member.model === resolved.defaultModel;
+          assertModelAllowed(member.model, resolved, {
+            budget: isFallbackLocal ? undefined : member.budget,
+            meteredOptIn: entry.meteredOptInMembers.has(member.name),
+          });
+        }
+      }
+    }
+
     this.#policy = clonePolicy(resolved);
     const out = clonePolicy(this.#policy);
     this.#emit({ type: "policy.updated", policy: out });
@@ -450,11 +502,19 @@ export class SwarmStore {
     return { entry, member };
   }
 
-  #buildStoredBoard(rawBoard: SwarmBoard): StoredBoard {
-    assertSwarmBoard(rawBoard);
-    const board = cloneBoard(rawBoard);
+  #buildStoredBoard(
+    rawBoard: unknown,
+    options?: {
+      meteredOptIn?: boolean;
+      meteredOptInMembers?: ReadonlySet<string>;
+      budgetAlertLatches?: ReadonlySet<string>;
+    },
+  ): StoredBoard {
+    const validatedBoard = assertSwarmBoard(rawBoard);
+    const board = cloneBoard(validatedBoard);
 
     const seenMembers = new Set<string>();
+    const meteredOptInMembers = new Set<string>();
     let activeWorkers = 0;
     for (const member of board.members) {
       assertMemberName(member.name);
@@ -465,8 +525,24 @@ export class SwarmStore {
         );
       }
       seenMembers.add(member.name);
+      const optedIn =
+        options?.meteredOptIn === true ||
+        (options?.meteredOptInMembers?.has(member.name) ?? false);
       if (!member.archived) {
         activeWorkers += 1;
+        if (member.model !== null) {
+          const isFallbackLocal =
+            member.fallbackActive && member.model === this.#policy.defaultModel;
+          const access = assertModelAllowed(member.model, this.#policy, {
+            budget: isFallbackLocal ? undefined : member.budget,
+            meteredOptIn: optedIn,
+          });
+          if (access.metered && optedIn) {
+            meteredOptInMembers.add(member.name);
+          }
+        }
+      } else if (optedIn) {
+        meteredOptInMembers.add(member.name);
       }
     }
     if (activeWorkers > this.#policy.maxWorkers) {
@@ -497,7 +573,8 @@ export class SwarmStore {
       }
     }
 
-    return { board, postsByRequestId };
+    const budgetAlertLatches = new Set<string>(options?.budgetAlertLatches ?? []);
+    return { board, postsByRequestId, budgetAlertLatches, meteredOptInMembers };
   }
 
   createBoard(input: CreateBoardInput): SwarmBoard {
@@ -509,17 +586,19 @@ export class SwarmStore {
       );
     }
 
-    const candidate: SwarmBoard = {
+    const candidate: Record<string, unknown> = {
       goal: input.goal ?? "",
       status: input.status ?? "active",
-      members: input.members ? input.members.map(cloneMember) : [],
-      posts: input.posts ? input.posts.map(clonePost) : [],
+      members: input.members ?? [],
+      posts: input.posts ?? [],
     };
     if (input.stateLink !== undefined) {
-      candidate.stateLink = cloneStateLink(input.stateLink);
+      candidate.stateLink = input.stateLink;
     }
 
-    const stored = this.#buildStoredBoard(candidate);
+    const stored = this.#buildStoredBoard(candidate, {
+      meteredOptIn: input.meteredOptIn,
+    });
     this.#boards.set(input.boardId, stored);
 
     const out = cloneBoard(stored.board);
@@ -732,11 +811,13 @@ export class SwarmStore {
         ? input.model
         : role.model ?? this.#policy.defaultModel;
 
+    let meteredOptInGranted = false;
     if (resolvedModel !== null) {
-      assertModelAllowed(resolvedModel, this.#policy, {
+      const access = assertModelAllowed(resolvedModel, this.#policy, {
         budget,
         meteredOptIn: input.meteredOptIn,
       });
+      meteredOptInGranted = access.metered && input.meteredOptIn === true;
     }
 
     const member: SwarmMember = assertSwarmMember({
@@ -757,6 +838,9 @@ export class SwarmStore {
     });
 
     entry.board.members.push(member);
+    if (meteredOptInGranted) {
+      entry.meteredOptInMembers.add(member.name);
+    }
     const out = cloneMember(member);
     this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
     return cloneMember(member);
@@ -777,7 +861,7 @@ export class SwarmStore {
   }
 
   resumeMember(input: ResumeMemberInput): SwarmMember {
-    const { member } = this.#requireMember(input.boardId, input.memberName);
+    const { entry, member } = this.#requireMember(input.boardId, input.memberName);
     if (member.archived) {
       throw new SwarmStoreError(
         "MEMBER_ARCHIVED",
@@ -801,10 +885,16 @@ export class SwarmStore {
     if (member.model !== null) {
       const isFallbackLocal =
         member.fallbackActive && member.model === this.#policy.defaultModel;
-      assertModelAllowed(member.model, this.#policy, {
+      const optedIn =
+        input.meteredOptIn === true ||
+        entry.meteredOptInMembers.has(member.name);
+      const access = assertModelAllowed(member.model, this.#policy, {
         budget: isFallbackLocal ? undefined : member.budget,
-        meteredOptIn: input.meteredOptIn,
+        meteredOptIn: optedIn,
       });
+      if (access.metered && optedIn) {
+        entry.meteredOptInMembers.add(member.name);
+      }
     }
 
     member.paused = false;
@@ -839,10 +929,16 @@ export class SwarmStore {
     if (member.model !== null) {
       const isFallbackLocal =
         member.fallbackActive && member.model === this.#policy.defaultModel;
-      assertModelAllowed(member.model, this.#policy, {
+      const optedIn =
+        input.meteredOptIn === true ||
+        entry.meteredOptInMembers.has(member.name);
+      const access = assertModelAllowed(member.model, this.#policy, {
         budget: isFallbackLocal ? undefined : member.budget,
-        meteredOptIn: input.meteredOptIn,
+        meteredOptIn: optedIn,
       });
+      if (access.metered && optedIn) {
+        entry.meteredOptInMembers.add(member.name);
+      }
     }
 
     const limit = effectiveMaxTokens(member.budget, this.#policy);
@@ -873,40 +969,79 @@ export class SwarmStore {
     if (member.model !== null) {
       const isFallbackLocal =
         member.fallbackActive && member.model === this.#policy.defaultModel;
+      const optedIn =
+        input.meteredOptIn === true ||
+        entry.meteredOptInMembers.has(member.name);
       assertModelAllowed(member.model, this.#policy, {
         budget: isFallbackLocal ? undefined : nextBudget,
-        meteredOptIn: input.meteredOptIn,
+        meteredOptIn: optedIn,
       });
     }
 
-    member.budget = nextBudget;
-    this.#applyBudgetGuardrail(input.boardId, entry, member, input.at);
+    const stagedMember: SwarmMember = {
+      ...cloneMember(member),
+      budget: nextBudget,
+    };
+    const staged = this.#stageBudgetGuardrail(entry, stagedMember, input.at);
 
-    const out = cloneMember(member);
-    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    this.#commitStagedMemberAndAlert(input.boardId, entry, member, staged);
     return cloneMember(member);
   }
 
   setMemberModel(input: SetMemberModelInput): SwarmMember {
-    const { member } = this.#requireMember(input.boardId, input.memberName);
+    const { entry, member } = this.#requireMember(input.boardId, input.memberName);
 
-    if (input.model !== null) {
-      assertModelAllowed(input.model, this.#policy, {
-        budget: member.budget,
-        meteredOptIn: input.meteredOptIn,
-      });
+    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const overFallbackLimit =
+      limit > 0 &&
+      member.tokensUsed >= limit &&
+      member.budget.onLimit === "fallback-local";
+
+    if (
+      overFallbackLimit &&
+      !input.force &&
+      input.model !== this.#policy.defaultModel
+    ) {
+      throw new SwarmStoreError(
+        "BUDGET_EXCEEDED",
+        `Cannot switch member "${input.memberName}" away from fallback model "${this.#policy.defaultModel}" while tokensUsed (${member.tokensUsed}) reached limit (${limit}); increase budget first`,
+      );
     }
+
+    let meteredOptInGranted = false;
+    if (input.model !== null) {
+      const isFallbackLocal =
+        overFallbackLimit && input.model === this.#policy.defaultModel;
+      const optedIn =
+        input.meteredOptIn === true ||
+        (member.model === input.model &&
+          entry.meteredOptInMembers.has(member.name));
+      const access = assertModelAllowed(input.model, this.#policy, {
+        budget: isFallbackLocal ? undefined : member.budget,
+        meteredOptIn: optedIn,
+      });
+      meteredOptInGranted = access.metered && optedIn;
+    }
+
+    const nextFallbackActive =
+      input.model === this.#policy.defaultModel
+        ? overFallbackLimit || member.fallbackActive
+        : false;
 
     const nextCandidate: SwarmMember = {
       ...cloneMember(member),
       model: input.model,
-      fallbackActive:
-        input.model === this.#policy.defaultModel ? member.fallbackActive : false,
+      fallbackActive: nextFallbackActive,
     };
     assertSwarmMember(nextCandidate);
 
     member.model = nextCandidate.model;
     member.fallbackActive = nextCandidate.fallbackActive;
+    if (meteredOptInGranted) {
+      entry.meteredOptInMembers.add(member.name);
+    } else {
+      entry.meteredOptInMembers.delete(member.name);
+    }
 
     const out = cloneMember(member);
     this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
@@ -917,86 +1052,133 @@ export class SwarmStore {
   // Token Usage & Budget Guardrail Enforcement
   // ---------------------------------------------------------------------------
 
-  #applyBudgetGuardrail(
-    boardId: string,
+  #stageBudgetGuardrail(
     entry: StoredBoard,
-    member: SwarmMember,
+    candidateMember: SwarmMember,
     at?: number,
   ): {
+    member: SwarmMember;
     effectiveLimit: number;
     limitReached: boolean;
     actionApplied: "none" | "pause" | "fallback-local";
     alertPost: BoardPost | null;
+    latchKey: string | null;
   } {
-    const limit = effectiveMaxTokens(member.budget, this.#policy);
-    const limitReached = limit > 0 && member.tokensUsed >= limit;
+    const stagedMember = cloneMember(candidateMember);
+    const limit = effectiveMaxTokens(stagedMember.budget, this.#policy);
+    const limitReached = limit > 0 && stagedMember.tokensUsed >= limit;
     if (!limitReached) {
+      assertSwarmMember(stagedMember);
       return {
+        member: stagedMember,
         effectiveLimit: limit,
         limitReached: false,
         actionApplied: "none",
         alertPost: null,
+        latchKey: null,
       };
     }
 
-    const action = member.budget.onLimit;
-    const alertRequestId = buildBudgetAlertRequestId(member.name, action, limit);
-    const alreadyAlerted = entry.postsByRequestId.has(alertRequestId);
+    const action = stagedMember.budget.onLimit;
+    const latchKey = buildBudgetAlertLatchKey(stagedMember.name, action, limit);
+    const alreadyAlerted = entry.budgetAlertLatches.has(latchKey);
 
     if (action === "pause") {
-      member.paused = true;
+      stagedMember.paused = true;
     } else {
-      member.fallbackActive = true;
-      member.model = this.#policy.defaultModel;
+      stagedMember.fallbackActive = true;
+      stagedMember.model = this.#policy.defaultModel;
     }
+    assertSwarmMember(stagedMember);
 
     if (alreadyAlerted) {
       return {
+        member: stagedMember,
         effectiveLimit: limit,
         limitReached: true,
         actionApplied: "none",
         alertPost: null,
+        latchKey: null,
       };
     }
 
     const body =
       action === "pause"
-        ? `@${MENTION_COORDINATOR} Budget limit reached for @${member.name} (${member.tokensUsed}/${limit} tokens); action=pause, member paused.`
-        : `@${MENTION_COORDINATOR} Budget limit reached for @${member.name} (${member.tokensUsed}/${limit} tokens); action=fallback-local, switched model to ${this.#policy.defaultModel}.`;
+        ? `@${MENTION_COORDINATOR} Budget limit reached for @${stagedMember.name} (${stagedMember.tokensUsed}/${limit} tokens); action=pause, member paused.`
+        : `@${MENTION_COORDINATOR} Budget limit reached for @${stagedMember.name} (${stagedMember.tokensUsed}/${limit} tokens); action=fallback-local, switched model to ${this.#policy.defaultModel}.`;
 
-    const alertPost = this.postMessage({
-      boardId,
+    const alertPost: BoardPost = {
+      seq: (entry.board.posts.at(-1)?.seq ?? 0) + 1,
+      at: at ?? this.#now(),
       from: "system",
       kind: "budget",
       body,
-      requestId: alertRequestId,
-      at,
-    });
-
-    this.#emit({
-      type: "member.budget_limit",
-      boardId,
-      member: cloneMember(member),
-      effectiveLimit: limit,
-      action,
-      alertPost: clonePost(alertPost),
-    });
+      mentions: extractMentions(body),
+      requestId: null,
+    };
+    assertBoardPost(alertPost);
 
     return {
+      member: stagedMember,
       effectiveLimit: limit,
       limitReached: true,
       actionApplied: action,
       alertPost,
+      latchKey,
     };
   }
 
+  #commitStagedMemberAndAlert(
+    boardId: string,
+    entry: StoredBoard,
+    member: SwarmMember,
+    staged: {
+      member: SwarmMember;
+      effectiveLimit: number;
+      limitReached: boolean;
+      actionApplied: "none" | "pause" | "fallback-local";
+      alertPost: BoardPost | null;
+      latchKey: string | null;
+    },
+  ): void {
+    member.budget = cloneBudget(staged.member.budget);
+    member.tokensUsed = staged.member.tokensUsed;
+    member.paused = staged.member.paused;
+    member.fallbackActive = staged.member.fallbackActive;
+    member.model = staged.member.model;
+    if (member.fallbackActive && member.model === this.#policy.defaultModel) {
+      entry.meteredOptInMembers.delete(member.name);
+    }
+
+    if (staged.alertPost !== null && staged.latchKey !== null) {
+      entry.board.posts.push(staged.alertPost);
+      entry.budgetAlertLatches.add(staged.latchKey);
+      this.#emit({
+        type: "board.post",
+        boardId,
+        post: clonePost(staged.alertPost),
+      });
+      if (staged.actionApplied !== "none") {
+        this.#emit({
+          type: "member.budget_limit",
+          boardId,
+          member: cloneMember(member),
+          effectiveLimit: staged.effectiveLimit,
+          action: staged.actionApplied,
+          alertPost: clonePost(staged.alertPost),
+        });
+      }
+    }
+
+    this.#emit({
+      type: "member.updated",
+      boardId,
+      member: cloneMember(member),
+    });
+  }
+
   recordUsage(input: RecordUsageInput): RecordUsageResult {
-    if (
-      typeof input.deltaTokens !== "number" ||
-      !Number.isFinite(input.deltaTokens) ||
-      !Number.isSafeInteger(input.deltaTokens) ||
-      input.deltaTokens < 0
-    ) {
+    if (!Number.isSafeInteger(input.deltaTokens) || input.deltaTokens < 0) {
       throw new SwarmStoreError(
         "INVALID_DELTA_TOKENS",
         `deltaTokens must be a non-negative finite safe integer (received ${String(input.deltaTokens)})`,
@@ -1013,27 +1195,20 @@ export class SwarmStore {
       );
     }
 
-    member.tokensUsed = nextTokensUsed;
-    const guardrail = this.#applyBudgetGuardrail(
-      input.boardId,
-      entry,
-      member,
-      input.at,
-    );
+    const candidateMember: SwarmMember = {
+      ...cloneMember(member),
+      tokensUsed: nextTokensUsed,
+    };
+    const staged = this.#stageBudgetGuardrail(entry, candidateMember, input.at);
 
-    const outMember = cloneMember(member);
-    this.#emit({
-      type: "member.updated",
-      boardId: input.boardId,
-      member: outMember,
-    });
+    this.#commitStagedMemberAndAlert(input.boardId, entry, member, staged);
 
     return {
       member: cloneMember(member),
-      effectiveLimit: guardrail.effectiveLimit,
-      limitReached: guardrail.limitReached,
-      actionApplied: guardrail.actionApplied,
-      alertPost: guardrail.alertPost,
+      effectiveLimit: staged.effectiveLimit,
+      limitReached: staged.limitReached,
+      actionApplied: staged.actionApplied,
+      alertPost: staged.alertPost ? clonePost(staged.alertPost) : null,
     };
   }
 
@@ -1042,42 +1217,61 @@ export class SwarmStore {
   // ---------------------------------------------------------------------------
 
   exportSnapshot(): SwarmStoreSnapshot {
-    const roles: Record<string, RoleSpec> = {};
+    const roles = createNullRecord<RoleSpec>();
     for (const role of this.listRoles()) {
       roles[role.roleId] = role;
     }
 
-    const boards: Record<string, SwarmBoard> = {};
+    const boards = createNullRecord<SwarmBoard>();
+    const budgetAlertLatches = createNullRecord<string[]>();
+    const meteredOptInMembers = createNullRecord<string[]>();
+    let hasLatches = false;
+    let hasMeteredOptIns = false;
+
     for (const { boardId, board } of this.listBoards()) {
       boards[boardId] = board;
+      const entry = this.#boards.get(boardId)!;
+      if (entry.budgetAlertLatches.size > 0) {
+        budgetAlertLatches[boardId] = [...entry.budgetAlertLatches].sort();
+        hasLatches = true;
+      }
+      if (entry.meteredOptInMembers.size > 0) {
+        meteredOptInMembers[boardId] = [...entry.meteredOptInMembers].sort();
+        hasMeteredOptIns = true;
+      }
     }
 
-    return {
+    const snapshot: SwarmStoreSnapshot = {
       schemaVersion: 1,
       policy: this.getPolicy(),
       roles,
       boards,
     };
+    if (hasLatches) {
+      snapshot.budgetAlertLatches = budgetAlertLatches;
+    }
+    if (hasMeteredOptIns) {
+      snapshot.meteredOptInMembers = meteredOptInMembers;
+    }
+    return snapshot;
   }
 
   static fromSnapshot(
     snapshot: unknown,
-    options?: Pick<SwarmStoreOptions, "now">,
+    options?: Pick<SwarmStoreOptions, "now" | "onListenerError">,
   ): SwarmStore {
-    if (
-      typeof snapshot !== "object" ||
-      snapshot === null ||
-      Array.isArray(snapshot)
-    ) {
+    if (!isPlainRecord(snapshot)) {
       throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot must be an object");
     }
 
-    const raw = snapshot as Record<string, unknown>;
+    const raw = snapshot;
     const allowedSnapshotKeys = new Set([
       "schemaVersion",
       "policy",
       "roles",
       "boards",
+      "budgetAlertLatches",
+      "meteredOptInMembers",
     ]);
     for (const key of Object.keys(raw)) {
       if (!allowedSnapshotKeys.has(key)) {
@@ -1094,42 +1288,74 @@ export class SwarmStore {
       );
     }
 
-    if (
-      typeof raw.roles !== "object" ||
-      raw.roles === null ||
-      Array.isArray(raw.roles)
-    ) {
+    if (!isPlainRecord(raw.roles)) {
       throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot roles must be an object map");
     }
 
-    if (
-      typeof raw.boards !== "object" ||
-      raw.boards === null ||
-      Array.isArray(raw.boards)
-    ) {
+    if (!isPlainRecord(raw.boards)) {
       throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot boards must be an object map");
     }
 
-    if (
-      typeof raw.policy !== "object" ||
-      raw.policy === null ||
-      Array.isArray(raw.policy)
-    ) {
+    if (!isPlainRecord(raw.policy)) {
       throw new SwarmStoreError(
         "INVALID_SNAPSHOT",
         "Snapshot policy must be a PolicyConfig object",
       );
     }
-    const validatedPolicy = assertPolicyEnforceable(raw.policy as PolicyConfig);
+
+    const latchMap = new Map<string, Set<string>>();
+    if (raw.budgetAlertLatches !== undefined) {
+      if (!isPlainRecord(raw.budgetAlertLatches)) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          "Snapshot budgetAlertLatches must be an object map",
+        );
+      }
+      for (const [boardId, latches] of Object.entries(raw.budgetAlertLatches)) {
+        if (
+          !Array.isArray(latches) ||
+          latches.some((k) => typeof k !== "string" || k.length === 0)
+        ) {
+          throw new SwarmStoreError(
+            "INVALID_SNAPSHOT",
+            `Snapshot budgetAlertLatches["${boardId}"] must be an array of non-empty strings`,
+          );
+        }
+        latchMap.set(boardId, new Set(latches as string[]));
+      }
+    }
+
+    const meteredMap = new Map<string, Set<string>>();
+    if (raw.meteredOptInMembers !== undefined) {
+      if (!isPlainRecord(raw.meteredOptInMembers)) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          "Snapshot meteredOptInMembers must be an object map",
+        );
+      }
+      for (const [boardId, members] of Object.entries(raw.meteredOptInMembers)) {
+        if (
+          !Array.isArray(members) ||
+          members.some((m) => typeof m !== "string" || !isValidMentionHandle(m))
+        ) {
+          throw new SwarmStoreError(
+            "INVALID_SNAPSHOT",
+            `Snapshot meteredOptInMembers["${boardId}"] must be an array of valid member handles`,
+          );
+        }
+        meteredMap.set(boardId, new Set(members as string[]));
+      }
+    }
+
+    const validatedPolicy = assertPolicyEnforceable(raw.policy as unknown as PolicyConfig);
 
     const store = new SwarmStore({
       policy: validatedPolicy,
       now: options?.now,
+      onListenerError: options?.onListenerError,
     });
 
-    for (const [roleId, roleValue] of Object.entries(
-      raw.roles as Record<string, unknown>,
-    )) {
+    for (const [roleId, roleValue] of Object.entries(raw.roles)) {
       const role = assertRoleSpec(roleValue);
       if (role.roleId !== roleId) {
         throw new SwarmStoreError(
@@ -1140,18 +1366,13 @@ export class SwarmStore {
       store.putRole(role);
     }
 
-    for (const [boardId, boardValue] of Object.entries(
-      raw.boards as Record<string, unknown>,
-    )) {
-      const board = assertSwarmBoard(boardValue);
-      store.createBoard({
-        boardId,
-        goal: board.goal,
-        status: board.status,
-        members: board.members,
-        posts: board.posts,
-        stateLink: board.stateLink,
+    for (const [boardId, boardValue] of Object.entries(raw.boards)) {
+      assertBoardId(boardId);
+      const stored = store.#buildStoredBoard(boardValue, {
+        budgetAlertLatches: latchMap.get(boardId),
+        meteredOptInMembers: meteredMap.get(boardId),
       });
+      store.#boards.set(boardId, stored);
     }
 
     return store;
