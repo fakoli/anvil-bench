@@ -13,24 +13,55 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/fakoli/anvil-bench/deploy/systemd"
 	"github.com/fakoli/anvil-bench/internal/config"
 )
 
 // Conventional deployment paths and unit filenames.
 const (
-	DefaultConfigPath = "/etc/anvil-bench/manifest.json"
-	DefaultSystemdDir = "/etc/systemd/system"
-	DefaultBinaryPath = "/usr/local/bin/anvil-bench"
+	DefaultConfigPath    = "/etc/anvil-bench/manifest.json"
+	DefaultSystemdDir    = "/etc/systemd/system"
+	DefaultBinaryPath    = "/usr/local/bin/anvil-bench"
+	DefaultBackupKeyPath = "/etc/anvil-bench/provisioner/backup.key"
 
-	UnitProxy       = "anvil-bench-proxy.service"
-	UnitEgress      = "anvil-bench-egress.service"
-	UnitAPI         = "anvil-bench-api.service"
-	UnitProvisioner = "anvil-bench-provisioner.service"
+	UnitProxy           = config.SystemdUnitProxy
+	UnitEgress          = config.SystemdUnitEgress
+	UnitAPI             = config.SystemdUnitAPI
+	UnitProvisioner     = config.SystemdUnitProvisioner
+	UnitBackup          = config.SystemdUnitBackup
+	UnitBackupTimer     = "anvil-bench-backup.timer"
+	UnitForwardTemplate = config.SystemdUnitForwardTemplate
+
+	credstoreEncryptedPrefix = "/etc/credstore.encrypted/"
 
 	manifestFileMode uint32 = 0o644
 	unitFileMode     uint32 = 0o644
 	dirCreateMode    uint32 = 0o755
 )
+
+type unitSpec struct {
+	name  string
+	user  string
+	group string
+}
+
+var canonicalUnitSpecs = []unitSpec{
+	{name: UnitProxy, user: "bench-proxy", group: "bench-proxy"},
+	{name: UnitEgress, user: "bench-egress", group: "bench-egress"},
+	{name: UnitAPI, user: "bench-api", group: "bench-api"},
+	{name: UnitProvisioner, user: "root", group: "root"},
+	{name: UnitBackup, user: "root", group: "root"},
+	{name: UnitBackupTimer, user: "root", group: "root"},
+	{name: UnitForwardTemplate, user: "", group: ""},
+}
+
+func allUnitNames() []string {
+	names := make([]string, len(canonicalUnitSpecs))
+	for i, s := range canonicalUnitSpecs {
+		names[i] = s.name
+	}
+	return names
+}
 
 // RenderedUnit describes one rendered systemd service unit for an isolated UID.
 type RenderedUnit struct {
@@ -74,8 +105,10 @@ func MarshalManifest(m *config.Manifest) ([]byte, error) {
 	return raw, nil
 }
 
-// RenderSystemdUnits renders the four isolated-UID systemd service units for
-// proxy, egress, api, and provisioner using secret-file references only.
+// RenderSystemdUnits renders all canonical Anvil Bench systemd units (the four
+// isolated-UID daemons plus backup.service, backup.timer, and forward@.service)
+// directly from the embedded deploy/systemd/ templates using secret-file
+// references only.
 func RenderSystemdUnits(m *config.Manifest, manifestPath, unitDir, binaryPath string) ([]RenderedUnit, error) {
 	if m == nil {
 		return nil, &Error{
@@ -94,169 +127,87 @@ func RenderSystemdUnits(m *config.Manifest, manifestPath, unitDir, binaryPath st
 		return nil, err
 	}
 
-	proxyContent := fmt.Sprintf(`[Unit]
-Description=Anvil Bench SSO Proxy (isolated bench-proxy UID)
-After=network-online.target
-Wants=network-online.target
+	backupTarget := DefaultBackupTargetDir
+	if t := strings.TrimSpace(m.Backup.TargetDir); t != "" {
+		if err := validateSystemdArgPath("backup_target_dir", t); err != nil {
+			return nil, err
+		}
+		backupTarget = t
+	}
 
-[Service]
-Type=simple
-User=bench-proxy
-Group=bench-proxy
-ExecStart=%s proxy --config %s
-Restart=on-failure
-RestartSec=3s
-RuntimeDirectory=anvil-bench/proxy
-RuntimeDirectoryMode=0750
-Environment=ANVIL_BENCH_CONNECT_IDENTITY_KEY_FILE=/etc/anvil-bench/proxy/connect-identity.key
-Environment=ANVIL_BENCH_ARI_ED25519_KEY_FILE=/etc/anvil-bench/proxy/ed25519.key
-Environment=ANVIL_BENCH_COOKIE_KEY_FILE=/etc/anvil-bench/proxy/cookie.key
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-CapabilityBoundingSet=
-AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-IPAddressDeny=any
-IPAddressAllow=127.0.0.1/8 ::1/128
-ReadOnlyPaths=/etc/anvil-bench/proxy
-InaccessiblePaths=/etc/anvil-bench/api /etc/anvil-bench/provisioner
+	backupKeyPath := DefaultBackupKeyPath
+	if p := strings.TrimSpace(m.Backup.PasswordFile); p != "" {
+		if err := validateSystemdArgPath("backup_password_file", p); err != nil {
+			return nil, err
+		}
+		backupKeyPath = p
+	}
 
-[Install]
-WantedBy=multi-user.target
-`, binaryPath, manifestPath)
+	backupSchedule := DefaultBackupSchedule
+	if s := strings.TrimSpace(m.Backup.Schedule); s != "" {
+		if strings.ContainsAny(s, "\r\n\x00") {
+			return nil, &Error{
+				Code:    "invalid_input",
+				Message: "backup.schedule must not contain control characters",
+				cause:   ErrInvalidInput,
+			}
+		}
+		backupSchedule = s
+	}
 
-	egressContent := fmt.Sprintf(`[Unit]
-Description=Anvil Bench SSRF-Hardened Egress Proxy (isolated bench-egress UID)
-After=network-online.target
-Wants=network-online.target
+	rendered := make([]RenderedUnit, 0, len(canonicalUnitSpecs))
+	for _, spec := range canonicalUnitSpecs {
+		raw, err := systemd.Templates.ReadFile(spec.name)
+		if err != nil {
+			return nil, &Error{
+				Code:    "io_error",
+				Message: fmt.Sprintf("failed to read embedded systemd template %q: %v", spec.name, err),
+				cause:   err,
+			}
+		}
+		content := string(raw)
 
-[Service]
-Type=simple
-User=bench-egress
-Group=bench-egress
-ExecStart=%s egress --config %s
-Restart=on-failure
-RestartSec=3s
-RuntimeDirectory=anvil-bench/egress
-RuntimeDirectoryMode=0750
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-CapabilityBoundingSet=
-AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/api /etc/anvil-bench/provisioner /run/anvil-bench/proxy /run/anvil-bench/provisioner
+		if spec.name != UnitForwardTemplate {
+			if binaryPath != DefaultBinaryPath {
+				content = strings.ReplaceAll(content, DefaultBinaryPath, binaryPath)
+			}
+			if manifestPath != DefaultConfigPath {
+				content = strings.ReplaceAll(content, DefaultConfigPath, manifestPath)
+			}
+		}
 
-[Install]
-WantedBy=multi-user.target
-`, binaryPath, manifestPath)
+		switch spec.name {
+		case UnitBackup:
+			if backupTarget != DefaultBackupTargetDir {
+				content = strings.ReplaceAll(content, DefaultBackupTargetDir, backupTarget)
+			}
+			if backupKeyPath != DefaultBackupKeyPath {
+				defaultCred := "LoadCredential=backup.key:" + DefaultBackupKeyPath
+				replacement := "LoadCredential=backup.key:" + backupKeyPath
+				if strings.HasPrefix(backupKeyPath, credstoreEncryptedPrefix) {
+					replacement = "LoadCredentialEncrypted=backup.key:" + backupKeyPath
+				}
+				content = strings.Replace(content, defaultCred, replacement, 1)
+			}
+		case UnitBackupTimer:
+			if backupTarget != DefaultBackupTargetDir {
+				content = strings.ReplaceAll(content, DefaultBackupTargetDir, backupTarget)
+			}
+			if backupSchedule != DefaultBackupSchedule {
+				content = strings.Replace(content, "OnCalendar="+DefaultBackupSchedule, "OnCalendar="+backupSchedule, 1)
+			}
+		}
 
-	apiContent := fmt.Sprintf(`[Unit]
-Description=Anvil Bench Control API and Embedded Web UI (isolated bench-api UID)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=bench-api
-Group=bench-api
-ExecStart=%s api --config %s --listen 127.0.0.1:18468
-Restart=on-failure
-RestartSec=3s
-RuntimeDirectory=anvil-bench/api
-RuntimeDirectoryMode=0750
-EnvironmentFile=/etc/anvil-bench/api/bench-api-identity.env
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-CapabilityBoundingSet=
-AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-IPAddressDeny=any
-IPAddressAllow=127.0.0.1/8 ::1/128
-ReadOnlyPaths=/etc/anvil-bench/api
-InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/provisioner /run/anvil-bench/proxy
-
-[Install]
-WantedBy=multi-user.target
-`, binaryPath, manifestPath)
-
-	provisionerContent := fmt.Sprintf(`[Unit]
-Description=Anvil Bench Provisioner Controller (minimal root, drops to UID 1000)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-Group=root
-ExecStart=%s provisioner --config %s --socket /run/anvil-bench/provisioner/provisioner.sock
-Restart=on-failure
-RestartSec=5s
-RuntimeDirectory=anvil-bench/provisioner
-RuntimeDirectoryMode=0750
-ExecStartPre=+/usr/bin/chgrp bench-proxy /run/anvil-bench/provisioner
-Environment=ANVIL_BENCH_OWNERS_FILE=/etc/anvil-bench/provisioner/owners.json
-Environment=ANVIL_BENCH_ROUTER_ENV_FILE=/etc/anvil-bench/provisioner/router.env
-Environment=ANVIL_BENCH_MEMORY_ENV_FILE=/etc/anvil-bench/provisioner/memory.env
-ProtectHome=true
-PrivateTmp=true
-ProtectKernelModules=true
-
-[Install]
-WantedBy=multi-user.target
-`, binaryPath, manifestPath)
-
-	return []RenderedUnit{
-		{
-			Name:    UnitProxy,
-			Path:    filepath.Join(unitDir, UnitProxy),
-			User:    "bench-proxy",
-			Group:   "bench-proxy",
+		rendered = append(rendered, RenderedUnit{
+			Name:    spec.name,
+			Path:    filepath.Join(unitDir, spec.name),
+			User:    spec.user,
+			Group:   spec.group,
 			Mode:    "0644",
-			Content: proxyContent,
-		},
-		{
-			Name:    UnitEgress,
-			Path:    filepath.Join(unitDir, UnitEgress),
-			User:    "bench-egress",
-			Group:   "bench-egress",
-			Mode:    "0644",
-			Content: egressContent,
-		},
-		{
-			Name:    UnitAPI,
-			Path:    filepath.Join(unitDir, UnitAPI),
-			User:    "bench-api",
-			Group:   "bench-api",
-			Mode:    "0644",
-			Content: apiContent,
-		},
-		{
-			Name:    UnitProvisioner,
-			Path:    filepath.Join(unitDir, UnitProvisioner),
-			User:    "root",
-			Group:   "root",
-			Mode:    "0644",
-			Content: provisionerContent,
-		},
-	}, nil
+			Content: content,
+		})
+	}
+	return rendered, nil
 }
 
 // BuildSecretReferences returns the host secret-file references required by the
@@ -321,14 +272,31 @@ func BuildSecretReferences(m *config.Manifest) []SecretReference {
 		},
 	}
 
+	backupKeyPath := DefaultBackupKeyPath
+	if m != nil && strings.TrimSpace(m.Backup.PasswordFile) != "" {
+		backupKeyPath = strings.TrimSpace(m.Backup.PasswordFile)
+	}
+	backupKeyDesc := "Root-owned systemd LoadCredential=backup.key file for crash-consistent backups (or LoadCredentialEncrypted= under /etc/credstore.encrypted/backup.key)"
+	if strings.HasPrefix(backupKeyPath, credstoreEncryptedPrefix) {
+		backupKeyDesc = "Encrypted systemd LoadCredentialEncrypted=backup.key reference for crash-consistent backups"
+	}
+	refs = append(refs, SecretReference{
+		Name:        "backup-key",
+		Service:     UnitBackup,
+		Path:        backupKeyPath,
+		Owner:       "root:root",
+		Mode:        "0600",
+		Description: backupKeyDesc,
+	})
+
 	if m != nil && m.Edge.Mode == config.EdgeModeCloudflare && m.Edge.Cloudflare != nil {
 		refs = append(refs, SecretReference{
 			Name:        "cloudflare-tunnel-token",
 			Service:     "cloudflared.service",
-			Path:        filepath.Join("/etc/credstore.encrypted", m.Edge.Cloudflare.TokenCredentialName),
+			Path:        filepath.Join("/etc/anvil-bench/edge", m.Edge.Cloudflare.TokenCredentialName),
 			Owner:       "root:root",
 			Mode:        "0600",
-			Description: "Encrypted systemd-creds reference for Cloudflare Tunnel token",
+			Description: "Root-owned systemd LoadCredential= file for Cloudflare Tunnel token (or LoadCredentialEncrypted= under /etc/credstore.encrypted/)",
 		})
 	}
 	return refs

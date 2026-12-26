@@ -1,0 +1,31 @@
+# Anvil Bench four-UID state, runtime, configuration, and backup directories.
+# Install to /usr/lib/tmpfiles.d/anvil-bench.conf and apply with `systemd-tmpfiles --create`.
+
+# Persistent state directories (/var/lib/anvil-bench stays 0755 for cross-UID subdir traversal).
+d /var/lib/anvil-bench 0755 root root -
+d /var/lib/anvil-bench/provisioner 0750 root root -
+d /var/lib/anvil-bench/proxy 0700 bench-proxy bench-proxy -
+d /var/lib/anvil-bench/api 0750 bench-api bench-api -
+d /var/lib/anvil-bench/volumes 0750 root root -
+d /var/lib/anvil-bench/mounts 0750 root root -
+
+# Crash-consistent backup target directory (root-only).
+d /var/backups/anvil-bench 0750 root root -
+
+# Ephemeral runtime socket directories (/run/anvil-bench stays 0755 for subdir traversal).
+d /run/anvil-bench 0755 root root -
+d /run/anvil-bench/proxy 0750 bench-proxy bench-proxy -
+d /run/anvil-bench/egress 0750 bench-egress bench-egress -
+d /run/anvil-bench/api 0750 bench-api bench-api -
+d /run/anvil-bench/provisioner 0750 root bench-proxy -
+d /run/anvil-bench/api-bridge 0750 root bench-api -
+# 0711 root:root allows UID 1000 / bench-api traversal into known <sandbox_id> subdirs
+# while preventing tenants from listing peer sandbox IDs.
+d /run/anvil-bench/sandboxes 0711 root root -
+
+# Configuration and per-UID secret directories.
+d /etc/anvil-bench 0755 root root -
+d /etc/anvil-bench/proxy 0750 root bench-proxy -
+d /etc/anvil-bench/api 0750 root bench-api -
+d /etc/anvil-bench/provisioner 0700 root root -
+d /etc/anvil-bench/edge 0750 root root -
