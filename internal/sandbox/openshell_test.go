@@ -108,6 +108,7 @@ func compliantInspect(ws, image, volName string, state State) ContainerInspect {
 				NoExec:      true,
 				NoSUID:      true,
 				NoDev:       true,
+				SizeBytes:   DefaultTmpfsBytes,
 			},
 			{
 				Type:        MountTypeBind,
@@ -1353,4 +1354,554 @@ func argValue(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+func TestT704_Hardening(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("egress.sock and owner-matched sandboxes run dir mounts succeed while peers and control sockets fail closed", func(t *testing.T) {
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && (req.Args[1] == "create" || req.Args[1] == "upgrade") {
+				ws := argValue(req.Args, "--workspace")
+				img := argValue(req.Args, "--image")
+				vol := strings.SplitN(argValue(req.Args, "--volume"), ":", 2)[0]
+				rec := compliantInspect(ws, img, vol, StateRunning)
+				rec.Mounts = append(rec.Mounts,
+					MountSpec{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath},
+					MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: SandboxRunContainerPath},
+				)
+				insp.Set(ws, rec)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+
+		drv, err := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+		if err != nil {
+			t.Fatalf("NewOpenShellDriver: %v", err)
+		}
+
+		spec := SandboxSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v1",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+			ExtraMounts: []MountSpec{
+				{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath},
+				{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: SandboxRunContainerPath},
+			},
+			Providers: []ProviderSpec{validRouterProvider()},
+		}
+		res, err := drv.Ensure(ctx, spec)
+		if err != nil {
+			t.Fatalf("Ensure with egress.sock + owner sandboxes/<id> failed: %v", err)
+		}
+		if !res.Created || !res.Status.Verified {
+			t.Fatalf("unexpected Ensure result: %+v", res)
+		}
+		if _, err := drv.Inspect(ctx, "alice"); err != nil {
+			t.Fatalf("Inspect with authorized UDS mounts failed: %v", err)
+		}
+
+		// Upgrade with owner-matched workspace name (/run/anvil-bench/sandboxes/guest-alice) also succeeds.
+		runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "upgrade" {
+				ws := argValue(req.Args, "--workspace")
+				img := argValue(req.Args, "--image")
+				rec := compliantInspect(ws, img, "bench-vol-alice", StateRunning)
+				rec.Mounts = append(rec.Mounts,
+					MountSpec{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath},
+					MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/" + ws, Destination: SandboxRunContainerPath},
+				)
+				insp.Set(ws, rec)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		if _, err := drv.Upgrade(ctx, UpgradeSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v2",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+			ExtraMounts: []MountSpec{
+				{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath},
+				{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/guest-alice", Destination: SandboxRunContainerPath},
+			},
+			Providers: []ProviderSpec{validRouterProvider()},
+		}); err != nil {
+			t.Fatalf("Upgrade with egress.sock + owner sandboxes/<ws> failed: %v", err)
+		}
+
+		// ValidateMount standalone permits exact egress.sock, but blocks sandboxes/<id> without owner context.
+		if err := ValidateMount(MountSpec{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath}); err != nil {
+			t.Fatalf("ValidateMount exact egress.sock failed: %v", err)
+		}
+		if err := ValidateMount(MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: SandboxRunContainerPath}); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("ValidateMount sandboxes/alice without owner context: got %v, want ErrForbiddenMount", err)
+		}
+		if err := ValidateMountForSandbox(MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: SandboxRunContainerPath}, "alice"); err != nil {
+			t.Fatalf("ValidateMountForSandbox owner match failed: %v", err)
+		}
+		if err := ValidateMountForSandbox(MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/bob", Destination: SandboxRunContainerPath}, "alice"); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("ValidateMountForSandbox peer mismatch: got %v, want ErrForbiddenMount", err)
+		}
+
+		// Every peer dir, control-plane socket, wrong destination, or host $HOME must fail closed.
+		forbidden := []struct {
+			name  string
+			mount MountSpec
+		}{
+			{"peer sandbox id", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/bob", Destination: SandboxRunContainerPath}},
+			{"peer sandbox ws", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/guest-bob", Destination: SandboxRunContainerPath}},
+			{"sandboxes parent dir", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes", Destination: SandboxRunContainerPath}},
+			{"nested file under own sandbox dir", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice/state.sock", Destination: SandboxRunContainerPath}},
+			{"own sandbox dir wrong dest", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: "/.openshell/other"}},
+			{"own sandbox dir outside openshell", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: "/run/anvil"}},
+			{"egress parent dir", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/egress", Destination: EgressSocketContainerPath}},
+			{"egress sock wrong dest", MountSpec{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: "/.openshell/other.sock"}},
+			{"var run egress sock", MountSpec{Type: MountTypeBind, Source: "/var/run/anvil-bench/egress/egress.sock", Destination: EgressSocketContainerPath}},
+			{"proxy control sock", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/proxy/control.sock", Destination: "/.openshell/control.sock"}},
+			{"api-bridge admin sock", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/api-bridge/admin.sock", Destination: "/.openshell/admin.sock"}},
+			{"provisioner sock", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/provisioner/provision.sock", Destination: "/.openshell/provision.sock"}},
+			{"operator dir", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/operator", Destination: SandboxRunContainerPath}},
+			{"host home", MountSpec{Type: MountTypeBind, Source: "/home/operator", Destination: "/.openshell/home"}},
+			{"traversal to peer sandbox", MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice/../bob", Destination: SandboxRunContainerPath}},
+		}
+		for _, tc := range forbidden {
+			t.Run(tc.name, func(t *testing.T) {
+				callsBefore := len(runner.Calls())
+				_, err := drv.Ensure(ctx, SandboxSpec{
+					SandboxID:   "alice",
+					Image:       "anvil-bench/guest:v1",
+					DataVolume:  DataVolumeSpec{VolumeName: "bench-vol-alice"},
+					ExtraMounts: []MountSpec{tc.mount},
+				})
+				if !errors.Is(err, ErrForbiddenMount) {
+					t.Fatalf("Ensure(%s): got %v, want ErrForbiddenMount", tc.name, err)
+				}
+				if len(runner.Calls()) != callsBefore {
+					t.Fatalf("Ensure(%s) should not invoke CLI on forbidden mount", tc.name)
+				}
+			})
+		}
+
+		// VerifyContainerInspect standalone verifies owner-matched mount from WorkspaceName and blocks peer.
+		rec := compliantInspect("guest-alice", "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+		rec.Mounts = append(rec.Mounts,
+			MountSpec{Type: MountTypeBind, Source: EgressSocketHostPath, Destination: EgressSocketContainerPath},
+			MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/alice", Destination: SandboxRunContainerPath},
+		)
+		if err := VerifyContainerInspect(rec); err != nil {
+			t.Fatalf("VerifyContainerInspect owner-matched failed: %v", err)
+		}
+		peerRec := compliantInspect("guest-alice", "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+		peerRec.Mounts = append(peerRec.Mounts, MountSpec{Type: MountTypeBind, Source: "/run/anvil-bench/sandboxes/bob", Destination: SandboxRunContainerPath})
+		if err := VerifyContainerInspect(peerRec); !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("VerifyContainerInspect peer sandbox: got %v, want ErrForbiddenMount", err)
+		}
+	})
+
+	t.Run("Remove stops running container, removes stopped or tampered container, and is idempotent when missing", func(t *testing.T) {
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			ws := argValue(req.Args, "--workspace")
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "stop" {
+				if rec, ok := insp.records[ws]; ok {
+					rec.State = StateStopped
+					rec.Running = false
+					insp.Set(ws, rec)
+				}
+			}
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "rm" {
+				insp.mu.Lock()
+				delete(insp.records, ws)
+				insp.mu.Unlock()
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+
+		// Missing sandbox -> idempotent nil with zero CLI calls.
+		if err := drv.Remove(ctx, "missing"); err != nil {
+			t.Fatalf("Remove missing: got %v, want nil", err)
+		}
+		if len(runner.Calls()) != 0 {
+			t.Fatalf("Remove missing issued unexpected CLI calls: %d", len(runner.Calls()))
+		}
+
+		// Running tampered sandbox -> stop + rm both invoked without failing on GPU/bind violation.
+		ws := DeriveWorkspaceName("alice")
+		tampered := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+		tampered.DeviceRequests = []DeviceRequest{{Driver: "nvidia", Count: 1}}
+		insp.Set(ws, tampered)
+
+		if err := drv.Remove(ctx, "alice"); err != nil {
+			t.Fatalf("Remove running tampered sandbox failed: %v", err)
+		}
+		calls := runner.Calls()
+		if len(calls) != 2 || calls[0].Req.Args[1] != "stop" || calls[1].Req.Args[1] != "rm" {
+			t.Fatalf("expected [stop, rm] calls, got %+v", calls)
+		}
+
+		// Stopped sandbox -> rm only (no stop).
+		insp.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateStopped))
+		before := len(runner.Calls())
+		if err := drv.Remove(ctx, "alice"); err != nil {
+			t.Fatalf("Remove stopped sandbox failed: %v", err)
+		}
+		afterCalls := runner.Calls()[before:]
+		if len(afterCalls) != 1 || afterCalls[0].Req.Args[1] != "rm" {
+			t.Fatalf("expected only [rm] for stopped sandbox, got %+v", afterCalls)
+		}
+	})
+
+	t.Run("post-create and post-upgrade inspection failures trigger best-effort stop+rm via context.WithoutCancel", func(t *testing.T) {
+		// 1. Post-create inspection failure with cancelled caller context still runs stop + rm with live ctx.
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		parentCtx, cancel := context.WithCancel(context.Background())
+
+		var cleanupSubcmds []string
+		var cleanupCtxErrs []error
+		runner.handler = func(callCtx context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" {
+				switch req.Args[1] {
+				case "create":
+					// Cancel parent context right as create returns; inspect will see bad GPU or err.
+					ws := argValue(req.Args, "--workspace")
+					bad := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+					bad.DeviceRequests = []DeviceRequest{{Driver: "nvidia", Count: 1}}
+					insp.Set(ws, bad)
+					cancel()
+					return CommandResult{ExitCode: 0}, nil
+				case "stop":
+					cleanupSubcmds = append(cleanupSubcmds, "stop")
+					cleanupCtxErrs = append(cleanupCtxErrs, callCtx.Err())
+					return CommandResult{ExitCode: 1}, errors.New("already stopped")
+				case "rm":
+					cleanupSubcmds = append(cleanupSubcmds, "rm")
+					cleanupCtxErrs = append(cleanupCtxErrs, callCtx.Err())
+					return CommandResult{ExitCode: 0}, nil
+				}
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+		_, err := drv.Ensure(parentCtx, SandboxSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v1",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+		})
+		if !errors.Is(err, ErrForbiddenDevice) {
+			t.Fatalf("Ensure post-create GPU violation: got %v, want ErrForbiddenDevice", err)
+		}
+		if len(cleanupSubcmds) != 2 || cleanupSubcmds[0] != "stop" || cleanupSubcmds[1] != "rm" {
+			t.Fatalf("expected best-effort [stop rm] cleanup even when stop fails, got %v", cleanupSubcmds)
+		}
+		for i, cerr := range cleanupCtxErrs {
+			if cerr != nil {
+				t.Fatalf("cleanup call %d (%s) received cancelled context: %v", i, cleanupSubcmds[i], cerr)
+			}
+		}
+
+		// 2. Post-upgrade missing expected provider triggers stop + rm cleanup.
+		insp2 := newFakeInspector()
+		runner2 := &fakeRunner{}
+		ws := DeriveWorkspaceName("bob")
+		insp2.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-bob", StateRunning))
+		var upCleanup []string
+		runner2.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" {
+				switch req.Args[1] {
+				case "upgrade":
+					// Only router provider present; memory provider is missing after upgrade.
+					insp2.Set(ws, compliantInspect(ws, "anvil-bench/guest:v2", "bench-vol-bob", StateRunning))
+				case "stop", "rm":
+					upCleanup = append(upCleanup, req.Args[1])
+				}
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		drv2, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner2, Inspector: insp2})
+		memProvider := validRouterProvider()
+		memProvider.Name = "anvil_memory"
+		memProvider.CredentialEnv = "ANVIL_MEMORY_KEY"
+		memProvider.Headers = map[string]string{"Authorization": "Bearer $ANVIL_MEMORY_KEY"}
+
+		_, err = drv2.Upgrade(ctx, UpgradeSpec{
+			SandboxID:  "bob",
+			Image:      "anvil-bench/guest:v2",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-bob", Subpath: "data"},
+			Providers:  []ProviderSpec{validRouterProvider(), memProvider},
+		})
+		if !errors.Is(err, ErrInvalidProvider) {
+			t.Fatalf("Upgrade missing expected provider: got %v, want ErrInvalidProvider", err)
+		}
+		if len(upCleanup) != 2 || upCleanup[0] != "stop" || upCleanup[1] != "rm" {
+			t.Fatalf("expected upgrade failure cleanup [stop rm], got %v", upCleanup)
+		}
+	})
+
+	t.Run("post-create verifies /tmp tmpfs flags+size, /sandbox/data volume source, and expected providers", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			spec    SandboxSpec
+			mutate  func(*ContainerInspect)
+			wantErr error
+		}{
+			{
+				name: "missing /tmp tmpfs mount",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts = []MountSpec{c.Mounts[0]}
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/tmp missing noexec",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[1].NoExec = false
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/tmp missing nosuid",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[1].NoSUID = false
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/tmp missing nodev",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[1].NoDev = false
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/tmp unbounded size_bytes=0",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[1].SizeBytes = 0
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/tmp oversized size_bytes",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[1].SizeBytes = DefaultTmpfsBytes + 1
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/sandbox/data mismatched volume source pointing to peer volume",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[0].Name = "bench-vol-alice"
+					c.Mounts[0].Source = "/var/lib/docker/volumes/bench-vol-bob/_data"
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/sandbox/data volume source pointing to sensitive host path",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[0].Name = "bench-vol-alice"
+					c.Mounts[0].Source = "/home/operator"
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "/sandbox/data empty volume source",
+				mutate: func(c *ContainerInspect) {
+					c.Mounts[0].Name = "bench-vol-alice"
+					c.Mounts[0].Source = ""
+				},
+				wantErr: ErrForbiddenMount,
+			},
+			{
+				name: "expected provider missing from inspect",
+				mutate: func(c *ContainerInspect) {
+					c.Providers = nil
+				},
+				wantErr: ErrInvalidProvider,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				insp := newFakeInspector()
+				runner := &fakeRunner{}
+				var cleaned []string
+				runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+					if len(req.Args) >= 2 && req.Args[0] == "sandbox" {
+						switch req.Args[1] {
+						case "create":
+							ws := argValue(req.Args, "--workspace")
+							rec := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+							tc.mutate(&rec)
+							insp.Set(ws, rec)
+						case "stop", "rm":
+							cleaned = append(cleaned, req.Args[1])
+						}
+					}
+					return CommandResult{ExitCode: 0}, nil
+				}
+				drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+				_, err := drv.Ensure(ctx, SandboxSpec{
+					SandboxID:  "alice",
+					Image:      "anvil-bench/guest:v1",
+					DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+					Providers:  []ProviderSpec{validRouterProvider()},
+				})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("got %v, want %v", err, tc.wantErr)
+				}
+				if len(cleaned) != 2 || cleaned[0] != "stop" || cleaned[1] != "rm" {
+					t.Fatalf("expected cleanup [stop rm], got %v", cleaned)
+				}
+			})
+		}
+
+		// Standard Docker volume source path passes verification.
+		inspOK := newFakeInspector()
+		runnerOK := &fakeRunner{
+			handler: func(_ context.Context, req CommandRequest) (CommandResult, error) {
+				if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "create" {
+					ws := argValue(req.Args, "--workspace")
+					rec := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+					rec.Mounts[0].Source = "/var/lib/docker/volumes/bench-vol-alice/_data"
+					inspOK.Set(ws, rec)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			},
+		}
+		drvOK, _ := NewOpenShellDriver(OpenShellConfig{Runner: runnerOK, Inspector: inspOK})
+		if _, err := drvOK.Ensure(ctx, SandboxSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v1",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+			Providers:  []ProviderSpec{validRouterProvider()},
+		}); err != nil {
+			t.Fatalf("standard Docker volume source rejected: %v", err)
+		}
+	})
+
+	t.Run("ParseContainerInspectJSON parses Docker HostConfig.Tmpfs and HostConfig.Mounts options", func(t *testing.T) {
+		raw := `[{
+			"Id": "tmpfs123",
+			"Name": "/guest-alice",
+			"State": {"Status": "running", "Running": true},
+			"Config": {"Image": "anvil-bench/guest:v1"},
+			"HostConfig": {
+				"NanoCpus": 2000000000,
+				"Memory": 4294967296,
+				"MemorySwap": 4294967296,
+				"PidsLimit": 256,
+				"Tmpfs": {
+					"/tmp": "rw,noexec,nosuid,nodev,size=256m"
+				}
+			},
+			"Mounts": [
+				{"Type": "volume", "Name": "bench-vol-alice", "Source": "/var/lib/docker/volumes/bench-vol-alice/_data", "Destination": "/sandbox/data", "RW": true}
+			]
+		}]`
+		rec, err := ParseContainerInspectJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("ParseContainerInspectJSON: %v", err)
+		}
+		if err := VerifyContainerInspect(rec); err != nil {
+			t.Fatalf("VerifyContainerInspect: %v", err)
+		}
+		if err := verifyTmpfsMount(rec.Mounts, DefaultTmpfsBytes); err != nil {
+			t.Fatalf("verifyTmpfsMount on parsed Docker tmpfs: %v", err)
+		}
+	})
+
+	t.Run("UpgradeSpec.Env preserves benign hex env vars and bans ANVIL_*_API_KEY and sensitive hex tokens", func(t *testing.T) {
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		ws := DeriveWorkspaceName("alice")
+		insp.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning))
+		runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "upgrade" {
+				img := argValue(req.Args, "--image")
+				insp.Set(ws, compliantInspect(ws, img, "bench-vol-alice", StateRunning))
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+
+		gitSHA := "0123456789abcdef0123456789abcdef01234567"
+		principal := "human:" + strings.Repeat("a", 64)
+
+		_, err := drv.Upgrade(ctx, UpgradeSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v2",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+			Env: map[string]string{
+				"GIT_SHA":         gitSHA,
+				"ANVIL_PRINCIPAL": principal,
+				"HOME":            "/sandbox/data/h",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Upgrade with benign hex env vars failed: %v", err)
+		}
+		upArgs := strings.Join(runner.Calls()[0].Req.Args, " ")
+		for _, want := range []string{
+			"--env ANVIL_PRINCIPAL=" + principal,
+			"--env GIT_SHA=" + gitSHA,
+			"--env HOME=/sandbox/data/h",
+		} {
+			if !strings.Contains(upArgs, want) {
+				t.Errorf("upgrade args %q missing %q", upArgs, want)
+			}
+		}
+
+		// Banned env names and sensitive-key hex values fail closed on Ensure, Upgrade, and Exec.
+		badEnvs := []struct {
+			name string
+			env  map[string]string
+		}{
+			{"ANVIL_ROUTER_API_KEY", map[string]string{"ANVIL_ROUTER_API_KEY": "placeholder"}},
+			{"ANVIL_MEMORY_API_KEY", map[string]string{"ANVIL_MEMORY_API_KEY": "placeholder"}},
+			{"ANVIL_CUSTOM_API_KEY", map[string]string{"ANVIL_CUSTOM_API_KEY": "placeholder"}},
+			{"ANVIL_API_KEY", map[string]string{"ANVIL_API_KEY": "placeholder"}},
+			{"CUSTOM_TOKEN with 32-hex", map[string]string{"CUSTOM_TOKEN": "0123456789abcdef0123456789abcdef"}},
+			{"MY_API_KEY with 32-hex", map[string]string{"MY_API_KEY": "0123456789abcdef0123456789abcdef"}},
+			{"WEBHOOK_SECRET with 64-hex", map[string]string{"WEBHOOK_SECRET": strings.Repeat("f", 64)}},
+			{"DB_PASSWORD with 32-hex", map[string]string{"DB_PASSWORD": "0123456789abcdef0123456789abcdef"}},
+			{"GITHUB_PAT with 40-hex", map[string]string{"GITHUB_PAT": gitSHA}},
+			{"benign key with explicit sk- token", map[string]string{"GIT_SHA": "sk-live-supersecret1234567890"}},
+			{"benign key with explicit ghp_ token", map[string]string{"ANVIL_PRINCIPAL": "ghp_1234567890abcdef1234567890"}},
+		}
+		for _, tc := range badEnvs {
+			t.Run(tc.name, func(t *testing.T) {
+				callsBefore := len(runner.Calls())
+				if _, err := drv.Ensure(ctx, SandboxSpec{
+					SandboxID:  "bob",
+					Image:      "anvil-bench/guest:v1",
+					DataVolume: DataVolumeSpec{VolumeName: "bench-vol-bob"},
+					Env:        tc.env,
+				}); !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("Ensure(%s): got %v, want ErrInvalidSpec", tc.name, err)
+				}
+				if _, err := drv.Upgrade(ctx, UpgradeSpec{
+					SandboxID:  "alice",
+					Image:      "anvil-bench/guest:v3",
+					DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice"},
+					Env:        tc.env,
+				}); !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("Upgrade(%s): got %v, want ErrInvalidSpec", tc.name, err)
+				}
+				if _, err := drv.Exec(ctx, "alice", ExecSpec{
+					Command: []string{"env"},
+					Env:     tc.env,
+				}); !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("Exec(%s): got %v, want ErrInvalidSpec", tc.name, err)
+				}
+				if len(runner.Calls()) != callsBefore {
+					t.Fatalf("%s should not invoke CLI", tc.name)
+				}
+			})
+		}
+	})
 }

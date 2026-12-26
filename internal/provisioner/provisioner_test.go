@@ -315,6 +315,7 @@ type fakeSandboxBackend struct {
 	ensureCalls  []sandbox.SandboxSpec
 	startCalls   []string
 	stopCalls    []string
+	removeCalls  []string
 	stopErr      error
 	upgradeCalls []sandbox.UpgradeSpec
 	attachCalls  []attachCall
@@ -417,6 +418,15 @@ func (b *fakeSandboxBackend) Stop(_ context.Context, sandboxID string) error {
 		return sandbox.ErrNotFound
 	}
 	st.State = sandbox.StateStopped
+	return nil
+}
+
+func (b *fakeSandboxBackend) Remove(_ context.Context, sandboxID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.removeCalls = append(b.removeCalls, sandboxID)
+	b.recorder.Record("sandbox_remove:" + sandboxID)
+	delete(b.sandboxes, sandboxID)
 	return nil
 }
 
@@ -1773,12 +1783,25 @@ func (d *openShellSimDropper) RunAs(_ context.Context, cmd DroppedCommand) (sand
 			MemoryBytes:   4 << 30,
 			SwapBytes:     0,
 			PidsLimit:     256,
-			Mounts: []sandbox.MountSpec{{
-				Type:        sandbox.MountTypeVolume,
-				Name:        volName,
-				Destination: sandbox.DataMountDestination,
-			}},
+			Mounts: []sandbox.MountSpec{
+				{
+					Type:        sandbox.MountTypeVolume,
+					Name:        volName,
+					Source:      volName,
+					Destination: sandbox.DataMountDestination,
+				},
+				{
+					Type:        sandbox.MountTypeTmpfs,
+					Destination: "/tmp",
+					NoExec:      true,
+					NoSUID:      true,
+					NoDev:       true,
+					SizeBytes:   sandbox.DefaultTmpfsBytes,
+				},
+			},
 		}
+	case "sandbox rm":
+		delete(d.inspector.records, ws)
 	case "sandbox stop":
 		if rec, ok := d.inspector.records[ws]; ok {
 			rec.Running = false

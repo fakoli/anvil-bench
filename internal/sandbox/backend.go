@@ -53,6 +53,20 @@ const (
 	// bind mounts in OpenShell v1 guest sandboxes.
 	OpenShellMountPrefix = "/.openshell"
 
+	// EgressSocketHostPath is the exact host UDS path for the dedicated
+	// bench-egress proxy allowed to be bind-mounted into guest sandboxes.
+	EgressSocketHostPath = "/run/anvil-bench/egress/egress.sock"
+	// EgressSocketContainerPath is the exact container destination for the
+	// egress UDS bind mount inside /.openshell/.
+	EgressSocketContainerPath = "/.openshell/egress.sock"
+
+	// SandboxRunHostDirPrefix is the host parent directory holding per-sandbox
+	// UDS run directories (/run/anvil-bench/sandboxes/<id>).
+	SandboxRunHostDirPrefix = "/run/anvil-bench/sandboxes"
+	// SandboxRunContainerPath is the exact container destination for the
+	// owner-matched per-sandbox UDS run directory bind mount.
+	SandboxRunContainerPath = "/.openshell/run"
+
 	// ProviderProtocolREST is the required L7 protocol for credential-injecting
 	// providers.
 	ProviderProtocolREST = "rest"
@@ -146,11 +160,13 @@ type MountSpec struct {
 	NoExec      bool      `json:"no_exec,omitempty"`
 	NoSUID      bool      `json:"no_suid,omitempty"`
 	NoDev       bool      `json:"no_dev,omitempty"`
+	SizeBytes   int64     `json:"size_bytes,omitempty"`
 }
 
 // DataVolumeSpec identifies the persistent guest volume mounted at /sandbox/data.
 type DataVolumeSpec struct {
 	VolumeName  string `json:"volume_name"`
+	Source      string `json:"source,omitempty"`
 	Destination string `json:"destination,omitempty"`
 	Subpath     string `json:"subpath,omitempty"`
 	ReadOnly    bool   `json:"read_only,omitempty"`
@@ -191,6 +207,7 @@ type SandboxSpec struct {
 	DataVolume  DataVolumeSpec    `json:"data_volume"`
 	ExtraMounts []MountSpec       `json:"extra_mounts,omitempty"`
 	Limits      ResourceLimits    `json:"limits"`
+	TmpfsBytes  int64             `json:"tmpfs_bytes,omitempty"`
 	Providers   []ProviderSpec    `json:"providers,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
@@ -214,8 +231,10 @@ type UpgradeSpec struct {
 	DataVolume  DataVolumeSpec    `json:"data_volume"`
 	ExtraMounts []MountSpec       `json:"extra_mounts,omitempty"`
 	Limits      ResourceLimits    `json:"limits"`
+	TmpfsBytes  int64             `json:"tmpfs_bytes,omitempty"`
 	Providers   []ProviderSpec    `json:"providers,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
 }
 
 // UpgradeResult reports the verified outcome of SandboxBackend.Upgrade.
@@ -265,6 +284,7 @@ type SandboxBackend interface {
 	Ensure(ctx context.Context, spec SandboxSpec) (EnsureResult, error)
 	Start(ctx context.Context, sandboxID string) error
 	Stop(ctx context.Context, sandboxID string) error
+	Remove(ctx context.Context, sandboxID string) error
 	Upgrade(ctx context.Context, spec UpgradeSpec) (UpgradeResult, error)
 	Inspect(ctx context.Context, sandboxID string) (SandboxStatus, error)
 	AttachProvider(ctx context.Context, sandboxID string, spec ProviderSpec) error

@@ -152,6 +152,8 @@ type OpenShellDriver struct {
 // Compile-time assertion that OpenShellDriver implements SandboxBackend.
 var _ SandboxBackend = (*OpenShellDriver)(nil)
 
+const cleanupTimeout = 30 * time.Second
+
 // NewOpenShellDriver constructs an OpenShell v1 SandboxBackend driver.
 func NewOpenShellDriver(cfg OpenShellConfig) (*OpenShellDriver, error) {
 	binary := strings.TrimSpace(cfg.Binary)
@@ -335,15 +337,65 @@ func validateNoForbiddenDevices(privileged bool, gpus []string, deviceReqs []Dev
 	return nil
 }
 
+type mountValidationContext struct {
+	extraBindSources []string
+	ownerIDs         []string
+}
+
+func ownerIDsForSandbox(sandboxID, ws string) []string {
+	var owners []string
+	if sandboxID != "" {
+		owners = append(owners, sandboxID)
+	}
+	if ws != "" && ws != sandboxID {
+		owners = append(owners, ws)
+	}
+	return owners
+}
+
+func ownerIDsFromInspect(inspect ContainerInspect) []string {
+	ws := strings.TrimSpace(inspect.WorkspaceName)
+	if ws == "" {
+		ws = strings.TrimPrefix(strings.TrimSpace(inspect.Name), "/")
+	}
+	if ws == "" {
+		return nil
+	}
+	owners := []string{ws}
+	if strings.HasPrefix(ws, WorkspacePrefixShort) {
+		shortID := strings.TrimPrefix(ws, WorkspacePrefixShort)
+		if isValidShortWorkspaceSlug(shortID) {
+			owners = append(owners, shortID)
+		}
+	}
+	return owners
+}
+
 // ValidateMount verifies a single container mount against Anvil Bench v1
 // isolation rules. Host bind mounts are rejected fail-closed with
 // ErrForbiddenMount unless strictly inside /.openshell/ from a permitted
-// OpenShell runtime source.
+// OpenShell runtime source or the exact egress UDS socket.
+// Per-sandbox /run/anvil-bench/sandboxes/<id> -> /.openshell/run mounts require
+// owner verification via ValidateMountForSandbox or OpenShellDriver methods.
 func ValidateMount(m MountSpec) error {
-	return validateMountWithAllowlist(m, nil)
+	return validateMountWithContext(m, mountValidationContext{})
 }
 
-func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
+// ValidateMountForSandbox verifies a single container mount in the context of
+// sandboxID, additionally allowing the owner-matched
+// /run/anvil-bench/sandboxes/<id|ws> -> /.openshell/run bind mount while
+// blocking peer sandbox directories and control-plane sockets.
+func ValidateMountForSandbox(m MountSpec, sandboxID string) error {
+	if err := ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	ws := DeriveWorkspaceName(sandboxID)
+	return validateMountWithContext(m, mountValidationContext{
+		ownerIDs: ownerIDsForSandbox(sandboxID, ws),
+	})
+}
+
+func validateMountWithContext(m MountSpec, mctx mountValidationContext) error {
 	dest, err := cleanStrictMountPath(m.Destination)
 	if err != nil {
 		return fmt.Errorf("%w: invalid mount destination %q: %v", ErrForbiddenMount, m.Destination, err)
@@ -363,6 +415,9 @@ func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
 		if m.Subpath != "" {
 			return fmt.Errorf("%w: bind mount at %q must not specify subpath", ErrForbiddenMount, dest)
 		}
+		if m.SizeBytes != 0 {
+			return fmt.Errorf("%w: bind mount at %q must not specify tmpfs size_bytes", ErrForbiddenMount, dest)
+		}
 		if !hasPathPrefix(dest, OpenShellMountPrefix) {
 			return fmt.Errorf("%w: host bind mount destination %q is outside %s/", ErrForbiddenMount, dest, OpenShellMountPrefix)
 		}
@@ -370,12 +425,18 @@ func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
 		if err != nil {
 			return fmt.Errorf("%w: invalid bind mount source %q: %v", ErrForbiddenMount, m.Source, err)
 		}
-		if !isAllowedBindSource(src, extraBindSources) {
+		if isAllowedAnvilBenchBindMount(src, dest, mctx.ownerIDs) {
+			return nil
+		}
+		if !isAllowedBindSource(src, mctx.extraBindSources) {
 			return fmt.Errorf("%w: host bind mount source %q is not an allowed OpenShell runtime path", ErrForbiddenMount, src)
 		}
 		return nil
 
 	case MountTypeVolume:
+		if m.SizeBytes != 0 {
+			return fmt.Errorf("%w: volume mount at %q must not specify tmpfs size_bytes", ErrForbiddenMount, dest)
+		}
 		if m.Name == "" && m.Source == "" {
 			return fmt.Errorf("%w: volume mount at %q requires volume name or source", ErrForbiddenMount, dest)
 		}
@@ -406,11 +467,44 @@ func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
 		if m.Subpath != "" {
 			return fmt.Errorf("%w: tmpfs mount at %q must not specify subpath", ErrForbiddenMount, dest)
 		}
+		if m.SizeBytes < 0 {
+			return fmt.Errorf("%w: tmpfs mount at %q cannot have negative size_bytes %d", ErrForbiddenMount, dest, m.SizeBytes)
+		}
 		return nil
 
 	default:
 		return fmt.Errorf("%w: unsupported or empty mount type %q at %q", ErrForbiddenMount, m.Type, dest)
 	}
+}
+
+func isAllowedAnvilBenchBindMount(cleanSrc, cleanDest string, ownerIDs []string) bool {
+	if cleanSrc == EgressSocketHostPath && cleanDest == EgressSocketContainerPath {
+		return true
+	}
+	if cleanDest == SandboxRunContainerPath && isOwnerMatchedSandboxRunDir(cleanSrc, ownerIDs) {
+		return true
+	}
+	return false
+}
+
+func isOwnerMatchedSandboxRunDir(cleanSrc string, ownerIDs []string) bool {
+	if len(ownerIDs) == 0 {
+		return false
+	}
+	prefix := SandboxRunHostDirPrefix + "/"
+	if !strings.HasPrefix(cleanSrc, prefix) {
+		return false
+	}
+	seg := strings.TrimPrefix(cleanSrc, prefix)
+	if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "/") {
+		return false
+	}
+	for _, owner := range ownerIDs {
+		if owner != "" && seg == owner {
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowedBindSource(cleanSrc string, extraAllowlist []string) bool {
@@ -466,6 +560,17 @@ func normalizeAndValidateDataVolume(dv DataVolumeSpec) (DataVolumeSpec, error) {
 	if dv.VolumeName == "" || !reVolumeName.MatchString(dv.VolumeName) || strings.Contains(dv.VolumeName, "..") {
 		return DataVolumeSpec{}, fmt.Errorf("%w: invalid data_volume.volume_name %q", ErrForbiddenMount, dv.VolumeName)
 	}
+	var cleanSource string
+	if dv.Source != "" {
+		var err error
+		cleanSource, err = cleanStrictMountPath(dv.Source)
+		if err != nil {
+			return DataVolumeSpec{}, fmt.Errorf("%w: invalid data_volume.source %q: %v", ErrForbiddenMount, dv.Source, err)
+		}
+		if isSensitiveHostPath(cleanSource) {
+			return DataVolumeSpec{}, fmt.Errorf("%w: data_volume.source %q points to sensitive host path", ErrForbiddenMount, cleanSource)
+		}
+	}
 	dest := dv.Destination
 	if dest == "" {
 		dest = DataMountDestination
@@ -484,10 +589,21 @@ func normalizeAndValidateDataVolume(dv DataVolumeSpec) (DataVolumeSpec, error) {
 	}
 	return DataVolumeSpec{
 		VolumeName:  dv.VolumeName,
+		Source:      cleanSource,
 		Destination: DataMountDestination,
 		Subpath:     dv.Subpath,
 		ReadOnly:    false,
 	}, nil
+}
+
+func normalizeAndValidateTmpfsBytes(raw, maxMemoryBytes int64) (int64, error) {
+	if raw == 0 {
+		return DefaultTmpfsBytes, nil
+	}
+	if raw < 0 || raw > maxMemoryBytes {
+		return 0, fmt.Errorf("%w: tmpfs_bytes %d outside allowed range [1, %d]", ErrInvalidSpec, raw, maxMemoryBytes)
+	}
+	return raw, nil
 }
 
 // ValidateProviderSpec enforces L7 protocol="rest", enforcement="enforce",
@@ -689,18 +805,79 @@ var forbiddenGuestEnvNames = map[string]struct{}{
 	"CLOUDFLARE_TUNNEL_TOKEN": {},
 }
 
+func isForbiddenGuestEnvName(name string) bool {
+	if _, forbidden := forbiddenGuestEnvNames[name]; forbidden {
+		return true
+	}
+	if name == "ANVIL_API_KEY" {
+		return true
+	}
+	if strings.HasPrefix(name, "ANVIL_") && strings.HasSuffix(name, "_API_KEY") {
+		return true
+	}
+	return false
+}
+
+var sensitiveEnvSubstrings = []string{
+	"token",
+	"secret",
+	"password",
+	"passwd",
+	"passphrase",
+	"apikey",
+	"credential",
+	"auth",
+	"cookie",
+	"hmac",
+	"private",
+	"signing",
+	"bearer",
+	"jwt",
+}
+
+var sensitiveEnvSegments = map[string]struct{}{
+	"key":     {},
+	"pass":    {},
+	"cred":    {},
+	"creds":   {},
+	"pat":     {},
+	"session": {},
+}
+
+func isSensitiveEnvKeyName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, sub := range sensitiveEnvSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(lower, "_") {
+		if _, ok := sensitiveEnvSegments[seg]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func validateGuestEnv(env map[string]string) error {
 	for k, v := range env {
 		if !reEnvVarName.MatchString(k) {
 			return fmt.Errorf("%w: invalid env variable name %q", ErrInvalidSpec, k)
 		}
-		if _, forbidden := forbiddenGuestEnvNames[k]; forbidden {
+		if isForbiddenGuestEnvName(k) {
 			return fmt.Errorf("%w: secret env variable %q must not be injected directly into guest container env", ErrInvalidSpec, k)
 		}
 		if strings.ContainsAny(v, "\x00\r\n") {
 			return fmt.Errorf("%w: env variable %q contains control characters", ErrInvalidSpec, k)
 		}
-		if containsLiteralSecret(v) {
+		// Always block explicit literal token formats (sk-*, ghp_*, JWT, PEM,
+		// Bearer <literal>, etc.); apply generic long-hex-run filtering only to
+		// sensitive env key names so benign hashes like GIT_SHA=<40-hex> and
+		// ANVIL_PRINCIPAL=human:<64-hex> succeed.
+		if containsLiteralSecretOpts(v, isSensitiveEnvKeyName(k)) {
 			return fmt.Errorf("%w: env variable %q must not contain a literal credential", ErrInvalidSpec, k)
 		}
 	}
@@ -714,13 +891,23 @@ func validateGuestEnv(env map[string]string) error {
 //   - Memory <= 4 GiB (and > 0, never unlimited)
 //   - Swap == 0 (never positive or -1 unlimited)
 //   - PIDs <= 256 (and > 0, never unlimited)
-//   - zero host bind mounts outside /.openshell/
+//   - zero host bind mounts outside /.openshell/ (only exact egress.sock and
+//     owner-matched /run/anvil-bench/sandboxes/<id|ws> -> /.openshell/run)
 //   - every reported provider enforces protocol="rest" and enforcement="enforce"
 func VerifyContainerInspect(inspect ContainerInspect) error {
-	return verifyContainerInspectWithAllowlist(inspect, nil)
+	return verifyContainerInspectWithContext(inspect, mountValidationContext{
+		ownerIDs: ownerIDsFromInspect(inspect),
+	})
 }
 
-func verifyContainerInspectWithAllowlist(inspect ContainerInspect, extraBindSources []string) error {
+func verifyContainerInspectForSandbox(inspect ContainerInspect, sandboxID, ws string, extraBindSources []string) error {
+	return verifyContainerInspectWithContext(inspect, mountValidationContext{
+		extraBindSources: extraBindSources,
+		ownerIDs:         ownerIDsForSandbox(sandboxID, ws),
+	})
+}
+
+func verifyContainerInspectWithContext(inspect ContainerInspect, mctx mountValidationContext) error {
 	if inspect.WorkspaceName != "" && len(inspect.WorkspaceName) > MaxWorkspaceNameLen {
 		return fmt.Errorf("%w: workspace_name %q exceeds %d chars", ErrInvalidSpec, inspect.WorkspaceName, MaxWorkspaceNameLen)
 	}
@@ -744,8 +931,19 @@ func verifyContainerInspectWithAllowlist(inspect ContainerInspect, extraBindSour
 	}
 
 	for _, m := range inspect.Mounts {
-		if err := validateMountWithAllowlist(m, extraBindSources); err != nil {
+		if err := validateMountWithContext(m, mctx); err != nil {
 			return err
+		}
+		if cleanDest, err := cleanStrictMountPath(m.Destination); err == nil && cleanDest == "/tmp" {
+			if m.Type != MountTypeTmpfs {
+				return fmt.Errorf("%w: /tmp must be a tmpfs mount, got type %q", ErrForbiddenMount, m.Type)
+			}
+			if !m.NoExec || !m.NoSUID || !m.NoDev {
+				return fmt.Errorf("%w: /tmp tmpfs mount must enforce noexec,nosuid,nodev (got noexec=%t nosuid=%t nodev=%t)", ErrForbiddenMount, m.NoExec, m.NoSUID, m.NoDev)
+			}
+			if m.SizeBytes > MaxMemoryBytes {
+				return fmt.Errorf("%w: /tmp tmpfs size_bytes %d exceeds ceiling %d", ErrForbiddenMount, m.SizeBytes, MaxMemoryBytes)
+			}
 		}
 	}
 
@@ -808,13 +1006,16 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 	if err != nil {
 		return EnsureResult{}, err
 	}
-	if err := d.validateExtraMounts(spec.ExtraMounts); err != nil {
+	tmpfsBytes, err := normalizeAndValidateTmpfsBytes(spec.TmpfsBytes, limits.MemoryBytes)
+	if err != nil {
 		return EnsureResult{}, err
 	}
-	for _, p := range spec.Providers {
-		if err := ValidateProviderSpec(p); err != nil {
-			return EnsureResult{}, err
-		}
+	ws := DeriveWorkspaceName(spec.SandboxID)
+	if err := d.validateExtraMountsForSandbox(spec.ExtraMounts, spec.SandboxID, ws); err != nil {
+		return EnsureResult{}, err
+	}
+	if err := validateProviders(spec.Providers); err != nil {
+		return EnsureResult{}, err
 	}
 	if err := validateLabels(spec.Labels); err != nil {
 		return EnsureResult{}, err
@@ -823,14 +1024,15 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 		return EnsureResult{}, err
 	}
 
-	ws := DeriveWorkspaceName(spec.SandboxID)
-
 	existing, err := d.inspector.Inspect(ctx, ws)
 	if err == nil {
-		if err := verifyContainerInspectWithAllowlist(existing, d.allowedBindSourcePrefixes); err != nil {
+		if err := verifyContainerInspectForSandbox(existing, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 			return EnsureResult{}, err
 		}
 		if err := verifyDataVolumeMount(existing.Mounts, dataVol); err != nil {
+			return EnsureResult{}, err
+		}
+		if err := verifyTmpfsMount(existing.Mounts, tmpfsBytes); err != nil {
 			return EnsureResult{}, err
 		}
 		for _, p := range spec.Providers {
@@ -843,10 +1045,16 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 			if err != nil {
 				return EnsureResult{}, fmt.Errorf("sandbox ensure post-provider inspect %q: %w", ws, err)
 			}
-			if err := verifyContainerInspectWithAllowlist(existing, d.allowedBindSourcePrefixes); err != nil {
+			if err := verifyContainerInspectForSandbox(existing, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 				return EnsureResult{}, err
 			}
 			if err := verifyDataVolumeMount(existing.Mounts, dataVol); err != nil {
+				return EnsureResult{}, err
+			}
+			if err := verifyTmpfsMount(existing.Mounts, tmpfsBytes); err != nil {
+				return EnsureResult{}, err
+			}
+			if err := verifyExpectedProviders(existing.Providers, spec.Providers); err != nil {
 				return EnsureResult{}, err
 			}
 		}
@@ -870,7 +1078,7 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 		"--swap-bytes", strconv.FormatInt(MaxSwapBytes, 10),
 		"--pids-limit", strconv.FormatInt(limits.PidsLimit, 10),
 		"--no-gpu",
-		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,nodev,size=%d", DefaultTmpfsBytes),
+		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,nodev,size=%d", tmpfsBytes),
 		"--volume", formatDataVolumeFlag(dataVol),
 	)
 	if spec.PolicyPath != "" {
@@ -892,29 +1100,48 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 
 	created, err := d.inspector.Inspect(ctx, ws)
 	if err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return EnsureResult{}, fmt.Errorf("sandbox ensure post-create inspect %q: %w", ws, err)
 	}
-	if err := verifyContainerInspectWithAllowlist(created, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(created, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return EnsureResult{}, err
 	}
 	if err := verifyDataVolumeMount(created.Mounts, dataVol); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
+		return EnsureResult{}, err
+	}
+	if err := verifyTmpfsMount(created.Mounts, tmpfsBytes); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return EnsureResult{}, err
 	}
 
 	if len(spec.Providers) > 0 {
 		for _, p := range spec.Providers {
 			if err := d.attachProviderValidated(ctx, ws, p); err != nil {
+				d.cleanupViolatingSandbox(ctx, ws)
 				return EnsureResult{}, err
 			}
 		}
 		created, err = d.inspector.Inspect(ctx, ws)
 		if err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return EnsureResult{}, fmt.Errorf("sandbox ensure post-provider inspect %q: %w", ws, err)
 		}
-		if err := verifyContainerInspectWithAllowlist(created, d.allowedBindSourcePrefixes); err != nil {
+		if err := verifyContainerInspectForSandbox(created, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return EnsureResult{}, err
 		}
 		if err := verifyDataVolumeMount(created.Mounts, dataVol); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
+			return EnsureResult{}, err
+		}
+		if err := verifyTmpfsMount(created.Mounts, tmpfsBytes); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
+			return EnsureResult{}, err
+		}
+		if err := verifyExpectedProviders(created.Providers, spec.Providers); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return EnsureResult{}, err
 		}
 	}
@@ -941,7 +1168,7 @@ func (d *OpenShellDriver) Start(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyContainerInspectWithAllowlist(before, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(before, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 		return err
 	}
 	if normalizeState(before) == StateRunning {
@@ -957,7 +1184,7 @@ func (d *OpenShellDriver) Start(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox start post-inspect %q: %w", ws, err)
 	}
-	if err := verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(after, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 		return err
 	}
 	if normalizeState(after) != StateRunning {
@@ -992,6 +1219,57 @@ func (d *OpenShellDriver) Stop(ctx context.Context, sandboxID string) error {
 	return nil
 }
 
+// Remove stops (if running) and deletes a sandbox container while preserving
+// its persistent /sandbox/data volume. Remove is idempotent when the sandbox
+// does not exist and does not gate on security inspection so violating or
+// tampered containers can always be cleaned up.
+func (d *OpenShellDriver) Remove(ctx context.Context, sandboxID string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := ValidateSandboxID(sandboxID); err != nil {
+		return err
+	}
+	ws := DeriveWorkspaceName(sandboxID)
+
+	var stopErr error
+	existing, err := d.inspector.Inspect(ctx, ws)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		_, _ = d.run(ctx, d.baseArgs("sandbox", "stop", "--workspace", ws))
+	} else if normalizeState(existing) != StateStopped {
+		_, stopErr = d.run(ctx, d.baseArgs("sandbox", "stop", "--workspace", ws))
+	}
+
+	res, rmErr := d.run(ctx, d.baseArgs("sandbox", "rm", "--workspace", ws))
+	if rmErr != nil {
+		if errors.Is(rmErr, ErrNotFound) || isNotFoundStderr(res.Stderr) {
+			return nil
+		}
+		if stopErr != nil {
+			return fmt.Errorf("sandbox rm %q: %w (prior stop error: %v)", ws, rmErr, stopErr)
+		}
+		return fmt.Errorf("sandbox rm %q: %w", ws, rmErr)
+	}
+	return nil
+}
+
+// cleanupViolatingSandbox issues best-effort stop + rm using a context
+// detached from caller cancellation so containers that fail post-create or
+// post-upgrade inspection are never left running.
+func (d *OpenShellDriver) cleanupViolatingSandbox(ctx context.Context, ws string) {
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), cleanupTimeout)
+	defer cancel()
+	_, _ = d.run(cleanupCtx, d.baseArgs("sandbox", "stop", "--workspace", ws))
+	_, _ = d.run(cleanupCtx, d.baseArgs("sandbox", "rm", "--workspace", ws))
+}
+
 // Upgrade recreates the container from a new base image/policy while strictly
 // preserving the existing /sandbox/data persistent volume mount. It verifies
 // volume custody both before and after the upgrade and fails closed if the
@@ -1017,19 +1295,23 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 	if err != nil {
 		return UpgradeResult{}, err
 	}
-	if err := d.validateExtraMounts(spec.ExtraMounts); err != nil {
+	tmpfsBytes, err := normalizeAndValidateTmpfsBytes(spec.TmpfsBytes, limits.MemoryBytes)
+	if err != nil {
 		return UpgradeResult{}, err
 	}
-	for _, p := range spec.Providers {
-		if err := ValidateProviderSpec(p); err != nil {
-			return UpgradeResult{}, err
-		}
+	ws := DeriveWorkspaceName(spec.SandboxID)
+	if err := d.validateExtraMountsForSandbox(spec.ExtraMounts, spec.SandboxID, ws); err != nil {
+		return UpgradeResult{}, err
+	}
+	if err := validateProviders(spec.Providers); err != nil {
+		return UpgradeResult{}, err
 	}
 	if err := validateLabels(spec.Labels); err != nil {
 		return UpgradeResult{}, err
 	}
-
-	ws := DeriveWorkspaceName(spec.SandboxID)
+	if err := validateGuestEnv(spec.Env); err != nil {
+		return UpgradeResult{}, err
+	}
 
 	before, err := d.inspector.Inspect(ctx, ws)
 	if err != nil {
@@ -1049,7 +1331,7 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 		"--swap-bytes", strconv.FormatInt(MaxSwapBytes, 10),
 		"--pids-limit", strconv.FormatInt(limits.PidsLimit, 10),
 		"--no-gpu",
-		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,nodev,size=%d", DefaultTmpfsBytes),
+		"--tmpfs", fmt.Sprintf("/tmp:rw,noexec,nosuid,nodev,size=%d", tmpfsBytes),
 		"--volume", formatDataVolumeFlag(dataVol),
 	)
 	if spec.PolicyPath != "" {
@@ -1061,6 +1343,9 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 	for _, kv := range sortedMapPairs(spec.Labels) {
 		args = append(args, "--label", kv)
 	}
+	for _, kv := range sortedMapPairs(spec.Env) {
+		args = append(args, "--env", kv)
+	}
 
 	if _, err := d.run(ctx, args); err != nil {
 		return UpgradeResult{}, fmt.Errorf("sandbox upgrade %q: %w", ws, err)
@@ -1068,30 +1353,49 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 
 	after, err := d.inspector.Inspect(ctx, ws)
 	if err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return UpgradeResult{}, fmt.Errorf("sandbox upgrade post-inspect %q: %w", ws, err)
 	}
-	if err := verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(after, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return UpgradeResult{}, err
 	}
 	if err := verifyDataVolumeMount(after.Mounts, dataVol); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
 		return UpgradeResult{}, fmt.Errorf("post-upgrade data mount preservation check failed: %w", err)
+	}
+	if err := verifyTmpfsMount(after.Mounts, tmpfsBytes); err != nil {
+		d.cleanupViolatingSandbox(ctx, ws)
+		return UpgradeResult{}, err
 	}
 
 	if len(spec.Providers) > 0 {
 		for _, p := range spec.Providers {
 			if err := d.attachProviderValidated(ctx, ws, p); err != nil {
+				d.cleanupViolatingSandbox(ctx, ws)
 				return UpgradeResult{}, err
 			}
 		}
 		after, err = d.inspector.Inspect(ctx, ws)
 		if err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return UpgradeResult{}, fmt.Errorf("sandbox upgrade post-provider inspect %q: %w", ws, err)
 		}
-		if err := verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes); err != nil {
+		if err := verifyContainerInspectForSandbox(after, spec.SandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return UpgradeResult{}, err
 		}
 		if err := verifyDataVolumeMount(after.Mounts, dataVol); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
 			return UpgradeResult{}, fmt.Errorf("post-upgrade data mount preservation check failed: %w", err)
+		}
+		if err := verifyTmpfsMount(after.Mounts, tmpfsBytes); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
+			return UpgradeResult{}, err
+		}
+		if err := verifyExpectedProviders(after.Providers, spec.Providers); err != nil {
+			d.cleanupViolatingSandbox(ctx, ws)
+			return UpgradeResult{}, err
 		}
 	}
 
@@ -1121,7 +1425,7 @@ func (d *OpenShellDriver) Inspect(ctx context.Context, sandboxID string) (Sandbo
 	if err != nil {
 		return SandboxStatus{}, err
 	}
-	if err := verifyContainerInspectWithAllowlist(inspected, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(inspected, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 		return SandboxStatus{}, err
 	}
 	return d.toStatus(sandboxID, ws, inspected), nil
@@ -1145,7 +1449,7 @@ func (d *OpenShellDriver) AttachProvider(ctx context.Context, sandboxID string, 
 	if err != nil {
 		return err
 	}
-	if err := verifyContainerInspectWithAllowlist(before, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(before, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 		return err
 	}
 	if err := d.attachProviderValidated(ctx, ws, spec); err != nil {
@@ -1155,7 +1459,10 @@ func (d *OpenShellDriver) AttachProvider(ctx context.Context, sandboxID string, 
 	if err != nil {
 		return fmt.Errorf("attach provider post-inspect %q: %w", ws, err)
 	}
-	return verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes)
+	if err := verifyContainerInspectForSandbox(after, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
+		return err
+	}
+	return verifyExpectedProviders(after.Providers, []ProviderSpec{spec})
 }
 
 func (d *OpenShellDriver) attachProviderValidated(ctx context.Context, ws string, spec ProviderSpec) error {
@@ -1221,7 +1528,7 @@ func (d *OpenShellDriver) Exec(ctx context.Context, sandboxID string, spec ExecS
 	if err != nil {
 		return ExecResult{}, err
 	}
-	if err := verifyContainerInspectWithAllowlist(inspected, d.allowedBindSourcePrefixes); err != nil {
+	if err := verifyContainerInspectForSandbox(inspected, sandboxID, ws, d.allowedBindSourcePrefixes); err != nil {
 		return ExecResult{}, err
 	}
 	if normalizeState(inspected) != StateRunning {
@@ -1278,9 +1585,17 @@ func (d *OpenShellDriver) run(ctx context.Context, args []string) (CommandResult
 }
 
 func (d *OpenShellDriver) validateExtraMounts(mounts []MountSpec) error {
+	return d.validateExtraMountsForSandbox(mounts, "", "")
+}
+
+func (d *OpenShellDriver) validateExtraMountsForSandbox(mounts []MountSpec, sandboxID, ws string) error {
+	mctx := mountValidationContext{
+		extraBindSources: d.allowedBindSourcePrefixes,
+		ownerIDs:         ownerIDsForSandbox(sandboxID, ws),
+	}
 	seen := make(map[string]struct{}, len(mounts))
 	for _, m := range mounts {
-		if err := validateMountWithAllowlist(m, d.allowedBindSourcePrefixes); err != nil {
+		if err := validateMountWithContext(m, mctx); err != nil {
 			return err
 		}
 		cleanDest := path.Clean(m.Destination)
@@ -1294,6 +1609,75 @@ func (d *OpenShellDriver) validateExtraMounts(mounts []MountSpec) error {
 			return fmt.Errorf("%w: duplicate mount destination %q", ErrForbiddenMount, cleanDest)
 		}
 		seen[cleanDest] = struct{}{}
+	}
+	return nil
+}
+
+func validateProviders(providers []ProviderSpec) error {
+	seen := make(map[string]struct{}, len(providers))
+	for _, p := range providers {
+		if err := ValidateProviderSpec(p); err != nil {
+			return err
+		}
+		if _, dup := seen[p.Name]; dup {
+			return fmt.Errorf("%w: duplicate provider %q", ErrInvalidProvider, p.Name)
+		}
+		seen[p.Name] = struct{}{}
+	}
+	return nil
+}
+
+func verifyExpectedProviders(observed []ProviderStatus, expected []ProviderSpec) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	byName := make(map[string]ProviderStatus, len(observed))
+	for _, p := range observed {
+		byName[p.Name] = p
+	}
+	for _, want := range expected {
+		got, ok := byName[want.Name]
+		if !ok {
+			return fmt.Errorf("%w: expected provider %q is missing from inspected sandbox", ErrInvalidProvider, want.Name)
+		}
+		if !got.Attached {
+			return fmt.Errorf("%w: expected provider %q is not attached", ErrInvalidProvider, want.Name)
+		}
+		if got.Protocol != ProviderProtocolREST {
+			return fmt.Errorf("%w: expected provider %q has protocol %q, want %q", ErrInvalidProvider, want.Name, got.Protocol, ProviderProtocolREST)
+		}
+		if got.Enforcement != ProviderEnforcementEnforce {
+			return fmt.Errorf("%w: expected provider %q has enforcement %q, want %q", ErrInvalidProvider, want.Name, got.Enforcement, ProviderEnforcementEnforce)
+		}
+	}
+	return nil
+}
+
+func verifyTmpfsMount(mounts []MountSpec, maxSizeBytes int64) error {
+	var found *MountSpec
+	for i := range mounts {
+		cleanDest, err := cleanStrictMountPath(mounts[i].Destination)
+		if err != nil {
+			continue
+		}
+		if cleanDest == "/tmp" {
+			if found != nil {
+				return fmt.Errorf("%w: duplicate mount at /tmp", ErrForbiddenMount)
+			}
+			found = &mounts[i]
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("%w: required noexec tmpfs mount /tmp is missing", ErrForbiddenMount)
+	}
+	if found.Type != MountTypeTmpfs {
+		return fmt.Errorf("%w: /tmp must be a tmpfs mount, got type %q", ErrForbiddenMount, found.Type)
+	}
+	if !found.NoExec || !found.NoSUID || !found.NoDev {
+		return fmt.Errorf("%w: /tmp tmpfs mount must enforce noexec,nosuid,nodev (got noexec=%t nosuid=%t nodev=%t)", ErrForbiddenMount, found.NoExec, found.NoSUID, found.NoDev)
+	}
+	if found.SizeBytes <= 0 || found.SizeBytes > maxSizeBytes {
+		return fmt.Errorf("%w: /tmp tmpfs size_bytes %d must be in (0, %d]", ErrForbiddenMount, found.SizeBytes, maxSizeBytes)
 	}
 	return nil
 }
@@ -1336,8 +1720,10 @@ func verifyDataVolumeMount(mounts []MountSpec, want DataVolumeSpec) error {
 			continue
 		}
 		if cleanDest == DataMountDestination {
+			if found != nil {
+				return fmt.Errorf("%w: duplicate mount at %s", ErrForbiddenMount, DataMountDestination)
+			}
 			found = &mounts[i]
-			break
 		}
 	}
 	if found == nil {
@@ -1349,13 +1735,46 @@ func verifyDataVolumeMount(mounts []MountSpec, want DataVolumeSpec) error {
 	if found.ReadOnly {
 		return fmt.Errorf("%w: %s persistent volume mount must be writable", ErrForbiddenMount, DataMountDestination)
 	}
-	if found.Name != want.VolumeName && found.Source != want.VolumeName {
-		return fmt.Errorf("%w: %s volume mismatch: got name=%q source=%q, want %q", ErrForbiddenMount, DataMountDestination, found.Name, found.Source, want.VolumeName)
+	if found.Name != "" && found.Name != want.VolumeName {
+		return fmt.Errorf("%w: %s volume name mismatch: got %q, want %q", ErrForbiddenMount, DataMountDestination, found.Name, want.VolumeName)
+	}
+	if err := verifyDataVolumeSource(found.Source, want); err != nil {
+		return err
 	}
 	if want.Subpath != "" && found.Subpath != "" && found.Subpath != want.Subpath {
 		return fmt.Errorf("%w: %s volume subpath mismatch: got %q, want %q", ErrForbiddenMount, DataMountDestination, found.Subpath, want.Subpath)
 	}
 	return nil
+}
+
+func verifyDataVolumeSource(source string, want DataVolumeSpec) error {
+	if strings.TrimSpace(source) == "" {
+		return fmt.Errorf("%w: %s volume source is empty", ErrForbiddenMount, DataMountDestination)
+	}
+	if want.Source != "" {
+		cleanSrc, err := cleanStrictMountPath(source)
+		if err != nil {
+			return fmt.Errorf("%w: %s volume source %q is invalid: %v", ErrForbiddenMount, DataMountDestination, source, err)
+		}
+		if cleanSrc != want.Source {
+			return fmt.Errorf("%w: %s volume source mismatch: got %q, want %q", ErrForbiddenMount, DataMountDestination, cleanSrc, want.Source)
+		}
+		return nil
+	}
+	if source == want.VolumeName {
+		return nil
+	}
+	cleanSrc, err := cleanStrictMountPath(source)
+	if err != nil {
+		return fmt.Errorf("%w: %s volume source %q is invalid: %v", ErrForbiddenMount, DataMountDestination, source, err)
+	}
+	if isSensitiveHostPath(cleanSrc) {
+		return fmt.Errorf("%w: %s volume source %q points to sensitive host path", ErrForbiddenMount, DataMountDestination, cleanSrc)
+	}
+	if strings.HasSuffix(cleanSrc, "/volumes/"+want.VolumeName+"/_data") {
+		return nil
+	}
+	return fmt.Errorf("%w: %s volume source %q does not match expected volume %q", ErrForbiddenMount, DataMountDestination, cleanSrc, want.VolumeName)
 }
 
 func normalizeState(in ContainerInspect) State {
@@ -1400,6 +1819,9 @@ func formatMountFlag(m MountSpec) string {
 		}
 	case MountTypeTmpfs:
 		parts = append(parts, "dst="+path.Clean(m.Destination))
+		if m.SizeBytes > 0 {
+			parts = append(parts, "tmpfs-size="+strconv.FormatInt(m.SizeBytes, 10))
+		}
 	default:
 		parts = append(parts, "dst="+path.Clean(m.Destination))
 	}
@@ -1575,23 +1997,114 @@ type dockerInspectRecord struct {
 		Image string `json:"Image"`
 	} `json:"Config"`
 	HostConfig *struct {
-		NanoCPUs       int64           `json:"NanoCpus"`
-		CPUQuota       int64           `json:"CpuQuota"`
-		CPUPeriod      int64           `json:"CpuPeriod"`
-		Memory         int64           `json:"Memory"`
-		MemorySwap     int64           `json:"MemorySwap"`
-		PidsLimit      int64           `json:"PidsLimit"`
-		Privileged     bool            `json:"Privileged"`
-		DeviceRequests []DeviceRequest `json:"DeviceRequests"`
-		Devices        []DeviceMapping `json:"Devices"`
+		NanoCPUs       int64             `json:"NanoCpus"`
+		CPUQuota       int64             `json:"CpuQuota"`
+		CPUPeriod      int64             `json:"CpuPeriod"`
+		Memory         int64             `json:"Memory"`
+		MemorySwap     int64             `json:"MemorySwap"`
+		PidsLimit      int64             `json:"PidsLimit"`
+		Privileged     bool              `json:"Privileged"`
+		DeviceRequests []DeviceRequest   `json:"DeviceRequests"`
+		Devices        []DeviceMapping   `json:"Devices"`
+		Tmpfs          map[string]string `json:"Tmpfs"`
+		Mounts         []struct {
+			Type         string `json:"Type"`
+			Source       string `json:"Source"`
+			Target       string `json:"Target"`
+			ReadOnly     bool   `json:"ReadOnly"`
+			TmpfsOptions *struct {
+				SizeBytes int64      `json:"SizeBytes"`
+				Options   [][]string `json:"Options"`
+			} `json:"TmpfsOptions"`
+		} `json:"Mounts"`
 	} `json:"HostConfig"`
 	Mounts []struct {
 		Type        string `json:"Type"`
 		Name        string `json:"Name"`
 		Source      string `json:"Source"`
 		Destination string `json:"Destination"`
+		Mode        string `json:"Mode"`
 		RW          bool   `json:"RW"`
 	} `json:"Mounts"`
+}
+
+func parseTmpfsOptionString(opts string, dst *MountSpec) {
+	for _, rawTok := range strings.Split(opts, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" {
+			continue
+		}
+		lower := strings.ToLower(tok)
+		switch {
+		case lower == "noexec":
+			dst.NoExec = true
+		case lower == "nosuid":
+			dst.NoSUID = true
+		case lower == "nodev":
+			dst.NoDev = true
+		case lower == "ro" || lower == "readonly":
+			dst.ReadOnly = true
+		case lower == "rw":
+			dst.ReadOnly = false
+		case strings.HasPrefix(lower, "size="):
+			if sz, ok := parseByteSize(strings.TrimPrefix(lower, "size=")); ok {
+				dst.SizeBytes = sz
+			}
+		}
+	}
+}
+
+func parseByteSize(raw string) (int64, bool) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, false
+	}
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "gib"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "gib")
+	case strings.HasSuffix(s, "mib"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "mib")
+	case strings.HasSuffix(s, "kib"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(s, "kib")
+	case strings.HasSuffix(s, "gi"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "gi")
+	case strings.HasSuffix(s, "mi"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "mi")
+	case strings.HasSuffix(s, "ki"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(s, "ki")
+	case strings.HasSuffix(s, "gb"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "gb")
+	case strings.HasSuffix(s, "mb"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "mb")
+	case strings.HasSuffix(s, "kb"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(s, "kb")
+	case strings.HasSuffix(s, "g"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "g")
+	case strings.HasSuffix(s, "m"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "k"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "b"):
+		s = strings.TrimSuffix(s, "b")
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
+		return 0, false
+	}
+	return n * mult, true
 }
 
 // ParseContainerInspectJSON parses either canonical ContainerInspect JSON or
@@ -1641,13 +2154,82 @@ func ParseContainerInspectJSON(raw []byte) (ContainerInspect, error) {
 		}
 
 		mounts := make([]MountSpec, len(dockerRec.Mounts))
+		tmpfsIdx := make(map[string]int)
 		for i, m := range dockerRec.Mounts {
-			mounts[i] = MountSpec{
+			ms := MountSpec{
 				Type:        MountType(strings.ToLower(m.Type)),
 				Name:        m.Name,
 				Source:      m.Source,
 				Destination: m.Destination,
 				ReadOnly:    !m.RW,
+			}
+			if ms.Type == MountTypeTmpfs {
+				parseTmpfsOptionString(m.Mode, &ms)
+				if ms.Destination != "" {
+					tmpfsIdx[path.Clean(ms.Destination)] = i
+				}
+			}
+			mounts[i] = ms
+		}
+
+		if len(hc.Tmpfs) > 0 {
+			tmpfsDests := make([]string, 0, len(hc.Tmpfs))
+			for dst := range hc.Tmpfs {
+				tmpfsDests = append(tmpfsDests, dst)
+			}
+			sort.Strings(tmpfsDests)
+			for _, dst := range tmpfsDests {
+				opts := hc.Tmpfs[dst]
+				key := dst
+				if key != "" {
+					key = path.Clean(key)
+				}
+				if idx, ok := tmpfsIdx[key]; ok {
+					parseTmpfsOptionString(opts, &mounts[idx])
+				} else {
+					ms := MountSpec{
+						Type:        MountTypeTmpfs,
+						Destination: dst,
+					}
+					parseTmpfsOptionString(opts, &ms)
+					tmpfsIdx[key] = len(mounts)
+					mounts = append(mounts, ms)
+				}
+			}
+		}
+
+		for _, hm := range hc.Mounts {
+			if MountType(strings.ToLower(hm.Type)) != MountTypeTmpfs {
+				continue
+			}
+			key := hm.Target
+			if key != "" {
+				key = path.Clean(key)
+			}
+			var target *MountSpec
+			if idx, ok := tmpfsIdx[key]; ok {
+				target = &mounts[idx]
+			} else {
+				mounts = append(mounts, MountSpec{
+					Type:        MountTypeTmpfs,
+					Destination: hm.Target,
+					ReadOnly:    hm.ReadOnly,
+				})
+				tmpfsIdx[key] = len(mounts) - 1
+				target = &mounts[len(mounts)-1]
+			}
+			if hm.TmpfsOptions != nil {
+				if hm.TmpfsOptions.SizeBytes > 0 {
+					target.SizeBytes = hm.TmpfsOptions.SizeBytes
+				}
+				for _, optPair := range hm.TmpfsOptions.Options {
+					switch len(optPair) {
+					case 1:
+						parseTmpfsOptionString(optPair[0], target)
+					case 2:
+						parseTmpfsOptionString(optPair[0]+"="+optPair[1], target)
+					}
+				}
 			}
 		}
 
