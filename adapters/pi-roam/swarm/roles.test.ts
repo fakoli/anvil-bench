@@ -491,3 +491,206 @@ describe("roles.ts — idempotent auto-created SwarmBoard on PRD init", () => {
     );
   });
 });
+
+describe("roles.ts — R1 review regressions (F001, F002, F004, F005)", () => {
+  it("F001: hireInheritedMember enforces read-only workspaceMode and policy budget.allowedProviders", () => {
+    const store = new SwarmStore();
+    const registry = new RoleInheritanceRegistry(store);
+    const { boardId } = registry.ensurePrdBoard({
+      projectId: "proj-demo",
+      prdId: "PRD-f001",
+    });
+    assert.ok(boardId);
+
+    // Read-only standing roles cannot be hired into writable branch/share worktrees
+    for (const roleId of READ_ONLY_STANDING_ROLE_IDS) {
+      for (const badMode of ["branch", "share"] as const) {
+        assert.throws(
+          () =>
+            registry.hireInheritedMember({
+              boardId,
+              name: `${roleId}-${badMode}`,
+              roleId,
+              workspaceMode: badMode,
+            }),
+          (err: unknown) =>
+            err instanceof RoleOverrideError &&
+            err.code === "READ_ONLY_WORKSPACE_ESCALATION",
+        );
+      }
+    }
+
+    // Caller-supplied budget.allowedProviders outside policy.allowedProviders is rejected
+    assert.throws(
+      () =>
+        registry.hireInheritedMember({
+          boardId,
+          name: "impl-1",
+          roleId: "implementer",
+          budget: { allowedProviders: ["anvil", "openrouter"] },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "PROVIDER_NOT_ALLOWED",
+    );
+
+    // Valid implementer hire in share mode succeeds
+    const impl = registry.hireInheritedMember({
+      boardId,
+      name: "impl-1",
+      roleId: "implementer",
+      workspaceMode: "share",
+    });
+    assert.equal(impl.workspaceMode, "share");
+    assert.equal(impl.roleSource, ROLE_SOURCE_ANVIL_STATE);
+  });
+
+  it("F002: explicit swarm meteredOptIn=false and explicit hire-time metered model do not inherit project consent", () => {
+    const meteredPolicy = {
+      ...createDefaultPolicyConfig(),
+      allowedProviders: ["anvil", "openrouter"],
+      meteredProviders: ["openrouter"],
+      requireOptInForMetered: true,
+    };
+    const baseImpl = createStandingRoleBlueprint("implementer", meteredPolicy);
+
+    // Explicit swarm opt-out (meteredOptIn: false) must beat inherited project meteredOptIn: true
+    assert.throws(
+      () =>
+        resolveRoleOverrides(baseImpl, {
+          policy: meteredPolicy,
+          projectOverride: {
+            model: "openrouter/model-a",
+            budget: { allowedProviders: ["anvil", "openrouter"] },
+            meteredOptIn: true,
+          },
+          swarmOverride: {
+            meteredOptIn: false,
+          },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "METERED_PROVIDER_OPT_IN_REQUIRED",
+    );
+
+    // Explicit hire-time metered model must require explicit hire-time meteredOptIn: true
+    const store = new SwarmStore({ policy: meteredPolicy });
+    const registry = new RoleInheritanceRegistry(store);
+    const { boardId } = registry.ensurePrdBoard({
+      projectId: "proj-demo",
+      prdId: "PRD-f002",
+    });
+    assert.ok(boardId);
+
+    registry.setProjectOverride("implementer", {
+      model: "openrouter/model-a",
+      budget: { allowedProviders: ["anvil", "openrouter"] },
+      meteredOptIn: true,
+    });
+
+    assert.throws(
+      () =>
+        registry.hireInheritedMember({
+          boardId,
+          name: "impl-unconsented",
+          roleId: "implementer",
+          model: "openrouter/model-b",
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "METERED_PROVIDER_OPT_IN_REQUIRED",
+    );
+
+    // With explicit hire-time opt-in, hiring succeeds
+    const consented = registry.hireInheritedMember({
+      boardId,
+      name: "impl-consented",
+      roleId: "implementer",
+      model: "openrouter/model-b",
+      meteredOptIn: true,
+    });
+    assert.equal(consented.model, "openrouter/model-b");
+  });
+
+  it("F004: buildPrdBoardId is injective across colons/percent and bounded <= 128 chars for max-length IDs", () => {
+    const idA = buildPrdBoardId("a", "b:c");
+    const idB = buildPrdBoardId("a:b", "c");
+    const idC = buildPrdBoardId("a%3Ab", "c");
+    assert.notEqual(idA, idB);
+    assert.notEqual(idB, idC);
+    assert.notEqual(idA, idC);
+
+    const longProj = "p".repeat(64);
+    const longPrd1 = "q".repeat(63) + "1";
+    const longPrd2 = "q".repeat(63) + "2";
+    const longId1 = buildPrdBoardId(longProj, longPrd1);
+    const longId2 = buildPrdBoardId(longProj, longPrd2);
+    assert.ok(longId1.length <= 128);
+    assert.ok(longId2.length <= 128);
+    assert.notEqual(longId1, longId2);
+
+    // Two distinct max-length PRDs both create distinct boards in SwarmStore
+    const store = new SwarmStore();
+    const res1 = ensurePrdSwarmBoard(store, {
+      projectId: longProj,
+      prdId: longPrd1,
+    });
+    const res2 = ensurePrdSwarmBoard(store, {
+      projectId: longProj,
+      prdId: longPrd2,
+    });
+    assert.equal(res1.created, true);
+    assert.equal(res2.created, true);
+    assert.notEqual(res1.boardId, res2.boardId);
+    assert.equal(store.listBoards().length, 2);
+  });
+
+  it("F005: clearProjectOverride revalidates dependent swarm overrides fail closed", () => {
+    const meteredPolicy = {
+      ...createDefaultPolicyConfig(),
+      allowedProviders: ["anvil", "openrouter"],
+      meteredProviders: ["openrouter"],
+      requireOptInForMetered: true,
+    };
+    const store = new SwarmStore({ policy: meteredPolicy });
+    const registry = new RoleInheritanceRegistry(store);
+    const { boardId } = registry.ensurePrdBoard({
+      projectId: "proj-demo",
+      prdId: "PRD-f005",
+    });
+    assert.ok(boardId);
+
+    // Base role budget only allows ["anvil"]; project override adds "openrouter"
+    const baseImpl = store.getRole("implementer")!;
+    store.putRole({
+      ...baseImpl,
+      budget: { ...baseImpl.budget, allowedProviders: ["anvil"] },
+    });
+    registry.setProjectOverride("implementer", {
+      budget: { allowedProviders: ["anvil", "openrouter"] },
+    });
+    // Swarm override selects an openrouter model relying on project budget allowlist
+    registry.setSwarmOverride(boardId, "implementer", {
+      model: "openrouter/model-a",
+      meteredOptIn: true,
+    });
+
+    // Clearing project override must fail closed instead of leaving swarm override broken
+    assert.throws(
+      () => registry.clearProjectOverride("implementer"),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "ROLE_PROVIDER_NOT_ALLOWED",
+    );
+    assert.ok(registry.getProjectOverride("implementer"));
+    assert.equal(
+      registry.resolveRole("implementer", boardId).role.model,
+      "openrouter/model-a",
+    );
+
+    // Once swarm override is cleared, clearing project override succeeds cleanly
+    assert.equal(registry.clearSwarmOverride(boardId, "implementer"), true);
+    assert.equal(registry.clearProjectOverride("implementer"), true);
+    assert.equal(registry.getProjectOverride("implementer"), undefined);
+  });
+});

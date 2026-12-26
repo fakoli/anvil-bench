@@ -7,10 +7,13 @@
  * no TypeScript enums or parameter properties).
  */
 
+import { createHash } from "node:crypto";
+
 import {
   CONTRACT_LIMITS,
   ROLE_SOURCE_ANVIL_STATE,
   assertAnvilStateLink,
+  assertRoleBudget,
   assertRoleSpec,
 } from "./contract.ts";
 import type {
@@ -303,17 +306,10 @@ export function isReadOnlyStandingRoleId(
   return READ_ONLY_ROLE_ID_SET.has(roleId);
 }
 
-/**
- * Builds a single standing `anvil.state` role blueprint for the given
- * `roleId`, inheriting defaults (`defaultModel`, `allowedProviders`,
- * `defaultMaxTokens`, `defaultOnLimit`, `monitorIntervalSeconds`) from
- * `policy`.
- */
-export function createStandingRoleBlueprint(
+function buildStandingRoleBlueprint(
   roleId: StandingRoleId,
-  policy: PolicyConfig = DEFAULT_POLICY_CONFIG,
+  resolved: ResolvedPolicyConfig,
 ): RoleSpec {
-  const resolved: ResolvedPolicyConfig = assertPolicyEnforceable(policy);
   const budget = createDefaultRoleBudget(resolved);
   const monitorInterval = resolved.monitorIntervalSeconds;
 
@@ -392,6 +388,20 @@ export function createStandingRoleBlueprint(
 }
 
 /**
+ * Builds a single standing `anvil.state` role blueprint for the given
+ * `roleId`, inheriting defaults (`defaultModel`, `allowedProviders`,
+ * `defaultMaxTokens`, `defaultOnLimit`, `monitorIntervalSeconds`) from
+ * `policy`.
+ */
+export function createStandingRoleBlueprint(
+  roleId: StandingRoleId,
+  policy: PolicyConfig = DEFAULT_POLICY_CONFIG,
+): RoleSpec {
+  const resolved: ResolvedPolicyConfig = assertPolicyEnforceable(policy);
+  return buildStandingRoleBlueprint(roleId, resolved);
+}
+
+/**
  * Contributes all four standing `anvil.state` role blueprints (`prd-lead`,
  * `implementer`, `verifier`, `monitor`) derived from `policy`.
  */
@@ -400,7 +410,7 @@ export function createStandingRoles(
 ): RoleSpec[] {
   const resolved = assertPolicyEnforceable(policy);
   return STANDING_ROLE_IDS.map((roleId) =>
-    createStandingRoleBlueprint(roleId, resolved),
+    buildStandingRoleBlueprint(roleId, resolved),
   );
 }
 
@@ -600,6 +610,30 @@ function assertBudgetProvidersWithinPolicy(
   }
 }
 
+function resolveEffectiveMeteredOptIn(
+  projectOverride?: RoleFieldOverride,
+  swarmOverride?: RoleFieldOverride,
+  hireInput?: { model?: string | null; meteredOptIn?: boolean },
+): boolean {
+  if (hireInput !== undefined) {
+    if (hireInput.meteredOptIn !== undefined) {
+      return hireInput.meteredOptIn === true;
+    }
+    if (hireInput.model !== undefined) {
+      return false;
+    }
+  }
+
+  if (swarmOverride?.meteredOptIn !== undefined) {
+    return swarmOverride.meteredOptIn === true;
+  }
+  if (swarmOverride?.model !== undefined) {
+    return false;
+  }
+
+  return projectOverride?.meteredOptIn === true;
+}
+
 /**
  * Resolves a base `RoleSpec` with optional project-level and swarm-level
  * single-field overrides without mutating or duplicating `baseRole`.
@@ -646,11 +680,10 @@ export function resolveRoleOverrides(
   assertReadOnlyPostureIntact(baseRole, current);
   assertBudgetProvidersWithinPolicy(current.budget, policy);
 
-  const meteredOptIn =
-    options.swarmOverride?.model !== undefined
-      ? options.swarmOverride.meteredOptIn === true
-      : options.swarmOverride?.meteredOptIn === true ||
-        options.projectOverride?.meteredOptIn === true;
+  const meteredOptIn = resolveEffectiveMeteredOptIn(
+    options.projectOverride,
+    options.swarmOverride,
+  );
 
   const modelToCheck = current.model ?? policy.defaultModel;
   assertModelAllowed(modelToCheck, policy, {
@@ -680,8 +713,13 @@ export function resolveRoleOverrides(
   };
 }
 
+function encodeBoardIdSegment(segment: string): string {
+  return segment.replace(/%/g, "%25").replace(/:/g, "%3A");
+}
+
 /**
- * Builds a deterministic, contract-valid board identifier for a PRD.
+ * Builds an injective, deterministic, contract-valid board identifier
+ * (`<= 128` chars) for a `(projectId, prdId)` pair.
  */
 export function buildPrdBoardId(projectId: string, prdId: string): string {
   const trimmedProject = typeof projectId === "string" ? projectId.trim() : "";
@@ -697,14 +735,19 @@ export function buildPrdBoardId(projectId: string, prdId: string): string {
       "projectId and prdId must be non-empty trimmed strings",
     );
   }
-  const boardId = `prd:${trimmedProject}:${trimmedPrd}`;
-  if (boardId.length > MAX_BOARD_ID_LEN) {
-    throw new RoleOverrideError(
-      "INVALID_PRD_INIT_INPUT",
-      `Derived boardId length ${boardId.length} exceeds maximum ${MAX_BOARD_ID_LEN}`,
-    );
+  const encodedProject = encodeBoardIdSegment(trimmedProject);
+  const encodedPrd = encodeBoardIdSegment(trimmedPrd);
+  const candidate = `prd:${encodedProject}:${encodedPrd}`;
+  if (candidate.length <= MAX_BOARD_ID_LEN) {
+    return candidate;
   }
-  return boardId;
+  const digest = createHash("sha256")
+    .update(`${trimmedProject.length}:${trimmedProject}:${trimmedPrd}`)
+    .digest("hex")
+    .slice(0, 24);
+  const suffix = `~${digest}`;
+  const prefixLen = MAX_BOARD_ID_LEN - suffix.length;
+  return `${candidate.slice(0, prefixLen)}${suffix}`;
 }
 
 /**
@@ -896,6 +939,22 @@ export class RoleInheritanceRegistry {
   }
 
   clearProjectOverride(roleId: string): boolean {
+    if (!this.#projectOverrides.has(roleId)) {
+      return false;
+    }
+    const base = this.#store.getRole(roleId);
+    if (base) {
+      const policy = this.#store.getPolicy();
+      for (const [, roleMap] of this.#swarmOverrides.entries()) {
+        const swarmOverride = roleMap.get(roleId);
+        if (swarmOverride !== undefined) {
+          resolveRoleOverrides(base, {
+            policy,
+            swarmOverride,
+          });
+        }
+      }
+    }
     return this.#projectOverrides.delete(roleId);
   }
 
@@ -952,25 +1011,34 @@ export class RoleInheritanceRegistry {
     return deleted;
   }
 
-  resolveRole(roleId: string, boardId?: string): ResolvedRole {
-    const base = this.#requireBaseRole(roleId);
-    const projectOverride = this.#projectOverrides.get(roleId);
+  #resolveBaseRole(
+    base: RoleSpec,
+    policy: ResolvedPolicyConfig,
+    boardId?: string,
+  ): ResolvedRole {
+    const projectOverride = this.#projectOverrides.get(base.roleId);
     const swarmOverride =
       boardId !== undefined
-        ? this.#swarmOverrides.get(boardId)?.get(roleId)
+        ? this.#swarmOverrides.get(boardId)?.get(base.roleId)
         : undefined;
 
     return resolveRoleOverrides(base, {
-      policy: this.#store.getPolicy(),
+      policy,
       projectOverride,
       swarmOverride,
     });
   }
 
+  resolveRole(roleId: string, boardId?: string): ResolvedRole {
+    const base = this.#requireBaseRole(roleId);
+    return this.#resolveBaseRole(base, this.#store.getPolicy(), boardId);
+  }
+
   listResolvedRoles(boardId?: string): ResolvedRole[] {
+    const policy = this.#store.getPolicy();
     return this.#store
       .listRoles()
-      .map((role) => this.resolveRole(role.roleId, boardId));
+      .map((role) => this.#resolveBaseRole(role, policy, boardId));
   }
 
   ensurePrdBoard(input: PrdBoardInitInput): PrdBoardInitResult {
@@ -978,24 +1046,56 @@ export class RoleInheritanceRegistry {
   }
 
   hireInheritedMember(input: HireInheritedMemberInput): SwarmMember {
-    const resolved = this.resolveRole(input.roleId, input.boardId);
+    const base = this.#requireBaseRole(input.roleId);
+    const policy = this.#store.getPolicy();
+    const resolved = this.#resolveBaseRole(base, policy, input.boardId);
     const projectOverride = this.#projectOverrides.get(input.roleId);
     const swarmOverride = this.#swarmOverrides
       .get(input.boardId)
       ?.get(input.roleId);
 
-    const inheritedMeteredOptIn =
-      input.meteredOptIn !== undefined
-        ? input.meteredOptIn
-        : swarmOverride?.model !== undefined
-          ? swarmOverride.meteredOptIn === true
-          : swarmOverride?.meteredOptIn === true ||
-            projectOverride?.meteredOptIn === true;
+    const effectiveWorkspaceMode =
+      input.workspaceMode ?? resolved.role.workspaceMode;
+    assertReadOnlyPostureIntact(base, {
+      ...resolved.role,
+      workspaceMode: effectiveWorkspaceMode,
+    });
+
+    const effectiveBudget = assertRoleBudget({
+      allowedProviders:
+        input.budget?.allowedProviders !== undefined
+          ? [...input.budget.allowedProviders]
+          : [...resolved.role.budget.allowedProviders],
+      maxTokens: input.budget?.maxTokens ?? resolved.role.budget.maxTokens,
+      onLimit: input.budget?.onLimit ?? resolved.role.budget.onLimit,
+    });
+    assertBudgetProvidersWithinPolicy(effectiveBudget, policy);
+
+    const effectiveMeteredOptIn = resolveEffectiveMeteredOptIn(
+      projectOverride,
+      swarmOverride,
+      {
+        model: input.model,
+        meteredOptIn: input.meteredOptIn,
+      },
+    );
+
+    const effectiveModel =
+      input.model !== undefined ? input.model : resolved.role.model;
+    if (effectiveModel !== null) {
+      assertModelAllowed(effectiveModel, policy, {
+        budget: effectiveBudget,
+        meteredOptIn: effectiveMeteredOptIn,
+      });
+    }
 
     return this.#store.hireMember({
       ...input,
       roleSpec: resolved.role,
-      meteredOptIn: inheritedMeteredOptIn,
+      workspaceMode: effectiveWorkspaceMode,
+      budget: effectiveBudget,
+      model: effectiveModel,
+      meteredOptIn: effectiveMeteredOptIn,
     });
   }
 }
