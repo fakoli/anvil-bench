@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { KeyObject } from "node:crypto";
 
@@ -19,9 +20,15 @@ export const MAX_UNIX_TIMESTAMP = 253402300799; // 9999-12-31T23:59:59Z
 
 export const DEFAULT_PUBLIC_KEY_PATH = "/etc/pi/roam-proxy.pub";
 export const DEFAULT_SANDBOX_CONFIG_PATH = "/etc/pi/sandbox.json";
+export const DEFAULT_ACCESS_STORE_PATH =
+  "/sandbox/data/d/anvil-connect-access.json";
+export const DEFAULT_THEME_CSS_PATH =
+  "/etc/pi/plugins/anvil-bench-shell/theme.css";
+export const MAX_POST_BODY_BYTES = 4 * 1024;
 export const PROVIDER_ID = "anvil-connect";
 export const SIGN_IN_PREFIX = "/_pi-roam/sign-in/anvil-connect/";
 export const REDEEM_PATH = "/_pi-roam/sign-in/anvil-connect/redeem";
+export const THEME_CSS_PATH = "/_pi-roam/plugins/anvil-bench-shell/theme.css";
 
 export const ARI1_REQUIRED_CLAIMS = [
   "v",
@@ -48,6 +55,12 @@ const SANDBOX_ALLOWED_KEYS = [
 
 const MAX_PUBLIC_KEY_FILE_BYTES = 16 * 1024;
 const MAX_SANDBOX_CONFIG_FILE_BYTES = 64 * 1024;
+const MAX_ACCESS_STORE_FILE_BYTES = 1024 * 1024;
+const MAX_THEME_CSS_FILE_BYTES = 256 * 1024;
+const BUNDLED_THEME_CSS_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../plugins/anvil-bench-shell/theme.css",
+);
 const ED25519_SPKI_DER_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const PRINCIPAL_RE = /^human:[0-9a-f]{64}$/;
 const LOWER_HEX_32_RE = /^[0-9a-f]{32}$/;
@@ -82,6 +95,7 @@ export type AriErrorCode =
   | "admin_only_role_required"
   | "invites_disabled"
   | "invalid_invite"
+  | "payload_too_large"
   | "method_not_allowed"
   | "not_found";
 
@@ -183,6 +197,8 @@ export interface Ari1VerifierConfig {
 export interface AnvilConnectOptions {
   publicKeyPath?: string;
   sandboxConfigPath?: string;
+  accessStorePath?: string;
+  themeCssPath?: string;
   publicKeyPem?: string | Buffer;
   sandboxConfig?: SandboxConfig;
   accessStore?: AccessStore;
@@ -1036,7 +1052,11 @@ function validatePublicOrigin(origin: string): string {
       500,
     );
   }
-  if (parsed.hostname.toLowerCase() === "localhost") {
+  const normalizedHostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    normalizedHostname === "localhost" ||
+    normalizedHostname.endsWith(".localhost")
+  ) {
     throw new AriVerificationError(
       "invalid_config",
       "public_origin must not use localhost",
@@ -1701,6 +1721,14 @@ export class InMemoryAccessStore implements AccessStore {
     return rec ? rec.role : null;
   }
 
+  listCollaborators(): CollaboratorRecord[] {
+    return Array.from(this.collaborators.values(), (rec) => ({ ...rec }));
+  }
+
+  listInvites(): InviteRecord[] {
+    return this.invites.map((inv) => ({ ...inv }));
+  }
+
   redeemInvite(token: string, claims: Ari1Claims): InviteRedemptionResult {
     if (!isSafeInviteToken(token)) {
       return { ok: false, error: "invalid invite token" };
@@ -1736,6 +1764,655 @@ export class InMemoryAccessStore implements AccessStore {
       redeemed_at_ms: nowMs,
     });
     return { ok: true, role: matched.role };
+  }
+}
+
+interface PersistedAccessStoreV1 {
+  v: 1;
+  sandbox_id: string;
+  collaborators: CollaboratorRecord[];
+  invites: InviteRecord[];
+}
+
+function validateFilePathSyntax(filePath: string): string {
+  if (
+    typeof filePath !== "string" ||
+    filePath.trim().length === 0 ||
+    filePath.includes("\0")
+  ) {
+    throw new AriVerificationError(
+      "invalid_config",
+      "invalid file path",
+      500,
+    );
+  }
+  if (filePath.endsWith(path.sep)) {
+    throw new AriVerificationError(
+      "invalid_config",
+      "file path must not reference a directory",
+      500,
+    );
+  }
+  if (filePath.split(/[\\/]/).includes("..")) {
+    throw new AriVerificationError(
+      "invalid_config",
+      "file path must not contain traversal segments",
+      500,
+    );
+  }
+  return path.isAbsolute(filePath)
+    ? filePath
+    : path.resolve(process.cwd(), filePath);
+}
+
+function assertNoSymlinkPath(
+  filePath: string,
+  allowMissing: boolean,
+): { resolvedPath: string; exists: boolean } {
+  const resolvedPath = validateFilePathSyntax(filePath);
+  const parts = resolvedPath.split(path.sep).filter((p) => p.length > 0);
+  let cursor = path.sep;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = path.join(cursor, parts[i]);
+    const isLeaf = i === parts.length - 1;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" && allowMissing) {
+        return { resolvedPath, exists: false };
+      }
+      throw new AriVerificationError(
+        "invalid_config",
+        `cannot stat path "${filePath}": ${(err as Error).message}`,
+        500,
+      );
+    }
+    if (st.isSymbolicLink()) {
+      throw new AriVerificationError(
+        "symlink_forbidden",
+        `symlink path is forbidden: ${cursor}`,
+        500,
+      );
+    }
+    if (isLeaf) {
+      if (!st.isFile()) {
+        throw new AriVerificationError(
+          "invalid_config",
+          `path is not a regular file: ${filePath}`,
+          500,
+        );
+      }
+    } else if (!st.isDirectory()) {
+      throw new AriVerificationError(
+        "invalid_config",
+        `ancestor path is not a directory: ${cursor}`,
+        500,
+      );
+    }
+  }
+  return { resolvedPath, exists: true };
+}
+
+function ensureParentDirNoSymlinks(resolvedFilePath: string): void {
+  const dir = path.dirname(resolvedFilePath);
+  const parts = dir.split(path.sep).filter((p) => p.length > 0);
+  let cursor = path.sep;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        throw new AriVerificationError(
+          "invalid_config",
+          `cannot stat directory "${cursor}": ${(err as Error).message}`,
+          500,
+        );
+      }
+    }
+    if (st === null) {
+      try {
+        fs.mkdirSync(cursor, { mode: 0o700 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") {
+          throw new AriVerificationError(
+            "invalid_config",
+            `cannot create directory "${cursor}": ${(err as Error).message}`,
+            500,
+          );
+        }
+      }
+      st = fs.lstatSync(cursor);
+    }
+    if (st.isSymbolicLink()) {
+      throw new AriVerificationError(
+        "symlink_forbidden",
+        `symlink path is forbidden: ${cursor}`,
+        500,
+      );
+    }
+    if (!st.isDirectory()) {
+      throw new AriVerificationError(
+        "invalid_config",
+        `ancestor path is not a directory: ${cursor}`,
+        500,
+      );
+    }
+  }
+}
+
+function writeRegularFileAtomicNoSymlink(
+  filePath: string,
+  data: Buffer,
+  mode = 0o600,
+): void {
+  const { resolvedPath } = assertNoSymlinkPath(filePath, true);
+  ensureParentDirNoSymlinks(resolvedPath);
+
+  // Re-verify target leaf is not a symlink or non-regular file if it exists.
+  assertNoSymlinkPath(resolvedPath, true);
+
+  const dir = path.dirname(resolvedPath);
+  const tmpName = `.${path.basename(resolvedPath)}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = path.join(dir, tmpName);
+
+  let fd: number | null = null;
+  let renamed = false;
+  try {
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      fs.constants.O_NOFOLLOW;
+    fd = fs.openSync(tmpPath, flags, mode);
+    let offset = 0;
+    while (offset < data.length) {
+      const written = fs.writeSync(fd, data, offset, data.length - offset);
+      if (written <= 0) {
+        throw new Error("short write while persisting file");
+      }
+      offset += written;
+    }
+    fs.fchmodSync(fd, mode);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    // Re-check destination right before rename to narrow TOCTOU window.
+    assertNoSymlinkPath(resolvedPath, true);
+    fs.renameSync(tmpPath, resolvedPath);
+    renamed = true;
+
+    // Best-effort parent directory fsync for crash durability.
+    let dirFd: number | null = null;
+    try {
+      dirFd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      fs.fsyncSync(dirFd);
+    } catch {
+      // Ignore filesystems that do not support fsync on directory descriptors.
+    } finally {
+      if (dirFd !== null) {
+        try {
+          fs.closeSync(dirFd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof AriVerificationError) {
+      throw err;
+    }
+    throw new AriVerificationError(
+      "invalid_config",
+      `failed to persist file "${filePath}": ${(err as Error).message}`,
+      500,
+    );
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+}
+
+/**
+ * Symlink-safe, file-backed collaborator and invite store persisted atomically
+ * (temp file + mode 0600 + fsync + rename) with expiry pruning so collaborators
+ * and active invites survive plugin restarts.
+ */
+export class FileAccessStore implements AccessStore {
+  readonly filePath: string;
+  private readonly sandboxId: string;
+  private readonly nowFn: () => number;
+  private readonly collaborators: Map<string, CollaboratorRecord>;
+  private readonly invites: InviteRecord[];
+
+  constructor(
+    sandboxId: string,
+    filePath = DEFAULT_ACCESS_STORE_PATH,
+    now: () => number = () => Date.now(),
+  ) {
+    if (!isSafeIdentifier(sandboxId, 48)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "invalid sandbox_id for FileAccessStore",
+        500,
+      );
+    }
+    this.sandboxId = sandboxId;
+    this.filePath = validateFilePathSyntax(filePath);
+    this.nowFn = now;
+    this.collaborators = new Map<string, CollaboratorRecord>();
+    this.invites = [];
+    this.loadFromDisk();
+  }
+
+  private snapshotState(): {
+    collaborators: Map<string, CollaboratorRecord>;
+    invites: InviteRecord[];
+  } {
+    const collaborators = new Map<string, CollaboratorRecord>();
+    for (const [k, v] of this.collaborators.entries()) {
+      collaborators.set(k, { ...v });
+    }
+    const invites = this.invites.map((inv) => ({ ...inv }));
+    return { collaborators, invites };
+  }
+
+  private restoreState(snapshot: {
+    collaborators: Map<string, CollaboratorRecord>;
+    invites: InviteRecord[];
+  }): void {
+    this.collaborators.clear();
+    for (const [k, v] of snapshot.collaborators.entries()) {
+      this.collaborators.set(k, v);
+    }
+    this.invites.length = 0;
+    this.invites.push(...snapshot.invites);
+  }
+
+  private runWithPersistRollback<T>(fn: () => { value: T; dirty: boolean }): T {
+    const snapshot = this.snapshotState();
+    try {
+      const { value, dirty } = fn();
+      if (dirty) {
+        this.persist();
+      }
+      return value;
+    } catch (err) {
+      this.restoreState(snapshot);
+      throw err;
+    }
+  }
+
+  createInvite(options: InviteCreateOptions = {}): InviteRecord {
+    const token =
+      options.token ?? crypto.randomBytes(24).toString("base64url");
+    if (!isSafeInviteToken(token)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "invalid invite token format",
+        500,
+      );
+    }
+    const role: AriRole = options.role ?? "member";
+    if (!isValidRole(role)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "invite role must be member or admin",
+        500,
+      );
+    }
+    const maxUses = options.maxUses ?? 1;
+    if (!Number.isInteger(maxUses) || maxUses < 1) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "invite maxUses must be a positive integer",
+        500,
+      );
+    }
+    let expiresAtMs: number | null = null;
+    if (options.expiresAtMs !== undefined) {
+      if (
+        typeof options.expiresAtMs !== "number" ||
+        !Number.isFinite(options.expiresAtMs)
+      ) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invite expiresAtMs must be a finite timestamp",
+          500,
+        );
+      }
+      expiresAtMs = options.expiresAtMs;
+    }
+
+    return this.runWithPersistRollback(() => {
+      this.pruneExpiredInternal(this.nowFn());
+      const record: InviteRecord = {
+        token,
+        sandbox_id: this.sandboxId,
+        role,
+        expires_at_ms: expiresAtMs,
+        max_uses: maxUses,
+        uses: 0,
+      };
+      this.invites.push(record);
+      return { value: { ...record }, dirty: true };
+    });
+  }
+
+  addCollaborator(
+    sub: string,
+    role: AriRole = "member",
+    username = "collaborator",
+  ): void {
+    if (!isSafeClaimString(sub, 256) || !isValidRole(role) || !isSafeClaimString(username, 64)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "invalid collaborator record",
+        500,
+      );
+    }
+    this.runWithPersistRollback(() => {
+      const nowMs = this.nowFn();
+      this.pruneExpiredInternal(nowMs);
+      this.collaborators.set(sub, {
+        sub,
+        role,
+        username,
+        redeemed_at_ms: nowMs,
+      });
+      return { value: undefined, dirty: true };
+    });
+  }
+
+  revokeCollaborator(sub: string): boolean {
+    return this.runWithPersistRollback(() => {
+      const deleted = this.collaborators.delete(sub);
+      const pruned = this.pruneExpiredInternal(this.nowFn());
+      return { value: deleted, dirty: deleted || pruned > 0 };
+    });
+  }
+
+  hasCollaborator(sub: string): boolean {
+    return this.collaborators.has(sub);
+  }
+
+  getCollaboratorRole(sub: string): AriRole | null {
+    const rec = this.collaborators.get(sub);
+    return rec ? rec.role : null;
+  }
+
+  listCollaborators(): CollaboratorRecord[] {
+    return Array.from(this.collaborators.values(), (rec) => ({ ...rec }));
+  }
+
+  listInvites(): InviteRecord[] {
+    this.pruneExpiredInternal(this.nowFn());
+    return this.invites.map((inv) => ({ ...inv }));
+  }
+
+  pruneExpired(): number {
+    return this.runWithPersistRollback(() => {
+      const pruned = this.pruneExpiredInternal(this.nowFn());
+      return { value: pruned, dirty: pruned > 0 };
+    });
+  }
+
+  redeemInvite(token: string, claims: Ari1Claims): InviteRedemptionResult {
+    if (!isSafeInviteToken(token)) {
+      return { ok: false, error: "invalid invite token" };
+    }
+    if (!constantTimeStringEqual(claims.sandbox_id, this.sandboxId)) {
+      return { ok: false, error: "invite sandbox mismatch" };
+    }
+
+    return this.runWithPersistRollback(() => {
+      const nowMs = this.nowFn();
+
+      // Lookup before pruning so expired invites return "invite token expired"
+      // consistently with InMemoryAccessStore.
+      let matched: InviteRecord | null = null;
+      for (const inv of this.invites) {
+        if (constantTimeStringEqual(inv.token, token)) {
+          matched = inv;
+        }
+      }
+
+      if (!matched) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "unknown invite token" },
+          dirty: pruned > 0,
+        };
+      }
+
+      if (matched.expires_at_ms !== null && nowMs >= matched.expires_at_ms) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "invite token expired" },
+          dirty: pruned > 0,
+        };
+      }
+
+      if (matched.uses >= matched.max_uses) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "invite token already redeemed" },
+          dirty: pruned > 0,
+        };
+      }
+
+      matched.uses += 1;
+      this.collaborators.set(claims.sub, {
+        sub: claims.sub,
+        role: matched.role,
+        username: claims.username,
+        redeemed_at_ms: nowMs,
+      });
+      this.pruneExpiredInternal(nowMs);
+      return {
+        value: { ok: true, role: matched.role },
+        dirty: true,
+      };
+    });
+  }
+
+  private pruneExpiredInternal(nowMs: number): number {
+    let pruned = 0;
+    for (let i = this.invites.length - 1; i >= 0; i--) {
+      const inv = this.invites[i];
+      if (inv.expires_at_ms !== null && nowMs >= inv.expires_at_ms) {
+        this.invites.splice(i, 1);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  private loadFromDisk(): void {
+    const { exists } = assertNoSymlinkPath(this.filePath, true);
+    if (!exists) {
+      return;
+    }
+    const raw = readRegularNoSymlinkFile(
+      this.filePath,
+      MAX_ACCESS_STORE_FILE_BYTES,
+    );
+    let text: string;
+    try {
+      text = UTF8_FATAL_DECODER.decode(raw);
+    } catch {
+      throw new AriVerificationError(
+        "invalid_config",
+        "access store file is not valid UTF-8",
+        500,
+      );
+    }
+    if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "access store file must not start with UTF-8 BOM",
+        500,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      throw new AriVerificationError(
+        "invalid_config",
+        `access store JSON is malformed: ${(err as Error).message}`,
+        500,
+      );
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "access store root must be a JSON object",
+        500,
+      );
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.v !== 1) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "unsupported access store version",
+        500,
+      );
+    }
+    if (
+      typeof obj.sandbox_id !== "string" ||
+      !constantTimeStringEqual(obj.sandbox_id, this.sandboxId)
+    ) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "access store sandbox_id mismatch",
+        500,
+      );
+    }
+    if (!Array.isArray(obj.collaborators) || !Array.isArray(obj.invites)) {
+      throw new AriVerificationError(
+        "invalid_config",
+        "access store collaborators and invites must be arrays",
+        500,
+      );
+    }
+
+    const nowMs = this.nowFn();
+    for (const rawCollab of obj.collaborators) {
+      if (typeof rawCollab !== "object" || rawCollab === null || Array.isArray(rawCollab)) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invalid collaborator entry in access store",
+          500,
+        );
+      }
+      const rec = rawCollab as Record<string, unknown>;
+      if (
+        typeof rec.sub !== "string" ||
+        !isSafeClaimString(rec.sub, 256) ||
+        typeof rec.role !== "string" ||
+        !isValidRole(rec.role) ||
+        typeof rec.username !== "string" ||
+        !isSafeClaimString(rec.username, 64) ||
+        typeof rec.redeemed_at_ms !== "number" ||
+        !Number.isFinite(rec.redeemed_at_ms)
+      ) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invalid collaborator fields in access store",
+          500,
+        );
+      }
+      this.collaborators.set(rec.sub, {
+        sub: rec.sub,
+        role: rec.role,
+        username: rec.username,
+        redeemed_at_ms: rec.redeemed_at_ms,
+      });
+    }
+
+    let prunedOnLoad = 0;
+    for (const rawInv of obj.invites) {
+      if (typeof rawInv !== "object" || rawInv === null || Array.isArray(rawInv)) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invalid invite entry in access store",
+          500,
+        );
+      }
+      const inv = rawInv as Record<string, unknown>;
+      if (
+        typeof inv.token !== "string" ||
+        !isSafeInviteToken(inv.token) ||
+        typeof inv.sandbox_id !== "string" ||
+        !constantTimeStringEqual(inv.sandbox_id, this.sandboxId) ||
+        typeof inv.role !== "string" ||
+        !isValidRole(inv.role) ||
+        !(
+          inv.expires_at_ms === null ||
+          (typeof inv.expires_at_ms === "number" &&
+            Number.isFinite(inv.expires_at_ms))
+        ) ||
+        typeof inv.max_uses !== "number" ||
+        !Number.isInteger(inv.max_uses) ||
+        inv.max_uses < 1 ||
+        typeof inv.uses !== "number" ||
+        !Number.isInteger(inv.uses) ||
+        inv.uses < 0
+      ) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invalid invite fields in access store",
+          500,
+        );
+      }
+      if (inv.expires_at_ms !== null && nowMs >= inv.expires_at_ms) {
+        prunedOnLoad++;
+        continue;
+      }
+      this.invites.push({
+        token: inv.token,
+        sandbox_id: inv.sandbox_id,
+        role: inv.role,
+        expires_at_ms: inv.expires_at_ms,
+        max_uses: inv.max_uses,
+        uses: inv.uses,
+      });
+    }
+
+    if (prunedOnLoad > 0) {
+      this.persist();
+    }
+  }
+
+  private persist(): void {
+    const payload: PersistedAccessStoreV1 = {
+      v: 1,
+      sandbox_id: this.sandboxId,
+      collaborators: Array.from(this.collaborators.values()),
+      invites: this.invites,
+    };
+    const encoded = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    writeRegularFileAtomicNoSymlink(this.filePath, encoded, 0o600);
   }
 }
 
@@ -1823,11 +2500,100 @@ function extractSingleIdentityHeader(req: RequestLike): string {
   return value;
 }
 
+function drainAndCapRequestBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<"ok" | "too_large" | "aborted"> {
+  return new Promise((resolve, reject) => {
+    const rawContentLength = req.headers?.["content-length"];
+    if (rawContentLength !== undefined) {
+      const clStr = Array.isArray(rawContentLength)
+        ? rawContentLength[0]
+        : rawContentLength;
+      if (typeof clStr === "string" && /^\d+$/.test(clStr.trim())) {
+        const declaredLen = Number(clStr.trim());
+        if (!Number.isSafeInteger(declaredLen) || declaredLen > maxBytes) {
+          req.on("error", () => {});
+          req.resume();
+          resolve("too_large");
+          return;
+        }
+      }
+    }
+
+    if (req.readableEnded) {
+      resolve("ok");
+      return;
+    }
+
+    let received = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("close", onClose);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) {
+        return;
+      }
+      const len =
+        typeof chunk === "string"
+          ? Buffer.byteLength(chunk, "utf8")
+          : chunk.length;
+      received += len;
+      if (received > maxBytes) {
+        settled = true;
+        cleanup();
+        req.on("error", () => {});
+        req.resume();
+        resolve("too_large");
+      }
+    };
+
+    const onEnd = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve("ok");
+    };
+
+    const onError = (err: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onClose = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(req.complete ? "ok" : "aborted");
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
+  });
+}
+
 export class AnvilConnectRuntime {
   readonly sandbox: SandboxConfig;
   readonly verifier: Ari1Verifier;
   readonly accessStore: AccessStore;
   readonly replayCache: ReplayCache;
+  private readonly themeCssPath?: string;
   private readonly onAdmit?: AnvilConnectOptions["onAdmit"];
 
   constructor(options: AnvilConnectOptions = {}) {
@@ -1864,9 +2630,21 @@ export class AnvilConnectRuntime {
       now: nowFn,
     });
 
-    this.accessStore =
-      options.accessStore ??
-      new InMemoryAccessStore(this.sandbox.sandbox_id, nowFn);
+    if (options.accessStore !== undefined) {
+      this.accessStore = options.accessStore;
+    } else if (options.accessStorePath !== undefined) {
+      this.accessStore = new FileAccessStore(
+        this.sandbox.sandbox_id,
+        options.accessStorePath,
+        nowFn,
+      );
+    } else {
+      this.accessStore = new InMemoryAccessStore(
+        this.sandbox.sandbox_id,
+        nowFn,
+      );
+    }
+    this.themeCssPath = options.themeCssPath;
     this.onAdmit = options.onAdmit;
   }
 
@@ -1977,6 +2755,27 @@ export class AnvilConnectRuntime {
       );
     }
 
+    // Short-circuit owner admission BEFORE redeemInvite so an owner visiting
+    // their own single-use invite link does not burn uses for the invitee.
+    if (isOwner) {
+      return this.finalizeAdmission(
+        {
+          ok: true,
+          makes: "session",
+          provider: PROVIDER_ID,
+          sandbox_id: this.sandbox.sandbox_id,
+          sub: claims.sub,
+          username: claims.username,
+          role: claims.role,
+          access: "owner",
+          is_owner: true,
+          redeemed: false,
+          jti: claims.jti,
+        },
+        claims,
+      );
+    }
+
     if (isRedeem) {
       const tokenValues = parsedUrl.searchParams.getAll("token");
       if (tokenValues.length !== 1 || !isSafeInviteToken(tokenValues[0])) {
@@ -2007,29 +2806,9 @@ export class AnvilConnectRuntime {
           sub: claims.sub,
           username: claims.username,
           role: redemption.role,
-          access: isOwner ? "owner" : "collaborator",
-          is_owner: isOwner,
+          access: "collaborator",
+          is_owner: false,
           redeemed: true,
-          jti: claims.jti,
-        },
-        claims,
-      );
-    }
-
-    // Standard sign-in: owner auto sign-in.
-    if (isOwner) {
-      return this.finalizeAdmission(
-        {
-          ok: true,
-          makes: "session",
-          provider: PROVIDER_ID,
-          sandbox_id: this.sandbox.sandbox_id,
-          sub: claims.sub,
-          username: claims.username,
-          role: claims.role,
-          access: "owner",
-          is_owner: true,
-          redeemed: false,
           jti: claims.jti,
         },
         claims,
@@ -2066,11 +2845,159 @@ export class AnvilConnectRuntime {
     );
   }
 
+  private readThemeCssBytes(): Buffer | null {
+    const explicitPath =
+      this.themeCssPath ??
+      (process.env.ANVIL_BENCH_THEME_CSS_PATH || undefined);
+    if (explicitPath !== undefined) {
+      const { exists } = assertNoSymlinkPath(explicitPath, true);
+      if (!exists) {
+        return null;
+      }
+      return readRegularNoSymlinkFile(explicitPath, MAX_THEME_CSS_FILE_BYTES);
+    }
+
+    for (const candidate of [DEFAULT_THEME_CSS_PATH, BUNDLED_THEME_CSS_PATH]) {
+      const { exists } = assertNoSymlinkPath(candidate, true);
+      if (exists) {
+        return readRegularNoSymlinkFile(candidate, MAX_THEME_CSS_FILE_BYTES);
+      }
+    }
+    return null;
+  }
+
+  private tryHandleThemeCss(req: IncomingMessage, res: ServerResponse): boolean {
+    const rawUrl = req.url ?? "";
+    if (
+      typeof rawUrl !== "string" ||
+      !rawUrl.startsWith("/") ||
+      rawUrl.includes("//") ||
+      rawUrl.includes("\\") ||
+      rawUrl.includes("\0") ||
+      rawUrl.includes("..") ||
+      /[\x00-\x1f\x7f]/.test(rawUrl)
+    ) {
+      return false;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, this.sandbox.public_origin);
+    } catch {
+      return false;
+    }
+
+    if (parsedUrl.pathname !== THEME_CSS_PATH) {
+      return false;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      const denied = makeDeniedResponse(
+        405,
+        "method_not_allowed",
+        "only GET and HEAD are allowed for theme.css",
+        { allow: "GET, HEAD" },
+      );
+      const payload = JSON.stringify(denied.body);
+      res.writeHead(denied.status, {
+        ...denied.headers,
+        "content-length": String(Buffer.byteLength(payload, "utf8")),
+      });
+      res.end(payload);
+      return true;
+    }
+
+    let cssBytes: Buffer | null;
+    try {
+      cssBytes = this.readThemeCssBytes();
+    } catch (err) {
+      if (err instanceof AriVerificationError) {
+        const denied = makeDeniedResponse(
+          err.code === "symlink_forbidden" ? 403 : 500,
+          err.code,
+          err.code === "symlink_forbidden"
+            ? "theme.css symlink is forbidden"
+            : "theme.css unavailable",
+        );
+        const payload = JSON.stringify(denied.body);
+        res.writeHead(denied.status, {
+          ...denied.headers,
+          "content-length": String(Buffer.byteLength(payload, "utf8")),
+        });
+        res.end(payload);
+        return true;
+      }
+      throw err;
+    }
+
+    if (cssBytes === null) {
+      const denied = makeDeniedResponse(
+        404,
+        "not_found",
+        "theme.css not found",
+      );
+      const payload = JSON.stringify(denied.body);
+      res.writeHead(denied.status, {
+        ...denied.headers,
+        "content-length": String(Buffer.byteLength(payload, "utf8")),
+      });
+      res.end(payload);
+      return true;
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/css; charset=utf-8",
+      "cache-control": "private, max-age=300",
+      "x-content-type-options": "nosniff",
+      "content-length": String(cssBytes.length),
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(cssBytes);
+    }
+    return true;
+  }
+
   handleRequest = async (
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
     try {
+      const method = (req.method ?? "GET").toUpperCase();
+      if (method === "POST" && typeof req.on === "function") {
+        const bodyStatus = await drainAndCapRequestBody(
+          req,
+          MAX_POST_BODY_BYTES,
+        );
+        if (bodyStatus === "aborted") {
+          if (!res.writableEnded) {
+            res.end();
+          }
+          return;
+        }
+        if (bodyStatus === "too_large") {
+          const denied = makeDeniedResponse(
+            413,
+            "payload_too_large",
+            `request body exceeds ${MAX_POST_BODY_BYTES} byte limit`,
+            { connection: "close" },
+          );
+          const payload = JSON.stringify(denied.body);
+          res.writeHead(denied.status, {
+            ...denied.headers,
+            "content-length": String(Buffer.byteLength(payload, "utf8")),
+          });
+          res.end(payload);
+          return;
+        }
+      }
+
+      if (this.tryHandleThemeCss(req, res)) {
+        return;
+      }
+
       const result = await this.authenticateRequest(req);
       const payload = JSON.stringify(result.body);
       res.writeHead(result.status, {

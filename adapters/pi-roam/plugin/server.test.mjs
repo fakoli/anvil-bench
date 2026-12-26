@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -12,11 +13,15 @@ import {
   Ari1Verifier,
   AriVerificationError,
   AnvilConnectRuntime,
+  DEFAULT_ACCESS_STORE_PATH,
+  FileAccessStore,
   InMemoryAccessStore,
   MAX_ARI1_TOKEN_BYTES,
+  MAX_POST_BODY_BYTES,
   REDEEM_PATH,
   ReplayCache,
   SIGN_IN_PREFIX,
+  THEME_CSS_PATH,
   constantTimeStringEqual,
   createAnvilConnectHandler,
   createAnvilConnectServer,
@@ -88,7 +93,11 @@ function writeFixtureFiles(dir, publicPem, sandboxObj) {
   return { pubPath, sandboxPath };
 }
 
-async function httpRequest(server, reqPath, { method = "GET", headers = {} } = {}) {
+async function httpRequestRaw(
+  server,
+  reqPath,
+  { method = "GET", headers = {}, body = null, agent = undefined } = {},
+) {
   await new Promise((resolve) => {
     if (server.listening) {
       resolve();
@@ -107,6 +116,7 @@ async function httpRequest(server, reqPath, { method = "GET", headers = {} } = {
         path: reqPath,
         method,
         headers,
+        agent,
       },
       (res) => {
         const chunks = [];
@@ -116,14 +126,34 @@ async function httpRequest(server, reqPath, { method = "GET", headers = {} } = {
           resolve({
             status: res.statusCode,
             headers: res.headers,
-            body: JSON.parse(raw),
+            raw,
           });
         });
       },
     );
     req.on("error", reject);
-    req.end();
+    if (body !== null && body !== undefined) {
+      if (Array.isArray(body)) {
+        for (const chunk of body) {
+          req.write(chunk);
+        }
+        req.end();
+      } else {
+        req.end(body);
+      }
+    } else {
+      req.end();
+    }
   });
+}
+
+async function httpRequest(server, reqPath, options = {}) {
+  const res = await httpRequestRaw(server, reqPath, options);
+  return {
+    status: res.status,
+    headers: res.headers,
+    body: JSON.parse(res.raw),
+  };
 }
 
 describe("anvil.connect Ed25519 key & sandbox.json loading", () => {
@@ -265,18 +295,26 @@ describe("anvil.connect Ed25519 key & sandbox.json loading", () => {
       (err) => err instanceof AriVerificationError && err.code === "duplicate_claim",
     );
 
-    assert.throws(
-      () =>
-        parseSandboxConfig(
-          JSON.stringify({
-            sandbox_id: "alice",
-            owner_principal: OWNER_SUB,
-            owner_username: "alice",
-            public_origin: "https://localhost",
-          }),
-        ),
-      (err) => err instanceof AriVerificationError && err.code === "invalid_config",
-    );
+    for (const badOrigin of [
+      "https://localhost",
+      "https://sub.localhost",
+      "https://a.b.localhost",
+      "https://localhost.",
+      "https://bench.localhost.",
+    ]) {
+      assert.throws(
+        () =>
+          parseSandboxConfig(
+            JSON.stringify({
+              sandbox_id: "alice",
+              owner_principal: OWNER_SUB,
+              owner_username: "alice",
+              public_origin: badOrigin,
+            }),
+          ),
+        (err) => err instanceof AriVerificationError && err.code === "invalid_config",
+      );
+    }
 
     assert.throws(
       () =>
@@ -1270,5 +1308,603 @@ describe("plugin.ts thin Pi Roam registration wiring", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("T709 hardening: FileAccessStore, owner invite preservation, POST body cap/drain, and theme.css", () => {
+  it("persists invites and collaborators with mode 0600, prunes expired invites, rejects symlinks, and survives plugin restart", async () => {
+    const dir = makeTempDir();
+    try {
+      const { privateKey, publicPem } = makeEd25519Pair();
+      let nowMs = BASE_NOW_SEC * 1000;
+      const { pubPath, sandboxPath } = writeFixtureFiles(dir, publicPem, {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+      });
+      const storePath = path.join(dir, "state", "anvil-connect-access.json");
+
+      assert.equal(
+        DEFAULT_ACCESS_STORE_PATH,
+        "/sandbox/data/d/anvil-connect-access.json",
+      );
+
+      // Boot 1: create one active invite and one short-lived invite, then redeem active invite.
+      const plugin1 = createAnvilConnectPlugin({
+        publicKeyPath: pubPath,
+        sandboxConfigPath: sandboxPath,
+        accessStorePath: storePath,
+        now: () => nowMs,
+      });
+      assert.ok(plugin1.runtime.accessStore instanceof FileAccessStore);
+      const store1 = plugin1.runtime.accessStore;
+      const activeInvite = store1.createInvite({
+        role: "member",
+        expiresAtMs: nowMs + 120_000,
+      });
+      const expiringInvite = store1.createInvite({
+        role: "member",
+        expiresAtMs: nowMs + 10_000,
+      });
+
+      // Verify 0600 file mode and zero leftover temp files.
+      const st = fs.statSync(storePath);
+      assert.equal(st.mode & 0o777, 0o600);
+      const entries = fs.readdirSync(path.dirname(storePath));
+      assert.deepEqual(entries, ["anvil-connect-access.json"]);
+
+      // Collaborator redeems activeInvite.
+      const redeemRes = await plugin1.runtime.authenticateRequest({
+        method: "GET",
+        url: `${REDEEM_PATH}?token=${encodeURIComponent(activeInvite.token)}`,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+            sub: COLLAB_SUB,
+            username: "bob",
+            role: "member",
+          }),
+        },
+      });
+      assert.equal(redeemRes.status, 200);
+      assert.equal(redeemRes.body.access, "collaborator");
+      assert.equal(redeemRes.body.redeemed, true);
+
+      // Advance clock past expiringInvite expiry and simulate plugin restart.
+      nowMs += 15_000;
+      const plugin2 = createAnvilConnectPlugin({
+        publicKeyPath: pubPath,
+        sandboxConfigPath: sandboxPath,
+        accessStorePath: storePath,
+        now: () => nowMs,
+      });
+      const store2 = plugin2.runtime.accessStore;
+      assert.ok(store2 instanceof FileAccessStore);
+
+      // Expired invite was pruned on restart (and from persisted JSON).
+      assert.equal(
+        store2.listInvites().some((inv) => inv.token === expiringInvite.token),
+        false,
+      );
+      const persisted = JSON.parse(fs.readFileSync(storePath, "utf8"));
+      assert.equal(
+        persisted.invites.some((inv) => inv.token === expiringInvite.token),
+        false,
+      );
+
+      // Collaborator survives restart and signs in cleanly without invite token.
+      const collabRes = await plugin2.runtime.authenticateRequest({
+        method: "GET",
+        url: SIGN_IN_PREFIX,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(
+            privateKey,
+            {
+              sub: COLLAB_SUB,
+              username: "bob",
+              role: "member",
+            },
+            BASE_NOW_SEC + 15,
+          ),
+        },
+      });
+      assert.equal(collabRes.status, 200);
+      assert.equal(collabRes.body.ok, true);
+      assert.equal(collabRes.body.access, "collaborator");
+      assert.equal(collabRes.body.sub, COLLAB_SUB);
+
+      // Rejects symlinked access store file and symlinked parent directory.
+      const fileLink = path.join(dir, "access-link.json");
+      const dirLink = path.join(dir, "state-link");
+      fs.symlinkSync(storePath, fileLink);
+      fs.symlinkSync(path.dirname(storePath), dirLink);
+
+      assert.throws(
+        () => new FileAccessStore("alice", fileLink, () => nowMs),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.throws(
+        () =>
+          new FileAccessStore(
+            "alice",
+            path.join(dirLink, "anvil-connect-access.json"),
+            () => nowMs,
+          ),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.throws(
+        () =>
+          new FileAccessStore("alice", `${dir}/../escape.json`, () => nowMs),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "invalid_config",
+      );
+      // Rejects sandbox_id mismatch on load fail-closed.
+      assert.throws(
+        () => new FileAccessStore("bob", storePath, () => nowMs),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "invalid_config",
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("short-circuits owner admission before redeemInvite so single-use invite uses stays 0 for the invitee", async () => {
+    const dir = makeTempDir();
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const storePath = path.join(dir, "anvil-connect-access.json");
+    const store = new FileAccessStore("alice", storePath, () => nowMs);
+    const invite = store.createInvite({
+      role: "member",
+      maxUses: 1,
+      expiresAtMs: nowMs + 60_000,
+    });
+
+    const { server } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      accessStore: store,
+      now: () => nowMs,
+    });
+
+    try {
+      // 1. Owner visits their own single-use invite URL.
+      const ownerRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: {
+            [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+              sub: OWNER_SUB,
+              username: "alice",
+              role: "member",
+            }),
+          },
+        },
+      );
+      assert.equal(ownerRes.status, 200);
+      assert.equal(ownerRes.body.ok, true);
+      assert.equal(ownerRes.body.access, "owner");
+      assert.equal(ownerRes.body.is_owner, true);
+      assert.equal(ownerRes.body.redeemed, false);
+
+      // Invite uses MUST remain 0 on disk and in memory.
+      const afterOwner = store.listInvites().find((i) => i.token === invite.token);
+      assert.ok(afterOwner);
+      assert.equal(afterOwner.uses, 0);
+
+      // 2. Actual invitee redeems the single-use invite successfully.
+      const inviteeRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: {
+            [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+              sub: COLLAB_SUB,
+              username: "bob",
+              role: "member",
+            }),
+          },
+        },
+      );
+      assert.equal(inviteeRes.status, 200);
+      assert.equal(inviteeRes.body.ok, true);
+      assert.equal(inviteeRes.body.access, "collaborator");
+      assert.equal(inviteeRes.body.is_owner, false);
+      assert.equal(inviteeRes.body.redeemed, true);
+
+      const afterInvitee = store.listInvites().find((i) => i.token === invite.token);
+      assert.ok(afterInvitee);
+      assert.equal(afterInvitee.uses, 1);
+
+      // 3. Subsequent uninvited caller cannot reuse the exhausted invite.
+      const exhaustedRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: {
+            [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+              sub: UNINVITED_SUB,
+              username: "eve",
+              role: "member",
+            }),
+          },
+        },
+      );
+      assert.equal(exhaustedRes.status, 403);
+      assert.equal(exhaustedRes.body.code, "invalid_invite");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("caps and drains POST bodies at 4 KiB without corrupting HTTP/1.1 keep-alive connections", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const { server } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      now: () => nowMs,
+    });
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+
+    try {
+      assert.equal(MAX_POST_BODY_BYTES, 4096);
+
+      // 1. Exact 4 KiB POST body drains cleanly and keeps the connection healthy.
+      const okBody = Buffer.alloc(MAX_POST_BODY_BYTES, 0x61);
+      const okPostRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        method: "POST",
+        agent,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB }),
+          "content-type": "application/octet-stream",
+          "content-length": String(okBody.length),
+        },
+        body: okBody,
+      });
+      assert.equal(okPostRes.status, 200);
+      assert.equal(okPostRes.body.ok, true);
+
+      // 2. Subsequent GET on the same keep-alive connection succeeds cleanly.
+      const followUpRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        method: "GET",
+        agent,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB }),
+        },
+      });
+      assert.equal(followUpRes.status, 200);
+      assert.equal(followUpRes.body.ok, true);
+
+      // 3. Oversized POST with Content-Length > 4 KiB returns 413 cleanly.
+      const bigBody = Buffer.alloc(MAX_POST_BODY_BYTES + 1024, 0x62);
+      const tooLargeRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        method: "POST",
+        agent,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB }),
+          "content-type": "application/octet-stream",
+          "content-length": String(bigBody.length),
+        },
+        body: bigBody,
+      });
+      assert.equal(tooLargeRes.status, 413);
+      assert.equal(tooLargeRes.headers.connection, "close");
+      assert.equal(tooLargeRes.body.ok, false);
+      assert.equal(tooLargeRes.body.makes, "none");
+      assert.equal(tooLargeRes.body.code, "payload_too_large");
+
+      // 4. Oversized chunked POST (no Content-Length) returns 413 cleanly.
+      const chunkedRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        method: "POST",
+        agent,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB }),
+          "transfer-encoding": "chunked",
+        },
+        body: [
+          Buffer.alloc(2048, 0x63),
+          Buffer.alloc(2048, 0x63),
+          Buffer.alloc(256, 0x63),
+        ],
+      });
+      assert.equal(chunkedRes.status, 413);
+      assert.equal(chunkedRes.headers.connection, "close");
+      assert.equal(chunkedRes.body.code, "payload_too_large");
+
+      // 5. Follow-up request on the same keep-alive agent succeeds with zero corruption.
+      const afterOversizedRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        method: "GET",
+        agent,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB }),
+        },
+      });
+      assert.equal(afterOversizedRes.status, 200);
+      assert.equal(afterOversizedRes.body.ok, true);
+    } finally {
+      agent.destroy();
+      server.close();
+    }
+  });
+
+  it("serves /_pi-roam/plugins/anvil-bench-shell/theme.css safely with text/css and blocks symlinks/non-GET methods", async () => {
+    const dir = makeTempDir();
+    const { publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const baseSandbox = {
+      sandbox_id: "alice",
+      owner_principal: OWNER_SUB,
+      owner_username: "alice",
+      public_origin: PUBLIC_ORIGIN,
+      admin_only: false,
+    };
+
+    const { server: bundledServer } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      now: () => nowMs,
+    });
+
+    const realTheme = path.join(dir, "theme.css");
+    fs.writeFileSync(realTheme, ":root { --anvil-test: #f5ad35; }\n", {
+      mode: 0o444,
+    });
+    const symlinkTheme = path.join(dir, "theme-link.css");
+    fs.symlinkSync(realTheme, symlinkTheme);
+
+    const { server: symlinkServer } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      themeCssPath: symlinkTheme,
+      now: () => nowMs,
+    });
+
+    const { server: missingServer } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      themeCssPath: path.join(dir, "missing-theme.css"),
+      now: () => nowMs,
+    });
+
+    try {
+      assert.equal(
+        THEME_CSS_PATH,
+        "/_pi-roam/plugins/anvil-bench-shell/theme.css",
+      );
+
+      // 1. GET bundled theme.css succeeds without identity header.
+      const cssRes = await httpRequestRaw(bundledServer, THEME_CSS_PATH);
+      assert.equal(cssRes.status, 200);
+      assert.equal(
+        cssRes.headers["content-type"],
+        "text/css; charset=utf-8",
+      );
+      assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+      assert.ok(cssRes.raw.length > 0);
+      assert.ok(cssRes.raw.includes("#f5ad35"));
+
+      // 2. HEAD returns 200 with matching Content-Length and empty body.
+      const headRes = await httpRequestRaw(bundledServer, THEME_CSS_PATH, {
+        method: "HEAD",
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(
+        headRes.headers["content-type"],
+        "text/css; charset=utf-8",
+      );
+      assert.equal(
+        headRes.headers["content-length"],
+        cssRes.headers["content-length"],
+      );
+      assert.equal(headRes.raw, "");
+
+      // 3. POST to theme.css returns 405 Method Not Allowed.
+      const postRes = await httpRequest(bundledServer, THEME_CSS_PATH, {
+        method: "POST",
+        headers: { "content-length": "0" },
+      });
+      assert.equal(postRes.status, 405);
+      assert.equal(postRes.headers.allow, "GET, HEAD");
+      assert.equal(postRes.body.code, "method_not_allowed");
+
+      // 4. Symlinked themeCssPath fails closed with 403 symlink_forbidden.
+      const linkRes = await httpRequest(symlinkServer, THEME_CSS_PATH);
+      assert.equal(linkRes.status, 403);
+      assert.equal(linkRes.body.code, "symlink_forbidden");
+      assert.equal(linkRes.body.makes, "none");
+
+      // 5. Missing themeCssPath returns 404 not_found.
+      const missingRes = await httpRequest(missingServer, THEME_CSS_PATH);
+      assert.equal(missingRes.status, 404);
+      assert.equal(missingRes.body.code, "not_found");
+    } finally {
+      bundledServer.close();
+      symlinkServer.close();
+      missingServer.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back FileAccessStore in-memory state when persist() fails and reports expired invites consistently", () => {
+    const dir = makeTempDir();
+    try {
+      let nowMs = BASE_NOW_SEC * 1000;
+      const storePath = path.join(dir, "anvil-connect-access.json");
+      const store = new FileAccessStore("alice", storePath, () => nowMs);
+      store.addCollaborator(COLLAB_SUB, "member", "bob");
+      const invite = store.createInvite({
+        role: "member",
+        maxUses: 1,
+        expiresAtMs: nowMs + 60_000,
+      });
+      const expiringInvite = store.createInvite({
+        role: "member",
+        maxUses: 1,
+        expiresAtMs: nowMs + 5_000,
+      });
+
+      // Expired invite returns "invite token expired" (matching InMemoryAccessStore) and prunes from disk.
+      nowMs += 10_000;
+      const expiredResult = store.redeemInvite(expiringInvite.token, {
+        v: 1,
+        sandbox_id: "alice",
+        sub: UNINVITED_SUB,
+        username: "eve",
+        role: "member",
+        iat: BASE_NOW_SEC + 10,
+        exp: BASE_NOW_SEC + 40,
+        jti: randomJti(),
+      });
+      assert.equal(expiredResult.ok, false);
+      assert.equal(expiredResult.error, "invite token expired");
+      assert.equal(
+        store.listInvites().some((i) => i.token === expiringInvite.token),
+        false,
+      );
+
+      // Simulate persist() failure by replacing the store file with a symlink (rejected fail-closed).
+      const decoy = path.join(dir, "decoy.json");
+      fs.writeFileSync(decoy, "{}", { mode: 0o600 });
+      fs.unlinkSync(storePath);
+      fs.symlinkSync(decoy, storePath);
+
+      // 1. addCollaborator rolls back on persist failure.
+      assert.throws(
+        () => store.addCollaborator(UNINVITED_SUB, "member", "eve"),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(UNINVITED_SUB), false);
+
+      // 2. revokeCollaborator rolls back so retry remains possible.
+      assert.throws(
+        () => store.revokeCollaborator(COLLAB_SUB),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(COLLAB_SUB), true);
+
+      // 3. createInvite rolls back on persist failure.
+      assert.throws(
+        () => store.createInvite({ token: "unpersisted-token" }),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(
+        store.listInvites().some((i) => i.token === "unpersisted-token"),
+        false,
+      );
+
+      // 4. redeemInvite rolls back uses and collaborator state on persist failure.
+      assert.throws(
+        () =>
+          store.redeemInvite(invite.token, {
+            v: 1,
+            sandbox_id: "alice",
+            sub: UNINVITED_SUB,
+            username: "eve",
+            role: "member",
+            iat: BASE_NOW_SEC + 10,
+            exp: BASE_NOW_SEC + 40,
+            jti: randomJti(),
+          }),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(UNINVITED_SUB), false);
+      const rolledBackInvite = store.listInvites().find((i) => i.token === invite.token);
+      assert.ok(rolledBackInvite);
+      assert.equal(rolledBackInvite.uses, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores prematurely aborted POST requests without calling authenticateRequest, redeemInvite, or onAdmit", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    let redeemCalls = 0;
+    let admitCalls = 0;
+    const runtime = new AnvilConnectRuntime({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      now: () => nowMs,
+      accessStore: {
+        getCollaboratorRole() {
+          return null;
+        },
+        redeemInvite() {
+          redeemCalls += 1;
+          return { ok: true, role: "member" };
+        },
+      },
+      onAdmit() {
+        admitCalls += 1;
+      },
+    });
+
+    const abortedReq = Object.assign(new EventEmitter(), {
+      method: "POST",
+      url: `${REDEEM_PATH}?token=inv_abort_1`,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+          sub: COLLAB_SUB,
+          username: "bob",
+        }),
+        "content-length": "512",
+      },
+      readableEnded: false,
+      complete: false,
+      resume() {},
+    });
+
+    let ended = false;
+    let statusWritten = false;
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      writeHead() {
+        statusWritten = true;
+        this.headersSent = true;
+      },
+      end() {
+        ended = true;
+        this.writableEnded = true;
+      },
+    };
+
+    const handlePromise = runtime.handleRequest(abortedReq, res);
+    abortedReq.emit("data", Buffer.from("partial"));
+    abortedReq.emit("close");
+    await handlePromise;
+
+    assert.equal(ended, true);
+    assert.equal(statusWritten, false);
+    assert.equal(redeemCalls, 0);
+    assert.equal(admitCalls, 0);
   });
 });
