@@ -265,10 +265,10 @@ export function validateAllowedOrigin(origin: string): string {
   if (typeof origin !== "string" || origin.length === 0) {
     throw new Error("anvil.bench-shell: allowedOrigin must be a non-empty HTTPS origin");
   }
-  if (origin !== origin.trim() || /\s/.test(origin)) {
+  if (/\s/.test(origin)) {
     throw new Error("anvil.bench-shell: allowedOrigin must not contain whitespace");
   }
-  if (origin === "*" || origin === "null" || origin.includes("*")) {
+  if (origin === "null" || origin.includes("*")) {
     throw new Error("anvil.bench-shell: wildcard and opaque origins are forbidden");
   }
 
@@ -288,7 +288,7 @@ export function validateAllowedOrigin(origin: string): string {
   if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") {
     throw new Error("anvil.bench-shell: allowedOrigin must not include path, query, or fragment");
   }
-  if (parsed.hostname.length === 0 || parsed.hostname.includes("*")) {
+  if (parsed.hostname.length === 0) {
     throw new Error("anvil.bench-shell: allowedOrigin must have a concrete hostname");
   }
   if (origin !== parsed.origin) {
@@ -298,13 +298,24 @@ export function validateAllowedOrigin(origin: string): string {
   return parsed.origin;
 }
 
+const SELF_ORIGIN_SENTINEL = "https://self.invalid";
+
 /**
  * Validates that the theme stylesheet href is strictly self-hosted ('self'),
- * preventing external CDN URLs, data: URLs, or protocol-relative links.
+ * preventing external CDN URLs, backslash authority confusion, percent-encoded
+ * traversal, data: URLs, or protocol-relative links.
  */
 export function validateStylesheetHref(href: string): string {
-  if (typeof href !== "string" || href.length === 0 || href !== href.trim() || /\s/.test(href)) {
+  if (
+    typeof href !== "string" ||
+    href.length === 0 ||
+    /\s/.test(href) ||
+    /[\x00-\x1f\x7f]/.test(href)
+  ) {
     throw new Error("anvil.bench-shell: stylesheetHref must be a non-empty relative path");
+  }
+  if (href.includes("\\")) {
+    throw new Error("anvil.bench-shell: stylesheetHref must not contain backslashes");
   }
   const lower = href.toLowerCase();
   if (
@@ -320,10 +331,79 @@ export function validateStylesheetHref(href: string): string {
   if (!href.startsWith("/") && !href.startsWith("./")) {
     throw new Error("anvil.bench-shell: stylesheetHref must start with '/' or './'");
   }
-  if (href.includes("..") || !lower.endsWith(".css")) {
-    throw new Error("anvil.bench-shell: stylesheetHref must be a safe self-hosted .css path");
+  if (/%2e|%2f|%5c/i.test(href)) {
+    throw new Error("anvil.bench-shell: encoded traversal or separator sequences are forbidden");
   }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(href);
+  } catch {
+    throw new Error("anvil.bench-shell: stylesheetHref contains invalid percent-encoding");
+  }
+  if (decoded.includes("\\") || decoded.includes("..") || /[\x00-\x1f\x7f]/.test(decoded)) {
+    throw new Error("anvil.bench-shell: stylesheetHref must not traverse directories");
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(href, SELF_ORIGIN_SENTINEL);
+  } catch {
+    throw new Error("anvil.bench-shell: stylesheetHref is not a valid relative URL");
+  }
+  if (
+    resolved.origin !== SELF_ORIGIN_SENTINEL ||
+    resolved.search !== "" ||
+    resolved.hash !== "" ||
+    !resolved.pathname.toLowerCase().endsWith(".css")
+  ) {
+    throw new Error("anvil.bench-shell: stylesheetHref must resolve to a self-hosted .css path");
+  }
+
   return href;
+}
+
+const CAPABILITY_KEYS: readonly (keyof RuntimeCapabilities)[] = [
+  "embedded_viewport",
+  "deep_link_conversation",
+  "native_swarm_board",
+  "guest_invites",
+  "theme_sync",
+];
+
+/**
+ * Merges optional partial capability overrides onto a base RuntimeCapabilities
+ * object without allowing `undefined` to clobber defaults, and rejecting any
+ * defined non-boolean override value.
+ */
+export function mergeCapabilities(
+  base: Readonly<RuntimeCapabilities>,
+  overrides?: Partial<RuntimeCapabilities>,
+): RuntimeCapabilities {
+  const merged: RuntimeCapabilities = {
+    embedded_viewport: base.embedded_viewport,
+    deep_link_conversation: base.deep_link_conversation,
+    native_swarm_board: base.native_swarm_board,
+    guest_invites: base.guest_invites,
+    theme_sync: base.theme_sync,
+  };
+  if (!overrides) {
+    return merged;
+  }
+  for (const key of CAPABILITY_KEYS) {
+    if (!Object.hasOwn(overrides, key)) {
+      continue;
+    }
+    const value = overrides[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (typeof value !== "boolean") {
+      throw new TypeError(`anvil.bench-shell: capability "${key}" must be a boolean`);
+    }
+    merged[key] = value;
+  }
+  return merged;
 }
 
 function isValidCapabilities(value: unknown): value is RuntimeCapabilities {
@@ -354,7 +434,7 @@ export function parseRuntimeBridgeMessage(data: unknown): RuntimeBridgeMessage |
 
   // additionalProperties: false on RuntimeBridgeMessage
   const topKeys = Object.keys(data);
-  if (topKeys.length !== 2 || !("type" in data) || !("payload" in data)) {
+  if (topKeys.length !== 2 || !Object.hasOwn(data, "type") || !Object.hasOwn(data, "payload")) {
     return null;
   }
 
@@ -649,10 +729,7 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridg
       payload: {
         adapter: payload.adapter ?? ADAPTER_ID,
         version: payload.version ?? RUNTIME_VERSION,
-        capabilities: {
-          ...DEFAULT_CAPABILITIES,
-          ...(payload.capabilities ?? {}),
-        },
+        capabilities: mergeCapabilities(DEFAULT_CAPABILITIES, payload.capabilities),
       },
     });
   }
@@ -723,10 +800,9 @@ export function createBenchShellPlugin(
   const win = options.window !== undefined ? options.window : getDefaultWindow();
   const doc = options.document !== undefined ? options.document : win?.document ?? null;
   const storage = options.storage !== undefined ? options.storage : win?.localStorage ?? null;
-  const capabilities: Readonly<RuntimeCapabilities> = Object.freeze({
-    ...DEFAULT_CAPABILITIES,
-    ...(options.capabilities ?? {}),
-  });
+  const capabilities: Readonly<RuntimeCapabilities> = Object.freeze(
+    mergeCapabilities(DEFAULT_CAPABILITIES, options.capabilities),
+  );
 
   let activeHost: PiRoamWebHostContext | undefined;
 

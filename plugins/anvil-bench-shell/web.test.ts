@@ -33,6 +33,7 @@ const {
   THEME_STORAGE_KEY,
   createBenchShellPlugin,
   createRuntimeBridge,
+  mergeCapabilities,
   parseRuntimeBridgeMessage,
   validateAllowedOrigin,
   validateStylesheetHref,
@@ -286,12 +287,13 @@ test("Zero inline <style> injection: mounts self-hosted theme.css <link> and tog
   assert.equal(env.storage.getItem(THEME_STORAGE_KEY), "night");
 
   // Re-mounting is idempotent (no duplicate <link> elements).
-  plugin.ensureStylesheet();
+  const dispose2 = plugin.mount();
   assert.equal(env.headChildren.length, 1);
+  dispose2();
   dispose();
 });
 
-test("validateStylesheetHref rejects external URLs and path traversal", () => {
+test("validateStylesheetHref rejects external URLs, backslash authority, encoded traversal, and control chars", () => {
   assert.equal(validateStylesheetHref("/_pi-roam/plugins/anvil-bench-shell/theme.css"), "/_pi-roam/plugins/anvil-bench-shell/theme.css");
   assert.equal(validateStylesheetHref("./theme.css"), "./theme.css");
 
@@ -299,6 +301,16 @@ test("validateStylesheetHref rejects external URLs and path traversal", () => {
     "https://cdn.example.test/theme.css",
     "http://bench.example.test/theme.css",
     "//cdn.example.test/theme.css",
+    "/\\evil.example.test/theme.css",
+    "./\\evil.example.test/theme.css",
+    "/%2e%2e/other.css",
+    "/%2E%2E/other.css",
+    "/a%2fb/theme.css",
+    "/a%5cb/theme.css",
+    "/%ZZ/theme.css",
+    "/theme.css?x=1",
+    "/theme.css#frag",
+    "/theme.css\u0000",
     "data:text/css,body{}",
     "javascript:alert(1)",
     "/../etc/passwd.css",
@@ -308,6 +320,49 @@ test("validateStylesheetHref rejects external URLs and path traversal", () => {
   for (const href of invalidHrefs) {
     assert.throws(() => validateStylesheetHref(href), `should reject ${href}`);
   }
+});
+
+test("mergeCapabilities ignores explicit undefined overrides and still emits runtime:ready", () => {
+  const merged = mergeCapabilities(DEFAULT_CAPABILITIES, {
+    theme_sync: undefined,
+    guest_invites: false,
+  });
+  assert.equal(merged.theme_sync, true);
+  assert.equal(merged.guest_invites, false);
+
+  assert.throws(
+    () => mergeCapabilities(DEFAULT_CAPABILITIES, { theme_sync: "yes" as never }),
+    TypeError,
+  );
+
+  const env = createMockWindow(true);
+  const plugin = createBenchShellPlugin({
+    window: env.win as never,
+    capabilities: { theme_sync: undefined, native_swarm_board: false },
+  });
+  const dispose = plugin.mount();
+
+  assert.equal(env.posted.length, 1);
+  assert.equal(env.posted[0].targetOrigin, DEFAULT_ALLOWED_ORIGIN);
+  assert.deepEqual(env.posted[0].message, {
+    type: "runtime:ready",
+    payload: {
+      adapter: ADAPTER_ID,
+      version: RUNTIME_VERSION,
+      capabilities: {
+        ...DEFAULT_CAPABILITIES,
+        native_swarm_board: false,
+      },
+    },
+  });
+
+  // Also verify bridge.sendReady with explicit undefined override does not suppress message.
+  assert.equal(
+    plugin.bridge?.sendReady({ capabilities: { deep_link_conversation: undefined } }),
+    true,
+  );
+  assert.equal(env.posted.length, 2);
+  dispose();
 });
 
 test("theme.css defines Vellum Drafting daylight, Blueprint Night, hover contrast, 12px floor, 3px amber focus ring, and zero external URLs", () => {
