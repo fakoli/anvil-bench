@@ -188,6 +188,76 @@ function getActionMeta(action: SandboxAction): {
   }
 }
 
+function isQueuedActionStatus(status?: string): boolean {
+  const normalized = (status ?? "").trim().toLowerCase();
+  return (
+    normalized === "accepted" ||
+    normalized === "queued" ||
+    normalized === "pending" ||
+    normalized === "scheduled" ||
+    normalized === "in_progress"
+  );
+}
+
+function isValidFleetSandbox(value: unknown): value is FleetSandbox {
+  if (!value || typeof value !== "object") return false;
+  const s = value as Record<string, unknown>;
+  return (
+    typeof s.sandbox_id === "string" &&
+    s.sandbox_id.trim().length > 0 &&
+    typeof s.username === "string" &&
+    typeof s.role === "string" &&
+    typeof s.phase === "string" &&
+    typeof s.port === "number" &&
+    Number.isFinite(s.port) &&
+    typeof s.disk_used_bytes === "number" &&
+    Number.isFinite(s.disk_used_bytes) &&
+    typeof s.disk_limit_bytes === "number" &&
+    Number.isFinite(s.disk_limit_bytes) &&
+    typeof s.inodes_used === "number" &&
+    Number.isFinite(s.inodes_used) &&
+    typeof s.inodes_limit === "number" &&
+    Number.isFinite(s.inodes_limit) &&
+    typeof s.memory_attached === "boolean" &&
+    typeof s.image_current === "boolean" &&
+    typeof s.active_ws_connections === "number" &&
+    Number.isFinite(s.active_ws_connections)
+  );
+}
+
+function validateFleetResponse(raw: unknown): FleetResponse | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const cap = obj.capacity;
+  if (!cap || typeof cap !== "object") return null;
+  const c = cap as Record<string, unknown>;
+  if (
+    typeof c.active_guests !== "number" ||
+    !Number.isFinite(c.active_guests) ||
+    typeof c.max_sandboxes !== "number" ||
+    !Number.isFinite(c.max_sandboxes) ||
+    typeof c.data_free_bytes !== "number" ||
+    !Number.isFinite(c.data_free_bytes) ||
+    typeof c.data_min_free_bytes !== "number" ||
+    !Number.isFinite(c.data_min_free_bytes)
+  ) {
+    return null;
+  }
+
+  let sandboxes: FleetSandbox[] = [];
+  if (obj.sandboxes !== undefined && obj.sandboxes !== null) {
+    if (!Array.isArray(obj.sandboxes)) return null;
+    if (!obj.sandboxes.every(isValidFleetSandbox)) return null;
+    sandboxes = obj.sandboxes;
+  }
+
+  return {
+    capacity: obj.capacity as FleetResponse["capacity"],
+    edge: obj.edge as FleetResponse["edge"],
+    sandboxes,
+  };
+}
+
 function derivePhaseAfterAction(
   action: SandboxAction,
   responseStatus?: string
@@ -235,9 +305,16 @@ export function AdminFleet({ context }: AdminFleetProps) {
   const dialogTitleId = useId();
   const dialogDescId = useId();
 
+  const abortInFlightLoad = useCallback(() => {
+    const active = abortControllerRef.current;
+    if (active) {
+      active.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
   const latchAccessDenied = useCallback((message?: string) => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
+    abortInFlightLoad();
     loadGenRef.current += 1;
     accessDeniedRef.current = true;
     setAccessDenied(true);
@@ -252,7 +329,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
     setPendingActions(new Map());
     setActiveDialog(null);
     setActionOutcome(null);
-  }, []);
+  }, [abortInFlightLoad]);
 
   // Immediately enforce zero-leak gate if session loses admin role
   useEffect(() => {
@@ -285,11 +362,15 @@ export function AdminFleet({ context }: AdminFleetProps) {
       ) {
         return;
       }
-      setFleet({
-        capacity: response.capacity,
-        edge: response.edge,
-        sandboxes: Array.isArray(response.sandboxes) ? response.sandboxes : [],
-      });
+      const validated = validateFleetResponse(response);
+      if (!validated) {
+        setLoadError(
+          "Fleet telemetry payload was malformed. Refresh or inspect control-plane logs."
+        );
+        setLoading(false);
+        return;
+      }
+      setFleet(validated);
       const now = new Date();
       setFetchedAt(now);
       setNowMs(now.getTime());
@@ -360,8 +441,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
     setActiveDialog(null);
 
     // Abort any in-flight Refresh GET and bump generation so stale reads cannot overwrite mutation results
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
+    abortInFlightLoad();
     loadGenRef.current += 1;
     setLoading(false);
 
@@ -382,36 +462,40 @@ export function AdminFleet({ context }: AdminFleetProps) {
         return;
       }
 
-      // Bump generation again so any concurrent refresh cannot overwrite this mutation
+      // Abort any Refresh GET started while this mutation was in flight and clear loading
+      // so Refresh never stays stuck disabled on "Refreshing..." (F001)
+      abortInFlightLoad();
       loadGenRef.current += 1;
+      setLoading(false);
 
-      const updatedPhase = derivePhaseAfterAction(action, result?.status);
-      setFleet((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          sandboxes: prev.sandboxes.map((item) => {
-            if (item.sandbox_id !== sandboxId) return item;
-            return {
-              ...item,
-              phase: updatedPhase,
-              image_current: action === "upgrade" ? true : item.image_current,
-              active_ws_connections:
-                action === "revoke" || action === "stop"
-                  ? 0
-                  : item.active_ws_connections,
-            };
-          }),
-        };
-      });
-
-      const now = new Date();
-      setFetchedAt(now);
-      setNowMs(now.getTime());
+      const queued = isQueuedActionStatus(result?.status);
+      if (!queued) {
+        const updatedPhase = derivePhaseAfterAction(action, result?.status);
+        setFleet((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            sandboxes: prev.sandboxes.map((item) => {
+              if (item.sandbox_id !== sandboxId) return item;
+              return {
+                ...item,
+                phase: updatedPhase,
+                image_current: action === "upgrade" ? true : item.image_current,
+                active_ws_connections:
+                  action === "revoke" || action === "stop"
+                    ? 0
+                    : item.active_ws_connections,
+              };
+            }),
+          };
+        });
+      }
 
       const outcomeMessage =
         result?.message?.trim() ||
-        `${meta.label} completed for ${sandboxId} (@${sandbox.username}).`;
+        (queued
+          ? `${meta.label} request accepted for ${sandboxId} (@${sandbox.username}). Refresh to inspect updated telemetry.`
+          : `${meta.label} completed for ${sandboxId} (@${sandbox.username}).`);
       setActionOutcome({
         kind: "ok",
         sandboxId,
@@ -492,7 +576,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
   const maxSandboxes = capacity?.max_sandboxes ?? 0;
   const sandboxPct =
     maxSandboxes > 0
-      ? Math.min(100, Math.round((activeGuests / maxSandboxes) * 100))
+      ? Math.max(0, Math.min(100, Math.round((activeGuests / maxSandboxes) * 100)))
       : 0;
   const sandboxTone = getCapacityTone(activeGuests, maxSandboxes);
 
@@ -603,8 +687,8 @@ export function AdminFleet({ context }: AdminFleetProps) {
                 role="progressbar"
                 aria-label="Active guest sandboxes capacity"
                 aria-valuemin={0}
-                aria-valuemax={maxSandboxes}
-                aria-valuenow={activeGuests}
+                aria-valuemax={100}
+                aria-valuenow={sandboxPct}
                 aria-valuetext={`${activeGuests} of ${maxSandboxes} sandboxes (${sandboxPct}%)`}
               >
                 <span

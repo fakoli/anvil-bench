@@ -25,7 +25,6 @@ type NormalizedHealthLevel = "healthy" | "degraded" | "unavailable";
 interface ProbeSpec {
   id: string;
   label: string;
-  group: "edge" | "daemon";
   aliases: string[];
 }
 
@@ -33,19 +32,16 @@ const EDGE_PROBE_SPECS: ProbeSpec[] = [
   {
     id: "cloudflare_tunnel",
     label: "Cloudflare Tunnel",
-    group: "edge",
     aliases: ["cloudflare_tunnel", "cloudflare-tunnel", "tunnel", "cloudflared"],
   },
   {
     id: "caddy_leaf_cert",
     label: "Caddy TLS Leaf",
-    group: "edge",
     aliases: ["caddy_leaf_cert", "caddy-leaf-cert", "caddy_tls", "caddy"],
   },
   {
     id: "connect_gateway_cert",
     label: "Connect 24h Cert Restart Window",
-    group: "edge",
     aliases: [
       "connect_gateway_cert",
       "connect-gateway-cert",
@@ -56,7 +52,6 @@ const EDGE_PROBE_SPECS: ProbeSpec[] = [
   {
     id: "authelia",
     label: "Authelia",
-    group: "edge",
     aliases: ["authelia", "authelia_health"],
   },
 ];
@@ -65,13 +60,11 @@ const DAEMON_PROBE_SPECS: ProbeSpec[] = [
   {
     id: "bench-proxy",
     label: "bench-proxy",
-    group: "daemon",
     aliases: ["bench-proxy", "bench_proxy", "proxy"],
   },
   {
     id: "bench-egress",
     label: "bench-egress",
-    group: "daemon",
     aliases: [
       "bench-egress",
       "bench_egress",
@@ -83,13 +76,11 @@ const DAEMON_PROBE_SPECS: ProbeSpec[] = [
   {
     id: "bench-api",
     label: "bench-api",
-    group: "daemon",
     aliases: ["bench-api", "bench_api", "api"],
   },
   {
     id: "bench-provisioner",
     label: "bench-provisioner",
-    group: "daemon",
     aliases: ["bench-provisioner", "bench_provisioner", "provisioner"],
   },
 ];
@@ -225,6 +216,81 @@ function buildSafeProbeSummary(
   return "Service probe is currently unavailable. Inspect host service logs for details.";
 }
 
+function isValidHealthProbe(value: unknown): value is ExtendedHealthProbe {
+  if (!value || typeof value !== "object") return false;
+  const p = value as Record<string, unknown>;
+  if (
+    typeof p.name !== "string" ||
+    p.name.trim().length === 0 ||
+    typeof p.status !== "string"
+  ) {
+    return false;
+  }
+  if (p.error_code !== undefined && typeof p.error_code !== "string") {
+    return false;
+  }
+  if (p.checked_at !== undefined && typeof p.checked_at !== "string") {
+    return false;
+  }
+  if (
+    p.latency_ms !== undefined &&
+    (typeof p.latency_ms !== "number" || !Number.isFinite(p.latency_ms))
+  ) {
+    return false;
+  }
+  if (
+    p.seconds_to_expiry !== undefined &&
+    (typeof p.seconds_to_expiry !== "number" ||
+      !Number.isFinite(p.seconds_to_expiry))
+  ) {
+    return false;
+  }
+  if (
+    p.active_connectors !== undefined &&
+    (typeof p.active_connectors !== "number" ||
+      !Number.isFinite(p.active_connectors))
+  ) {
+    return false;
+  }
+  if (
+    p.restart_window !== undefined &&
+    typeof p.restart_window !== "boolean"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validateHealthResponse(raw: unknown): AdminHealthResponse | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.status !== "string") return null;
+
+  let probes: ExtendedHealthProbe[] = [];
+  if (obj.probes !== undefined && obj.probes !== null) {
+    if (!Array.isArray(obj.probes)) return null;
+    if (!obj.probes.every(isValidHealthProbe)) return null;
+    probes = obj.probes;
+  }
+
+  let backup: BackupHealthSummary | undefined;
+  if (obj.backup !== undefined && obj.backup !== null) {
+    if (typeof obj.backup !== "object") return null;
+    const b = obj.backup as Record<string, unknown>;
+    if (typeof b.healthy !== "boolean" || typeof b.status !== "string") {
+      return null;
+    }
+    backup = obj.backup as BackupHealthSummary;
+  }
+
+  return {
+    status: obj.status,
+    checked_at: typeof obj.checked_at === "string" ? obj.checked_at : "",
+    probes,
+    backup,
+  };
+}
+
 function matchProbe(
   spec: ProbeSpec,
   probes: ExtendedHealthProbe[]
@@ -302,12 +368,15 @@ export function AdminHealth({ context }: AdminHealthProps) {
       ) {
         return;
       }
-      setHealth({
-        status: response.status,
-        checked_at: response.checked_at,
-        probes: Array.isArray(response.probes) ? response.probes : [],
-        backup: response.backup,
-      });
+      const validated = validateHealthResponse(response);
+      if (!validated) {
+        setLoadError(
+          "Health probe telemetry payload was malformed. Refresh or inspect control-plane logs."
+        );
+        setLoading(false);
+        return;
+      }
+      setHealth(validated);
       const now = new Date();
       setFetchedAt(now);
       setNowMs(now.getTime());
@@ -593,13 +662,19 @@ export function AdminHealth({ context }: AdminHealthProps) {
                   <div className="health-backup-kv">
                     <span className="health-backup-k">Method</span>
                     <span className="health-backup-v">
-                      {backup.method || "Crash-consistent snapshot"}
+                      {backup.method?.trim()
+                        ? backup.method
+                        : !backup.healthy || backupLevel === "unavailable"
+                          ? "Unavailable"
+                          : "Not recorded"}
                     </span>
                   </div>
                   <div className="health-backup-kv">
                     <span className="health-backup-k">Snapshot ID</span>
                     <span className="health-backup-v">
-                      {backup.last_snapshot_id || "Unavailable"}
+                      {backup.last_snapshot_id?.trim()
+                        ? backup.last_snapshot_id
+                        : "Unavailable"}
                     </span>
                   </div>
                   <div className="health-backup-kv">
@@ -615,7 +690,9 @@ export function AdminHealth({ context }: AdminHealthProps) {
                         ? "Verified (/sandbox/data preserved)"
                         : backup.preserves_data_dir === false
                           ? "Check required"
-                          : "Status recorded"}
+                          : !backup.healthy || backupLevel === "unavailable"
+                            ? "Unavailable"
+                            : "Not recorded"}
                     </span>
                   </div>
                 </div>

@@ -214,12 +214,15 @@ describe("AdminFleet", () => {
     const context = makeContext(api);
     render(<AdminFleet context={context} />);
 
-    // Gauges with role="progressbar", exact numeric readouts, and warning classes
+    // Gauges with role="progressbar", bounded percentage aria-valuenow, exact numeric readouts, and warning classes
     const sandboxGauge = await screen.findByRole("progressbar", {
       name: /Active guest sandboxes capacity/i,
     });
-    expect(sandboxGauge.getAttribute("aria-valuenow")).toBe("16");
-    expect(sandboxGauge.getAttribute("aria-valuemax")).toBe("20");
+    expect(sandboxGauge.getAttribute("aria-valuenow")).toBe("80");
+    expect(sandboxGauge.getAttribute("aria-valuemax")).toBe("100");
+    expect(sandboxGauge.getAttribute("aria-valuetext")).toBe(
+      "16 of 20 sandboxes (80%)"
+    );
     expect(sandboxGauge.className).toContain("warn");
     expect(screen.getByText("16 / 20")).toBeTruthy();
     expect(screen.getByText("80% used")).toBeTruthy();
@@ -402,6 +405,127 @@ describe("AdminFleet", () => {
     });
   });
 
+  it("aborts a Refresh started during an in-flight mutation and never leaves Refresh stuck disabled (F001)", async () => {
+    const api = new AnvilApiClient();
+    const midMutationRefresh = deferred<FleetResponse>();
+    let midRefreshSignal: AbortSignal | undefined;
+
+    vi.spyOn(api, "getAdminFleet")
+      .mockResolvedValueOnce(makeFleetResponse())
+      .mockImplementationOnce((signal) => {
+        midRefreshSignal = signal;
+        return midMutationRefresh.promise;
+      });
+
+    const upgradeDeferred = deferred<SandboxActionResponse>();
+    vi.spyOn(api, "runSandboxAction").mockReturnValueOnce(
+      upgradeDeferred.promise
+    );
+
+    render(<AdminFleet context={makeContext(api)} />);
+    await screen.findByText("sbx-alice");
+
+    // Start mutation first
+    const aliceRow = screen.getByText("sbx-alice").closest("tr")!;
+    fireEvent.click(
+      within(aliceRow).getByRole("button", {
+        name: /Upgrade @alice's sandbox sbx-alice/i,
+      })
+    );
+    const dialog = screen.getByRole("dialog", { hidden: true });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm upgrade" })
+    );
+
+    // Click Refresh WHILE the mutation is still in flight
+    const refreshBtn = screen.getByRole("button", {
+      name: "Refresh",
+    }) as HTMLButtonElement;
+    fireEvent.click(refreshBtn);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Refreshing…",
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+
+    // Mutation resolves BEFORE the mid-mutation Refresh GET settles
+    upgradeDeferred.resolve({
+      sandbox_id: "sbx-alice",
+      action: "upgrade",
+      status: "ready",
+      message: "Upgraded sbx-alice.",
+    });
+
+    await waitFor(() => {
+      const recovered = screen.getByRole("button", {
+        name: "Refresh",
+      }) as HTMLButtonElement;
+      expect(recovered.disabled).toBe(false);
+    });
+    expect(midRefreshSignal?.aborted).toBe(true);
+
+    // Even if the superseded GET later resolves, Refresh stays enabled
+    midMutationRefresh.resolve(makeFleetResponse());
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement)
+          .disabled
+      ).toBe(false);
+    });
+  });
+
+  it("keeps queued 'accepted' action acknowledgement separate from completed state and preserves fetchedAt (F002)", async () => {
+    const api = new AnvilApiClient();
+    vi.spyOn(api, "getAdminFleet").mockResolvedValueOnce(makeFleetResponse());
+    vi.spyOn(api, "runSandboxAction").mockResolvedValueOnce({
+      sandbox_id: "sbx-alice",
+      action: "upgrade",
+      status: "accepted",
+      message: "sandbox action queued",
+    });
+
+    render(<AdminFleet context={makeContext(api)} />);
+    await screen.findByText("sbx-alice");
+
+    const initialStaleness = screen.getByTestId("fleet-staleness").textContent;
+    const aliceRow = screen.getByText("sbx-alice").closest("tr")!;
+    expect(within(aliceRow).getByText("Update available")).toBeTruthy();
+    expect(within(aliceRow).getByText(/2 ws/)).toBeTruthy();
+
+    fireEvent.click(
+      within(aliceRow).getByRole("button", {
+        name: /Upgrade @alice's sandbox sbx-alice/i,
+      })
+    );
+    const dialog = screen.getByRole("dialog", { hidden: true });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Confirm upgrade" })
+    );
+
+    expect(await screen.findByText("sandbox action queued")).toBeTruthy();
+    // Queued acknowledgement must NOT falsely mark image Current or wipe connections or reset fetchedAt
+    expect(within(aliceRow).getByText("Update available")).toBeTruthy();
+    expect(within(aliceRow).getByText(/2 ws/)).toBeTruthy();
+    expect(screen.getByTestId("fleet-staleness").textContent).toBe(
+      initialStaleness
+    );
+  });
+
+  it("handles malformed fleet sandbox rows as a controlled error instead of crashing render (F004)", async () => {
+    const api = new AnvilApiClient();
+    vi.spyOn(api, "getAdminFleet").mockResolvedValueOnce({
+      ...makeFleetResponse(),
+      sandboxes: [null as unknown as FleetResponse["sandboxes"][number]],
+    });
+
+    render(<AdminFleet context={makeContext(api)} />);
+    expect(
+      await screen.findByText(/Fleet telemetry payload was malformed/i)
+    ).toBeTruthy();
+  });
+
   it("gates empty state on !loadError && !loading", async () => {
     const api = new AnvilApiClient();
     vi.spyOn(api, "getAdminFleet")
@@ -549,6 +673,39 @@ describe("AdminHealth", () => {
     expect(screen.queryByText(/goroutine 42/i)).toBeNull();
     expect(screen.queryByText(/bench-provisioner\.sock/i)).toBeNull();
     expect(screen.queryByText(/@alice/i)).toBeNull();
+  });
+
+  it("displays Unavailable instead of fabricated method/integrity labels when backup lookup fails (F003)", async () => {
+    const api = new AnvilApiClient();
+    vi.spyOn(api, "getAdminHealth").mockResolvedValueOnce(
+      makeHealthResponse({
+        backup: {
+          healthy: false,
+          status: "unavailable",
+        },
+      })
+    );
+
+    render(<AdminHealth context={makeContext(api)} />);
+    await screen.findByText("Latest Verified Backup Drill");
+
+    expect(screen.queryByText("Crash-consistent snapshot")).toBeNull();
+    expect(screen.queryByText("Status recorded")).toBeNull();
+    expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("handles malformed health probe entries as a controlled error instead of throwing during render (F004)", async () => {
+    const api = new AnvilApiClient();
+    vi.spyOn(api, "getAdminHealth").mockResolvedValueOnce({
+      status: "healthy",
+      checked_at: "2026-12-26T12:40:00Z",
+      probes: [null as unknown as AdminHealthResponse["probes"][number]],
+    });
+
+    render(<AdminHealth context={makeContext(api)} />);
+    expect(
+      await screen.findByText(/Health probe telemetry payload was malformed/i)
+    ).toBeTruthy();
   });
 
   it("enforces strict 403 zero-leak gate and aborts late GET race on AdminHealth", async () => {
