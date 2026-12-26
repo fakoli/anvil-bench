@@ -670,7 +670,7 @@ func TestCaddyConfigFromManifest(t *testing.T) {
 			SandboxBackend: config.SandboxBackendOpenShell,
 			PortMin:        19000,
 			PortMax:        19100,
-			CPUs:           4,
+			CPUs:           2,
 			MemoryBytes:    4294967296,
 		},
 		AIEngines: config.AIEnginesConfig{

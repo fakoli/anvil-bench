@@ -51,7 +51,7 @@ const (
 	defaultMaxSandboxes     int   = 16
 	defaultPortMin          int   = 19000
 	defaultPortMax          int   = 19127
-	defaultCPUs             int   = 4
+	defaultCPUs             int   = 2
 	defaultMemoryBytes      int64 = 4 * 1024 * 1024 * 1024 // 4 GiB
 	defaultRetentionDays    int   = 30
 
