@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -510,11 +511,11 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 	for _, host := range desiredHosts {
 		desiredRec := desiredDNS[host]
 		existingRec, existed := existingDNSByName[host]
-		if !existed || !dnsRecordsEqual(existingRec, desiredRec) {
-			plan.DNSUpserts = append(plan.DNSUpserts, desiredRec)
-		}
 		if existed {
 			desiredRec.ID = existingRec.ID
+		}
+		if !existed || !dnsRecordsEqual(existingRec, desiredRec) {
+			plan.DNSUpserts = append(plan.DNSUpserts, desiredRec)
 		}
 		plan.DNSRecords = append(plan.DNSRecords, desiredRec)
 	}
@@ -1130,6 +1131,9 @@ func parseRetryAfter(h string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
+		if int64(secs) > math.MaxInt64/int64(time.Second) {
+			return time.Duration(math.MaxInt64), true
+		}
 		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(h); err == nil {
@@ -1194,7 +1198,11 @@ func (c *CloudflareAPIClient) do(ctx context.Context, method, path string, query
 			}
 			wait, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			if !ok {
-				wait = time.Second << uint(attempt)
+				shift := attempt
+				if shift > 30 {
+					shift = 30
+				}
+				wait = time.Second << uint(shift)
 			}
 			if wait > maxRetryAfter {
 				if ok {
@@ -1228,9 +1236,6 @@ func (c *CloudflareAPIClient) listAll(ctx context.Context, path string, query ur
 	perPage := positiveOr(c.PerPage, DefaultCloudflareAPIPerPage)
 	maxPages := positiveOr(c.MaxPages, DefaultCloudflareAPIMaxPages)
 	for page := 1; ; page++ {
-		if page > maxPages {
-			return fmt.Errorf("%w: %s beyond %d pages", ErrCloudflarePaginationLimit, path, maxPages)
-		}
 		q := url.Values{}
 		for k, v := range query {
 			q[k] = append([]string(nil), v...)
@@ -1323,11 +1328,7 @@ func tunnelConfigPath(accountID, tunnelID string) (string, error) {
 
 // getTunnelConfig returns the raw remotely managed tunnel config object so
 // unrelated top-level keys (for example warp-routing) survive ingress updates.
-func (c *CloudflareAPIClient) getTunnelConfig(ctx context.Context, accountID, tunnelID string) (map[string]json.RawMessage, error) {
-	path, err := tunnelConfigPath(accountID, tunnelID)
-	if err != nil {
-		return nil, err
-	}
+func (c *CloudflareAPIClient) getTunnelConfig(ctx context.Context, path string) (map[string]json.RawMessage, error) {
 	env, err := c.do(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, err
@@ -1348,7 +1349,11 @@ func (c *CloudflareAPIClient) getTunnelConfig(ctx context.Context, accountID, tu
 
 // GetTunnelIngress returns the current remotely managed tunnel ingress rules.
 func (c *CloudflareAPIClient) GetTunnelIngress(ctx context.Context, accountID, tunnelID string) ([]CloudflareIngressRule, error) {
-	cfg, err := c.getTunnelConfig(ctx, accountID, tunnelID)
+	path, err := tunnelConfigPath(accountID, tunnelID)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := c.getTunnelConfig(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -1367,7 +1372,11 @@ func (c *CloudflareAPIClient) PutTunnelIngress(ctx context.Context, accountID, t
 	if len(ingress) == 0 || !isCatchAll404Rule(ingress[len(ingress)-1]) {
 		return errors.New("edge: cloudflare ingress must terminate with http_status:404 catch-all")
 	}
-	cfg, err := c.getTunnelConfig(ctx, accountID, tunnelID)
+	path, err := tunnelConfigPath(accountID, tunnelID)
+	if err != nil {
+		return err
+	}
+	cfg, err := c.getTunnelConfig(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -1379,10 +1388,6 @@ func (c *CloudflareAPIClient) PutTunnelIngress(ctx context.Context, accountID, t
 	body, err := json.Marshal(map[string]interface{}{"config": cfg})
 	if err != nil {
 		return fmt.Errorf("edge: marshal cloudflare tunnel config: %w", err)
-	}
-	path, err := tunnelConfigPath(accountID, tunnelID)
-	if err != nil {
-		return err
 	}
 	_, err = c.do(ctx, http.MethodPut, path, nil, body)
 	return err
@@ -1443,9 +1448,10 @@ type CloudflareApplyResult struct {
 
 // ApplyCloudflarePlan applies plan with ingress-before-DNS ordering: the
 // tunnel ingress is published first so new CNAMEs never resolve to a tunnel
-// that cannot serve them, then DNS upserts, then DNS deletions. DNS is re-read
-// immediately before mutation and any newly colliding non-CNAME record fails
-// closed with ErrDNSRecordConflict.
+// that cannot serve them, then DNS upserts, then DNS deletions. Live DNS is
+// re-read and every planned upsert and delete is validated (collisions,
+// CNAME ownership, record IDs) before the first write, so an
+// ErrDNSRecordConflict never leaves a partially applied plan.
 func (c *CloudflareAPIClient) ApplyCloudflarePlan(ctx context.Context, zoneID string, plan *CloudflarePlan) (CloudflareApplyResult, error) {
 	var res CloudflareApplyResult
 	if plan == nil {
@@ -1454,78 +1460,91 @@ func (c *CloudflareAPIClient) ApplyCloudflarePlan(ctx context.Context, zoneID st
 	if err := validateCloudflareID("zone_id", zoneID); err != nil {
 		return res, err
 	}
+
+	type dnsWrite struct {
+		method string
+		path   string
+		body   []byte
+		kind   *int
+	}
+	var writes []dnsWrite
+	base := "/zones/" + zoneID + "/dns_records"
+
+	if len(plan.DNSUpserts) > 0 || len(plan.DNSDeletes) > 0 {
+		records, err := c.ListDNSRecords(ctx, zoneID)
+		if err != nil {
+			return res, err
+		}
+		byName := make(map[string][]CloudflareDNSRecord, len(records))
+		for _, r := range records {
+			name := strings.ToLower(strings.TrimSpace(r.Name))
+			byName[name] = append(byName[name], r)
+		}
+
+		// Phase 1: validate every planned DNS mutation without writing.
+		for _, up := range plan.DNSUpserts {
+			name := strings.ToLower(strings.TrimSpace(up.Name))
+			var existing *CloudflareDNSRecord
+			for i := range byName[name] {
+				r := &byName[name][i]
+				if !strings.EqualFold(r.Type, DefaultCloudflareDNSType) {
+					return res, fmt.Errorf("%w: existing %s record at %q collides with desired CNAME", ErrDNSRecordConflict, strings.ToUpper(r.Type), name)
+				}
+				if existing != nil {
+					return res, fmt.Errorf("%w: duplicate CNAME records at %q", ErrDNSRecordConflict, name)
+				}
+				existing = r
+			}
+			body, err := dnsPayload(up)
+			if err != nil {
+				return res, fmt.Errorf("edge: marshal cloudflare dns record: %w", err)
+			}
+			if existing == nil {
+				writes = append(writes, dnsWrite{method: http.MethodPost, path: base, body: body, kind: &res.DNSCreated})
+				continue
+			}
+			owned := existing.Comment == CloudflareManagedComment ||
+				(plan.TunnelTarget != "" && strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(existing.Content), "."), plan.TunnelTarget)) ||
+				(up.ID != "" && existing.ID == up.ID)
+			if !owned {
+				return res, fmt.Errorf("%w: unmanaged CNAME at %q points to %q", ErrDNSRecordConflict, name, existing.Content)
+			}
+			if err := validateCloudflareID("dns_record_id", existing.ID); err != nil {
+				return res, err
+			}
+			writes = append(writes, dnsWrite{method: http.MethodPut, path: base + "/" + existing.ID, body: body, kind: &res.DNSUpdated})
+		}
+		for _, del := range plan.DNSDeletes {
+			name := strings.ToLower(strings.TrimSpace(del.Name))
+			id := ""
+			for _, r := range byName[name] {
+				if strings.EqualFold(r.Type, del.Type) && strings.EqualFold(r.Content, del.Content) && (del.ID == "" || r.ID == del.ID) {
+					id = r.ID
+					break
+				}
+			}
+			if id == "" {
+				continue // already gone
+			}
+			if err := validateCloudflareID("dns_record_id", id); err != nil {
+				return res, err
+			}
+			writes = append(writes, dnsWrite{method: http.MethodDelete, path: base + "/" + id, kind: &res.DNSDeleted})
+		}
+	}
+
+	// Phase 2: ingress first, then DNS upserts, then DNS deletes.
 	if plan.IngressChanged {
 		if err := c.PutTunnelIngress(ctx, plan.AccountID, plan.TunnelID, plan.Ingress); err != nil {
 			return res, err
 		}
 		res.IngressUpdated = true
 	}
-	if len(plan.DNSUpserts) == 0 && len(plan.DNSDeletes) == 0 {
-		return res, nil
-	}
-
-	records, err := c.ListDNSRecords(ctx, zoneID)
-	if err != nil {
-		return res, err
-	}
-	byName := make(map[string][]CloudflareDNSRecord, len(records))
-	for _, r := range records {
-		name := strings.ToLower(strings.TrimSpace(r.Name))
-		byName[name] = append(byName[name], r)
-	}
-
-	base := "/zones/" + zoneID + "/dns_records"
-	for _, up := range plan.DNSUpserts {
-		name := strings.ToLower(strings.TrimSpace(up.Name))
-		var existingID string
-		for _, r := range byName[name] {
-			if !strings.EqualFold(r.Type, DefaultCloudflareDNSType) {
-				return res, fmt.Errorf("%w: existing %s record at %q collides with desired CNAME", ErrDNSRecordConflict, strings.ToUpper(r.Type), name)
-			}
-			if existingID != "" {
-				return res, fmt.Errorf("%w: duplicate CNAME records at %q", ErrDNSRecordConflict, name)
-			}
-			existingID = r.ID
-		}
-		body, err := dnsPayload(up)
-		if err != nil {
-			return res, fmt.Errorf("edge: marshal cloudflare dns record: %w", err)
-		}
-		if existingID != "" {
-			if err := validateCloudflareID("dns_record_id", existingID); err != nil {
-				return res, err
-			}
-			if _, err := c.do(ctx, http.MethodPut, base+"/"+existingID, nil, body); err != nil {
-				return res, err
-			}
-			res.DNSUpdated++
-			continue
-		}
-		if _, err := c.do(ctx, http.MethodPost, base, nil, body); err != nil {
+	for _, w := range writes {
+		if _, err := c.do(ctx, w.method, w.path, nil, w.body); err != nil {
 			return res, err
 		}
-		res.DNSCreated++
-	}
-
-	for _, del := range plan.DNSDeletes {
-		name := strings.ToLower(strings.TrimSpace(del.Name))
-		id := ""
-		for _, r := range byName[name] {
-			if strings.EqualFold(r.Type, del.Type) && strings.EqualFold(r.Content, del.Content) && (del.ID == "" || r.ID == del.ID) {
-				id = r.ID
-				break
-			}
-		}
-		if id == "" {
-			continue // already gone
-		}
-		if err := validateCloudflareID("dns_record_id", id); err != nil {
-			return res, err
-		}
-		if _, err := c.do(ctx, http.MethodDelete, base+"/"+id, nil, nil); err != nil {
-			return res, err
-		}
-		res.DNSDeleted++
+		*w.kind++
 	}
 	return res, nil
 }

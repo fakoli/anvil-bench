@@ -889,10 +889,21 @@ func TestRenderCaddyJSON_CFConnectingIPTrustOnLoopback(t *testing.T) {
 		t.Fatalf("expected X-Forwarded-For={http.request.header.Cf-Connecting-Ip}, got %v", xff)
 	}
 
-	// Propagation precedes the Authelia host route and Connect dispatch.
+	// After propagation, Cf-Connecting-Ip is deleted unconditionally so
+	// malformed or untrusted values never reach Authelia or Connect.
 	r2 := asMap(t, routes[2], "routes[2]")
-	if hosts := asSlice(t, asMap(t, asSlice(t, r2["match"], "m")[0], "m0")["host"], "host"); hosts[0] != "auth.example.test" {
-		t.Fatalf("expected Authelia host route after propagation, got %v", hosts)
+	if r2["match"] != nil {
+		t.Fatalf("Cf-Connecting-Ip delete must be unconditional, got match %v", r2["match"])
+	}
+	del2 := asSlice(t, asMap(t, asMap(t, asSlice(t, r2["handle"], "h")[0], "h0")["request"], "req")["delete"], "delete")
+	if len(del2) != 1 || del2[0] != "Cf-Connecting-Ip" {
+		t.Fatalf("expected unconditional Cf-Connecting-Ip delete after propagation, got %v", del2)
+	}
+
+	// Propagation and scrub precede the Authelia host route and Connect dispatch.
+	r3 := asMap(t, routes[3], "routes[3]")
+	if hosts := asSlice(t, asMap(t, asSlice(t, r3["match"], "m")[0], "m0")["host"], "host"); hosts[0] != "auth.example.test" {
+		t.Fatalf("expected Authelia host route after Cf-Connecting-Ip handling, got %v", hosts)
 	}
 
 	tp := asMap(t, edgeSrv["trusted_proxies"], "trusted_proxies")

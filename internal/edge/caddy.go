@@ -883,7 +883,7 @@ func buildCaddyDocument(cfg normalizedCaddyConfig) caddyDocument {
 }
 
 func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
-	routes := make([]caddyRoute, 0, 7)
+	routes := make([]caddyRoute, 0, 8)
 
 	// 1. Exact 23-header anti-spoof scrub before any upstream forwarding.
 	routes = append(routes, caddyRoute{
@@ -900,13 +900,14 @@ func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
 		},
 	})
 
-	// 2. Cf-Connecting-Ip handling. In direct-acme mode, or whenever
-	// trust_cf_connecting_ip_on_loopback is false, strip Cf-Connecting-Ip so
-	// clients cannot poison anonymous rate-limit buckets. In cloudflare mode
-	// with trust enabled, only a loopback peer (cloudflared) presenting a
-	// non-empty IP-shaped Cf-Connecting-Ip may replace the
-	// {http.request.remote.host} X-Forwarded-For fallback, so Authelia and Anvil
-	// Connect see the real client instead of locking out 127.0.0.1 globally.
+	// 2. Cf-Connecting-Ip handling. In cloudflare mode with trust enabled,
+	// only a loopback peer (cloudflared) presenting a non-empty IP-shaped
+	// Cf-Connecting-Ip may replace the {http.request.remote.host}
+	// X-Forwarded-For fallback, so Authelia and Anvil Connect see the real
+	// client instead of locking out 127.0.0.1 globally. Afterwards (and always
+	// in direct-acme mode or when trust is false) Cf-Connecting-Ip is deleted
+	// unconditionally so malformed or untrusted values never reach upstreams
+	// and clients cannot poison anonymous rate-limit buckets.
 	if cfg.trustCFConnectingIPOnLoopback {
 		routes = append(routes, caddyRoute{
 			Match: []caddyMatcher{
@@ -928,18 +929,17 @@ func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
 				},
 			},
 		})
-	} else {
-		routes = append(routes, caddyRoute{
-			Handle: []map[string]interface{}{
-				{
-					"handler": "headers",
-					"request": map[string]interface{}{
-						"delete": []string{cfConnectingIPHeader},
-					},
+	}
+	routes = append(routes, caddyRoute{
+		Handle: []map[string]interface{}{
+			{
+				"handler": "headers",
+				"request": map[string]interface{}{
+					"delete": []string{cfConnectingIPHeader},
 				},
 			},
-		})
-	}
+		},
+	})
 
 	// 3. Optional Authelia OIDC host route.
 	if cfg.authHost != "" {

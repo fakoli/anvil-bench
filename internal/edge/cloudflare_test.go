@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1338,7 +1339,9 @@ func TestApplyCloudflarePlanRechecksConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanCloudflare failed: %v", err)
 	}
-	plan.IngressChanged = false
+	if !plan.IngressChanged {
+		t.Fatal("expected fresh plan to change ingress")
+	}
 	f := newFakeCloudflare(t)
 	// An AAAA record appears between planning and apply.
 	f.records = []CloudflareDNSRecord{{ID: "rec-9", Type: "AAAA", Name: "auth.example.test", Content: "2001:db8::9"}}
@@ -1348,6 +1351,68 @@ func TestApplyCloudflarePlanRechecksConflicts(t *testing.T) {
 		t.Fatalf("expected ErrDNSRecordConflict at apply time, got %v", err)
 	}
 	if len(f.mutating) != 0 {
-		t.Fatalf("expected zero DNS mutations on apply-time conflict, got %v", f.mutating)
+		t.Fatalf("expected zero mutations (no ingress PUT, no DNS writes) on apply-time conflict, got %v", f.mutating)
+	}
+}
+
+func TestApplyCloudflarePlanRejectsUnmanagedCNAMEOverwrite(t *testing.T) {
+	m := sampleCloudflareManifest()
+	plan, err := PlanCloudflare(m, CloudflareState{}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	f := newFakeCloudflare(t)
+	// A foreign CNAME (no managed comment, not on the tunnel target, unknown
+	// ID) appears for bench.example.test between planning and apply.
+	f.records = []CloudflareDNSRecord{{ID: "rec-7", Type: "CNAME", Name: "bench.example.test", Content: "other.example.test", Proxied: true}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	if _, err := newTestCFClient(t, srv).ApplyCloudflarePlan(context.Background(), testCFZoneID, plan); !errors.Is(err, ErrDNSRecordConflict) {
+		t.Fatalf("expected ErrDNSRecordConflict for unmanaged CNAME overwrite, got %v", err)
+	}
+	if len(f.mutating) != 0 {
+		t.Fatalf("expected zero mutations, got %v", f.mutating)
+	}
+	if f.records[0].Content != "other.example.test" {
+		t.Fatalf("foreign CNAME must be untouched, got %+v", f.records[0])
+	}
+}
+
+func TestPlanCloudflareUpsertCarriesExistingRecordID(t *testing.T) {
+	m := sampleCloudflareManifest()
+	plan, err := PlanCloudflare(m, CloudflareState{DNSRecords: []CloudflareDNSRecord{
+		{ID: "rec-5", Type: "CNAME", Name: "bench.example.test", Content: "stale.cfargotunnel.com", Proxied: true, Comment: CloudflareManagedComment},
+	}}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	for _, up := range plan.DNSUpserts {
+		if up.Name == "bench.example.test" && up.ID != "rec-5" {
+			t.Fatalf("expected upsert to carry existing record ID, got %+v", up)
+		}
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cases := []struct {
+		in   string
+		want time.Duration
+		ok   bool
+	}{
+		{"", 0, false},
+		{"abc", 0, false},
+		{"-1", 0, false},
+		{"0", 0, true},
+		{"7", 7 * time.Second, true},
+		{"9223372036854775807", time.Duration(math.MaxInt64), true},
+		{now.Add(30 * time.Second).Format(http.TimeFormat), 30 * time.Second, true},
+		{now.Add(-30 * time.Second).Format(http.TimeFormat), 0, true},
+	}
+	for _, tc := range cases {
+		got, ok := parseRetryAfter(tc.in, now)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
 	}
 }
