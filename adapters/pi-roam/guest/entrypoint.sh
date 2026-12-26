@@ -225,11 +225,28 @@ trap 'on_signal INT' SIGINT
 trap cleanup EXIT
 
 egress_relay_listening() {
-    if [[ -r /proc/net/tcp ]]; then
-        grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]+(0100007F|7F000001):4825[[:space:]]+[0-9A-F]{8}:[0-9A-F]{4}[[:space:]]+0A([[:space:]]|$)' /proc/net/tcp
+    local proc_tcp="${1:-/proc/net/tcp}"
+    if [[ -r "${proc_tcp}" ]]; then
+        grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]+(0100007F|7F000001):4825[[:space:]]+[0-9A-F]{8}:[0-9A-F]{4}[[:space:]]+0A([[:space:]]|$)' "${proc_tcp}"
         return $?
     fi
-    return 0
+    if command -v ss >/dev/null 2>&1; then
+        local ss_out=""
+        if ss_out="$(ss -H -ltn 'sport = :18469' 2>/dev/null)"; then
+            grep -Eq '^LISTEN[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+127\.0\.0\.1:18469([[:space:]]|$)' <<< "${ss_out}"
+            return $?
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", 18469), timeout=0.5):
+        sys.exit(0)
+except OSError:
+    sys.exit(1)' >/dev/null 2>&1
+        return $?
+    fi
+    return 1
 }
 
 ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/run/anvil-bench/egress.sock}"

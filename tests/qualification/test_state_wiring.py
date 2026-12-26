@@ -637,6 +637,92 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
                         hung_pid = int(socat_pid_file.read_text(encoding="utf-8").strip())
                         self.assertFalse(_pid_exists(hung_pid), f"hung socat PID {hung_pid} leaked")
 
+    def test_egress_relay_listening_fails_closed_when_proc_net_tcp_unreadable(self) -> None:
+        """F001 r2 regression: unreadable /proc/net/tcp must probe positively and fail closed."""
+        text = ENTRYPOINT_SH.read_text(encoding="utf-8")
+        match = re.search(
+            r"(?ms)^egress_relay_listening\(\)\s*\{.*?^\}",
+            text,
+        )
+        self.assertIsNotNone(match, "egress_relay_listening() not found in entrypoint.sh")
+        fn_body = match.group(0)
+
+        bash_bin = shutil.which("bash")
+        self.assertIsNotNone(bash_bin)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            missing_proc_tcp = tmp_path / "no-such-proc-tcp"
+
+            def _run_probe(proc_arg: str, path_env: str) -> subprocess.CompletedProcess[str]:
+                script = f"set -euo pipefail\n{fn_body}\negress_relay_listening \"$1\"\n"
+                return subprocess.run(
+                    [bash_bin, "-c", script, "_", proc_arg],
+                    env={"PATH": path_env, "LC_ALL": "C"},
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+
+            # 1. Unreadable /proc/net/tcp with no ss and no python3 -> strict fail closed (rc=1)
+            empty_bin = tmp_path / "empty-bin"
+            empty_bin.mkdir()
+            res_none = _run_probe(str(missing_proc_tcp), str(empty_bin))
+            self.assertNotEqual(res_none.returncode, 0, "must fail closed when no probe tool is available")
+
+            # 2. Unreadable /proc/net/tcp with ss confirming LISTEN on 127.0.0.1:18469 -> rc=0
+            ss_ok_bin = tmp_path / "ss-ok-bin"
+            ss_ok_bin.mkdir()
+            (ss_ok_bin / "ss").write_text(
+                f"#!{bash_bin}\nprintf 'LISTEN 0 128 127.0.0.1:18469 0.0.0.0:*\\n'\n",
+                encoding="utf-8",
+            )
+            (ss_ok_bin / "ss").chmod(0o755)
+            grep_bin = shutil.which("grep")
+            self.assertIsNotNone(grep_bin)
+            (ss_ok_bin / "grep").symlink_to(grep_bin)
+
+            res_ss_ok = _run_probe(str(missing_proc_tcp), str(ss_ok_bin))
+            self.assertEqual(res_ss_ok.returncode, 0, f"ss positive probe failed: {res_ss_ok.stderr}")
+
+            # 3. Unreadable /proc/net/tcp with ss returning no listener -> fail closed (rc=1)
+            ss_empty_bin = tmp_path / "ss-empty-bin"
+            ss_empty_bin.mkdir()
+            (ss_empty_bin / "ss").write_text(f"#!{bash_bin}\nexit 0\n", encoding="utf-8")
+            (ss_empty_bin / "ss").chmod(0o755)
+            (ss_empty_bin / "grep").symlink_to(grep_bin)
+
+            res_ss_empty = _run_probe(str(missing_proc_tcp), str(ss_empty_bin))
+            self.assertNotEqual(res_ss_empty.returncode, 0, "ss empty output must fail closed")
+
+            # 4. Unreadable /proc/net/tcp + ss failing (e.g., seccomp) -> python3 TCP fallback
+            ss_fail_bin = tmp_path / "ss-fail-bin"
+            ss_fail_bin.mkdir()
+            (ss_fail_bin / "ss").write_text(f"#!{bash_bin}\nexit 1\n", encoding="utf-8")
+            (ss_fail_bin / "ss").chmod(0o755)
+            py3_bin = shutil.which("python3")
+            self.assertIsNotNone(py3_bin)
+            (ss_fail_bin / "python3").symlink_to(py3_bin)
+
+            proc_tcp = pathlib.Path("/proc/net/tcp")
+            port_18469_free = proc_tcp.is_file() and not re.search(
+                r"^\s*\d+:\s+(?:0100007F|7F000001):4825\s+[0-9A-F]{8}:[0-9A-F]{4}\s+0A(?:\s|$)",
+                proc_tcp.read_text(encoding="utf-8"),
+                re.MULTILINE,
+            )
+            if port_18469_free:
+                # 4a. No listener on 127.0.0.1:18469 -> fail closed
+                res_py_fail = _run_probe(str(missing_proc_tcp), str(ss_fail_bin))
+                self.assertNotEqual(res_py_fail.returncode, 0, "python3 TCP fallback must fail closed when unbound")
+
+                # 4b. Active listener on 127.0.0.1:18469 -> positive confirmation (rc=0)
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    srv.bind(("127.0.0.1", 18469))
+                    srv.listen(1)
+                    res_py_ok = _run_probe(str(missing_proc_tcp), str(ss_fail_bin))
+                    self.assertEqual(res_py_ok.returncode, 0, f"python3 TCP fallback failed: {res_py_ok.stderr}")
+
     def test_real_anvil_rs_binary_mcp_tools_and_entrypoint_if_installed(self) -> None:
         anvil_bin = shutil.which("anvil-rs")
         if anvil_bin is None:
