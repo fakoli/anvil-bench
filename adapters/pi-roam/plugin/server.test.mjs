@@ -1,0 +1,1088 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  ARI1_HEADER_NAME,
+  ARI1_PREFIX,
+  Ari1Verifier,
+  AriVerificationError,
+  AnvilConnectRuntime,
+  InMemoryAccessStore,
+  MAX_ARI1_TOKEN_BYTES,
+  REDEEM_PATH,
+  ReplayCache,
+  SIGN_IN_PREFIX,
+  constantTimeStringEqual,
+  createAnvilConnectServer,
+  decodeStrictBase64URL,
+  loadEd25519PublicKeyFile,
+  loadSandboxConfigFile,
+  parseEd25519PublicKeyPEM,
+  parseSandboxConfig,
+  parseStrictFlatJsonObject,
+} from "./server.ts";
+import {
+  PLUGIN_ID,
+  PROVIDER_ID,
+  createAnvilConnectPlugin,
+  register,
+} from "./plugin.ts";
+
+const OWNER_SUB = `human:${"a".repeat(64)}`;
+const COLLAB_SUB = `human:${"b".repeat(64)}`;
+const UNINVITED_SUB = `human:${"c".repeat(64)}`;
+const ADMIN_SUB = `human:${"d".repeat(64)}`;
+const PUBLIC_ORIGIN = "https://bench.example.test";
+const BASE_NOW_SEC = 1766680000;
+
+function makeEd25519Pair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  return { publicKey, privateKey, publicPem };
+}
+
+function randomJti() {
+  return crypto.randomBytes(16).toString("hex");
+}
+
+function signRawAri1(privateKey, rawPayloadBytes, prefix = ARI1_PREFIX) {
+  const payloadB64 = Buffer.from(rawPayloadBytes).toString("base64url");
+  const signingInput = `${prefix}.${payloadB64}`;
+  const sig = crypto.sign(null, Buffer.from(signingInput, "utf8"), privateKey);
+  return `${signingInput}.${sig.toString("base64url")}`;
+}
+
+function signAri1Claims(privateKey, overrides = {}, nowSec = BASE_NOW_SEC) {
+  const claims = {
+    v: 1,
+    sandbox_id: "alice",
+    sub: OWNER_SUB,
+    username: "alice",
+    role: "member",
+    iat: nowSec,
+    exp: nowSec + 30,
+    jti: randomJti(),
+    ...overrides,
+  };
+  return signRawAri1(privateKey, Buffer.from(JSON.stringify(claims), "utf8"));
+}
+
+function makeTempDir() {
+  const realTmp = fs.realpathSync(os.tmpdir());
+  return fs.mkdtempSync(path.join(realTmp, "anvil-connect-plugin-test-"));
+}
+
+function writeFixtureFiles(dir, publicPem, sandboxObj) {
+  const pubPath = path.join(dir, "roam-proxy.pub");
+  const sandboxPath = path.join(dir, "sandbox.json");
+  fs.writeFileSync(pubPath, publicPem, { mode: 0o444 });
+  fs.writeFileSync(sandboxPath, JSON.stringify(sandboxObj, null, 2), {
+    mode: 0o444,
+  });
+  return { pubPath, sandboxPath };
+}
+
+async function httpRequest(server, reqPath, { method = "GET", headers = {} } = {}) {
+  await new Promise((resolve) => {
+    if (server.listening) {
+      resolve();
+    } else {
+      server.listen(0, "127.0.0.1", resolve);
+    }
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: addr.port,
+        path: reqPath,
+        method,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(raw),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+describe("anvil.connect Ed25519 key & sandbox.json loading", () => {
+  it("loads valid Ed25519 SPKI public key and sandbox.json from regular files", () => {
+    const dir = makeTempDir();
+    try {
+      const { publicPem } = makeEd25519Pair();
+      const { pubPath, sandboxPath } = writeFixtureFiles(dir, publicPem, {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+      });
+
+      const pubKey = loadEd25519PublicKeyFile(pubPath);
+      assert.equal(pubKey.asymmetricKeyType, "ed25519");
+
+      const cfg = loadSandboxConfigFile(sandboxPath);
+      assert.deepEqual(cfg, {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlinked public key, symlinked sandbox.json, and symlinked parent directory", () => {
+    const dir = makeTempDir();
+    try {
+      const { publicPem } = makeEd25519Pair();
+      const { pubPath, sandboxPath } = writeFixtureFiles(dir, publicPem, {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+      });
+
+      const pubLink = path.join(dir, "roam-proxy-link.pub");
+      const sandboxLink = path.join(dir, "sandbox-link.json");
+      const dirLink = path.join(dir, "etc-link");
+      fs.symlinkSync(pubPath, pubLink);
+      fs.symlinkSync(sandboxPath, sandboxLink);
+      fs.symlinkSync(dir, dirLink);
+
+      assert.throws(
+        () => loadEd25519PublicKeyFile(pubLink),
+        (err) => err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.throws(
+        () => loadSandboxConfigFile(sandboxLink),
+        (err) => err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.throws(
+        () => loadEd25519PublicKeyFile(path.join(dirLink, "roam-proxy.pub")),
+        (err) => err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-Ed25519 public keys (RSA, ECDSA P-256, X25519, private key, multi-block, all-zero)", () => {
+    const rsa = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const rsaPem = rsa.publicKey.export({ type: "spki", format: "pem" }).toString();
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(rsaPem),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    const ec = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const ecPem = ec.publicKey.export({ type: "spki", format: "pem" }).toString();
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(ecPem),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    const x25519 = crypto.generateKeyPairSync("x25519");
+    const x25519Pem = x25519.publicKey.export({ type: "spki", format: "pem" }).toString();
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(x25519Pem),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    const ed = makeEd25519Pair();
+    const privPem = ed.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(privPem),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    // Multiple PEM blocks rejected.
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(`${ed.publicPem}\n${ed.publicPem}`),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    // Invalid UTF-8 bytes rejected with invalid_key.
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(Buffer.from([0xff, 0xfe, 0x00])),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+
+    // All-zero Ed25519 SPKI key rejected.
+    const zeroSpkiDer = Buffer.concat([
+      Buffer.from("302a300506032b6570032100", "hex"),
+      Buffer.alloc(32, 0),
+    ]);
+    const zeroPem = `-----BEGIN PUBLIC KEY-----\n${zeroSpkiDer.toString("base64")}\n-----END PUBLIC KEY-----\n`;
+    assert.throws(
+      () => parseEd25519PublicKeyPEM(zeroPem),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_key",
+    );
+  });
+
+  it("rejects malformed, duplicate-key, unknown-field, and localhost sandbox.json configs", () => {
+    assert.throws(
+      () =>
+        parseSandboxConfig(
+          JSON.stringify({
+            sandbox_id: "alice",
+            owner_principal: OWNER_SUB,
+            owner_username: "alice",
+            public_origin: PUBLIC_ORIGIN,
+            extra_field: true,
+          }),
+        ),
+      (err) => err instanceof AriVerificationError && err.code === "unknown_claim",
+    );
+
+    assert.throws(
+      () =>
+        parseSandboxConfig(
+          `{"sandbox_id":"alice","sandbox_id":"bob","owner_principal":"${OWNER_SUB}","owner_username":"alice","public_origin":"${PUBLIC_ORIGIN}"}`,
+        ),
+      (err) => err instanceof AriVerificationError && err.code === "duplicate_claim",
+    );
+
+    assert.throws(
+      () =>
+        parseSandboxConfig(
+          JSON.stringify({
+            sandbox_id: "alice",
+            owner_principal: OWNER_SUB,
+            owner_username: "alice",
+            public_origin: "https://localhost",
+          }),
+        ),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_config",
+    );
+
+    assert.throws(
+      () =>
+        parseSandboxConfig(
+          JSON.stringify({
+            sandbox_id: "alice",
+            owner_principal: OWNER_SUB,
+            owner_username: "alice",
+            public_origin: PUBLIC_ORIGIN,
+            admin_only: "true",
+          }),
+        ),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_config",
+    );
+  });
+});
+
+describe("ari1 cryptographic, base64url, UTF-8, JSON, and temporal verification", () => {
+  it("verifies a valid ari1 assertion and enforces constant-time helpers", () => {
+    const { publicKey, privateKey } = makeEd25519Pair();
+    let nowMs = BASE_NOW_SEC * 1000;
+    const verifier = new Ari1Verifier({
+      publicKey,
+      sandboxId: "alice",
+      now: () => nowMs,
+    });
+
+    const token = signAri1Claims(privateKey, {}, BASE_NOW_SEC);
+    const claims = verifier.verify(token);
+    assert.equal(claims.v, 1);
+    assert.equal(claims.sandbox_id, "alice");
+    assert.equal(claims.sub, OWNER_SUB);
+    assert.equal(claims.username, "alice");
+    assert.equal(claims.role, "member");
+    assert.equal(constantTimeStringEqual("alice", "alice"), true);
+    assert.equal(constantTimeStringEqual("alice", "bob"), false);
+    assert.equal(constantTimeStringEqual("alice", "alice2"), false);
+  });
+
+  it("rejects strict unpadded base64url violations (padding, +, /, whitespace, non-canonical bits)", () => {
+    assert.throws(
+      () => decodeStrictBase64URL("YWJj="),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+    assert.throws(
+      () => decodeStrictBase64URL("ab+c"),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+    assert.throws(
+      () => decodeStrictBase64URL("ab/c"),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+    assert.throws(
+      () => decodeStrictBase64URL("YWJj\n"),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+    // "AB" decodes to [0x00] whose canonical unpadded base64url is "AA", not "AB".
+    assert.throws(
+      () => decodeStrictBase64URL("AB"),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+  });
+
+  it("rejects forged signature, wrong key, tampered payload, oversized token", () => {
+    const { publicKey, privateKey } = makeEd25519Pair();
+    const attacker = makeEd25519Pair();
+    const replayCache = new ReplayCache(100, () => BASE_NOW_SEC * 1000);
+    const verifier = new Ari1Verifier({
+      publicKey,
+      sandboxId: "alice",
+      replayCache,
+      now: () => BASE_NOW_SEC * 1000,
+    });
+
+    const jti = randomJti();
+    const valid = signAri1Claims(privateKey, { jti });
+    const parts = valid.split(".");
+    const tamperedSig = `${parts[0]}.${parts[1]}.${parts[2].slice(0, -1)}${parts[2].endsWith("A") ? "B" : "A"}`;
+    assert.throws(
+      () => verifier.verify(tamperedSig),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_signature",
+    );
+
+    const forged = signAri1Claims(attacker.privateKey, { jti });
+    assert.throws(
+      () => verifier.verify(forged),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_signature",
+    );
+
+    const oversized = `ari1.${"A".repeat(MAX_ARI1_TOKEN_BYTES)}.${parts[2]}`;
+    assert.throws(
+      () => verifier.verify(oversized),
+      (err) => err instanceof AriVerificationError && err.code === "token_too_large",
+    );
+
+    // Failed checks must NOT poison the replay cache.
+    assert.equal(replayCache.contains(jti), false);
+    assert.equal(replayCache.size(), 0);
+  });
+
+  it("rejects invalid UTF-8 payload BEFORE JSON.parse", () => {
+    const { publicKey, privateKey } = makeEd25519Pair();
+    const verifier = new Ari1Verifier({
+      publicKey,
+      sandboxId: "alice",
+      now: () => BASE_NOW_SEC * 1000,
+    });
+
+    const invalidUtf8Json = Buffer.concat([
+      Buffer.from(`{"v":1,"sandbox_id":"alice","sub":"human:`),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(
+        `","username":"alice","role":"member","iat":${BASE_NOW_SEC},"exp":${BASE_NOW_SEC + 30},"jti":"${randomJti()}"}`,
+      ),
+    ]);
+    const token = signRawAri1(privateKey, invalidUtf8Json);
+
+    assert.throws(
+      () => verifier.verify(token),
+      (err) =>
+        err instanceof AriVerificationError &&
+        err.code === "malformed_token" &&
+        /UTF-8/.test(err.message),
+    );
+  });
+
+  it("rejects duplicate JSON keys (literal and unicode-escaped), unknown fields, missing fields, floats, and trailing data", () => {
+    const { publicKey, privateKey } = makeEd25519Pair();
+    const verifier = new Ari1Verifier({
+      publicKey,
+      sandboxId: "alice",
+      now: () => BASE_NOW_SEC * 1000,
+    });
+
+    const baseFields = `"v":1,"sandbox_id":"alice","sub":"${OWNER_SUB}","username":"alice","role":"member","iat":${BASE_NOW_SEC},"exp":${BASE_NOW_SEC + 30},"jti":"${randomJti()}"`;
+
+    // Literal duplicate key
+    const dupLiteral = signRawAri1(
+      privateKey,
+      Buffer.from(`{${baseFields},"role":"admin"}`, "utf8"),
+    );
+    assert.throws(
+      () => verifier.verify(dupLiteral),
+      (err) => err instanceof AriVerificationError && err.code === "duplicate_claim",
+    );
+
+    // Unicode-escaped duplicate key ("s\u0075b" === "sub")
+    const dupEscaped = signRawAri1(
+      privateKey,
+      Buffer.from(`{${baseFields},"s\\u0075b":"${COLLAB_SUB}"}`, "utf8"),
+    );
+    assert.throws(
+      () => verifier.verify(dupEscaped),
+      (err) => err instanceof AriVerificationError && err.code === "duplicate_claim",
+    );
+
+    // Unknown field
+    const unknownField = signRawAri1(
+      privateKey,
+      Buffer.from(`{${baseFields},"admin":true}`, "utf8"),
+    );
+    assert.throws(
+      () => verifier.verify(unknownField),
+      (err) => err instanceof AriVerificationError && err.code === "unknown_claim",
+    );
+
+    // Missing required claim (jti)
+    const missingClaim = signRawAri1(
+      privateKey,
+      Buffer.from(
+        `{"v":1,"sandbox_id":"alice","sub":"${OWNER_SUB}","username":"alice","role":"member","iat":${BASE_NOW_SEC},"exp":${BASE_NOW_SEC + 30}}`,
+        "utf8",
+      ),
+    );
+    assert.throws(
+      () => verifier.verify(missingClaim),
+      (err) => err instanceof AriVerificationError && err.code === "missing_claim",
+    );
+
+    // Float integer claim (v: 1.0)
+    const floatVersion = signRawAri1(
+      privateKey,
+      Buffer.from(
+        `{"v":1.0,"sandbox_id":"alice","sub":"${OWNER_SUB}","username":"alice","role":"member","iat":${BASE_NOW_SEC},"exp":${BASE_NOW_SEC + 30},"jti":"${randomJti()}"}`,
+        "utf8",
+      ),
+    );
+    assert.throws(
+      () => verifier.verify(floatVersion),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_claim",
+    );
+
+    // Trailing data after JSON object
+    const trailing = signRawAri1(
+      privateKey,
+      Buffer.from(`{${baseFields}}{}`, "utf8"),
+    );
+    assert.throws(
+      () => verifier.verify(trailing),
+      (err) => err instanceof AriVerificationError && err.code === "malformed_token",
+    );
+
+    // Direct parser test for null and nested object
+    assert.throws(
+      () => parseStrictFlatJsonObject(Buffer.from('{"a":null}', "utf8"), ["a"], ["a"]),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_claim",
+    );
+    assert.throws(
+      () => parseStrictFlatJsonObject(Buffer.from('{"a":{}}', "utf8"), ["a"], ["a"]),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_claim",
+    );
+  });
+
+  it("enforces <= 30s TTL, +-5s clock skew, expiry, wrong sandbox_id, replay, and 503 cache saturation", () => {
+    const { publicKey, privateKey } = makeEd25519Pair();
+    let nowMs = BASE_NOW_SEC * 1000;
+    const replayCache = new ReplayCache(2, () => nowMs);
+    const verifier = new Ari1Verifier({
+      publicKey,
+      sandboxId: "alice",
+      replayCache,
+      now: () => nowMs,
+    });
+
+    // TTL > 30s rejected
+    const longTtl = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC,
+      exp: BASE_NOW_SEC + 31,
+    });
+    assert.throws(
+      () => verifier.verify(longTtl),
+      (err) => err instanceof AriVerificationError && err.code === "invalid_claim",
+    );
+
+    // Future-skewed > 5s rejected (iat = now + 6s)
+    const futureSkewed = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC + 6,
+      exp: BASE_NOW_SEC + 36,
+    });
+    assert.throws(
+      () => verifier.verify(futureSkewed),
+      (err) => err instanceof AriVerificationError && err.code === "token_not_yet_valid",
+    );
+
+    // Exact +5s clock skew boundary accepted
+    const atFutureBoundary = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC + 5,
+      exp: BASE_NOW_SEC + 25,
+    });
+    assert.equal(verifier.verify(atFutureBoundary).sandbox_id, "alice");
+
+    // Expired beyond 5s skew rejected (exp + 5s === now)
+    const expiredToken = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC - 35,
+      exp: BASE_NOW_SEC - 5,
+    });
+    assert.throws(
+      () => verifier.verify(expiredToken),
+      (err) => err instanceof AriVerificationError && err.code === "token_expired",
+    );
+
+    // Wrong sandbox_id rejected without consuming replay slot
+    const wrongSandboxJti = randomJti();
+    const wrongSandbox = signAri1Claims(privateKey, {
+      sandbox_id: "bob",
+      jti: wrongSandboxJti,
+    });
+    assert.throws(
+      () => verifier.verify(wrongSandbox),
+      (err) => err instanceof AriVerificationError && err.code === "claim_mismatch",
+    );
+    assert.equal(replayCache.contains(wrongSandboxJti), false);
+
+    // Fill second slot (capacity = 2)
+    const secondJti = randomJti();
+    const secondToken = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC,
+      exp: BASE_NOW_SEC + 10,
+      jti: secondJti,
+    });
+    assert.equal(verifier.verify(secondToken).jti, secondJti);
+
+    // Replaying secondToken fails with replay_detected (403)
+    assert.throws(
+      () => verifier.verify(secondToken),
+      (err) =>
+        err instanceof AriVerificationError &&
+        err.code === "replay_detected" &&
+        err.httpStatus === 403,
+    );
+
+    // Third fresh valid token hits cache saturation -> 503 replay_cache_full
+    const thirdToken = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC,
+      exp: BASE_NOW_SEC + 30,
+    });
+    assert.throws(
+      () => verifier.verify(thirdToken),
+      (err) =>
+        err instanceof AriVerificationError &&
+        err.code === "replay_cache_full" &&
+        err.httpStatus === 503,
+    );
+
+    // Live entries were NOT evicted: secondToken is still rejected as replay
+    assert.equal(replayCache.contains(secondJti), true);
+    assert.throws(
+      () => verifier.verify(secondToken),
+      (err) => err instanceof AriVerificationError && err.code === "replay_detected",
+    );
+
+    // Advance clock past secondToken's retainUntil (exp + 5s = +15s): pruning frees space
+    nowMs = (BASE_NOW_SEC + 16) * 1000;
+    const fourthToken = signAri1Claims(privateKey, {
+      iat: BASE_NOW_SEC + 16,
+      exp: BASE_NOW_SEC + 46,
+    });
+    assert.equal(verifier.verify(fourthToken).sandbox_id, "alice");
+  });
+});
+
+describe("anvil.connect HTTP admission, invites, and admin_only Track A enforcement", () => {
+  it("admits owner, redeems collaborator invite, admits subsequent collaborator sign-in, and rejects uninvited callers with 403 makes:none", async () => {
+    const dir = makeTempDir();
+    const { privateKey, publicPem } = makeEd25519Pair();
+    let nowMs = BASE_NOW_SEC * 1000;
+    const { pubPath, sandboxPath } = writeFixtureFiles(dir, publicPem, {
+      sandbox_id: "alice",
+      owner_principal: OWNER_SUB,
+      owner_username: "alice",
+      public_origin: PUBLIC_ORIGIN,
+    });
+    const store = new InMemoryAccessStore("alice", () => nowMs);
+    const invite = store.createInvite({
+      role: "member",
+      expiresAtMs: nowMs + 60_000,
+    });
+
+    const { server } = createAnvilConnectServer({
+      publicKeyPath: pubPath,
+      sandboxConfigPath: sandboxPath,
+      accessStore: store,
+      now: () => nowMs,
+    });
+
+    try {
+      // 1. Valid owner auto sign-in
+      const ownerToken = signAri1Claims(privateKey, {
+        sub: OWNER_SUB,
+        username: "alice",
+        role: "member",
+      });
+      const ownerRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: ownerToken },
+      });
+      assert.equal(ownerRes.status, 200);
+      assert.equal(ownerRes.headers["cache-control"], "no-store");
+      assert.equal(ownerRes.headers["set-cookie"], undefined);
+      assert.equal(ownerRes.body.ok, true);
+      assert.equal(ownerRes.body.makes, "session");
+      assert.equal(ownerRes.body.access, "owner");
+      assert.equal(ownerRes.body.is_owner, true);
+      assert.equal(ownerRes.body.role, "member");
+      assert.equal(ownerRes.body.sub, OWNER_SUB);
+
+      // 2. Uninvited caller -> HTTP 403 with makes: "none"
+      const uninvitedToken = signAri1Claims(privateKey, {
+        sub: UNINVITED_SUB,
+        username: "eve",
+        role: "member",
+      });
+      const uninvitedRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: uninvitedToken },
+      });
+      assert.equal(uninvitedRes.status, 403);
+      assert.equal(uninvitedRes.body.ok, false);
+      assert.equal(uninvitedRes.body.makes, "none");
+      assert.equal(uninvitedRes.body.code, "uninvited");
+
+      // 3. Duplicate token query parameter rejected (HTTP parameter pollution guard)
+      const dupParamToken = signAri1Claims(privateKey, {
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "member",
+      });
+      const dupParamRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}&token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: { [ARI1_HEADER_NAME]: dupParamToken },
+        },
+      );
+      assert.equal(dupParamRes.status, 403);
+      assert.equal(dupParamRes.body.ok, false);
+      assert.equal(dupParamRes.body.makes, "none");
+      assert.equal(dupParamRes.body.code, "invalid_invite");
+
+      // 4. Collaborator redeems valid single-use invite token
+      const redeemToken = signAri1Claims(privateKey, {
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "member",
+      });
+      const redeemRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: { [ARI1_HEADER_NAME]: redeemToken },
+        },
+      );
+      assert.equal(redeemRes.status, 200);
+      assert.equal(redeemRes.body.ok, true);
+      assert.equal(redeemRes.body.makes, "session");
+      assert.equal(redeemRes.body.access, "collaborator");
+      assert.equal(redeemRes.body.is_owner, false);
+      assert.equal(redeemRes.body.redeemed, true);
+      assert.equal(redeemRes.body.role, "member");
+
+      // 4. Reusing single-use invite token fails with 403 makes: "none"
+      const reuseInviteToken = signAri1Claims(privateKey, {
+        sub: UNINVITED_SUB,
+        username: "eve",
+        role: "member",
+      });
+      const reuseRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: { [ARI1_HEADER_NAME]: reuseInviteToken },
+        },
+      );
+      assert.equal(reuseRes.status, 403);
+      assert.equal(reuseRes.body.ok, false);
+      assert.equal(reuseRes.body.makes, "none");
+      assert.equal(reuseRes.body.code, "invalid_invite");
+
+      // 5. Previously redeemed collaborator signs in without invite token
+      const collabSignInToken = signAri1Claims(privateKey, {
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "member",
+      });
+      const collabRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: collabSignInToken },
+      });
+      assert.equal(collabRes.status, 200);
+      assert.equal(collabRes.body.ok, true);
+      assert.equal(collabRes.body.makes, "session");
+      assert.equal(collabRes.body.access, "collaborator");
+      assert.equal(collabRes.body.role, "member");
+
+      // 6. Revoked collaborator is denied with 403 makes: "none"
+      store.revokeCollaborator(COLLAB_SUB);
+      const revokedCollabToken = signAri1Claims(privateKey, {
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "member",
+      });
+      const revokedRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: revokedCollabToken },
+      });
+      assert.equal(revokedRes.status, 403);
+      assert.equal(revokedRes.body.ok, false);
+      assert.equal(revokedRes.body.makes, "none");
+      assert.equal(revokedRes.body.code, "uninvited");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns HTTP 503 with Retry-After and makes:none on replay cache saturation", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const { server } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      replayCapacity: 1,
+      now: () => nowMs,
+    });
+
+    try {
+      const first = signAri1Claims(privateKey, { sub: OWNER_SUB });
+      const firstRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: first },
+      });
+      assert.equal(firstRes.status, 200);
+
+      // Replaying first token -> 403
+      const replayRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: first },
+      });
+      assert.equal(replayRes.status, 403);
+      assert.equal(replayRes.body.ok, false);
+      assert.equal(replayRes.body.makes, "none");
+      assert.equal(replayRes.body.code, "replay_detected");
+
+      // Fresh token while cache is saturated -> 503
+      const second = signAri1Claims(privateKey, { sub: OWNER_SUB });
+      const satRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: second },
+      });
+      assert.equal(satRes.status, 503);
+      assert.equal(satRes.headers["retry-after"], "5");
+      assert.equal(satRes.body.ok, false);
+      assert.equal(satRes.body.makes, "none");
+      assert.equal(satRes.body.code, "replay_cache_full");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("enforces admin_only: true strictly (only owner+admin allowed; denies non-owner, member role, and ALL invite-redeem with 403 makes:none)", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const store = new InMemoryAccessStore("operator", () => nowMs);
+    // Even if a collaborator or invite exists in the store, admin_only MUST deny them.
+    store.addCollaborator(COLLAB_SUB, "admin", "bob");
+    const invite = store.createInvite({ role: "admin" });
+
+    const { server } = createAnvilConnectServer({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "operator",
+        owner_principal: ADMIN_SUB,
+        owner_username: "operator",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: true,
+      },
+      accessStore: store,
+      now: () => nowMs,
+    });
+
+    try {
+      // 1. Owner with role "admin" succeeds
+      const okToken = signAri1Claims(privateKey, {
+        sandbox_id: "operator",
+        sub: ADMIN_SUB,
+        username: "operator",
+        role: "admin",
+      });
+      const okRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: okToken },
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.body.ok, true);
+      assert.equal(okRes.body.makes, "session");
+      assert.equal(okRes.body.role, "admin");
+      assert.equal(okRes.body.is_owner, true);
+
+      // 2. Owner with role "member" -> 403 makes: "none"
+      const memberOwnerToken = signAri1Claims(privateKey, {
+        sandbox_id: "operator",
+        sub: ADMIN_SUB,
+        username: "operator",
+        role: "member",
+      });
+      const memberOwnerRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: memberOwnerToken },
+      });
+      assert.equal(memberOwnerRes.status, 403);
+      assert.equal(memberOwnerRes.body.ok, false);
+      assert.equal(memberOwnerRes.body.makes, "none");
+      assert.equal(memberOwnerRes.body.code, "admin_only_role_required");
+
+      // 3. Non-owner (even with role "admin" and store entry) -> 403 makes: "none"
+      const nonOwnerAdminToken = signAri1Claims(privateKey, {
+        sandbox_id: "operator",
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "admin",
+      });
+      const nonOwnerRes = await httpRequest(server, SIGN_IN_PREFIX, {
+        headers: { [ARI1_HEADER_NAME]: nonOwnerAdminToken },
+      });
+      assert.equal(nonOwnerRes.status, 403);
+      assert.equal(nonOwnerRes.body.ok, false);
+      assert.equal(nonOwnerRes.body.makes, "none");
+      assert.equal(nonOwnerRes.body.code, "admin_only_forbidden");
+
+      // 4. Invite-redeem request from collaborator -> 403 makes: "none"
+      const collabRedeemToken = signAri1Claims(privateKey, {
+        sandbox_id: "operator",
+        sub: COLLAB_SUB,
+        username: "bob",
+        role: "admin",
+      });
+      const collabRedeemRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: { [ARI1_HEADER_NAME]: collabRedeemToken },
+        },
+      );
+      assert.equal(collabRedeemRes.status, 403);
+      assert.equal(collabRedeemRes.body.ok, false);
+      assert.equal(collabRedeemRes.body.makes, "none");
+      assert.equal(collabRedeemRes.body.code, "invites_disabled");
+
+      // 5. Invite-redeem request even from owner+admin -> 403 makes: "none"
+      const ownerRedeemToken = signAri1Claims(privateKey, {
+        sandbox_id: "operator",
+        sub: ADMIN_SUB,
+        username: "operator",
+        role: "admin",
+      });
+      const ownerRedeemRes = await httpRequest(
+        server,
+        `${REDEEM_PATH}?token=${encodeURIComponent(invite.token)}`,
+        {
+          headers: { [ARI1_HEADER_NAME]: ownerRedeemToken },
+        },
+      );
+      assert.equal(ownerRedeemRes.status, 403);
+      assert.equal(ownerRedeemRes.body.ok, false);
+      assert.equal(ownerRedeemRes.body.makes, "none");
+      assert.equal(ownerRedeemRes.body.code, "invites_disabled");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects missing, duplicate, forged, wrong-sandbox, expired, and future-skewed assertions over HTTP with 403 makes:none", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const attacker = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const runtime = new AnvilConnectRuntime({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      now: () => nowMs,
+    });
+
+    // Missing header
+    const missing = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: {},
+    });
+    assert.equal(missing.status, 403);
+    assert.equal(missing.body.makes, "none");
+    assert.equal(missing.body.code, "missing_identity");
+
+    // Duplicate header via rawHeaders
+    const valid = signAri1Claims(privateKey, {});
+    const dup = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: { [ARI1_HEADER_NAME]: valid },
+      rawHeaders: [ARI1_HEADER_NAME, valid, ARI1_HEADER_NAME, valid],
+    });
+    assert.equal(dup.status, 403);
+    assert.equal(dup.body.makes, "none");
+    assert.equal(dup.body.code, "malformed_token");
+
+    // Forged signature
+    const forged = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: { [ARI1_HEADER_NAME]: signAri1Claims(attacker.privateKey, {}) },
+    });
+    assert.equal(forged.status, 403);
+    assert.equal(forged.body.makes, "none");
+    assert.equal(forged.body.code, "invalid_signature");
+
+    // Wrong sandbox_id
+    const wrongSandbox = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: { [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sandbox_id: "bob" }) },
+    });
+    assert.equal(wrongSandbox.status, 403);
+    assert.equal(wrongSandbox.body.makes, "none");
+    assert.equal(wrongSandbox.body.code, "claim_mismatch");
+
+    // Expired
+    const expired = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+          iat: BASE_NOW_SEC - 40,
+          exp: BASE_NOW_SEC - 10,
+        }),
+      },
+    });
+    assert.equal(expired.status, 403);
+    assert.equal(expired.body.makes, "none");
+    assert.equal(expired.body.code, "token_expired");
+
+    // Future-skewed > 5s
+    const future = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+          iat: BASE_NOW_SEC + 6,
+          exp: BASE_NOW_SEC + 30,
+        }),
+      },
+    });
+    assert.equal(future.status, 403);
+    assert.equal(future.body.makes, "none");
+    assert.equal(future.body.code, "token_not_yet_valid");
+  });
+});
+
+describe("plugin.ts thin Pi Roam registration wiring", () => {
+  it("registers anvil-connect provider in SignInProviders and delegates requests to server.ts", async () => {
+    const dir = makeTempDir();
+    try {
+      const { privateKey, publicPem } = makeEd25519Pair();
+      const nowMs = BASE_NOW_SEC * 1000;
+      const { pubPath, sandboxPath } = writeFixtureFiles(dir, publicPem, {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+      });
+
+      const providers = new Map();
+      const plugin = register(
+        {
+          SignInProviders: {
+            register(p) {
+              providers.set(p.id, p);
+            },
+          },
+        },
+        {
+          publicKeyPath: pubPath,
+          sandboxConfigPath: sandboxPath,
+          now: () => nowMs,
+        },
+      );
+
+      assert.equal(plugin.id, PLUGIN_ID);
+      assert.equal(plugin.providerId, PROVIDER_ID);
+      assert.equal(providers.has(PROVIDER_ID), true);
+
+      const registered = providers.get(PROVIDER_ID);
+      assert.equal(registered.prefix, SIGN_IN_PREFIX);
+      assert.equal(registered.adminOnly, false);
+      assert.equal(registered.allowsInvites, true);
+
+      const res = await registered.authenticateRequest({
+        method: "GET",
+        url: SIGN_IN_PREFIX,
+        headers: {
+          [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {}),
+        },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.ok, true);
+      assert.equal(res.body.makes, "session");
+      assert.equal(res.body.sub, OWNER_SUB);
+
+      // Verify plugin.json metadata matches runtime constants.
+      const manifest = JSON.parse(
+        fs.readFileSync(
+          path.join(path.dirname(new URL(import.meta.url).pathname), "plugin.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(manifest.id, PLUGIN_ID);
+      assert.equal(manifest.provides.signInProvider, PROVIDER_ID);
+      assert.equal(manifest.provides.signInPrefix, SIGN_IN_PREFIX);
+      assert.equal(manifest.provides.redeemPath, REDEEM_PATH);
+
+      // Verify package.json has zero external dependencies.
+      const pkg = JSON.parse(
+        fs.readFileSync(
+          path.join(path.dirname(new URL(import.meta.url).pathname), "package.json"),
+          "utf8",
+        ),
+      );
+      assert.equal(pkg.type, "module");
+      assert.equal(pkg.dependencies, undefined);
+      assert.equal(pkg.devDependencies, undefined);
+
+      // Verify admin_only plugin exposes allowsInvites: false.
+      const adminPlugin = createAnvilConnectPlugin({
+        publicKeyPem: publicPem,
+        sandboxConfig: {
+          sandbox_id: "operator",
+          owner_principal: ADMIN_SUB,
+          owner_username: "operator",
+          public_origin: PUBLIC_ORIGIN,
+          admin_only: true,
+        },
+        now: () => nowMs,
+      });
+      assert.equal(adminPlugin.provider.adminOnly, true);
+      assert.equal(adminPlugin.provider.allowsInvites, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

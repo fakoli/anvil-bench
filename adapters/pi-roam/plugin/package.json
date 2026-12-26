@@ -1,0 +1,18 @@
+{
+  "name": "@anvil-bench/pi-roam-anvil-connect",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Root-owned anvil.connect Ed25519 ari1 identity verifier plugin for Pi Roam benches",
+  "main": "./plugin.ts",
+  "exports": {
+    ".": "./plugin.ts",
+    "./server": "./server.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test server.test.mjs"
+  }
+}

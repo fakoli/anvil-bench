@@ -1,0 +1,27 @@
+{
+  "id": "anvil.connect",
+  "name": "Anvil Connect Ed25519 Sign-In",
+  "version": "1.0.0",
+  "description": "Root-owned Pi Roam runtime plugin verifying Ed25519 ari1 assertions against /etc/pi/roam-proxy.pub and /etc/pi/sandbox.json.",
+  "entry": "./plugin.ts",
+  "server": "./server.ts",
+  "runtime": {
+    "node": ">=24.0.0",
+    "adapter": "pi-roam"
+  },
+  "provides": {
+    "signInProvider": "anvil-connect",
+    "signInPrefix": "/_pi-roam/sign-in/anvil-connect/",
+    "redeemPath": "/_pi-roam/sign-in/anvil-connect/redeem"
+  },
+  "config": {
+    "publicKeyPath": "/etc/pi/roam-proxy.pub",
+    "sandboxConfigPath": "/etc/pi/sandbox.json",
+    "identityHeader": "x-anvil-roam-identity",
+    "algorithm": "Ed25519",
+    "tokenFormat": "ari1.<base64url-json>.<base64url-ed25519-sig>",
+    "maxTtlSeconds": 30,
+    "maxClockSkewSeconds": 5,
+    "defaultReplayCapacity": 50000
+  }
+}
