@@ -6,6 +6,33 @@
       "headers": {
         "Authorization": "Bearer ${ANVIL_MEMORY_KEY}"
       }
+    },
+    "anvil-rs": {
+      "transport": "stdio",
+      "command": "/opt/anvil-rs/bin/anvil-rs",
+      "args": [
+        "mcp",
+        "--harness",
+        "pi"
+      ],
+      "cwd": "/sandbox/data",
+      "env": {
+        "ANVIL_RS_HOME": "/sandbox/data/d/anvil-rs"
+      },
+      "tools": [
+        "add_task",
+        "apply",
+        "ask",
+        "claim",
+        "get_packet",
+        "get_task",
+        "list_tasks",
+        "parse_prd",
+        "release",
+        "show_prd",
+        "status",
+        "submit"
+      ]
     }
   }
 }

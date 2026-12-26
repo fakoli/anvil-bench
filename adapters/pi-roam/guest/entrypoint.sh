@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# PiRoamRuntime guest bench entrypoint (R001 / T401).
+#
+# Invariants:
+# - Exports ANVIL_RS_HOME=/sandbox/data/d/anvil-rs (created 0700 under /sandbox/data,
+#   refusing symlinks on every path component).
+# - Enforces PI_ROAM_MODEL_CATALOG=disabled (never empty string).
+# - Starts loopback-only `anvil-rs web` strictly on 127.0.0.1 with bounded startup
+#   health check (http://127.0.0.1:<port>/api/v2/healthz) and clean SIGTERM/SIGINT
+#   teardown of all child processes.
+# - Starts the in-container loopback-to-UDS egress relay on 127.0.0.1:18469 when
+#   the host-mounted egress socket is present and not a symlink.
+# - Never reads, writes, or locks legacy Python state directories.
+
+export PI_ROAM_MODEL_CATALOG="disabled"
+
+# Prevent inherited overrides from weakening loopback-only or state-dir isolation.
+unset ANVIL_WEB_ALLOW_NON_LOOPBACK \
+    ANVIL_WEB_AUTH_MODE \
+    ANVIL_WEB_BROWSE_ROOT \
+    ANVIL_WEB_PUBLIC_PORT \
+    ANVIL_RS_STATE_DIR
+
+if [[ -n "${ANVIL_RS_WEB_HOST:-}" && "${ANVIL_RS_WEB_HOST}" != "127.0.0.1" ]]; then
+    echo "error: ANVIL_RS_WEB_HOST must be 127.0.0.1 (got '${ANVIL_RS_WEB_HOST}')" >&2
+    exit 1
+fi
+readonly ANVIL_RS_WEB_HOST="127.0.0.1"
+
+ANVIL_RS_WEB_PORT="${ANVIL_RS_WEB_PORT:-18472}"
+if [[ ! "${ANVIL_RS_WEB_PORT}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: ANVIL_RS_WEB_PORT must be a numeric TCP port in 1024..65535 (got '${ANVIL_RS_WEB_PORT}')" >&2
+    exit 1
+fi
+if (( ANVIL_RS_WEB_PORT < 1024 || ANVIL_RS_WEB_PORT > 65535 )); then
+    echo "error: ANVIL_RS_WEB_PORT out of range 1024..65535 (got '${ANVIL_RS_WEB_PORT}')" >&2
+    exit 1
+fi
+if (( ANVIL_RS_WEB_PORT == 18469 )); then
+    echo "error: ANVIL_RS_WEB_PORT collides with egress relay port 18469" >&2
+    exit 1
+fi
+export ANVIL_RS_WEB_PORT
+
+ANVIL_RS_WEB_HEALTH_ATTEMPTS="${ANVIL_RS_WEB_HEALTH_ATTEMPTS:-30}"
+if [[ ! "${ANVIL_RS_WEB_HEALTH_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] || (( ANVIL_RS_WEB_HEALTH_ATTEMPTS < 1 || ANVIL_RS_WEB_HEALTH_ATTEMPTS > 300 )); then
+    echo "error: ANVIL_RS_WEB_HEALTH_ATTEMPTS must be an integer in 1..300 (got '${ANVIL_RS_WEB_HEALTH_ATTEMPTS}')" >&2
+    exit 1
+fi
+
+SANDBOX_DATA_ROOT="${ANVIL_BENCH_DATA_ROOT:-/sandbox/data}"
+while [[ "${SANDBOX_DATA_ROOT}" == */ ]]; do
+    SANDBOX_DATA_ROOT="${SANDBOX_DATA_ROOT%/}"
+done
+if [[ -z "${SANDBOX_DATA_ROOT}" || "${SANDBOX_DATA_ROOT}" != /* ]]; then
+    echo "error: SANDBOX_DATA_ROOT must be a non-root absolute path" >&2
+    exit 1
+fi
+if [[ "/${SANDBOX_DATA_ROOT}/" == *"/../"* || "${SANDBOX_DATA_ROOT}" == *"/.." ]]; then
+    echo "error: SANDBOX_DATA_ROOT must not contain '..' segments" >&2
+    exit 1
+fi
+if [[ -L "${SANDBOX_DATA_ROOT}" ]]; then
+    echo "error: refusing symlink for SANDBOX_DATA_ROOT (${SANDBOX_DATA_ROOT})" >&2
+    exit 1
+fi
+if [[ -e "${SANDBOX_DATA_ROOT}" && ! -d "${SANDBOX_DATA_ROOT}" ]]; then
+    echo "error: SANDBOX_DATA_ROOT is not a directory (${SANDBOX_DATA_ROOT})" >&2
+    exit 1
+fi
+
+ensure_safe_dir() {
+    local target="$1"
+    local mode="${2:-}"
+    if [[ -L "${target}" ]]; then
+        echo "error: refusing symlink at '${target}'" >&2
+        exit 1
+    fi
+    if [[ -e "${target}" && ! -d "${target}" ]]; then
+        echo "error: refusing non-directory at '${target}'" >&2
+        exit 1
+    fi
+    if [[ ! -d "${target}" ]]; then
+        if [[ -n "${mode}" ]]; then
+            mkdir -m "${mode}" "${target}"
+        else
+            mkdir "${target}"
+        fi
+    fi
+    if [[ -L "${target}" || ! -d "${target}" ]]; then
+        echo "error: path failed post-create directory check '${target}'" >&2
+        exit 1
+    fi
+    if [[ -n "${mode}" ]]; then
+        chmod "${mode}" "${target}"
+    fi
+}
+
+if [[ ! -d "${SANDBOX_DATA_ROOT}" ]]; then
+    mkdir -p "${SANDBOX_DATA_ROOT}"
+fi
+if [[ -L "${SANDBOX_DATA_ROOT}" || ! -d "${SANDBOX_DATA_ROOT}" ]]; then
+    echo "error: SANDBOX_DATA_ROOT failed directory verification (${SANDBOX_DATA_ROOT})" >&2
+    exit 1
+fi
+
+for rel_dir in \
+    "h" \
+    "h/.local" \
+    "h/.local/bin" \
+    "cfg" \
+    "d" \
+    "s" \
+    "c" \
+    "r" \
+    "npm-global" \
+    "workspace"; do
+    ensure_safe_dir "${SANDBOX_DATA_ROOT}/${rel_dir}"
+done
+
+if [[ "${SANDBOX_DATA_ROOT}" == "/sandbox/data" ]]; then
+    EXPECTED_ANVIL_RS_HOME="/sandbox/data/d/anvil-rs"
+else
+    EXPECTED_ANVIL_RS_HOME="${SANDBOX_DATA_ROOT}/d/anvil-rs"
+fi
+
+if [[ -n "${ANVIL_RS_HOME:-}" && "${ANVIL_RS_HOME}" != "${EXPECTED_ANVIL_RS_HOME}" ]]; then
+    echo "error: ANVIL_RS_HOME must be '${EXPECTED_ANVIL_RS_HOME}' (got '${ANVIL_RS_HOME}')" >&2
+    exit 1
+fi
+ANVIL_RS_HOME="${EXPECTED_ANVIL_RS_HOME}"
+export ANVIL_RS_HOME
+
+ensure_safe_dir "${ANVIL_RS_HOME}" "0700"
+
+resolved_root="$(cd "${SANDBOX_DATA_ROOT}" && pwd -P)"
+resolved_anvil_home="$(cd "${ANVIL_RS_HOME}" && pwd -P)"
+if [[ "${resolved_anvil_home}" != "${resolved_root}/d/anvil-rs" ]]; then
+    echo "error: ANVIL_RS_HOME resolved outside sandbox data root" >&2
+    exit 1
+fi
+
+if (( $# == 0 )); then
+    echo "error: entrypoint requires a command to execute" >&2
+    exit 2
+fi
+
+ANVIL_RS_BIN="${ANVIL_RS_BIN:-/opt/anvil-rs/bin/anvil-rs}"
+if [[ ! -f "${ANVIL_RS_BIN}" || ! -x "${ANVIL_RS_BIN}" ]]; then
+    echo "error: anvil-rs binary not executable at '${ANVIL_RS_BIN}'" >&2
+    exit 1
+fi
+
+EGRESS_PID=""
+ANVIL_WEB_PID=""
+MAIN_PID=""
+CLEANED_UP=0
+SHUTDOWN_SIGNAL=""
+
+pid_is_alive() {
+    local pid="$1"
+    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+        return 1
+    fi
+    if [[ -r "/proc/${pid}/stat" ]]; then
+        local stat_line state
+        stat_line="$(<"/proc/${pid}/stat")" || return 1
+        state="${stat_line##*) }"
+        state="${state%% *}"
+        if [[ "${state}" == "Z" || "${state}" == "X" ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+stop_pid() {
+    local pid="$1"
+    local sig="${2:-TERM}"
+    if pid_is_alive "${pid}"; then
+        kill "-${sig}" "${pid}" 2>/dev/null || true
+    fi
+}
+
+wait_for_exit() {
+    local pid="$1"
+    local tries=0
+    while pid_is_alive "${pid}" && (( tries < 25 )); do
+        sleep 0.1
+        tries=$(( tries + 1 ))
+    done
+    if pid_is_alive "${pid}"; then
+        kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${pid}" ]]; then
+        wait "${pid}" 2>/dev/null || true
+    fi
+}
+
+cleanup() {
+    if (( CLEANED_UP == 1 )); then
+        return
+    fi
+    CLEANED_UP=1
+    local main_sig="${SHUTDOWN_SIGNAL:-TERM}"
+    stop_pid "${MAIN_PID}" "${main_sig}"
+    stop_pid "${ANVIL_WEB_PID}" "TERM"
+    stop_pid "${EGRESS_PID}" "TERM"
+    wait_for_exit "${MAIN_PID}"
+    wait_for_exit "${ANVIL_WEB_PID}"
+    wait_for_exit "${EGRESS_PID}"
+}
+
+on_signal() {
+    local sig="$1"
+    SHUTDOWN_SIGNAL="${sig}"
+    cleanup
+    if [[ "${sig}" == "INT" ]]; then
+        exit 130
+    fi
+    exit 143
+}
+
+trap 'on_signal TERM' SIGTERM
+trap 'on_signal INT' SIGINT
+trap cleanup EXIT
+
+ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/run/anvil-bench/egress.sock}"
+if [[ ! "${ANVIL_EGRESS_SOCKET}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "/${ANVIL_EGRESS_SOCKET}/" == *"/../"* || "${ANVIL_EGRESS_SOCKET}" == *"/.." ]]; then
+    echo "error: invalid ANVIL_EGRESS_SOCKET path (${ANVIL_EGRESS_SOCKET})" >&2
+    exit 1
+fi
+if [[ -L "${ANVIL_EGRESS_SOCKET}" ]]; then
+    echo "error: refusing symlink for ANVIL_EGRESS_SOCKET (${ANVIL_EGRESS_SOCKET})" >&2
+    exit 1
+fi
+if [[ -S "${ANVIL_EGRESS_SOCKET}" ]]; then
+    if ! command -v socat >/dev/null 2>&1; then
+        echo "error: socat is required when ANVIL_EGRESS_SOCKET is present" >&2
+        exit 1
+    fi
+    socat "TCP-LISTEN:18469,bind=127.0.0.1,reuseaddr,fork" \
+        "UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}" &
+    EGRESS_PID=$!
+fi
+
+readonly ANVIL_RS_WEB_URL="http://127.0.0.1:${ANVIL_RS_WEB_PORT}"
+readonly ANVIL_RS_WEB_HEALTH_URL="${ANVIL_RS_WEB_URL}/api/v2/healthz"
+export ANVIL_RS_WEB_URL
+
+"${ANVIL_RS_BIN}" web \
+    --cwd "${SANDBOX_DATA_ROOT}/workspace" \
+    --host "${ANVIL_RS_WEB_HOST}" \
+    --port "${ANVIL_RS_WEB_PORT}" &
+ANVIL_WEB_PID=$!
+
+probe_anvil_web_health() {
+    if command -v curl >/dev/null 2>&1; then
+        curl --noproxy '*' -fsS --connect-timeout 1 --max-time 1 "${ANVIL_RS_WEB_HEALTH_URL}" >/dev/null 2>&1
+    else
+        env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+            "${ANVIL_RS_BIN}" web healthcheck \
+            --host "${ANVIL_RS_WEB_HOST}" \
+            --port "${ANVIL_RS_WEB_PORT}" \
+            --timeout-ms 1000 >/dev/null 2>&1
+    fi
+}
+
+healthy=0
+for (( attempt = 1; attempt <= ANVIL_RS_WEB_HEALTH_ATTEMPTS; attempt++ )); do
+    if ! pid_is_alive "${ANVIL_WEB_PID}"; then
+        echo "error: anvil-rs web exited prematurely before passing health check" >&2
+        exit 1
+    fi
+    if probe_anvil_web_health; then
+        healthy=1
+        break
+    fi
+    sleep 0.2
+done
+
+if (( healthy != 1 )); then
+    echo "error: anvil-rs web failed startup health check at ${ANVIL_RS_WEB_HEALTH_URL}" >&2
+    exit 1
+fi
+
+"$@" &
+MAIN_PID=$!
+
+main_rc=0
+wait "${MAIN_PID}" || main_rc=$?
+MAIN_PID=""
+exit "${main_rc}"
