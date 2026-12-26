@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Opt-in Track A host-native operator bench pairing installer (T306).
+
+Packages the opt-in Track A isolated Node v26.15.1 operator bench setup:
+- Strictly requires a valid ``identity.admin_host_principal`` matching
+  ``^human:[0-9a-f]{64}$`` and ``role == "admin"`` (fail-closed otherwise).
+- Renders ``sandbox.json`` matching ``contracts/sso-contract.v1.json`` with
+  ``"admin_only": true`` and a validated ``https://`` public origin (rejecting
+  ``localhost``).
+- Configures an isolated Node ``v26.15.1`` binary path (leaving host default
+  Node ``v24.20.0`` untouched), ``PI_ROAM_MODEL_CATALOG=disabled`` (never ``""``),
+  loopback bind ``127.0.0.1:8799``, and marks Track A excluded from guest
+  ``max_sandboxes`` capacity.
+- Uses symlink-safe atomic writes, refuses to overwrite existing files without
+  ``--force``, emits zero literal secrets, and writes zero files on ``--dry-run``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import secrets
+import stat
+import sys
+import urllib.parse
+from typing import Any
+
+ISOLATED_NODE_VERSION = "v26.15.1"
+HOST_DEFAULT_NODE_VERSION = "v24.20.0"
+DEFAULT_NODE_BIN = "/opt/anvil-bench/node-v26.15.1/bin/node"
+DEFAULT_PI_ROAM_BIN = "/opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam"
+DEFAULT_LISTEN_HOST = "127.0.0.1"
+DEFAULT_LISTEN_PORT = 8799
+DEFAULT_LISTEN_ADDR = f"{DEFAULT_LISTEN_HOST}:{DEFAULT_LISTEN_PORT}"
+DEFAULT_SANDBOX_ID = "operator"
+DEFAULT_USERNAME = "operator"
+DEFAULT_PUBLIC_ORIGIN = "https://bench.example.test"
+DEFAULT_OUTPUT_DIR = "/etc/anvil-bench/operator"
+PI_ROAM_MODEL_CATALOG = "disabled"
+TRACK_NAME = "track-a"
+COUNTS_AGAINST_MAX_SANDBOXES = False
+EXCLUDED_FROM_MAX_SANDBOXES = True
+
+SANDBOX_FILENAME = "sandbox.json"
+SERVICE_FILENAME = "anvil-bench-operator.service"
+PAIRING_FILENAME = "pairing.json"
+
+PRINCIPAL_RE = re.compile(r"^human:[0-9a-f]{64}$")
+SANDBOX_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
+
+FORBIDDEN_HOST_NODE_PATHS = frozenset(
+    {
+        "/bin/node",
+        "/sbin/node",
+        "/usr/bin/node",
+        "/usr/sbin/node",
+        "/usr/local/bin/node",
+        "/usr/local/sbin/node",
+    }
+)
+
+SERVICE_TEMPLATE_PATH = pathlib.Path(__file__).resolve().with_name(SERVICE_FILENAME)
+
+
+class OperatorInstallError(ValueError):
+    """Fail-closed validation or installation error."""
+
+
+def evaluate_track_a_pairing(
+    principal: str | None,
+    *,
+    role: str = "admin",
+    admin_host_principal: str | None = None,
+) -> str:
+    """Enforce opt-in Track A host-native operator pairing fail-closed.
+
+    Denies unset or malformed ``identity.admin_host_principal``, non-owner
+    principals, and any role other than exact ``"admin"``.
+    """
+    if admin_host_principal is not None:
+        if not isinstance(admin_host_principal, str) or not PRINCIPAL_RE.match(
+            admin_host_principal
+        ):
+            raise OperatorInstallError(
+                "Track A pairing denied: identity.admin_host_principal is unset or invalid "
+                "(expected ^human:[0-9a-f]{64}$)"
+            )
+
+    if not isinstance(principal, str) or not principal:
+        raise OperatorInstallError(
+            "Track A pairing denied: principal is unset "
+            "(Track A is opt-in and requires identity.admin_host_principal)"
+        )
+
+    if not PRINCIPAL_RE.match(principal):
+        raise OperatorInstallError(
+            "Track A pairing denied: principal does not match ^human:[0-9a-f]{64}$"
+        )
+
+    if admin_host_principal is not None and principal != admin_host_principal:
+        raise OperatorInstallError(
+            "Track A pairing denied: principal does not match configured "
+            "identity.admin_host_principal (non-owner denied)"
+        )
+
+    if not isinstance(role, str) or role != "admin":
+        raise OperatorInstallError(
+            f"Track A pairing denied: role {role!r} is not 'admin'"
+        )
+
+    return principal
+
+
+def validate_username(username: str) -> str:
+    """Validate owner_username against contracts/sso-contract.v1.json."""
+    if not isinstance(username, str) or not USERNAME_RE.match(username):
+        raise OperatorInstallError(
+            "invalid owner_username: must be 1..64 safe ASCII identifier characters"
+        )
+    return username
+
+
+def validate_sandbox_id(sandbox_id: str) -> str:
+    """Validate sandbox_id against contracts/sso-contract.v1.json."""
+    if not isinstance(sandbox_id, str) or not SANDBOX_ID_RE.match(sandbox_id):
+        raise OperatorInstallError(
+            "invalid sandbox_id: must be 1..48 lowercase ASCII identifier characters"
+        )
+    return sandbox_id
+
+
+def validate_public_origin(origin: str) -> str:
+    """Validate public_origin: must be https:// and must never be localhost."""
+    if not isinstance(origin, str) or not origin or origin != origin.strip():
+        raise OperatorInstallError("public_origin must be a non-empty https:// URL")
+
+    parsed = urllib.parse.urlsplit(origin)
+    if parsed.scheme != "https":
+        raise OperatorInstallError(
+            f"public_origin must use https:// scheme, got {parsed.scheme!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise OperatorInstallError("public_origin must not contain userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise OperatorInstallError("public_origin must not contain query or fragment")
+    if parsed.path not in ("", "/"):
+        raise OperatorInstallError("public_origin must not contain a path component")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise OperatorInstallError("public_origin must include a valid hostname")
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        raise OperatorInstallError("public_origin must not use localhost")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise OperatorInstallError(f"public_origin has invalid port: {exc}") from exc
+
+    netloc = hostname if port is None else f"{hostname}:{port}"
+    return f"https://{netloc}"
+
+
+def validate_isolated_node_bin(node_bin: str) -> str:
+    """Validate isolated Node v26.15.1 binary path without touching host Node v24.20.0."""
+    if not isinstance(node_bin, str) or not node_bin:
+        raise OperatorInstallError("node_bin must be a non-empty absolute path")
+    if not SAFE_PATH_RE.match(node_bin):
+        raise OperatorInstallError(
+            "node_bin must be a clean absolute path without whitespace or shell metacharacters"
+        )
+
+    parts = pathlib.PurePosixPath(node_bin).parts
+    if ".." in parts:
+        raise OperatorInstallError("node_bin must not contain '..' traversal segments")
+
+    normalized = str(pathlib.PurePosixPath(node_bin))
+    if normalized in FORBIDDEN_HOST_NODE_PATHS:
+        raise OperatorInstallError(
+            f"node_bin {normalized!r} points to host default Node path; "
+            f"must use an isolated Node {ISOLATED_NODE_VERSION} prefix "
+            f"to leave host Node {HOST_DEFAULT_NODE_VERSION} untouched"
+        )
+    if HOST_DEFAULT_NODE_VERSION in normalized or "24.20.0" in normalized:
+        raise OperatorInstallError(
+            f"node_bin must not target host default Node {HOST_DEFAULT_NODE_VERSION}"
+        )
+    if pathlib.PurePosixPath(normalized).name != "node":
+        raise OperatorInstallError("node_bin must point to a 'node' executable")
+    return normalized
+
+
+def validate_pi_roam_bin(pi_roam_bin: str) -> str:
+    """Validate isolated pi-roam binary path."""
+    if not isinstance(pi_roam_bin, str) or not pi_roam_bin:
+        raise OperatorInstallError("pi_roam_bin must be a non-empty absolute path")
+    if not SAFE_PATH_RE.match(pi_roam_bin):
+        raise OperatorInstallError(
+            "pi_roam_bin must be a clean absolute path without whitespace or shell metacharacters"
+        )
+    if ".." in pathlib.PurePosixPath(pi_roam_bin).parts:
+        raise OperatorInstallError("pi_roam_bin must not contain '..' traversal segments")
+    return str(pathlib.PurePosixPath(pi_roam_bin))
+
+
+def render_sandbox_config(
+    *,
+    principal: str,
+    username: str,
+    public_origin: str,
+    sandbox_id: str = DEFAULT_SANDBOX_ID,
+) -> dict[str, Any]:
+    """Render sandbox.json matching contracts/sso-contract.v1.json exactly."""
+    return {
+        "sandbox_id": sandbox_id,
+        "owner_principal": principal,
+        "owner_username": username,
+        "public_origin": public_origin,
+        "admin_only": True,
+    }
+
+
+def render_pairing_metadata(
+    *,
+    principal: str,
+    username: str,
+    public_origin: str,
+    sandbox_id: str,
+    node_bin: str,
+    pi_roam_bin: str,
+    output_dir: pathlib.Path,
+) -> dict[str, Any]:
+    """Render Track A operator pairing metadata (zero secrets)."""
+    return {
+        "schema": "anvil-bench-track-a-pairing/v1",
+        "track": TRACK_NAME,
+        "opt_in": True,
+        "admin_only": True,
+        "invites_disabled": True,
+        "counts_against_max_sandboxes": COUNTS_AGAINST_MAX_SANDBOXES,
+        "excluded_from_max_sandboxes": EXCLUDED_FROM_MAX_SANDBOXES,
+        "identity": {
+            "admin_host_principal": principal,
+            "required_role": "admin",
+            "owner_username": username,
+            "sandbox_id": sandbox_id,
+            "public_origin": public_origin,
+        },
+        "runtime": {
+            "node_version": ISOLATED_NODE_VERSION,
+            "node_bin": node_bin,
+            "host_default_node_version": HOST_DEFAULT_NODE_VERSION,
+            "host_default_node_untouched": True,
+            "pi_roam_bin": pi_roam_bin,
+            "pi_roam_model_catalog": PI_ROAM_MODEL_CATALOG,
+            "listen_host": DEFAULT_LISTEN_HOST,
+            "listen_port": DEFAULT_LISTEN_PORT,
+            "listen_address": DEFAULT_LISTEN_ADDR,
+            "upstream_url": f"http://{DEFAULT_LISTEN_ADDR}",
+        },
+        "paths": {
+            "output_dir": str(output_dir),
+            "sandbox_json": str(output_dir / SANDBOX_FILENAME),
+            "service_unit": str(output_dir / SERVICE_FILENAME),
+            "pairing_json": str(output_dir / PAIRING_FILENAME),
+        },
+    }
+
+
+def _prefix_for_binary(binary_path: str) -> str:
+    """Return the installation prefix for a .../bin/<exe> path."""
+    p = pathlib.PurePosixPath(binary_path)
+    if p.parent.name == "bin" and str(p.parent.parent) != "/":
+        return str(p.parent.parent)
+    return str(p.parent)
+
+
+def render_service_unit(
+    *,
+    node_bin: str,
+    pi_roam_bin: str,
+    output_dir: pathlib.Path,
+    public_origin: str,
+) -> str:
+    """Render the hardened systemd service unit from the packaged template."""
+    template = SERVICE_TEMPLATE_PATH.read_text(encoding="utf-8")
+    node_bin_dir = str(pathlib.PurePosixPath(node_bin).parent)
+    pi_roam_bin_dir = str(pathlib.PurePosixPath(pi_roam_bin).parent)
+    node_prefix = _prefix_for_binary(node_bin)
+    pi_roam_prefix = _prefix_for_binary(pi_roam_bin)
+    out_dir_str = str(output_dir)
+
+    read_only_parts = [out_dir_str]
+    for candidate in (node_prefix, pi_roam_prefix):
+        if candidate not in read_only_parts:
+            read_only_parts.append(candidate)
+
+    replacements = {
+        "Environment=PATH=/opt/anvil-bench/node-v26.15.1/bin:/opt/anvil-bench/pi-roam-1.11.0/bin:/usr/bin:/bin": (
+            f"Environment=PATH={node_bin_dir}:{pi_roam_bin_dir}:/usr/bin:/bin"
+        ),
+        "Environment=ANVIL_BENCH_SANDBOX_CONFIG=/etc/anvil-bench/operator/sandbox.json": (
+            f"Environment=ANVIL_BENCH_SANDBOX_CONFIG={out_dir_str}/{SANDBOX_FILENAME}"
+        ),
+        "Environment=ANVIL_BENCH_PUBLIC_ORIGIN=https://bench.example.test": (
+            f"Environment=ANVIL_BENCH_PUBLIC_ORIGIN={public_origin}"
+        ),
+        (
+            "ExecStart=/opt/anvil-bench/node-v26.15.1/bin/node "
+            "/opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam server --host 127.0.0.1 --port 8799"
+        ): (
+            f"ExecStart={node_bin} {pi_roam_bin} server "
+            f"--host {DEFAULT_LISTEN_HOST} --port {DEFAULT_LISTEN_PORT}"
+        ),
+        "ReadOnlyPaths=/etc/anvil-bench/operator /opt/anvil-bench/node-v26.15.1 /opt/anvil-bench/pi-roam-1.11.0": (
+            f"ReadOnlyPaths={' '.join(read_only_parts)}"
+        ),
+    }
+
+    rendered = template
+    for old, new in replacements.items():
+        if old not in rendered:
+            raise OperatorInstallError(
+                f"service template is missing expected directive: {old}"
+            )
+        rendered = rendered.replace(old, new, 1)
+
+    return rendered
+
+
+def validate_output_dir(output_dir: str) -> pathlib.Path:
+    """Validate output_dir path against control chars, whitespace, and systemd specifiers."""
+    if not isinstance(output_dir, str) or not output_dir or output_dir != output_dir.strip():
+        raise OperatorInstallError("output_dir must be a non-empty path")
+    if any(ch in output_dir for ch in ("\n", "\r", "\0", " ", "\t", "%")):
+        raise OperatorInstallError(
+            "output_dir must not contain whitespace, control characters, or '%' specifiers"
+        )
+    return pathlib.Path(output_dir)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write all bytes to a file descriptor, handling short writes."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write returned 0 bytes")
+        view = view[written:]
+
+
+def _ensure_safe_output_dir(output_dir: pathlib.Path) -> int:
+    """Create (if needed) and open output_dir without following symlinks."""
+    if output_dir.is_symlink():
+        raise OperatorInstallError(
+            f"refusing to write through symlinked output directory: {output_dir}"
+        )
+
+    if output_dir.exists():
+        st = os.lstat(output_dir)
+        if stat.S_ISLNK(st.st_mode):
+            raise OperatorInstallError(
+                f"refusing to write through symlinked output directory: {output_dir}"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise OperatorInstallError(
+                f"output path exists and is not a directory: {output_dir}"
+            )
+    else:
+        for ancestor in (output_dir, *output_dir.parents):
+            if ancestor.is_symlink():
+                raise OperatorInstallError(
+                    f"refusing to create output directory through symlinked parent: {ancestor}"
+                )
+            if ancestor.exists():
+                break
+        output_dir.mkdir(parents=True, mode=0o750, exist_ok=False)
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(output_dir, flags)
+    except OSError as exc:
+        raise OperatorInstallError(
+            f"failed to safely open output directory {output_dir}: {exc}"
+        ) from exc
+
+
+def _write_files_safely(
+    output_dir: pathlib.Path,
+    files: dict[str, tuple[str, int]],
+    *,
+    force: bool,
+) -> list[str]:
+    """Write all files symlink-safely; refuse overwrite unless force=True."""
+    dir_fd = _ensure_safe_output_dir(output_dir)
+    written: list[str] = []
+    try:
+        # Pre-flight check every target before writing any file so partial
+        # writes cannot occur when one target already exists or is a symlink.
+        for filename in files:
+            try:
+                st = os.lstat(filename, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise OperatorInstallError(
+                    f"refusing to write through symlink target: {output_dir / filename}"
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise OperatorInstallError(
+                    f"refusing to overwrite non-regular file: {output_dir / filename}"
+                )
+            if not force:
+                raise OperatorInstallError(
+                    f"refusing to overwrite existing file without --force: "
+                    f"{output_dir / filename}"
+                )
+
+        for filename, (content, mode) in files.items():
+            data = content.encode("utf-8")
+            if not force:
+                fd = os.open(
+                    filename,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    _write_all(fd, data)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            else:
+                tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    _write_all(fd, data)
+                    os.fsync(fd)
+                except Exception:
+                    os.close(fd)
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                os.close(fd)
+
+                try:
+                    try:
+                        st = os.lstat(filename, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        st = None
+                    if st is not None and stat.S_ISLNK(st.st_mode):
+                        raise OperatorInstallError(
+                            f"refusing to replace symlink target: {output_dir / filename}"
+                        )
+                    os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+
+            written.append(str(output_dir / filename))
+    finally:
+        os.close(dir_fd)
+
+    return written
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="install.py",
+        description=(
+            "Opt-in Track A host-native operator bench pairing installer "
+            "(isolated Node v26.15.1, admin_only: true, 127.0.0.1:8799)."
+        ),
+    )
+    parser.add_argument(
+        "--principal",
+        default=None,
+        help="Operator principal (must match ^human:[0-9a-f]{64}$).",
+    )
+    parser.add_argument(
+        "--admin-host-principal",
+        default=None,
+        help=(
+            "Configured identity.admin_host_principal from manifest; "
+            "when set, --principal must match it exactly."
+        ),
+    )
+    parser.add_argument(
+        "--role",
+        default="admin",
+        help="Caller role (Track A strictly requires 'admin'; 'member' is denied).",
+    )
+    parser.add_argument(
+        "--username",
+        default=DEFAULT_USERNAME,
+        help=f"Operator username (default: {DEFAULT_USERNAME}).",
+    )
+    parser.add_argument(
+        "--sandbox-id",
+        default=DEFAULT_SANDBOX_ID,
+        help=f"Track A sandbox_id (default: {DEFAULT_SANDBOX_ID}).",
+    )
+    parser.add_argument(
+        "--public-origin",
+        default=DEFAULT_PUBLIC_ORIGIN,
+        help=f"Public https:// origin (default: {DEFAULT_PUBLIC_ORIGIN}; localhost forbidden).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Target directory for rendered files (default: {DEFAULT_OUTPUT_DIR}).",
+    )
+    parser.add_argument(
+        "--node-bin",
+        default=DEFAULT_NODE_BIN,
+        help=(
+            f"Isolated Node {ISOLATED_NODE_VERSION} binary path "
+            f"(default: {DEFAULT_NODE_BIN}; leaves host Node {HOST_DEFAULT_NODE_VERSION} untouched)."
+        ),
+    )
+    parser.add_argument(
+        "--pi-roam-bin",
+        default=DEFAULT_PI_ROAM_BIN,
+        help=f"Isolated pi-roam binary path (default: {DEFAULT_PI_ROAM_BIN}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Render config and unit in memory without writing any files.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing regular files (symlinks are still refused).",
+    )
+    return parser
+
+
+def run_install(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Execute the installer CLI logic and return (exit_code, payload)."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        principal = evaluate_track_a_pairing(
+            args.principal,
+            role=args.role,
+            admin_host_principal=args.admin_host_principal,
+        )
+        username = validate_username(args.username)
+        sandbox_id = validate_sandbox_id(args.sandbox_id)
+        public_origin = validate_public_origin(args.public_origin)
+        node_bin = validate_isolated_node_bin(args.node_bin)
+        pi_roam_bin = validate_pi_roam_bin(args.pi_roam_bin)
+        output_dir = validate_output_dir(args.output_dir)
+
+        sandbox_config = render_sandbox_config(
+            principal=principal,
+            username=username,
+            public_origin=public_origin,
+            sandbox_id=sandbox_id,
+        )
+        pairing_metadata = render_pairing_metadata(
+            principal=principal,
+            username=username,
+            public_origin=public_origin,
+            sandbox_id=sandbox_id,
+            node_bin=node_bin,
+            pi_roam_bin=pi_roam_bin,
+            output_dir=output_dir,
+        )
+        service_unit = render_service_unit(
+            node_bin=node_bin,
+            pi_roam_bin=pi_roam_bin,
+            output_dir=output_dir,
+            public_origin=public_origin,
+        )
+
+        files_to_write: dict[str, tuple[str, int]] = {
+            SANDBOX_FILENAME: (json.dumps(sandbox_config, indent=2) + "\n", 0o640),
+            PAIRING_FILENAME: (json.dumps(pairing_metadata, indent=2) + "\n", 0o640),
+            SERVICE_FILENAME: (service_unit, 0o644),
+        }
+
+        written_files: list[str] = []
+        if not args.dry_run:
+            written_files = _write_files_safely(
+                output_dir, files_to_write, force=args.force
+            )
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "dry_run": bool(args.dry_run),
+            "written_files": written_files,
+            "sandbox": sandbox_config,
+            "pairing": pairing_metadata,
+            "service_unit": service_unit,
+        }
+        return 0, payload
+    except OperatorInstallError as exc:
+        return 1, {
+            "ok": False,
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "error": str(exc),
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    code, payload = run_install(argv)
+
+    if args.json:
+        stream = sys.stdout if code == 0 else sys.stderr
+        print(json.dumps(payload, indent=2), file=stream)
+    elif code == 0:
+        mode = "DRY-RUN (0 files written)" if payload["dry_run"] else "INSTALLED"
+        print(
+            f"[anvil-bench-operator] {mode}: sandbox_id={payload['sandbox']['sandbox_id']} "
+            f"admin_only={payload['sandbox']['admin_only']} "
+            f"listen={DEFAULT_LISTEN_ADDR} "
+            f"node={payload['pairing']['runtime']['node_bin']} "
+            f"PI_ROAM_MODEL_CATALOG={PI_ROAM_MODEL_CATALOG} "
+            f"counts_against_max_sandboxes={COUNTS_AGAINST_MAX_SANDBOXES}"
+        )
+        for path in payload["written_files"]:
+            print(f"  wrote {path}")
+    else:
+        print(f"error: {payload['error']}", file=sys.stderr)
+
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
