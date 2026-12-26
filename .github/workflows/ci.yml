@@ -1,0 +1,58 @@
+name: ci
+
+# Offline, zero-spend CI: no AI provider keys, no paid APIs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test (race, includes hygiene scan)
+        run: go test -race ./...
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Web install, test, build, dist drift check
+        run: npm --prefix web ci --no-audit --no-fund && npm --prefix web test && npm --prefix web run build && git diff --exit-code -- web/dist
+      - name: Bench shell plugin tests
+        run: npm --prefix plugins/anvil-bench-shell test
+      - name: Pi Roam plugin server tests
+        run: node --test adapters/pi-roam/plugin/server.test.mjs
+      - name: Pi Roam swarm tests
+        run: node --test adapters/pi-roam/swarm/*.test.ts
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python3 -m pip install pyyaml
+      - name: Qualification unit tests
+        run: python3 -m unittest tests/qualification/test_ci_workflow.py tests/qualification/test_guest_images.py tests/qualification/test_state_wiring.py adapters/pi-roam/operator/test_install.py
