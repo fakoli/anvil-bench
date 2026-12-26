@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -240,6 +239,12 @@ func Run(opts Options) (*Result, error) {
 	}
 	if strings.TrimSpace(opts.BinaryPath) == "" {
 		opts.BinaryPath = DefaultBinaryPath
+	} else {
+		absBin, absErr := resolveAbsoluteArgPath("binary_path", opts.BinaryPath)
+		if absErr != nil {
+			return nil, absErr
+		}
+		opts.BinaryPath = absBin
 	}
 
 	manifestPath, unitDir, err := resolveOutputPaths(opts.ConfigPath, opts.OutputDir)
@@ -252,12 +257,12 @@ func Run(opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	// Fail closed upfront on symlinked paths or an existing manifest without --force.
+	// Fail closed upfront on symlinked paths or existing targets without --force.
 	if err := checkTargetPathSafe(manifestPath, !opts.Force); err != nil {
 		return nil, err
 	}
 	for _, unitName := range []string{UnitProxy, UnitEgress, UnitAPI, UnitProvisioner} {
-		if err := checkTargetPathSafe(filepath.Join(unitDir, unitName), false); err != nil {
+		if err := checkTargetPathSafe(filepath.Join(unitDir, unitName), !opts.Force); err != nil {
 			return nil, err
 		}
 	}
@@ -290,7 +295,7 @@ func Run(opts Options) (*Result, error) {
 		}
 		writtenFiles = append(writtenFiles, manifestPath)
 		for _, u := range units {
-			if err := writeFileAtomicNoSymlink(u.Path, []byte(u.Content), unitFileMode, true); err != nil {
+			if err := writeFileAtomicNoSymlink(u.Path, []byte(u.Content), unitFileMode, opts.Force); err != nil {
 				return nil, err
 			}
 			writtenFiles = append(writtenFiles, u.Path)
@@ -358,8 +363,11 @@ func RunArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&opts.JSON, "json", false, "Emit machine-readable JSON output")
 	fs.BoolVar(&opts.Force, "force", false, "Allow overwriting an existing manifest")
 
+	// Pre-scan for --json so unknown/early invalid flags still emit JSON errors.
+	jsonPref := detectJSONPreference(args)
+
 	if err := fs.Parse(args); err != nil {
-		emitError(stderr, opts.JSON, &Error{
+		emitError(stderr, jsonPref, &Error{
 			Code:    "invalid_flag",
 			Message: err.Error(),
 			cause:   ErrInvalidInput,
@@ -390,20 +398,90 @@ func RunArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func detectJSONPreference(args []string) bool {
+	jsonMode := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--json" || arg == "-json":
+			jsonMode = true
+		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			val, err := strconv.ParseBool(arg[strings.IndexByte(arg, '=')+1:])
+			if err == nil {
+				jsonMode = val
+			}
+		}
+	}
+	return jsonMode
+}
+
+func resolveAbsoluteArgPath(field, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", &Error{
+			Code:    "invalid_path",
+			Message: fmt.Sprintf("%s must not be empty", field),
+			Path:    raw,
+			cause:   ErrInvalidInput,
+		}
+	}
+	for _, seg := range strings.Split(trimmed, string(filepath.Separator)) {
+		if seg == ".." {
+			return "", &Error{
+				Code:    "invalid_path",
+				Message: fmt.Sprintf("%s %q must not contain parent traversal", field, raw),
+				Path:    raw,
+				cause:   ErrInvalidInput,
+			}
+		}
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", &Error{
+			Code:    "io_error",
+			Message: fmt.Sprintf("failed to resolve absolute path for %s %q: %v", field, raw, err),
+			Path:    raw,
+			cause:   err,
+		}
+	}
+	if err := validateSystemdArgPath(field, abs); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
 func resolveOutputPaths(configPath, outputDir string) (manifestPath, unitDir string, err error) {
 	cfg := strings.TrimSpace(configPath)
 	out := strings.TrimSpace(outputDir)
 
 	switch {
 	case out != "" && cfg == "":
-		manifestPath = filepath.Join(out, "manifest.json")
-		unitDir = filepath.Join(out, "systemd")
+		absOut, absErr := resolveAbsoluteArgPath("output_dir", out)
+		if absErr != nil {
+			return "", "", absErr
+		}
+		manifestPath = filepath.Join(absOut, "manifest.json")
+		unitDir = filepath.Join(absOut, "systemd")
 	case out != "" && cfg != "":
-		manifestPath = cfg
-		unitDir = filepath.Join(out, "systemd")
+		absCfg, absErr := resolveAbsoluteArgPath("manifest_path", cfg)
+		if absErr != nil {
+			return "", "", absErr
+		}
+		absOut, absErr := resolveAbsoluteArgPath("output_dir", out)
+		if absErr != nil {
+			return "", "", absErr
+		}
+		manifestPath = absCfg
+		unitDir = filepath.Join(absOut, "systemd")
 	case out == "" && cfg != "":
-		manifestPath = cfg
-		unitDir = filepath.Join(filepath.Dir(cfg), "systemd")
+		absCfg, absErr := resolveAbsoluteArgPath("manifest_path", cfg)
+		if absErr != nil {
+			return "", "", absErr
+		}
+		manifestPath = absCfg
+		unitDir = filepath.Join(filepath.Dir(absCfg), "systemd")
 	default:
 		manifestPath = DefaultConfigPath
 		unitDir = DefaultSystemdDir
@@ -448,9 +526,6 @@ func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRu
 	}
 
 	if m.Edge.Mode == config.EdgeModeCloudflare {
-		if m.Edge.Cloudflare == nil {
-			applyEdgeModeDefaults(&m.Edge, config.EdgeModeCloudflare)
-		}
 		zoneName, err := p.promptString("Cloudflare DNS zone name", m.Edge.Cloudflare.ZoneName, nil)
 		if err != nil {
 			return err
@@ -662,7 +737,17 @@ type prompter struct {
 
 func (p *prompter) readLine() (string, error) {
 	line, err := p.reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if len(line) == 0 {
+				return "", &Error{
+					Code:    "aborted",
+					Message: "unexpected EOF while reading wizard input",
+					cause:   ErrAborted,
+				}
+			}
+			return strings.TrimSpace(line), nil
+		}
 		return "", &Error{
 			Code:    "io_error",
 			Message: fmt.Sprintf("failed to read wizard input: %v", err),
@@ -809,6 +894,3 @@ func writeHumanSummary(w io.Writer, res *Result) {
 		fmt.Fprintf(w, "    - %s [%s] %s (%s %s)\n", s.Name, s.Service, s.Path, s.Owner, s.Mode)
 	}
 }
-
-// init ensures os is referenced cleanly when needed by callers.
-var _ = os.PathSeparator

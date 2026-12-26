@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/fakoli/anvil-bench/internal/config"
 )
@@ -209,6 +211,7 @@ Restart=on-failure
 RestartSec=5s
 RuntimeDirectory=anvil-bench/provisioner
 RuntimeDirectoryMode=0750
+ExecStartPre=+/usr/bin/chgrp bench-proxy /run/anvil-bench/provisioner
 Environment=ANVIL_BENCH_OWNERS_FILE=/etc/anvil-bench/provisioner/owners.json
 Environment=ANVIL_BENCH_ROUTER_ENV_FILE=/etc/anvil-bench/provisioner/router.env
 Environment=ANVIL_BENCH_MEMORY_ENV_FILE=/etc/anvil-bench/provisioner/memory.env
@@ -340,10 +343,18 @@ func validateSystemdArgPath(field, p string) error {
 			cause:   ErrInvalidInput,
 		}
 	}
-	if strings.ContainsAny(p, "\r\n\x00 \t") {
+	if !filepath.IsAbs(p) {
 		return &Error{
 			Code:    "invalid_path",
-			Message: fmt.Sprintf("%s must not contain whitespace or control characters", field),
+			Message: fmt.Sprintf("%s must be an absolute path (got %q)", field, p),
+			Path:    p,
+			cause:   ErrInvalidInput,
+		}
+	}
+	if strings.ContainsAny(p, "\r\n\x00 \t%\"'\\;$`") {
+		return &Error{
+			Code:    "invalid_path",
+			Message: fmt.Sprintf("%s must not contain whitespace, control characters, systemd %% specifiers, or quoting characters", field),
 			Path:    p,
 			cause:   ErrInvalidInput,
 		}
@@ -630,17 +641,77 @@ func writeFileAtomicNoSymlink(targetPath string, data []byte, fileMode uint32, f
 		}
 	}
 
-	if err := syscall.Renameat(dirFD, tmpName, dirFD, lastSeg); err != nil {
+	if err := commitFileAt(dirFD, tmpName, lastSeg, curPath, force); err != nil {
+		return err
+	}
+	cleanup = false
+	if err := syscall.Fsync(dirFD); err != nil {
 		return &Error{
 			Code:    "io_error",
-			Message: fmt.Sprintf("failed to commit %q: %v", curPath, err),
+			Message: fmt.Sprintf("committed %q but failed to sync parent directory: %v", curPath, err),
 			Path:    curPath,
 			cause:   err,
 		}
 	}
-	cleanup = false
-	_ = syscall.Fsync(dirFD)
 	return nil
+}
+
+func commitFileAt(dirFD int, tmpName, dstName, displayPath string, force bool) error {
+	if force {
+		if err := syscall.Renameat(dirFD, tmpName, dirFD, dstName); err != nil {
+			return &Error{
+				Code:    "io_error",
+				Message: fmt.Sprintf("failed to commit %q: %v", displayPath, err),
+				Path:    displayPath,
+				cause:   err,
+			}
+		}
+		return nil
+	}
+
+	if err := linkatAndUnlink(dirFD, tmpName, dstName); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			return &Error{
+				Code:    "manifest_exists",
+				Message: fmt.Sprintf("refusing to overwrite existing file %q without --force", displayPath),
+				Path:    displayPath,
+				cause:   ErrManifestExists,
+			}
+		}
+		return &Error{
+			Code:    "io_error",
+			Message: fmt.Sprintf("failed to commit %q: %v", displayPath, err),
+			Path:    displayPath,
+			cause:   err,
+		}
+	}
+	return nil
+}
+
+func linkatAndUnlink(dirFD int, tmpName, dstName string) error {
+	oldBytes, err := syscall.BytePtrFromString(tmpName)
+	if err != nil {
+		return err
+	}
+	newBytes, err := syscall.BytePtrFromString(dstName)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_LINKAT,
+		uintptr(dirFD),
+		uintptr(unsafe.Pointer(oldBytes)),
+		uintptr(dirFD),
+		uintptr(unsafe.Pointer(newBytes)),
+		0,
+		0,
+	)
+	runtime.KeepAlive(oldBytes)
+	runtime.KeepAlive(newBytes)
+	if errno != 0 {
+		return errno
+	}
+	return syscall.Unlinkat(dirFD, tmpName)
 }
 
 func resolvePathSegments(path string) ([]string, error) {
@@ -700,14 +771,6 @@ func resolvePathSegments(path string) ([]string, error) {
 	for _, seg := range parts {
 		if seg == "" || seg == "." {
 			continue
-		}
-		if seg == ".." {
-			return nil, &Error{
-				Code:    "invalid_path",
-				Message: fmt.Sprintf("target path %q must not contain parent traversal", path),
-				Path:    path,
-				cause:   ErrInvalidInput,
-			}
 		}
 		segments = append(segments, seg)
 	}
