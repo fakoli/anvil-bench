@@ -233,11 +233,13 @@ type BackupConfig struct {
 // LoadManifest reads, parses, and validates a manifest file strictly against
 // contracts/bench-manifest.schema.json.
 //
-// Security: every ancestor directory component from root ("/") and the target
-// file itself are inspected via os.Lstat before opening, and the file is opened
-// with O_NOFOLLOW plus an os.SameFile check. Any symlink along the path, any
-// non-regular file, or any manifest exceeding DefaultMaxManifestBytes fails
-// closed with a structured *ValidationError.
+// Security: every ancestor directory component from root ("/") is traversed
+// using descriptor-relative openat(2) with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,
+// and the final manifest component is opened relative to the verified parent
+// descriptor with O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK before verifying
+// f.Stat().Mode().IsRegular(). Any symlink along the path, any non-regular
+// file (directory, FIFO, socket, device), or any manifest exceeding
+// DefaultMaxManifestBytes fails closed with a structured *ValidationError.
 func LoadManifest(path string) (*Manifest, error) {
 	data, err := readRegularNoSymlinkFile(path, DefaultMaxManifestBytes)
 	if err != nil {
@@ -247,27 +249,9 @@ func LoadManifest(path string) (*Manifest, error) {
 }
 
 func readRegularNoSymlinkFile(path string, maxBytes int64) ([]byte, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, newSingleIssueError("path", "required", "manifest path must not be empty", nil)
-	}
-	if strings.IndexByte(path, 0) >= 0 {
-		return nil, newSingleIssueError("path", "invalid_path", "manifest path must not contain NUL bytes", nil)
-	}
-	if strings.HasSuffix(path, string(os.PathSeparator)) {
-		return nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q ends with path separator", path), ErrNotRegularFile)
-	}
-
-	resolvedPath, lstatInfo, err := verifyNoSymlinkPath(path)
+	f, err := openRegularNoSymlinkFile(path)
 	if err != nil {
 		return nil, err
-	}
-
-	f, err := os.OpenFile(resolvedPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, newSingleIssueError("path", "symlink_path", fmt.Sprintf("manifest path %q is a symlink", path), ErrSymlinkPath)
-		}
-		return nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to open manifest %q: %v", path, err), err)
 	}
 	defer f.Close()
 
@@ -277,9 +261,6 @@ func readRegularNoSymlinkFile(path string, maxBytes int64) ([]byte, error) {
 	}
 	if !fstatInfo.Mode().IsRegular() {
 		return nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", path), ErrNotRegularFile)
-	}
-	if !os.SameFile(lstatInfo, fstatInfo) {
-		return nil, newSingleIssueError("path", "symlink_path", fmt.Sprintf("manifest path %q changed concurrently during open", path), ErrSymlinkPath)
 	}
 	if fstatInfo.Size() > maxBytes {
 		return nil, newSingleIssueError("path", "too_large", fmt.Sprintf("manifest size %d exceeds maximum %d bytes", fstatInfo.Size(), maxBytes), ErrManifestTooLarge)
@@ -296,74 +277,112 @@ func readRegularNoSymlinkFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-// verifyNoSymlinkPath walks every ancestor component from "/" through each raw
-// segment of path using os.Lstat (before collapsing ".." segments) so symlinks
-// in any parent directory or the final target fail closed.
-func verifyNoSymlinkPath(path string) (string, os.FileInfo, error) {
-	var (
-		cur      string
-		segments []string
-	)
+// openRegularNoSymlinkFile opens path without following symlinks at any
+// ancestor or target component by traversing from "/" with descriptor-relative
+// openat(2) calls (O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC for ancestors and
+// O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK for the target).
+func openRegularNoSymlinkFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, newSingleIssueError("path", "required", "manifest path must not be empty", nil)
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return nil, newSingleIssueError("path", "invalid_path", "manifest path must not contain NUL bytes", nil)
+	}
+	if strings.HasSuffix(path, string(os.PathSeparator)) {
+		return nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q ends with path separator", path), ErrNotRegularFile)
+	}
 
+	var segments []string
 	if filepath.IsAbs(path) {
-		cur = string(os.PathSeparator)
 		segments = splitPathSegments(path)
 	} else {
 		wd, err := os.Getwd()
 		if err != nil {
-			return "", nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to resolve working directory: %v", err), err)
+			return nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to resolve working directory: %v", err), err)
 		}
-		cur = string(os.PathSeparator)
-		for _, seg := range splitPathSegments(wd) {
-			cur = filepath.Join(cur, seg)
-			info, err := os.Lstat(cur)
-			if err != nil {
-				return "", nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to inspect ancestor %q: %v", cur, err), err)
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", nil, newSingleIssueError("path", "symlink_path", fmt.Sprintf("ancestor %q is a symlink", cur), ErrSymlinkPath)
-			}
-			if !info.IsDir() {
-				return "", nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("ancestor %q is not a directory", cur), ErrNotRegularFile)
-			}
-		}
-		segments = splitPathSegments(path)
+		segments = append(splitPathSegments(wd), splitPathSegments(path)...)
 	}
-
 	if len(segments) == 0 {
-		return "", nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", path), ErrNotRegularFile)
+		return nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", path), ErrNotRegularFile)
 	}
 
-	var lastInfo os.FileInfo
-	for i, seg := range segments {
-		if seg == "." {
-			continue
+	dirFlags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	dirFD, err := openNoEINTR(string(os.PathSeparator), dirFlags, 0)
+	if err != nil {
+		return nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to open root directory: %v", err), err)
+	}
+	defer func() {
+		if dirFD >= 0 {
+			_ = syscall.Close(dirFD)
 		}
-		cur = filepath.Join(cur, seg)
-		info, err := os.Lstat(cur)
+	}()
+
+	curPath := string(os.PathSeparator)
+	for _, seg := range segments[:len(segments)-1] {
+		curPath = filepath.Join(curPath, seg)
+		nextFD, err := openatNoEINTR(dirFD, seg, dirFlags, 0)
 		if err != nil {
-			return "", nil, newSingleIssueError("path", "read_error", fmt.Sprintf("failed to inspect path component %q: %v", cur, err), err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", nil, newSingleIssueError("path", "symlink_path", fmt.Sprintf("path component %q is a symlink", cur), ErrSymlinkPath)
-		}
-		isLast := i == len(segments)-1
-		if !isLast {
-			if !info.IsDir() {
-				return "", nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("ancestor %q is not a directory", cur), ErrNotRegularFile)
+			// On Linux, openat(O_DIRECTORY|O_NOFOLLOW) returns ENOTDIR (not ELOOP)
+			// when the component is a symlink. Probe via descriptor-relative O_NOFOLLOW
+			// on the already-rejected error path to distinguish symlinks from non-directories.
+			if errors.Is(err, syscall.ENOTDIR) {
+				probeFD, probeErr := openatNoEINTR(dirFD, seg, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+				if probeErr == nil {
+					_ = syscall.Close(probeFD)
+				} else if errors.Is(probeErr, syscall.ELOOP) {
+					return nil, newSingleIssueError("path", "symlink_path", fmt.Sprintf("path component %q is a symlink", curPath), ErrSymlinkPath)
+				}
 			}
-			continue
+			return nil, classifyOpenError(curPath, err, false)
 		}
-		if !info.Mode().IsRegular() {
-			return "", nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", cur), ErrNotRegularFile)
-		}
-		lastInfo = info
+		_ = syscall.Close(dirFD)
+		dirFD = nextFD
 	}
 
-	if lastInfo == nil {
-		return "", nil, newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", path), ErrNotRegularFile)
+	lastSeg := segments[len(segments)-1]
+	curPath = filepath.Join(curPath, lastSeg)
+	fileFlags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	fileFD, err := openatNoEINTR(dirFD, lastSeg, fileFlags, 0)
+	if err != nil {
+		return nil, classifyOpenError(curPath, err, true)
 	}
-	return cur, lastInfo, nil
+	_ = syscall.Close(dirFD)
+	dirFD = -1
+	return os.NewFile(uintptr(fileFD), curPath), nil
+}
+
+func openNoEINTR(path string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := syscall.Open(path, flags, mode)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return fd, err
+	}
+}
+
+func openatNoEINTR(dirFD int, name string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := syscall.Openat(dirFD, name, flags, mode)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return fd, err
+	}
+}
+
+func classifyOpenError(displayPath string, err error, isFinal bool) *ValidationError {
+	switch {
+	case errors.Is(err, syscall.ELOOP):
+		return newSingleIssueError("path", "symlink_path", fmt.Sprintf("path component %q is a symlink", displayPath), ErrSymlinkPath)
+	case errors.Is(err, syscall.ENOTDIR):
+		return newSingleIssueError("path", "not_regular_file", fmt.Sprintf("ancestor %q is not a directory", displayPath), ErrNotRegularFile)
+	case isFinal && errors.Is(err, syscall.ENXIO):
+		return newSingleIssueError("path", "not_regular_file", fmt.Sprintf("manifest path %q is not a regular file", displayPath), ErrNotRegularFile)
+	default:
+		pathErr := &os.PathError{Op: "openat", Path: displayPath, Err: err}
+		return newSingleIssueError("path", "read_error", fmt.Sprintf("failed to open manifest component %q: %v", displayPath, err), pathErr)
+	}
 }
 
 func splitPathSegments(p string) []string {

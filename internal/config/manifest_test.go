@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -788,6 +789,26 @@ func TestLoadManifestSymlinkAndPathHardening(t *testing.T) {
 
 	t.Run("reject directory path", func(t *testing.T) {
 		_, err := LoadManifest(realDir)
+		requireIssue(t, err, "path", "not_regular_file")
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Errorf("expected errors.Is(err, ErrNotRegularFile), got %v", err)
+		}
+	})
+
+	t.Run("reject FIFO named pipe without blocking", func(t *testing.T) {
+		fifoPath := filepath.Join(base, "manifest.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("Mkfifo failed: %v", err)
+		}
+		_, err := LoadManifest(fifoPath)
+		requireIssue(t, err, "path", "not_regular_file")
+		if !errors.Is(err, ErrNotRegularFile) {
+			t.Errorf("expected errors.Is(err, ErrNotRegularFile), got %v", err)
+		}
+	})
+
+	t.Run("reject non-directory intermediate component", func(t *testing.T) {
+		_, err := LoadManifest(filepath.Join(realFile, "child.json"))
 		requireIssue(t, err, "path", "not_regular_file")
 		if !errors.Is(err, ErrNotRegularFile) {
 			t.Errorf("expected errors.Is(err, ErrNotRegularFile), got %v", err)
