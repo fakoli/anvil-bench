@@ -1149,6 +1149,86 @@ func TestProxyReloadRoutesCustomWSPrefixAndEdgeCases(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected New() to reject root WebSocketPathPrefix")
 	}
+	for _, badPrefix := range []string{"//", "///", "/chord//", "/chord//sub", "/../chord"} {
+		if _, err := New(Config{
+			PublicOrigin:        testPublicOrigin,
+			ACAIVerifier:        f.acaiVerifier,
+			ARISigner:           f.ariSigner,
+			HRTCodec:            f.hrtCodec,
+			WebSocketPathPrefix: badPrefix,
+		}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("WebSocketPathPrefix %q err = %v, want ErrInvalidConfig", badPrefix, err)
+		}
+	}
+	if isAllowedWebSocketPath("/anything", "") || isAllowedWebSocketPath("/anything", "/") {
+		t.Fatal("isAllowedWebSocketPath must fail closed on empty or root prefix")
+	}
+
+	// Regression F2: collaborator-restricted bench rejects uninvited /_anvil/join with 403 and no Set-Cookie,
+	// while permitting allowlisted collaborators consistently through both /_anvil/join and /redeem.
+	restrictedProxy := f.newProxy(t, []Route{
+		{
+			SandboxID:      "bob",
+			OwnerPrincipal: bobSub,
+			OwnerUsername:  "bob",
+			Upstream:       bobUp.URL,
+			Collaborators:  []string{aliceSub},
+		},
+	}, nil)
+
+	uninvitedJoin := newOriginRequest(http.MethodGet, "/_anvil/join/bob/inv_tok_1")
+	uninvitedJoin.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, "/_anvil/join/bob/inv_tok_1"))
+	uninvitedRR := httptest.NewRecorder()
+	restrictedProxy.ServeHTTP(uninvitedRR, uninvitedJoin)
+	if uninvitedRR.Code != http.StatusForbidden {
+		t.Fatalf("uninvited join on collaborator-restricted bench status = %d, want 403", uninvitedRR.Code)
+	}
+	if got := uninvitedRR.Header().Values("Set-Cookie"); len(got) != 0 {
+		t.Fatalf("uninvited join must not mint Set-Cookie, got %v", got)
+	}
+
+	invitedJoin := newOriginRequest(http.MethodGet, "/_anvil/join/bob/inv_tok_1")
+	invitedJoin.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/join/bob/inv_tok_1"))
+	invitedRR := httptest.NewRecorder()
+	restrictedProxy.ServeHTTP(invitedRR, invitedJoin)
+	if invitedRR.Code != http.StatusOK {
+		t.Fatalf("allowlisted collaborator join status = %d, want 200", invitedRR.Code)
+	}
+	if len(invitedRR.Result().Cookies()) != 1 {
+		t.Fatalf("allowlisted collaborator join expected 1 target cookie, got %d", len(invitedRR.Result().Cookies()))
+	}
+
+	// Regression F3: BySandboxID and ByOwner return isolated shallow copies (cloning Collaborators).
+	rt, err := NewRouteTable([]Route{{
+		SandboxID:      "bob",
+		OwnerPrincipal: bobSub,
+		OwnerUsername:  "bob",
+		Upstream:       bobUp.URL,
+		Collaborators:  []string{aliceSub},
+	}})
+	if err != nil {
+		t.Fatalf("NewRouteTable: %v", err)
+	}
+	gotByID, ok := rt.BySandboxID("bob")
+	if !ok {
+		t.Fatal("BySandboxID(bob) not found")
+	}
+	gotByID.OwnerUsername = "mutated"
+	gotByID.Collaborators[0] = charlieSub
+	gotByOwner, ok := rt.ByOwner(bobSub)
+	if !ok {
+		t.Fatal("ByOwner(bob) not found")
+	}
+	if gotByOwner.OwnerUsername != "bob" || gotByOwner.Collaborators[0] != aliceSub {
+		t.Fatalf("RouteTable state mutated through caller copy: %+v", gotByOwner)
+	}
+
+	// Regression F4: ParseRouteTable rejects missing or null routes field without redundant unmarshal.
+	for _, raw := range []string{`{}`, `{"schema":"anvil-bench-routes/v1"}`, `{"routes":null}`} {
+		if _, err := ParseRouteTable([]byte(raw)); !errors.Is(err, ErrRoutesMalformed) {
+			t.Fatalf("ParseRouteTable(%s) err = %v, want ErrRoutesMalformed", raw, err)
+		}
+	}
 
 	// 2. Atomic ReloadRoutes(): valid -> updated -> malformed (fail closed) -> valid again.
 	routesPath := filepath.Join(t.TempDir(), "routes.json")

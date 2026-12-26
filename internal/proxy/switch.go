@@ -196,6 +196,12 @@ func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypt
 		return
 	}
 
+	redeemPath := strings.TrimRight(p.signInPrefix, "/") + "/redeem"
+	if !p.authorizeRoute(claims, targetRoute, redeemPath) {
+		writeProxyError(w, http.StatusForbidden, "forbidden", "caller is not authorized to join target bench")
+		return
+	}
+
 	cookie, err := p.mintTargetCookie(claims, targetRoute.SandboxID)
 	if err != nil {
 		writeProxyError(w, http.StatusUnauthorized, "session_expired", "cannot mint target cookie for expired session")

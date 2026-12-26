@@ -186,14 +186,6 @@ func ParseRouteTable(data []byte) (*RouteTable, error) {
 		return nil, fmt.Errorf("%w: invalid UTF-8", ErrRoutesMalformed)
 	}
 
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRoutesMalformed, err)
-	}
-	if _, hasRoutes := raw["routes"]; !hasRoutes {
-		return nil, fmt.Errorf("%w: missing required \"routes\" field", ErrRoutesMalformed)
-	}
-
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 
@@ -224,22 +216,49 @@ func LoadRouteTable(path string) (*RouteTable, error) {
 	return ParseRouteTable(data)
 }
 
-// BySandboxID returns a copy of the route for sandboxID, if present.
+// BySandboxID returns a shallow copy of the route for sandboxID, if present.
 func (t *RouteTable) BySandboxID(sandboxID string) (*Route, bool) {
 	if t == nil {
 		return nil, false
 	}
 	r, ok := t.bySandbox[sandboxID]
-	return r, ok
+	if !ok {
+		return nil, false
+	}
+	return cloneRoute(r), true
 }
 
-// ByOwner returns the route owned by ownerPrincipal, if present.
+// ByOwner returns a shallow copy of the route owned by ownerPrincipal, if present.
 func (t *RouteTable) ByOwner(ownerPrincipal string) (*Route, bool) {
 	if t == nil {
 		return nil, false
 	}
 	r, ok := t.byOwner[ownerPrincipal]
-	return r, ok
+	if !ok {
+		return nil, false
+	}
+	return cloneRoute(r), true
+}
+
+func cloneRoute(r *Route) *Route {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Collaborators != nil {
+		cp.Collaborators = append([]string(nil), r.Collaborators...)
+	}
+	if r.collabSet != nil {
+		cp.collabSet = make(map[string]struct{}, len(r.collabSet))
+		for k := range r.collabSet {
+			cp.collabSet[k] = struct{}{}
+		}
+	}
+	if r.upstreamURL != nil {
+		u := *r.upstreamURL
+		cp.upstreamURL = &u
+	}
+	return &cp
 }
 
 // Len returns the number of routes in the table.
@@ -1318,6 +1337,9 @@ func headerContainsToken(h http.Header, key, want string) bool {
 }
 
 func isAllowedWebSocketPath(path, prefix string) bool {
+	if prefix == "" || prefix == "/" {
+		return false
+	}
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
@@ -1352,9 +1374,12 @@ func normalizePathPrefix(prefix, field string) (string, error) {
 	if prefix == "" || prefix[0] != '/' || prefix == "/" {
 		return "", fmt.Errorf("%w: %s must be a non-root absolute path prefix", ErrInvalidConfig, field)
 	}
-	prefix = strings.TrimRight(prefix, "/")
 	if strings.Contains(prefix, "//") || strings.Contains(prefix, "..") || strings.Contains(prefix, "\\") {
 		return "", fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, field, prefix)
+	}
+	prefix = strings.TrimRight(prefix, "/")
+	if prefix == "" {
+		return "", fmt.Errorf("%w: %s must be a non-root absolute path prefix", ErrInvalidConfig, field)
 	}
 	return prefix, nil
 }
