@@ -403,7 +403,6 @@ type DroppedRouterKeyClient struct {
 	KeyDir        string
 	ProviderName  string
 	CredentialEnv string
-	DefaultCred   RuntimeCredential
 }
 
 // NewDroppedRouterKeyClient creates a privilege-dropping router-key CLI client.
@@ -424,7 +423,6 @@ func NewDroppedRouterKeyClient(dropper PrivilegeDropper, routerURL, keyDir strin
 		KeyDir:        keyDir,
 		ProviderName:  DefaultRouterProviderName,
 		CredentialEnv: DefaultRouterCredentialEnv,
-		DefaultCred:   cred,
 	}, nil
 }
 
@@ -871,10 +869,6 @@ type Config struct {
 	// Routes reads and writes routes.json.
 	Routes RouteWriter
 
-	// PrivilegeDropper is the optional privilege dropper used when constructing default
-	// command-backed seams or inspecting drop configuration.
-	PrivilegeDropper PrivilegeDropper
-
 	// HostFreeBytes reports available bytes on DataRoot (defaults to DefaultHostFreeBytes).
 	HostFreeBytes HostFreeBytesFunc
 
@@ -1027,6 +1021,7 @@ type Provisioner struct {
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]bool // principalID -> true if Track B guest
+	closed     bool
 
 	bgCtx     context.Context
 	bgCancel  context.CancelFunc
@@ -1129,6 +1124,9 @@ func New(cfg Config) (*Provisioner, error) {
 	if cfg.OperatorPort <= 0 {
 		cfg.OperatorPort = DefaultOperatorPort
 	}
+	if cfg.OperatorPort < 1 || cfg.OperatorPort > 65535 {
+		return nil, fmt.Errorf("%w: invalid operator port %d", ErrInvalidConfig, cfg.OperatorPort)
+	}
 	if strings.TrimSpace(cfg.OperatorSandboxID) == "" {
 		cfg.OperatorSandboxID = DefaultOperatorSandboxID
 	}
@@ -1176,7 +1174,10 @@ func (p *Provisioner) Close() error {
 		return nil
 	}
 	p.closeOnce.Do(func() {
+		p.inFlightMu.Lock()
+		p.closed = true
 		p.bgCancel()
+		p.inFlightMu.Unlock()
 		p.bgWG.Wait()
 	})
 	return nil
@@ -1517,8 +1518,15 @@ func (p *Provisioner) QueueEnsure(ctx context.Context, principalID string) (prox
 		}, nil
 	}
 
-	// Check if single-flight provisioning is already in flight for this principal.
+	// Fast-path check if single-flight provisioning is already in flight for this principal.
 	p.inFlightMu.Lock()
+	if p.closed || p.bgCtx.Err() != nil {
+		p.inFlightMu.Unlock()
+		return proxy.ProvisionResponse{
+			Status:  "error",
+			Message: "provisioner is shutting down",
+		}, context.Canceled
+	}
 	if _, active := p.inFlight[principalID]; active {
 		p.inFlightMu.Unlock()
 		return proxy.ProvisionResponse{
@@ -1528,20 +1536,10 @@ func (p *Provisioner) QueueEnsure(ctx context.Context, principalID string) (prox
 	}
 	p.inFlightMu.Unlock()
 
-	// For Track B guest benches, fail closed synchronously on capacity or /data free-space
-	// floor BEFORE queueing work or ever invoking SandboxBackend.Ensure.
+	// For Track B guest benches without an existing volume receipt, verify /data free-space
+	// floor before claiming a single-flight slot or ever invoking SandboxBackend.Ensure.
 	if !wantTrackA {
-		if err := p.precheckGuestAdmission(ctx, principalID); err != nil {
-			if errors.Is(err, ErrCapacityFull) {
-				p.recordAudit(ctx, "provisioner", "ensure_denied", "", "denied", map[string]any{
-					"principal_id": principalID,
-					"reason":       "capacity_full",
-				})
-				return proxy.ProvisionResponse{
-					Status:  "denied",
-					Message: err.Error(),
-				}, nil
-			}
+		if err := p.checkGuestDiskAdmission(ctx, principalID); err != nil {
 			if errors.Is(err, ErrInsufficientDiskSpace) {
 				p.recordAudit(ctx, "provisioner", "ensure_denied", "", "denied", map[string]any{
 					"principal_id": principalID,
@@ -1559,25 +1557,58 @@ func (p *Provisioner) QueueEnsure(ctx context.Context, principalID string) (prox
 		}
 	}
 
-	// Atomically claim single-flight slot and launch background provisioning.
+	// Atomically enforce guest capacity and claim the single-flight slot under
+	// stateMu -> inFlightMu so concurrent callers competing for the last slot cannot
+	// over-admit or mutually reject each other, and Close() cannot race with bgWG.Add(1).
+	p.stateMu.Lock()
 	p.inFlightMu.Lock()
+	if p.closed || p.bgCtx.Err() != nil {
+		p.inFlightMu.Unlock()
+		p.stateMu.Unlock()
+		return proxy.ProvisionResponse{
+			Status:  "error",
+			Message: "provisioner is shutting down",
+		}, context.Canceled
+	}
 	if _, active := p.inFlight[principalID]; active {
 		p.inFlightMu.Unlock()
+		p.stateMu.Unlock()
 		return proxy.ProvisionResponse{
 			Status:     "provisioning",
 			RetryAfter: DefaultRetryAfterSeconds,
 		}, nil
 	}
-	if p.bgCtx.Err() != nil {
-		p.inFlightMu.Unlock()
-		return proxy.ProvisionResponse{
-			Status:  "error",
-			Message: "provisioner is shutting down",
-		}, p.bgCtx.Err()
+	if !wantTrackA {
+		activeGuests, countErr := p.countActiveGuestsLockedHoldingInFlight(ctx, principalID)
+		if countErr != nil {
+			p.inFlightMu.Unlock()
+			p.stateMu.Unlock()
+			return proxy.ProvisionResponse{
+				Status:  "error",
+				Message: "admission check failed",
+			}, countErr
+		}
+		if activeGuests >= p.cfg.MaxSandboxes {
+			p.inFlightMu.Unlock()
+			p.stateMu.Unlock()
+			capErr := &CapacityError{
+				ActiveGuests: activeGuests,
+				MaxSandboxes: p.cfg.MaxSandboxes,
+			}
+			p.recordAudit(ctx, "provisioner", "ensure_denied", "", "denied", map[string]any{
+				"principal_id": principalID,
+				"reason":       "capacity_full",
+			})
+			return proxy.ProvisionResponse{
+				Status:  "denied",
+				Message: capErr.Error(),
+			}, nil
+		}
 	}
 	p.inFlight[principalID] = !wantTrackA
 	p.bgWG.Add(1)
 	p.inFlightMu.Unlock()
+	p.stateMu.Unlock()
 
 	go func(g Grant) {
 		defer p.bgWG.Done()
@@ -1634,8 +1665,8 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 		sandboxID = existing.SandboxID
 		// Transition: pinned operator promoted from member (guest) -> admin (Track A).
 		// Cut guest /chord sessions, stop guest forward unit + sandbox (preserving guest volume!),
-		// then switch route to admin_only: true Track A upstream.
-		if existing.Track == TrackGuest && existing.Phase == PhaseRunning {
+		// whenever a prior guest bench was not already cleanly revoked.
+		if existing.Track == TrackGuest && existing.Phase != PhaseRevoked {
 			if err := p.sendControlRevoke(ctx, grant.PrincipalID, existing.SandboxID, "operator switched to track A"); err != nil {
 				return err
 			}
@@ -1709,6 +1740,9 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 			})
 		}
 		if report != nil {
+			if !exists {
+				report.Provisioned = append(report.Provisioned, sandboxID)
+			}
 			report.TrackARouted = append(report.TrackARouted, sandboxID)
 		}
 	}
@@ -1743,10 +1777,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 	// (or pinned operator demoted from Track A to Track B).
 	// Reserve guest capacity slot atomically BEFORE invoking VolumeEnsurer or SandboxBackend.Ensure.
 	if err := p.reserveGuestSlot(ctx, grant.PrincipalID); err != nil {
-		p.recordAudit(ctx, "provisioner", "provision_denied", "", "denied", map[string]any{
-			"principal_id": grant.PrincipalID,
-			"reason":       "capacity_full",
-		})
+		if errors.Is(err, ErrCapacityFull) {
+			p.recordAudit(ctx, "provisioner", "provision_denied", "", "denied", map[string]any{
+				"principal_id": grant.PrincipalID,
+				"reason":       "capacity_full",
+			})
+		}
 		return err
 	}
 	defer p.releaseGuestSlot(grant.PrincipalID)
@@ -1821,8 +1857,22 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		if rec.InodeLimit <= 0 {
 			rec.InodeLimit = p.cfg.VolumeInodeLimit
 		}
-		if err := p.cfg.Store.RecordVolumeReceipt(ctx, rec); err != nil && !errors.Is(err, db.ErrConflict) {
-			return fmt.Errorf("record volume receipt for %q: %w", sandboxID, err)
+		if err := p.cfg.Store.RecordVolumeReceipt(ctx, rec); err != nil {
+			if !errors.Is(err, db.ErrConflict) {
+				return fmt.Errorf("record volume receipt for %q: %w", sandboxID, err)
+			}
+			existingRec, getErr := p.cfg.Store.GetVolumeReceipt(ctx, sandboxID)
+			if getErr != nil {
+				return fmt.Errorf("%w: volume receipt conflict for %q: %v", ErrOwnershipConflict, sandboxID, getErr)
+			}
+			if existingRec.OwnerPrincipal != grant.PrincipalID ||
+				existingRec.VolumeName != rec.VolumeName ||
+				existingRec.ImagePath != rec.ImagePath {
+				return fmt.Errorf(
+					"%w: volume receipt conflict for %q (existing owner=%s vol=%q img=%q)",
+					ErrOwnershipConflict, sandboxID, existingRec.OwnerPrincipal, existingRec.VolumeName, existingRec.ImagePath,
+				)
+			}
 		}
 	}
 
@@ -2151,8 +2201,22 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 		return fmt.Errorf("ensure router key before upgrade %q: %w", bench.SandboxID, err)
 	}
 	providers := []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
+	memoryAttached := bench.MemoryAttached
 	if bench.MemoryAttached && p.cfg.AutoEnrollMemory && p.cfg.Memory != nil {
-		if memEnroll, memErr := p.cfg.Memory.EnrollMemory(ctx, grant.PrincipalID, grant.Username, bench.SandboxID); memErr == nil {
+		memEnroll, memErr := p.cfg.Memory.EnrollMemory(ctx, grant.PrincipalID, grant.Username, bench.SandboxID)
+		if memErr != nil {
+			memoryAttached = false
+			p.logger.Warn("memory re-enrollment deferred during upgrade; will retry on next reconcile",
+				"sandbox_id", bench.SandboxID,
+				"principal_id", grant.PrincipalID,
+				"error", memErr,
+			)
+			p.recordAudit(ctx, "provisioner", "memory_enroll", bench.SandboxID, "deferred", map[string]any{
+				"principal_id": grant.PrincipalID,
+				"stage":        "upgrade",
+				"reason":       memErr.Error(),
+			})
+		} else {
 			providers = append(providers, p.buildMemoryProviderSpec(memEnroll))
 		}
 	}
@@ -2193,6 +2257,7 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 		newDigest = upRes.Status.ImageDigest
 	}
 	bench.ImageDigest = newDigest
+	bench.MemoryAttached = memoryAttached
 	bench.UpdatedAt = p.now()
 	if err := p.updateBench(ctx, bench); err != nil {
 		return err
@@ -2237,9 +2302,8 @@ func (p *Provisioner) revokePrincipal(ctx context.Context, principalID, reason s
 	var errs []error
 
 	// Step 1: control.sock revoke MUST run FIRST.
-	controlRevokeErr := p.sendControlRevoke(ctx, principalID, sandboxID, reason)
-	if controlRevokeErr != nil {
-		errs = append(errs, controlRevokeErr)
+	if err := p.sendControlRevoke(ctx, principalID, sandboxID, reason); err != nil {
+		errs = append(errs, err)
 	}
 
 	// Step 2: Stop forward unit + sandbox (guest track only; never stop host-native Track A daemon).
@@ -2256,10 +2320,24 @@ func (p *Provisioner) revokePrincipal(ctx context.Context, principalID, reason s
 		}
 	}
 
-	// Step 3: Preserve volume, volume_receipts, bench record, and owners.json.
-	// If control.sock revoke failed, record PhaseError so the next reconcile retries it.
+	// Step 3: Remove route from routes.json.
+	removed, err := p.removeRouteByOwner(ctx, principalID)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	// Step 4: Reload bench-proxy.
+	if removed || hasBench {
+		if err := p.reloadProxy(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// Step 5: Preserve volume, volume_receipts, bench record, and owners.json.
+	// Record PhaseRevoked ONLY when every teardown step succeeded; otherwise record
+	// PhaseError so subsequent 60s reconciles retry incomplete teardown.
 	if hasBench {
-		if controlRevokeErr != nil {
+		if len(errs) > 0 {
 			bench.Phase = PhaseError
 		} else {
 			bench.Phase = PhaseRevoked
@@ -2270,19 +2348,6 @@ func (p *Provisioner) revokePrincipal(ctx context.Context, principalID, reason s
 		}
 	}
 	_ = p.setPrincipalDisabled(ctx, principalID, true)
-
-	// Step 4: Remove route from routes.json.
-	removed, err := p.removeRouteByOwner(ctx, principalID)
-	if err != nil {
-		errs = append(errs, err)
-	}
-
-	// Step 5: Reload bench-proxy.
-	if removed || hasBench {
-		if err := p.reloadProxy(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
 
 	// Step 6: Append audit event (only pass sandbox_id if it exists in benches table).
 	auditSandboxID := ""
@@ -2344,22 +2409,7 @@ func (p *Provisioner) lockPrincipal(principalID string) func() {
 	return mu.Unlock
 }
 
-func (p *Provisioner) precheckGuestAdmission(ctx context.Context, principalID string) error {
-	p.stateMu.Lock()
-	activeGuests, err := p.countActiveGuestsLocked(ctx, principalID)
-	if err != nil {
-		p.stateMu.Unlock()
-		return err
-	}
-	if activeGuests >= p.cfg.MaxSandboxes {
-		p.stateMu.Unlock()
-		return &CapacityError{
-			ActiveGuests: activeGuests,
-			MaxSandboxes: p.cfg.MaxSandboxes,
-		}
-	}
-	p.stateMu.Unlock()
-
+func (p *Provisioner) checkGuestDiskAdmission(ctx context.Context, principalID string) error {
 	existing, exists, err := p.findBenchByOwner(ctx, principalID)
 	if err != nil {
 		return err
@@ -2368,6 +2418,8 @@ func (p *Provisioner) precheckGuestAdmission(ctx context.Context, principalID st
 	if exists {
 		if _, rErr := p.cfg.Store.GetVolumeReceipt(ctx, existing.SandboxID); rErr == nil {
 			hasReceipt = true
+		} else if !errors.Is(rErr, db.ErrNotFound) {
+			return fmt.Errorf("lookup volume receipt for %q: %w", existing.SandboxID, rErr)
 		}
 	}
 	if !hasReceipt {
@@ -2380,7 +2432,9 @@ func (p *Provisioner) reserveGuestSlot(ctx context.Context, principalID string) 
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 
-	activeGuests, err := p.countActiveGuestsLocked(ctx, principalID)
+	p.inFlightMu.Lock()
+	activeGuests, err := p.countActiveGuestsLockedHoldingInFlight(ctx, principalID)
+	p.inFlightMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -2400,7 +2454,7 @@ func (p *Provisioner) releaseGuestSlot(principalID string) {
 	p.stateMu.Unlock()
 }
 
-func (p *Provisioner) countActiveGuestsLocked(ctx context.Context, excludePrincipal string) (int, error) {
+func (p *Provisioner) countActiveGuestsLockedHoldingInFlight(ctx context.Context, excludePrincipal string) (int, error) {
 	benches, err := p.listBenches(ctx)
 	if err != nil {
 		return 0, err
@@ -2423,13 +2477,11 @@ func (p *Provisioner) countActiveGuestsLocked(ctx context.Context, excludePrinci
 			active[sub] = struct{}{}
 		}
 	}
-	p.inFlightMu.Lock()
 	for sub, isGuest := range p.inFlight {
 		if isGuest && sub != excludePrincipal {
 			active[sub] = struct{}{}
 		}
 	}
-	p.inFlightMu.Unlock()
 	return len(active), nil
 }
 
@@ -2474,7 +2526,7 @@ func (p *Provisioner) prepareGuestIdentityAndPort(
 		if workspaceName == "" {
 			workspaceName = sandbox.DeriveWorkspaceName(sandboxID)
 		}
-		if existing.Port >= p.cfg.PortMin && existing.Port <= p.cfg.PortMax && !isReservedPort(existing.Port) {
+		if existing.Port >= p.cfg.PortMin && existing.Port <= p.cfg.PortMax && existing.Port != p.cfg.OperatorPort && !isReservedPort(existing.Port) {
 			port = existing.Port
 			p.reservedPorts[port] = grant.PrincipalID
 		} else {
@@ -2575,7 +2627,7 @@ func (p *Provisioner) allocatePortLocked(ctx context.Context, principalID string
 		}
 	}
 	for port := p.cfg.PortMin; port <= p.cfg.PortMax; port++ {
-		if isReservedPort(port) {
+		if port == p.cfg.OperatorPort || isReservedPort(port) {
 			continue
 		}
 		if _, taken := used[port]; taken {

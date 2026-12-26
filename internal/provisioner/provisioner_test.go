@@ -66,11 +66,12 @@ func (r *fakeRoster) ListGrants(_ context.Context) ([]Grant, error) {
 }
 
 type fakeVolumeEnsurer struct {
-	mu      sync.Mutex
-	volumes map[string]VolumeInfo
-	calls   []VolumeSpec
-	err     error
-	delay   time.Duration
+	mu          sync.Mutex
+	volumes     map[string]VolumeInfo
+	calls       []VolumeSpec
+	err         error
+	forceFSUUID string
+	delay       time.Duration
 }
 
 func newFakeVolumeEnsurer() *fakeVolumeEnsurer {
@@ -103,10 +104,14 @@ func (v *fakeVolumeEnsurer) EnsureVolume(ctx context.Context, spec VolumeSpec) (
 		existing.Created = false
 		return existing, nil
 	}
+	fsuuid := "fsuuid-" + sha256Hex(spec.SandboxID)[:16]
+	if v.forceFSUUID != "" {
+		fsuuid = v.forceFSUUID
+	}
 	info := VolumeInfo{
 		SandboxID:   spec.SandboxID,
 		VolumeName:  "vol-" + spec.SandboxID,
-		FSUUID:      "fsuuid-" + sha256Hex(spec.SandboxID)[:16],
+		FSUUID:      fsuuid,
 		ImagePath:   filepath.Join(spec.DataRoot, "volumes", spec.SandboxID+".ext4"),
 		MountTarget: filepath.Join(spec.DataRoot, "mounts", spec.SandboxID),
 		SizeBytes:   spec.SizeBytes,
@@ -235,6 +240,7 @@ type fakeForwardUnits struct {
 	running     map[string]int
 	ensureCreds []RuntimeCredential
 	stopCreds   []RuntimeCredential
+	stopErr     error
 	recorder    *eventRecorder
 }
 
@@ -263,9 +269,12 @@ func (f *fakeForwardUnits) StopForwardUnit(_ context.Context, sandboxID string, 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.running, sandboxID)
 	f.stopCreds = append(f.stopCreds, cred)
 	f.recorder.Record("forward_stop:" + sandboxID)
+	if f.stopErr != nil {
+		return f.stopErr
+	}
+	delete(f.running, sandboxID)
 	return nil
 }
 
@@ -306,6 +315,7 @@ type fakeSandboxBackend struct {
 	ensureCalls  []sandbox.SandboxSpec
 	startCalls   []string
 	stopCalls    []string
+	stopErr      error
 	upgradeCalls []sandbox.UpgradeSpec
 	attachCalls  []attachCall
 	ensureDelay  time.Duration
@@ -398,12 +408,15 @@ func (b *fakeSandboxBackend) Stop(_ context.Context, sandboxID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.stopCalls = append(b.stopCalls, sandboxID)
+	b.recorder.Record("sandbox_stop:" + sandboxID)
+	if b.stopErr != nil {
+		return b.stopErr
+	}
 	st, ok := b.sandboxes[sandboxID]
 	if !ok {
 		return sandbox.ErrNotFound
 	}
 	st.State = sandbox.StateStopped
-	b.recorder.Record("sandbox_stop:" + sandboxID)
 	return nil
 }
 
@@ -1870,5 +1883,374 @@ func TestOpenShellDriverDroppedUID1000AndProviderDigestRotation(t *testing.T) {
 		if c.Cred != cred {
 			t.Fatalf("openshell cmd[%d] ran with cred=%+v, want %+v", i, c.Cred, cred)
 		}
+	}
+}
+
+// --- 14. Review Round 1 Regression Tests (F1–F7, F9) ---
+
+func TestRevocationPartialFailureMarksErrorAndRetriesTeardown(t *testing.T) {
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+
+	// Simulate transient StopForwardUnit failure during revocation.
+	h.forwards.mu.Lock()
+	h.forwards.stopErr = errors.New("transient systemctl failure")
+	h.forwards.mu.Unlock()
+
+	h.roster.SetGrants()
+	if _, err := h.prov.ReconcileOnce(ctx); err == nil {
+		t.Fatal("expected error when StopForwardUnit fails during revocation")
+	}
+
+	// Bench MUST be marked PhaseError (not PhaseRevoked) so the next reconcile retries teardown.
+	bench, err := h.store.GetBench(ctx, "alice")
+	if err != nil {
+		t.Fatalf("GetBench(alice): %v", err)
+	}
+	if bench.Phase != PhaseError {
+		t.Fatalf("bench.Phase = %q after partial revocation failure, want %q", bench.Phase, PhaseError)
+	}
+
+	// Clear StopForwardUnit failure, inject Sandbox.Stop failure -> still stays PhaseError.
+	h.forwards.mu.Lock()
+	h.forwards.stopErr = nil
+	h.forwards.mu.Unlock()
+	h.backend.mu.Lock()
+	h.backend.stopErr = errors.New("transient sandbox stop failure")
+	h.backend.mu.Unlock()
+
+	if _, err := h.prov.ReconcileOnce(ctx); err == nil {
+		t.Fatal("expected error when Sandbox.Stop fails during revocation retry")
+	}
+	bench, err = h.store.GetBench(ctx, "alice")
+	if err != nil || bench.Phase != PhaseError {
+		t.Fatalf("bench.Phase = %q after Sandbox.Stop failure, want %q (err=%v)", bench.Phase, PhaseError, err)
+	}
+
+	// Clear Sandbox.Stop failure -> next reconcile finishes teardown and marks PhaseRevoked.
+	h.backend.mu.Lock()
+	h.backend.stopErr = nil
+	h.backend.mu.Unlock()
+
+	rep, err := h.prov.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("retry reconcile after transient stop errors cleared: %v", err)
+	}
+	if len(rep.Revoked) != 1 || rep.Revoked[0] != principalAlice {
+		t.Fatalf("Revoked = %v, want [%s]", rep.Revoked, principalAlice)
+	}
+	bench, err = h.store.GetBench(ctx, "alice")
+	if err != nil || bench.Phase != PhaseRevoked {
+		t.Fatalf("bench.Phase = %q after successful teardown retry, want %q (err=%v)", bench.Phase, PhaseRevoked, err)
+	}
+}
+
+func TestCloseConcurrentWithQueueEnsureNoRace(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.volumes.delay = 10 * time.Millisecond
+	h.roster.SetGrants(
+		Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"},
+		Grant{PrincipalID: principalBob, Username: "bob", Role: "member"},
+		Grant{PrincipalID: principalCharlie, Username: "charlie", Role: "member"},
+	)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, sub := range []string{principalAlice, principalBob, principalCharlie} {
+		sub := sub
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = h.prov.QueueEnsure(context.Background(), sub)
+			}()
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_ = h.prov.Close()
+	}()
+	close(start)
+	wg.Wait()
+
+	// Post-close QueueEnsure must return shutting-down error cleanly without spawning work.
+	resp, err := h.prov.QueueEnsure(context.Background(), principalAlice)
+	if err == nil || resp.Status != "error" {
+		t.Fatalf("expected error after Close(), got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestQueueEnsureAtomicCapacityNoMutualRejection(t *testing.T) {
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.MaxSandboxes = 1
+	})
+	h.volumes.delay = 25 * time.Millisecond
+	h.backend.ensureDelay = 25 * time.Millisecond
+
+	h.roster.SetGrants(
+		Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"},
+		Grant{PrincipalID: principalBob, Username: "bob", Role: "member"},
+	)
+
+	// Start both QueueEnsure calls simultaneously competing for the single slot.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	resps := make([]proxy.ProvisionResponse, 2)
+	errs := make([]error, 2)
+	subs := []string{principalAlice, principalBob}
+	for i, sub := range subs {
+		i, sub := i, sub
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resps[i], errs[i] = h.prov.QueueEnsure(context.Background(), sub)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	provisionedCount := 0
+	deniedCount := 0
+	for i := range subs {
+		if errs[i] != nil {
+			t.Fatalf("QueueEnsure(%s) unexpected error: %v", subs[i], errs[i])
+		}
+		switch resps[i].Status {
+		case "provisioning":
+			provisionedCount++
+		case "denied":
+			deniedCount++
+		default:
+			t.Fatalf("unexpected status for %s: %+v", subs[i], resps[i])
+		}
+	}
+	if provisionedCount != 1 || deniedCount != 1 {
+		t.Fatalf("expected exactly 1 provisioning and 1 denied at MaxSandboxes=1, got resps=%+v", resps)
+	}
+
+	if err := h.prov.WaitInFlight(context.Background()); err != nil {
+		t.Fatalf("WaitInFlight: %v", err)
+	}
+
+	// Admitted caller MUST succeed (no mutual rejection in reserveGuestSlot).
+	benches, err := h.prov.listBenches(context.Background())
+	if err != nil {
+		t.Fatalf("listBenches: %v", err)
+	}
+	running := 0
+	for _, b := range benches {
+		if b.Phase == PhaseRunning {
+			running++
+		}
+	}
+	if running != 1 {
+		t.Fatalf("expected exactly 1 running guest bench after concurrent admission, got %d (%+v)", running, benches)
+	}
+}
+
+func TestUpgradeExistingDeferredMemoryClearsMemoryAttachedAndRetries(t *testing.T) {
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	bench, err := h.store.GetBench(ctx, "alice")
+	if err != nil || !bench.MemoryAttached {
+		t.Fatalf("expected initial MemoryAttached=true, got %+v err=%v", bench, err)
+	}
+
+	// Trigger upgrade while memory enrollment transiently fails once.
+	newDigest := "sha256:" + sha256Hex("base-v2")
+	h.identity.mu.Lock()
+	h.identity.digest = newDigest
+	h.identity.mu.Unlock()
+	h.prov.SetDesiredImage("anvil-bench/pi-roam-guest:v2", newDigest, "")
+	h.memory.mu.Lock()
+	h.memory.failRemaining = 1
+	h.memory.mu.Unlock()
+
+	upRep, err := h.prov.UpgradeExisting(ctx)
+	if err != nil {
+		t.Fatalf("UpgradeExisting failed: %v", err)
+	}
+	if len(upRep.Upgraded) != 1 || upRep.Upgraded[0] != "alice" {
+		t.Fatalf("expected Upgraded=[alice], got %+v", upRep)
+	}
+
+	// MemoryAttached must be persisted as false so 60s reconcile retries automatically!
+	benchAfterUp, err := h.store.GetBench(ctx, "alice")
+	if err != nil || benchAfterUp.MemoryAttached {
+		t.Fatalf("expected MemoryAttached=false after deferred upgrade enrollment, got %+v err=%v", benchAfterUp, err)
+	}
+
+	// Next ReconcileOnce retries EnrollMemory, attaches provider, and sets MemoryAttached=true.
+	repRetry, err := h.prov.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce memory retry after upgrade: %v", err)
+	}
+	if len(repRetry.MemoryAttached) != 1 || repRetry.MemoryAttached[0] != "alice" {
+		t.Fatalf("expected MemoryAttached=[alice] on post-upgrade reconcile, got %+v", repRetry)
+	}
+	benchFinal, err := h.store.GetBench(ctx, "alice")
+	if err != nil || !benchFinal.MemoryAttached {
+		t.Fatalf("expected MemoryAttached=true after post-upgrade retry, got %+v err=%v", benchFinal, err)
+	}
+}
+
+func TestRecordVolumeReceiptConflictVerifiesOwnershipFailClosed(t *testing.T) {
+	h := newTestHarness(t, nil)
+	ctx := context.Background()
+
+	// Provision Alice with a fixed FSUUID.
+	h.volumes.mu.Lock()
+	h.volumes.forceFSUUID = "fsuuid-shared-collision"
+	h.volumes.mu.Unlock()
+
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("provision alice: %v", err)
+	}
+
+	// Provision Bob when VolumeEnsurer mistakenly reports Alice's FSUUID ->
+	// RecordVolumeReceipt hits db.ErrConflict (UNIQUE fs_uuid) and MUST fail closed!
+	h.roster.SetGrants(
+		Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"},
+		Grant{PrincipalID: principalBob, Username: "bob", Role: "member"},
+	)
+	_, err := h.prov.ReconcileOnce(ctx)
+	if !errors.Is(err, ErrOwnershipConflict) {
+		t.Fatalf("expected ErrOwnershipConflict on colliding volume receipt, got %v", err)
+	}
+	if h.backend.EnsureCount() != 1 {
+		t.Fatalf("Bob must not reach SandboxBackend.Ensure on volume receipt conflict (count=%d)", h.backend.EnsureCount())
+	}
+}
+
+func TestTrackAPromotionTearsDownGuestInProvisioningOrErrorPhase(t *testing.T) {
+	for _, phase := range []string{PhaseProvisioning, PhaseError} {
+		t.Run("phase_"+phase, func(t *testing.T) {
+			h := newTestHarness(t, func(cfg *Config) {
+				cfg.AdminHostPrincipal = principalOperator
+			})
+			ctx := context.Background()
+
+			// Provision operator as member (guest) first so sandbox + forward unit exist.
+			h.roster.SetGrants(Grant{PrincipalID: principalOperator, Username: "operator", Role: "member"})
+			if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+				t.Fatalf("initial guest reconcile: %v", err)
+			}
+
+			// Move bench to non-running phase (PhaseProvisioning or PhaseError).
+			bench, err := h.prov.getBenchByOwner(ctx, principalOperator)
+			if err != nil {
+				t.Fatalf("getBenchByOwner: %v", err)
+			}
+			bench.Phase = phase
+			if err := h.prov.updateBench(ctx, bench); err != nil {
+				t.Fatalf("updateBench(%s): %v", phase, err)
+			}
+
+			h.recorder.mu.Lock()
+			h.recorder.events = nil
+			h.recorder.mu.Unlock()
+
+			// Promote operator to admin -> MUST still tear down guest sessions, forward unit, and sandbox!
+			h.roster.SetGrants(Grant{PrincipalID: principalOperator, Username: "operator", Role: "admin"})
+			if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+				t.Fatalf("promote operator from %s: %v", phase, err)
+			}
+
+			events := h.recorder.Events()
+			hasRevoke, hasFwdStop, hasSbStop := false, false, false
+			for _, ev := range events {
+				switch ev {
+				case "control_revoke:" + bench.SandboxID:
+					hasRevoke = true
+				case "forward_stop:" + bench.SandboxID:
+					hasFwdStop = true
+				case "sandbox_stop:" + bench.SandboxID:
+					hasSbStop = true
+				}
+			}
+			if !hasRevoke || !hasFwdStop || !hasSbStop {
+				t.Fatalf("expected full guest teardown from phase %q, got events=%v", phase, events)
+			}
+		})
+	}
+}
+
+func TestEnsureNowTrackAReportsCreatedTrueOnFirstCreation(t *testing.T) {
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.AdminHostPrincipal = principalOperator
+	})
+	ctx := context.Background()
+	h.roster.SetGrants(Grant{PrincipalID: principalOperator, Username: "operator", Role: "admin"})
+
+	out1, err := h.prov.EnsureNow(ctx, principalOperator)
+	if err != nil {
+		t.Fatalf("first EnsureNow(operator): %v", err)
+	}
+	if !out1.Created || !out1.AdminOnly || out1.Track != TrackOperator {
+		t.Fatalf("first Track A EnsureNow = %+v, want Created=true AdminOnly=true Track=operator", out1)
+	}
+
+	out2, err := h.prov.EnsureNow(ctx, principalOperator)
+	if err != nil {
+		t.Fatalf("second EnsureNow(operator): %v", err)
+	}
+	if out2.Created || !out2.AdminOnly || out2.Track != TrackOperator {
+		t.Fatalf("second Track A EnsureNow = %+v, want Created=false AdminOnly=true Track=operator", out2)
+	}
+}
+
+func TestOperatorPortValidationAndExclusion(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(filepath.Join(dir, "control.db"), db.WithMountDetector(func(string) (string, error) { return "ext4", nil }))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if _, err := New(Config{
+		Store:        store,
+		Sandbox:      newFakeSandboxBackend(nil),
+		Roster:       &fakeRoster{},
+		Volumes:      newFakeVolumeEnsurer(),
+		RouterKeys:   &fakeRouterKeyClient{},
+		ForwardUnits: newFakeForwardUnits(nil),
+		Control:      &fakeControlClient{},
+		Routes:       &AtomicRouteFileWriter{Path: filepath.Join(dir, "routes.json")},
+		OperatorPort: 70000,
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for OperatorPort=70000, got %v", err)
+	}
+
+	// OperatorPort inside [PortMin, PortMax] must be skipped by guest port allocator.
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.PortMin = 18500
+		cfg.PortMax = 18505
+		cfg.OperatorPort = 18500
+	})
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	out, err := h.prov.EnsureNow(context.Background(), principalAlice)
+	if err != nil {
+		t.Fatalf("EnsureNow(alice): %v", err)
+	}
+	if out.Port == 18500 {
+		t.Fatalf("guest allocated OperatorPort 18500; expected it to be excluded")
+	}
+	if out.Port != 18501 {
+		t.Fatalf("guest port = %d, want 18501", out.Port)
 	}
 }
