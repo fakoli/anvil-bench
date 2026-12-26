@@ -168,7 +168,9 @@ func copyTreeForTest(t *testing.T, src, dst string) {
 	}
 }
 
-func writeTarFromTree(t *testing.T, srcRoot, tarPath string) {
+// writeTarFromTree packs srcRoot under archivePrefix (mirroring `borg create <repo>::<archive> <mountTarget>`,
+// which strips the leading "/" and stores "<relMount>/...").
+func writeTarFromTree(t *testing.T, srcRoot, archivePrefix, tarPath string) {
 	t.Helper()
 	f, err := os.Create(tarPath)
 	if err != nil {
@@ -183,6 +185,17 @@ func writeTarFromTree(t *testing.T, srcRoot, tarPath string) {
 		}
 	}()
 
+	prefix := strings.Trim(filepath.ToSlash(archivePrefix), "/")
+	if prefix != "" {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     prefix + "/",
+			Mode:     0o700,
+			Typeflag: tar.TypeDir,
+		}); err != nil {
+			t.Fatalf("write prefix tar dir header: %v", err)
+		}
+	}
+
 	err = filepath.WalkDir(srcRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -191,9 +204,13 @@ func writeTarFromTree(t *testing.T, srcRoot, tarPath string) {
 		if err != nil || rel == "." {
 			return err
 		}
+		entryName := filepath.ToSlash(rel)
+		if prefix != "" {
+			entryName = prefix + "/" + entryName
+		}
 		if d.IsDir() {
 			return tw.WriteHeader(&tar.Header{
-				Name:     filepath.ToSlash(rel) + "/",
+				Name:     entryName + "/",
 				Mode:     0o700,
 				Typeflag: tar.TypeDir,
 			})
@@ -203,7 +220,7 @@ func writeTarFromTree(t *testing.T, srcRoot, tarPath string) {
 			return err
 		}
 		if err := tw.WriteHeader(&tar.Header{
-			Name:     filepath.ToSlash(rel),
+			Name:     entryName,
 			Mode:     0o600,
 			Size:     int64(len(raw)),
 			Typeflag: tar.TypeReg,
@@ -235,6 +252,30 @@ func copyRegularFile(src, dst string) error {
 	return out.Close()
 }
 
+// handleFakeLosetup simulates `losetup -n -O BACK-FILE <dev>` and `losetup -n -O NAME -j <imagePath>`.
+func handleFakeLosetup(loopBackFile map[string]string, args []string) ([]byte, error) {
+	if slices.Contains(args, "-j") {
+		img := args[len(args)-1]
+		var devs []string
+		for dev, back := range loopBackFile {
+			if filepath.Clean(back) == filepath.Clean(img) {
+				devs = append(devs, dev)
+			}
+		}
+		slices.Sort(devs)
+		if len(devs) == 0 {
+			return nil, nil
+		}
+		return []byte(strings.Join(devs, "\n") + "\n"), nil
+	}
+	dev := args[len(args)-1]
+	back, ok := loopBackFile[dev]
+	if !ok {
+		return nil, fmt.Errorf("losetup: %s not found", dev)
+	}
+	return []byte(back + "\n"), nil
+}
+
 func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -260,6 +301,7 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 
 	// Simulate restic init, backup, and restore commands.
 	snapshotStore := filepath.Join(root, "fake-restic-snapshots")
+	backupSeq := 0
 	sys.envHandler = func(_ context.Context, env []string, name string, args []string) ([]byte, error) {
 		if name != "restic" {
 			return nil, fmt.Errorf("unexpected binary %q", name)
@@ -281,9 +323,16 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 			}
 			return []byte("created restic repository\n"), nil
 		case slices.Contains(args, "backup"):
-			copyTreeForTest(t, mountTarget, filepath.Join(snapshotStore, "restic-snap-0001"))
-			return []byte(`{"message_type":"summary","snapshot_id":"restic-snap-0001"}` + "\n"), nil
+			backupSeq++
+			snapID := fmt.Sprintf("restic-snap-%04d", backupSeq)
+			copyTreeForTest(t, mountTarget, filepath.Join(snapshotStore, snapID))
+			return []byte(fmt.Sprintf(`{"message_type":"summary","snapshot_id":%q}`+"\n", snapID)), nil
 		case slices.Contains(args, "restore"):
+			restoreIdx := slices.Index(args, "restore")
+			if restoreIdx < 0 || restoreIdx+1 >= len(args) {
+				return nil, fmt.Errorf("missing snapshot id in restore args: %v", args)
+			}
+			snapID := args[restoreIdx+1]
 			targetIdx := slices.Index(args, "--target")
 			if targetIdx < 0 || targetIdx+1 >= len(args) {
 				return nil, fmt.Errorf("missing --target in restore args: %v", args)
@@ -291,7 +340,7 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 			targetDir := args[targetIdx+1]
 			// Simulate real restic preserving mountTarget path under --target.
 			restoredMount := filepath.Join(targetDir, strings.TrimPrefix(mountTarget, "/"))
-			copyTreeForTest(t, filepath.Join(snapshotStore, "restic-snap-0001"), restoredMount)
+			copyTreeForTest(t, filepath.Join(snapshotStore, snapID), restoredMount)
 			return nil, nil
 		default:
 			return nil, fmt.Errorf("unexpected restic subcommand: %v", args)
@@ -332,12 +381,12 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 		t.Fatalf("CreatedAt = %v, want %v", res.CreatedAt, baseTime)
 	}
 
-	// Verify restic init + backup were called and zero password appeared in any argv.
+	// Verify restic init + backup + isolated digest restore were called and zero password appeared in any argv.
 	cmds := sys.envCommands()
-	if len(cmds) != 2 {
-		t.Fatalf("restic commands count = %d, want 2 (init + backup): %+v", len(cmds), cmds)
+	if len(cmds) != 3 {
+		t.Fatalf("restic commands count = %d, want 3 (init + backup + digest restore): %+v", len(cmds), cmds)
 	}
-	if !slices.Contains(cmds[0].Args, "init") || !slices.Contains(cmds[1].Args, "backup") {
+	if !slices.Contains(cmds[0].Args, "init") || !slices.Contains(cmds[1].Args, "backup") || !slices.Contains(cmds[2].Args, "restore") {
 		t.Fatalf("unexpected restic command order: %+v", cmds)
 	}
 	if !slices.Contains(cmds[1].Args, "sandbox:alice") {
@@ -403,21 +452,407 @@ func TestBackupVolumeDefaultResticAndRestoreVerify(t *testing.T) {
 
 	// Second backup must skip restic init because repoDir/config exists.
 	sys.envCmds = nil
-	if _, err := mgr.BackupVolume(ctx, BackupRequest{
+	res2, err := mgr.BackupVolume(ctx, BackupRequest{
 		SandboxID:    "alice",
 		MountTarget:  mountTarget,
 		TargetDir:    repoDir,
 		PasswordFile: passwordFile,
-		SnapshotID:   "restic-snap-0002",
 		Store:        store,
 		Now:          func() time.Time { return baseTime.Add(5 * time.Minute) },
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("second restic backup failed: %v", err)
 	}
-	cmds = sys.envCommands()
-	if len(cmds) != 1 || !slices.Contains(cmds[0].Args, "backup") {
-		t.Fatalf("second backup should only run restic backup, got %+v", cmds)
+	if res2.SnapshotID != "restic-snap-0002" {
+		t.Fatalf("second SnapshotID = %q, want restic-snap-0002", res2.SnapshotID)
 	}
+	cmds = sys.envCommands()
+	if len(cmds) != 2 || !slices.Contains(cmds[0].Args, "backup") || !slices.Contains(cmds[1].Args, "restore") {
+		t.Fatalf("second backup should only run restic backup + digest restore, got %+v", cmds)
+	}
+}
+
+// F2 regression: live guest writes immediately after capture MUST NOT invalidate recorded
+// restic/borg snapshot checksums because digests are computed from the immutable captured snapshot.
+func TestBackupVolumeImmutableDigestSurvivesLiveMutationAfterCapture(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 26, 9, 30, 0, 0, time.UTC)
+
+	t.Run("restic", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "restic-repo")
+		restoreTarget := filepath.Join(root, "verify", "alice-restic-f2")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f2-restic-secret")
+		seedMountedTreeFixture(t, mountTarget)
+		store := openTestBackupStore(t, root, baseTime)
+
+		capturedDir := filepath.Join(root, "captured-restic")
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "init"):
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte(`{}`), 0o600)
+			case slices.Contains(args, "backup"):
+				// Capture original state into immutable repo, THEN mutate live mountTarget!
+				copyTreeForTest(t, mountTarget, capturedDir)
+				if err := os.WriteFile(filepath.Join(mountTarget, "workspace", "hello.txt"), []byte("MUTATED LIVE GUEST WRITE AFTER CAPTURE\n"), 0o600); err != nil {
+					return nil, err
+				}
+				return []byte(`{"message_type":"summary","snapshot_id":"snap-f2-immutable"}` + "\n"), nil
+			case slices.Contains(args, "restore"):
+				targetIdx := slices.Index(args, "--target")
+				dst := filepath.Join(args[targetIdx+1], strings.TrimPrefix(mountTarget, "/"))
+				copyTreeForTest(t, capturedDir, dst)
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected restic args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		backupRes, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+			Now:          func() time.Time { return baseTime },
+		})
+		if err != nil {
+			t.Fatalf("BackupVolume restic: %v", err)
+		}
+
+		// Checksum MUST match capturedDir, NOT mutated mountTarget!
+		capturedSum, _, err := hashDirectoryTree(capturedDir)
+		if err != nil {
+			t.Fatalf("hash capturedDir: %v", err)
+		}
+		if backupRes.Checksum != capturedSum {
+			t.Fatalf("recorded checksum %s != immutable captured checksum %s", backupRes.Checksum, capturedSum)
+		}
+
+		if _, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:       "alice",
+			SnapshotID:      backupRes.SnapshotID,
+			TargetDir:       repoDir,
+			RestoreTarget:   restoreTarget,
+			LiveMountTarget: mountTarget,
+			PasswordFile:    passwordFile,
+			Store:           store,
+		}); err != nil {
+			t.Fatalf("RestoreAndVerify after live guest mutation failed: %v", err)
+		}
+	})
+
+	t.Run("borg", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "borg-repo")
+		restoreTarget := filepath.Join(root, "verify", "alice-borg-f2")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f2-borg-secret")
+		seedMountedTreeFixture(t, mountTarget)
+		store := openTestBackupStore(t, root, baseTime)
+
+		capturedDir := filepath.Join(root, "captured-borg")
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch args[0] {
+			case "init":
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte("[repository]\n"), 0o600)
+			case "create":
+				copyTreeForTest(t, mountTarget, capturedDir)
+				if err := os.WriteFile(filepath.Join(mountTarget, "workspace", "hello.txt"), []byte("MUTATED LIVE GUEST WRITE AFTER BORG CREATE\n"), 0o600); err != nil {
+					return nil, err
+				}
+				return nil, nil
+			case "export-tar":
+				writeTarFromTree(t, capturedDir, strings.TrimPrefix(mountTarget, "/"), args[len(args)-1])
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected borg args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		backupRes, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodBorg,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+			Now:          func() time.Time { return baseTime },
+		})
+		if err != nil {
+			t.Fatalf("BackupVolume borg: %v", err)
+		}
+
+		capturedSum, _, err := hashDirectoryTree(capturedDir)
+		if err != nil {
+			t.Fatalf("hash capturedDir: %v", err)
+		}
+		if backupRes.Checksum != capturedSum {
+			t.Fatalf("recorded borg checksum %s != immutable captured checksum %s", backupRes.Checksum, capturedSum)
+		}
+
+		if _, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:       "alice",
+			SnapshotID:      backupRes.SnapshotID,
+			TargetDir:       repoDir,
+			RestoreTarget:   restoreTarget,
+			LiveMountTarget: mountTarget,
+			PasswordFile:    passwordFile,
+			Store:           store,
+		}); err != nil {
+			t.Fatalf("RestoreAndVerify borg after live guest mutation failed: %v", err)
+		}
+	})
+}
+
+// F3 regression: restic must reject caller-supplied SnapshotID and fail closed when
+// restic backup JSON summary does not return a valid snapshot_id.
+func TestBackupVolumeResticSnapshotIDContract(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	mountTarget := filepath.Join(root, "mounts", "alice")
+	repoDir := filepath.Join(root, "backups", "restic-repo")
+	passwordFile := writeTestPasswordFile(t, root, "synthetic-f3-secret")
+	seedMountedTreeFixture(t, mountTarget)
+	store := openTestBackupStore(t, root, time.Date(2026, 12, 26, 9, 45, 0, 0, time.UTC))
+
+	t.Run("rejects caller-supplied SnapshotID for restic", func(t *testing.T) {
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		mgr := NewManager(sys)
+
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			SnapshotID:   "caller-supplied-unrestorable-id",
+			Store:        store,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("caller SnapshotID err = %v, want ErrInvalidInput", err)
+		}
+		if sys.totalCommandCount() != 0 {
+			t.Fatalf("caller SnapshotID executed commands unexpectedly")
+		}
+	})
+
+	t.Run("fails closed when restic JSON summary omits snapshot_id", func(t *testing.T) {
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			if slices.Contains(args, "init") {
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte(`{}`), 0o600)
+			}
+			if slices.Contains(args, "backup") {
+				return []byte(`{"message_type":"summary","files_new":3}` + "\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected args: %v", args)
+		}
+		mgr := NewManager(sys)
+
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("missing summary snapshot_id err = %v, want ErrInvalidInput", err)
+		}
+		snaps, listErr := store.ListBackupSnapshots(ctx, "alice")
+		if listErr != nil || len(snaps) != 0 {
+			t.Fatalf("expected zero persisted snapshots on missing restic ID, got %+v err=%v", snaps, listErr)
+		}
+	})
+}
+
+// F7 regression: SQLite RecordBackupSnapshot failure rolls back the newly captured
+// restic/borg snapshot (and surfaces joined error if rollback also fails).
+func TestBackupVolumeRollsBackUntrackedSnapshotOnDBFailure(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 26, 9, 50, 0, 0, time.UTC)
+
+	t.Run("restic rollback succeeds on DB registration conflict", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "restic-repo")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f7-restic")
+		seedMountedTreeFixture(t, mountTarget)
+		store := openTestBackupStore(t, root, baseTime)
+
+		// Pre-register "snap-dup-f7" so RecordBackupSnapshot fails with PK conflict.
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "snap-dup-f7",
+			SandboxID:  "alice",
+			Method:     BackupMethodRestic,
+			CreatedAt:  baseTime,
+			SizeBytes:  10,
+			Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+			Status:     BackupStatusCompleted,
+		}); err != nil {
+			t.Fatalf("seed dup snapshot: %v", err)
+		}
+
+		var forgotIDs []string
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "init"):
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte(`{}`), 0o600)
+			case slices.Contains(args, "backup"):
+				return []byte(`{"message_type":"summary","snapshot_id":"snap-dup-f7"}` + "\n"), nil
+			case slices.Contains(args, "restore"):
+				targetIdx := slices.Index(args, "--target")
+				copyTreeForTest(t, mountTarget, filepath.Join(args[targetIdx+1], strings.TrimPrefix(mountTarget, "/")))
+				return nil, nil
+			case slices.Contains(args, "forget"):
+				forgotIDs = append(forgotIDs, args[len(args)-1])
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected restic args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+		})
+		if !errors.Is(err, db.ErrConflict) {
+			t.Fatalf("expected wrapped db.ErrConflict, got %v", err)
+		}
+		if !slices.Equal(forgotIDs, []string{"snap-dup-f7"}) {
+			t.Fatalf("expected rollback restic forget for snap-dup-f7, got %v", forgotIDs)
+		}
+	})
+
+	t.Run("restic rollback failure returns joined DB and rollback error", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "restic-repo")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f7-restic-join")
+		seedMountedTreeFixture(t, mountTarget)
+		store := openTestBackupStore(t, root, baseTime)
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "snap-dup-join",
+			SandboxID:  "alice",
+			Method:     BackupMethodRestic,
+			CreatedAt:  baseTime,
+			SizeBytes:  10,
+			Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+			Status:     BackupStatusCompleted,
+		}); err != nil {
+			t.Fatalf("seed dup snapshot: %v", err)
+		}
+
+		rollbackErr := errors.New("repo lock timeout")
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "init"):
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte(`{}`), 0o600)
+			case slices.Contains(args, "backup"):
+				return []byte(`{"message_type":"summary","snapshot_id":"snap-dup-join"}` + "\n"), nil
+			case slices.Contains(args, "restore"):
+				targetIdx := slices.Index(args, "--target")
+				copyTreeForTest(t, mountTarget, filepath.Join(args[targetIdx+1], strings.TrimPrefix(mountTarget, "/")))
+				return nil, nil
+			case slices.Contains(args, "forget"):
+				return nil, rollbackErr
+			default:
+				return nil, fmt.Errorf("unexpected restic args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodRestic,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			Store:        store,
+		})
+		if !errors.Is(err, db.ErrConflict) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("expected joined db.ErrConflict and rollbackErr, got %v", err)
+		}
+	})
+
+	t.Run("borg rollback deletes archive on DB registration failure", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "borg-repo")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f7-borg")
+		seedMountedTreeFixture(t, mountTarget)
+		store := openTestBackupStore(t, root, baseTime)
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "borg-dup-f7",
+			SandboxID:  "alice",
+			Method:     BackupMethodBorg,
+			CreatedAt:  baseTime,
+			SizeBytes:  10,
+			Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+			Status:     BackupStatusCompleted,
+		}); err != nil {
+			t.Fatalf("seed dup borg snapshot: %v", err)
+		}
+
+		var deletedSpecs []string
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			switch args[0] {
+			case "init":
+				return nil, os.WriteFile(filepath.Join(repoDir, "config"), []byte("[repository]\n"), 0o600)
+			case "create":
+				return nil, nil
+			case "export-tar":
+				writeTarFromTree(t, mountTarget, strings.TrimPrefix(mountTarget, "/"), args[len(args)-1])
+				return nil, nil
+			case "delete":
+				deletedSpecs = append(deletedSpecs, args[len(args)-1])
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected borg args: %v", args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:    "alice",
+			Method:       BackupMethodBorg,
+			MountTarget:  mountTarget,
+			TargetDir:    repoDir,
+			PasswordFile: passwordFile,
+			SnapshotID:   "borg-dup-f7",
+			Store:        store,
+		})
+		if !errors.Is(err, db.ErrConflict) {
+			t.Fatalf("expected wrapped db.ErrConflict, got %v", err)
+		}
+		wantSpec := repoDir + "::borg-dup-f7"
+		if !slices.Equal(deletedSpecs, []string{wantSpec}) {
+			t.Fatalf("expected rollback borg delete for %q, got %v", wantSpec, deletedSpecs)
+		}
+	})
 }
 
 func TestBackupVolumeResticPasswordFileHardening(t *testing.T) {
@@ -499,6 +934,7 @@ func TestBackupVolumeXFSReflinkOrderingAndRestoreVerify(t *testing.T) {
 	store := openTestBackupStore(t, root, baseTime)
 
 	sys := newFakeBackupSystemOps()
+	sys.loopBackFile["/dev/loop0"] = imagePath
 	sys.mounted[mountTarget] = MountInfo{
 		Mounted: true,
 		FSType:  "ext4",
@@ -507,10 +943,11 @@ func TestBackupVolumeXFSReflinkOrderingAndRestoreVerify(t *testing.T) {
 	}
 	sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
 		switch name {
+		case "losetup":
+			return handleFakeLosetup(sys.loopBackFile, args)
 		case "fsfreeze":
 			return nil, nil
 		case "cp":
-			// cp --reflink=always <src> <dst> OR cp --reflink=auto <src> <dst>
 			if len(args) != 3 {
 				return nil, fmt.Errorf("unexpected cp args: %v", args)
 			}
@@ -535,18 +972,19 @@ func TestBackupVolumeXFSReflinkOrderingAndRestoreVerify(t *testing.T) {
 		t.Fatalf("BackupVolume xfs-reflink failed: %v", err)
 	}
 
-	// Verify exact ordering: fsfreeze -f -> cp --reflink=always -> fsfreeze -u.
-	if len(sys.cmds) != 3 {
-		t.Fatalf("commands count = %d, want 3: %+v", len(sys.cmds), sys.cmds)
+	// Verify exact ordering: losetup -j -> losetup BACK-FILE -> fsfreeze -f -> cp --reflink=always -> fsfreeze -u.
+	wantNames := []string{"losetup", "losetup", "fsfreeze", "cp", "fsfreeze"}
+	if got := sys.commandNames(); !slices.Equal(got, wantNames) {
+		t.Fatalf("commands = %v, want %v", got, wantNames)
 	}
-	if sys.cmds[0].Name != "fsfreeze" || !slices.Equal(sys.cmds[0].Args, []string{"-f", mountTarget}) {
-		t.Fatalf("cmd[0] = %+v, want fsfreeze -f %s", sys.cmds[0], mountTarget)
+	if !slices.Equal(sys.cmds[2].Args, []string{"-f", mountTarget}) {
+		t.Fatalf("cmd[2] = %+v, want fsfreeze -f %s", sys.cmds[2], mountTarget)
 	}
-	if sys.cmds[1].Name != "cp" || len(sys.cmds[1].Args) != 3 || sys.cmds[1].Args[0] != "--reflink=always" || sys.cmds[1].Args[1] != imagePath {
-		t.Fatalf("cmd[1] = %+v, want cp --reflink=always %s <tmp>", sys.cmds[1], imagePath)
+	if len(sys.cmds[3].Args) != 3 || sys.cmds[3].Args[0] != "--reflink=always" || sys.cmds[3].Args[1] != imagePath {
+		t.Fatalf("cmd[3] = %+v, want cp --reflink=always %s <tmp>", sys.cmds[3], imagePath)
 	}
-	if sys.cmds[2].Name != "fsfreeze" || !slices.Equal(sys.cmds[2].Args, []string{"-u", mountTarget}) {
-		t.Fatalf("cmd[2] = %+v, want fsfreeze -u %s", sys.cmds[2], mountTarget)
+	if !slices.Equal(sys.cmds[4].Args, []string{"-u", mountTarget}) {
+		t.Fatalf("cmd[4] = %+v, want fsfreeze -u %s", sys.cmds[4], mountTarget)
 	}
 
 	if res.SizeBytes != int64(len(imgData)) {
@@ -583,6 +1021,175 @@ func TestBackupVolumeXFSReflinkOrderingAndRestoreVerify(t *testing.T) {
 	}
 }
 
+// F1 regression: xfs-reflink must verify MountTarget actually backs ImagePath and refuse
+// copying whenever ImagePath is attached/mounted elsewhere or mismatched.
+func TestBackupVolumeXFSReflinkBackingVerificationF1(t *testing.T) {
+	ctx := context.Background()
+
+	setupFixture := func(t *testing.T) (mountTarget, imagePath, otherImage, targetDir string) {
+		t.Helper()
+		root := t.TempDir()
+		mountTarget = filepath.Join(root, "mounts", "alice")
+		imagePath = filepath.Join(root, "volumes", "alice.ext4")
+		otherImage = filepath.Join(root, "volumes", "bob.ext4")
+		targetDir = filepath.Join(root, "backups", "xfs")
+		if err := os.MkdirAll(mountTarget, 0o750); err != nil {
+			t.Fatalf("mkdir mountTarget: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(imagePath), 0o700); err != nil {
+			t.Fatalf("mkdir volumes: %v", err)
+		}
+		if err := os.WriteFile(imagePath, []byte("alice-ext4-image"), 0o600); err != nil {
+			t.Fatalf("write imagePath: %v", err)
+		}
+		if err := os.WriteFile(otherImage, []byte("bob-ext4-image"), 0o600); err != nil {
+			t.Fatalf("write otherImage: %v", err)
+		}
+		return
+	}
+
+	t.Run("rejects MountTarget backed by a different ext4 image", func(t *testing.T) {
+		mountTarget, imagePath, otherImage, targetDir := setupFixture(t)
+		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = otherImage
+		sys.loopBackFile["/dev/loop1"] = imagePath
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
+			return nil, fmt.Errorf("must not invoke %s %v on backing mismatch", name, args)
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:   "alice",
+			Method:      BackupMethodXFSReflink,
+			MountTarget: mountTarget,
+			ImagePath:   imagePath,
+			TargetDir:   targetDir,
+		})
+		if !errors.Is(err, ErrRawLiveCopyForbidden) {
+			t.Fatalf("backing mismatch err = %v, want ErrRawLiveCopyForbidden", err)
+		}
+		if slices.Contains(sys.commandNames(), "cp") || slices.Contains(sys.commandNames(), "fsfreeze") {
+			t.Fatalf("backing mismatch invoked freeze/copy: %v", sys.commandNames())
+		}
+	})
+
+	t.Run("rejects unmounted MountTarget when ImagePath is still attached to a loop device elsewhere", func(t *testing.T) {
+		mountTarget, imagePath, _, targetDir := setupFixture(t)
+		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop2"] = imagePath
+		// mountTarget is NOT mounted, but imagePath is still attached to /dev/loop2!
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
+			return nil, fmt.Errorf("must not invoke %s %v when image is attached elsewhere", name, args)
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:   "alice",
+			Method:      BackupMethodXFSReflink,
+			MountTarget: mountTarget,
+			ImagePath:   imagePath,
+			TargetDir:   targetDir,
+		})
+		if !errors.Is(err, ErrRawLiveCopyForbidden) {
+			t.Fatalf("attached-elsewhere err = %v, want ErrRawLiveCopyForbidden", err)
+		}
+		if slices.Contains(sys.commandNames(), "cp") || slices.Contains(sys.commandNames(), "fsfreeze") {
+			t.Fatalf("attached-elsewhere invoked freeze/copy: %v", sys.commandNames())
+		}
+	})
+
+	t.Run("rejects ImagePath attached to a second loop device in addition to MountTarget", func(t *testing.T) {
+		mountTarget, imagePath, _, targetDir := setupFixture(t)
+		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
+		sys.loopBackFile["/dev/loop3"] = imagePath
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
+			return nil, fmt.Errorf("must not invoke %s %v when image has duplicate loop attachment", name, args)
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:   "alice",
+			Method:      BackupMethodXFSReflink,
+			MountTarget: mountTarget,
+			ImagePath:   imagePath,
+			TargetDir:   targetDir,
+		})
+		if !errors.Is(err, ErrRawLiveCopyForbidden) {
+			t.Fatalf("duplicate loop attachment err = %v, want ErrRawLiveCopyForbidden", err)
+		}
+	})
+
+	t.Run("rejects non-ext4 fstype mounted at MountTarget", func(t *testing.T) {
+		mountTarget, imagePath, _, targetDir := setupFixture(t)
+		sys := newFakeBackupSystemOps()
+		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "tmpfs", Source: "tmpfs", Options: "rw,nosuid,nodev"}
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
+			return nil, fmt.Errorf("must not invoke %s %v on non-ext4 mount", name, args)
+		}
+
+		mgr := NewManager(sys)
+		_, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:   "alice",
+			Method:      BackupMethodXFSReflink,
+			MountTarget: mountTarget,
+			ImagePath:   imagePath,
+			TargetDir:   targetDir,
+		})
+		if !errors.Is(err, ErrRawLiveCopyForbidden) {
+			t.Fatalf("tmpfs mount err = %v, want ErrRawLiveCopyForbidden", err)
+		}
+	})
+
+	t.Run("allows offline reflink when MountTarget is unmounted AND losetup proves zero attachments", func(t *testing.T) {
+		mountTarget, imagePath, _, targetDir := setupFixture(t)
+		sys := newFakeBackupSystemOps()
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			switch name {
+			case "losetup":
+				return handleFakeLosetup(sys.loopBackFile, args)
+			case "cp":
+				return nil, copyRegularFile(args[1], args[2])
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+			}
+		}
+
+		mgr := NewManager(sys)
+		res, err := mgr.BackupVolume(ctx, BackupRequest{
+			SandboxID:   "alice",
+			Method:      BackupMethodXFSReflink,
+			MountTarget: mountTarget,
+			ImagePath:   imagePath,
+			TargetDir:   targetDir,
+			SnapshotID:  "snap-offline-proven",
+		})
+		if err != nil {
+			t.Fatalf("offline proven reflink failed: %v", err)
+		}
+		if !slices.Equal(sys.commandNames(), []string{"losetup", "cp"}) {
+			t.Fatalf("offline proven commands = %v, want [losetup cp]", sys.commandNames())
+		}
+		if res.SnapshotID != "snap-offline-proven" {
+			t.Fatalf("SnapshotID = %q, want snap-offline-proven", res.SnapshotID)
+		}
+	})
+}
+
 func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *testing.T) {
 	t.Run("unfreezes on cp --reflink=always failure", func(t *testing.T) {
 		root := t.TempDir()
@@ -603,8 +1210,12 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 		copyErr := errors.New("EXDEV: reflink not supported across devices")
 
 		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
 		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
 			if name == "cp" {
 				return nil, copyErr
 			}
@@ -625,12 +1236,14 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 			t.Fatalf("err = %v, want wrapped copyErr", err)
 		}
 
-		// MUST have executed fsfreeze -f -> cp -> fsfreeze -u!
-		if len(sys.cmds) != 3 {
-			t.Fatalf("commands = %+v, want 3 (fsfreeze -f, cp, fsfreeze -u)", sys.cmds)
+		// MUST have executed losetup checks -> fsfreeze -f -> cp -> fsfreeze -u!
+		wantNames := []string{"losetup", "losetup", "fsfreeze", "cp", "fsfreeze"}
+		if got := sys.commandNames(); !slices.Equal(got, wantNames) {
+			t.Fatalf("commands = %v, want %v", got, wantNames)
 		}
-		if sys.cmds[2].Name != "fsfreeze" || !slices.Equal(sys.cmds[2].Args, []string{"-u", mountTarget}) || sys.cmds[2].CtxCanceled {
-			t.Fatalf("unfreeze command = %+v, want non-canceled fsfreeze -u %s", sys.cmds[2], mountTarget)
+		last := sys.cmds[len(sys.cmds)-1]
+		if last.Name != "fsfreeze" || !slices.Equal(last.Args, []string{"-u", mountTarget}) || last.CtxCanceled {
+			t.Fatalf("unfreeze command = %+v, want non-canceled fsfreeze -u %s", last, mountTarget)
 		}
 
 		// Zero snapshots recorded in SQLite and zero leftover snapshot files on disk.
@@ -663,8 +1276,12 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 		var unfreezeHasDeadline bool
 
 		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
 		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 		sys.cmdHandler = func(cmdCtx context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
 			if name == "fsfreeze" && len(args) > 0 && args[0] == "-f" {
 				// Simulate caller cancellation immediately after fsfreeze -f succeeds.
 				cancel()
@@ -690,16 +1307,18 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 
-		if len(sys.cmds) != 3 {
-			t.Fatalf("commands = %+v, want 3 (fsfreeze -f, cp [canceled], fsfreeze -u [uncanceled])", sys.cmds)
+		wantNames := []string{"losetup", "losetup", "fsfreeze", "cp", "fsfreeze"}
+		if got := sys.commandNames(); !slices.Equal(got, wantNames) {
+			t.Fatalf("commands = %v, want %v", got, wantNames)
 		}
-		if !sys.cmds[1].CtxCanceled {
+		if !sys.cmds[3].CtxCanceled {
 			t.Fatalf("expected cp command to observe canceled context")
 		}
-		if sys.cmds[2].Name != "fsfreeze" || !slices.Equal(sys.cmds[2].Args, []string{"-u", mountTarget}) {
-			t.Fatalf("cmd[2] = %+v, want fsfreeze -u %s", sys.cmds[2], mountTarget)
+		unfreezeCmd := sys.cmds[4]
+		if unfreezeCmd.Name != "fsfreeze" || !slices.Equal(unfreezeCmd.Args, []string{"-u", mountTarget}) {
+			t.Fatalf("unfreezeCmd = %+v, want fsfreeze -u %s", unfreezeCmd, mountTarget)
 		}
-		if sys.cmds[2].CtxCanceled {
+		if unfreezeCmd.CtxCanceled {
 			t.Fatalf("fsfreeze -u received canceled context; must use context.WithoutCancel")
 		}
 		if !unfreezeHasDeadline {
@@ -724,8 +1343,12 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 
 		copyErr := errors.New("disk IO error")
 		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
 		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
 			if name == "cp" {
 				return nil, copyErr
 			}
@@ -765,8 +1388,12 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 
 		freezeErr := errors.New("EPERM")
 		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
 		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			if name == "losetup" {
+				return handleFakeLosetup(sys.loopBackFile, args)
+			}
 			if name == "fsfreeze" && len(args) > 0 && args[0] == "-f" {
 				return nil, freezeErr
 			}
@@ -784,8 +1411,9 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 		if !errors.Is(err, freezeErr) {
 			t.Fatalf("err = %v, want freezeErr", err)
 		}
-		if len(sys.cmds) != 1 {
-			t.Fatalf("commands = %+v, want strictly [fsfreeze -f]", sys.cmds)
+		wantNames := []string{"losetup", "losetup", "fsfreeze"}
+		if got := sys.commandNames(); !slices.Equal(got, wantNames) {
+			t.Fatalf("commands = %v, want %v", got, wantNames)
 		}
 	})
 
@@ -805,9 +1433,12 @@ func TestBackupVolumeXFSReflinkGuaranteedUnfreezeOnCopyErrorAndCancellation(t *t
 		}
 
 		sys := newFakeBackupSystemOps()
+		sys.loopBackFile["/dev/loop0"] = imagePath
 		sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
 			switch name {
+			case "losetup":
+				return handleFakeLosetup(sys.loopBackFile, args)
 			case "cp":
 				return nil, copyRegularFile(args[1], args[2])
 			case "fsfreeze":
@@ -874,7 +1505,7 @@ func TestBackupVolumeBorgBackupAndRestoreVerify(t *testing.T) {
 			return nil, nil
 		case "export-tar":
 			tarPath := args[len(args)-1]
-			writeTarFromTree(t, mountTarget, tarPath)
+			writeTarFromTree(t, mountTarget, strings.TrimPrefix(mountTarget, "/"), tarPath)
 			return nil, nil
 		default:
 			return nil, fmt.Errorf("unexpected borg subcommand: %v", args)
@@ -888,7 +1519,7 @@ func TestBackupVolumeBorgBackupAndRestoreVerify(t *testing.T) {
 		MountTarget:  mountTarget,
 		TargetDir:    repoDir,
 		PasswordFile: passwordFile,
-		SnapshotID:   "snap-alice-borg-01",
+		SnapshotID:   "daily-01",
 		Store:        store,
 		Now:          func() time.Time { return baseTime },
 	})
@@ -1067,6 +1698,7 @@ func TestRestoreAndVerifyRejectsChecksumMismatchWithoutLeavingPartialTarget(t *t
 	baseTime := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
 	store := openTestBackupStore(t, root, baseTime)
 
+	corruptOnRestore := false
 	sys := newFakeBackupSystemOps()
 	sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
 	sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
@@ -1078,11 +1710,12 @@ func TestRestoreAndVerifyRejectsChecksumMismatchWithoutLeavingPartialTarget(t *t
 		case slices.Contains(args, "restore"):
 			targetIdx := slices.Index(args, "--target")
 			targetDir := args[targetIdx+1]
-			// Write corrupted data into restored tree!
 			restoredMount := filepath.Join(targetDir, strings.TrimPrefix(mountTarget, "/"))
 			copyTreeForTest(t, mountTarget, restoredMount)
-			if err := os.WriteFile(filepath.Join(restoredMount, "workspace", "hello.txt"), []byte("CORRUPTED BYTES\n"), 0o600); err != nil {
-				return nil, err
+			if corruptOnRestore {
+				if err := os.WriteFile(filepath.Join(restoredMount, "workspace", "hello.txt"), []byte("CORRUPTED BYTES\n"), 0o600); err != nil {
+					return nil, err
+				}
 			}
 			return nil, nil
 		default:
@@ -1104,6 +1737,7 @@ func TestRestoreAndVerifyRejectsChecksumMismatchWithoutLeavingPartialTarget(t *t
 		t.Fatalf("BackupVolume: %v", err)
 	}
 
+	corruptOnRestore = true
 	verifyParent := filepath.Join(root, "verify")
 	restoreTarget := filepath.Join(verifyParent, "alice-corrupt")
 	_, err = mgr.RestoreAndVerify(ctx, RestoreRequest{
@@ -1133,6 +1767,159 @@ func TestRestoreAndVerifyRejectsChecksumMismatchWithoutLeavingPartialTarget(t *t
 	if err != nil || len(snaps) != 1 || snaps[0].VerifiedAt != nil || snaps[0].Status != BackupStatusCompleted {
 		t.Fatalf("expected unverified snapshot after failed restore, got %+v err=%v", snaps, err)
 	}
+}
+
+// F8 regression: mounted-tree restore without LiveMountTarget and without volume_receipt
+// fails closed BEFORE invoking restic/borg; with volume_receipt it resolves exact mount path;
+// and a restored archive missing the expected mount subpath fails closed.
+func TestRestoreAndVerifyRequiresExactMountSubpathF8(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 26, 13, 30, 0, 0, time.UTC)
+
+	t.Run("fails closed before invoking backend when LiveMountTarget and volume_receipt are both absent", func(t *testing.T) {
+		root := t.TempDir()
+		repoDir := filepath.Join(root, "backups", "repo")
+		restoreTarget := filepath.Join(root, "verify", "alice-f8")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f8-secret")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		store := openTestBackupStore(t, root, baseTime)
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "snap-f8-no-receipt",
+			SandboxID:  "alice",
+			Method:     BackupMethodRestic,
+			CreatedAt:  baseTime,
+			SizeBytes:  10,
+			Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+			Status:     BackupStatusCompleted,
+		}); err != nil {
+			t.Fatalf("RecordBackupSnapshot: %v", err)
+		}
+
+		sys := newFakeBackupSystemOps()
+		mgr := NewManager(sys)
+		_, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:     "alice",
+			SnapshotID:    "snap-f8-no-receipt",
+			TargetDir:     repoDir,
+			RestoreTarget: restoreTarget,
+			PasswordFile:  passwordFile,
+			Store:         store,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("missing mount path err = %v, want ErrInvalidInput", err)
+		}
+		if sys.totalCommandCount() != 0 {
+			t.Fatalf("missing mount path invoked backend commands unexpectedly")
+		}
+	})
+
+	t.Run("resolves exact recorded volume_receipt mount_target when LiveMountTarget is omitted", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "repo")
+		restoreTarget := filepath.Join(root, "verify", "alice-f8-receipt")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f8-receipt")
+		seedMountedTreeFixture(t, mountTarget)
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		store := openTestBackupStore(t, root, baseTime)
+		if err := store.RecordVolumeReceipt(ctx, db.VolumeReceipt{
+			SandboxID:      "alice",
+			VolumeName:     "bench-alice",
+			FSUUID:         testUUIDAlice,
+			ImagePath:      filepath.Join(root, "volumes", "alice.ext4"),
+			MountTarget:    mountTarget,
+			SizeBytes:      DefaultVolumeSizeBytes,
+			InodeLimit:     DefaultVolumeInodeLimit,
+			OwnerPrincipal: testAlicePrincipal,
+		}); err != nil {
+			t.Fatalf("RecordVolumeReceipt: %v", err)
+		}
+		expectedSum, expectedSize, err := hashDirectoryTree(mountTarget)
+		if err != nil {
+			t.Fatalf("hashDirectoryTree: %v", err)
+		}
+		if err := store.RecordBackupSnapshot(ctx, db.BackupSnapshot{
+			SnapshotID: "snap-f8-with-receipt",
+			SandboxID:  "alice",
+			Method:     BackupMethodRestic,
+			CreatedAt:  baseTime,
+			SizeBytes:  expectedSize,
+			Checksum:   expectedSum,
+			Status:     BackupStatusCompleted,
+		}); err != nil {
+			t.Fatalf("RecordBackupSnapshot: %v", err)
+		}
+
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			targetIdx := slices.Index(args, "--target")
+			copyTreeForTest(t, mountTarget, filepath.Join(args[targetIdx+1], strings.TrimPrefix(mountTarget, "/")))
+			return nil, nil
+		}
+
+		mgr := NewManager(sys)
+		res, err := mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:     "alice",
+			SnapshotID:    "snap-f8-with-receipt",
+			TargetDir:     repoDir,
+			RestoreTarget: restoreTarget,
+			PasswordFile:  passwordFile,
+			Store:         store,
+		})
+		if err != nil {
+			t.Fatalf("RestoreAndVerify with volume_receipt failed: %v", err)
+		}
+		if res.Checksum != expectedSum {
+			t.Fatalf("checksum = %s, want %s", res.Checksum, expectedSum)
+		}
+	})
+
+	t.Run("fails closed if archive lacks expected mount subpath instead of hashing staging wrapper", func(t *testing.T) {
+		root := t.TempDir()
+		mountTarget := filepath.Join(root, "mounts", "alice")
+		repoDir := filepath.Join(root, "backups", "repo")
+		restoreTarget := filepath.Join(root, "verify", "alice-f8-wrong-root")
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-f8-wrong-root")
+		seedMountedTreeFixture(t, mountTarget)
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		expectedSum, expectedSize, err := hashDirectoryTree(mountTarget)
+		if err != nil {
+			t.Fatalf("hashDirectoryTree: %v", err)
+		}
+
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			// Restore files directly at staging root without the mountTarget hierarchy!
+			targetIdx := slices.Index(args, "--target")
+			copyTreeForTest(t, mountTarget, args[targetIdx+1])
+			return nil, nil
+		}
+
+		mgr := NewManager(sys)
+		_, err = mgr.RestoreAndVerify(ctx, RestoreRequest{
+			SandboxID:         "alice",
+			SnapshotID:        "snap-f8-wrong-root",
+			Method:            BackupMethodRestic,
+			TargetDir:         repoDir,
+			RestoreTarget:     restoreTarget,
+			LiveMountTarget:   mountTarget,
+			PasswordFile:      passwordFile,
+			ExpectedChecksum:  expectedSum,
+			ExpectedSizeBytes: expectedSize,
+		})
+		if !errors.Is(err, ErrRestoreTargetUnsafe) {
+			t.Fatalf("missing mount subpath err = %v, want ErrRestoreTargetUnsafe", err)
+		}
+		if _, statErr := os.Lstat(restoreTarget); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("restoreTarget should not exist on failed subpath check: %v", statErr)
+		}
+	})
 }
 
 func TestRestoreAndVerifyRefusesUnsafeAndLiveMountTargets(t *testing.T) {
@@ -1257,7 +2044,9 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
 
-	t.Run("restic retention pruning invokes restic forget --prune and removes expired SQLite rows", func(t *testing.T) {
+	// F5 regression: restic retention pruning uses exact expired snapshot IDs aligned with
+	// Now - retentionDays (not relative --keep-within), and keeps SQLite untouched on forget error.
+	t.Run("restic retention pruning forgets exact expired snapshot IDs aligned with SQLite cutoff", func(t *testing.T) {
 		root := t.TempDir()
 		repoDir := filepath.Join(root, "backups", "restic-repo")
 		if err := os.MkdirAll(repoDir, 0o700); err != nil {
@@ -1349,8 +2138,12 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		}
 
 		cmds := sys.envCommands()
-		if len(cmds) != 1 || !slices.Contains(cmds[0].Args, "forget") || !slices.Contains(cmds[0].Args, "--keep-within") || !slices.Contains(cmds[0].Args, "14d") || !slices.Contains(cmds[0].Args, "--prune") {
-			t.Fatalf("unexpected restic forget args: %+v", cmds)
+		wantArgs := []string{"-r", repoDir, "forget", "--prune", "--", "snap-restic-old-1", "snap-restic-old-2"}
+		if len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantArgs) {
+			t.Fatalf("restic forget args = %+v, want %v", cmds, wantArgs)
+		}
+		if slices.Contains(cmds[0].Args, "--keep-within") {
+			t.Fatalf("Store-backed restic prune must not use relative --keep-within: %v", cmds[0].Args)
 		}
 
 		remaining, err := store.ListBackupSnapshots(ctx, "alice")
@@ -1359,6 +2152,175 @@ func TestPruneSnapshotsRetentionPolicy(t *testing.T) {
 		}
 		if len(remaining) != 2 {
 			t.Fatalf("remaining rows = %d, want 2 (fresh restic + untouched xfs-reflink): %+v", len(remaining), remaining)
+		}
+
+		// Calling PruneSnapshots again with zero expired snapshots must invoke zero restic commands.
+		sys.envCmds = nil
+		res2, err := mgr.PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodRestic,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Store:         store,
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("second PruneSnapshots failed: %v", err)
+		}
+		if len(res2.Pruned) != 0 || !slices.Equal(res2.Kept, []string{"snap-restic-fresh"}) || len(sys.envCommands()) != 0 {
+			t.Fatalf("expected no-op prune with 0 restic commands, got res=%+v cmds=%+v", res2, sys.envCommands())
+		}
+	})
+
+	// F4 regression: Borg pruning in a shared repository must NEVER touch sibling hyphenated
+	// sandboxes ("alice" vs "alice-dev") and MUST handle custom archive IDs like "daily-01".
+	t.Run("borg retention pruning isolates alice from alice-dev and handles custom IDs (F4)", func(t *testing.T) {
+		root := t.TempDir()
+		repoDir := filepath.Join(root, "backups", "shared-borg-repo")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("mkdir repoDir: %v", err)
+		}
+		passwordFile := writeTestPasswordFile(t, root, "synthetic-borg-prune-secret")
+		store := openTestBackupStore(t, root, now)
+
+		// Add sibling hyphenated sandbox "alice-dev" sharing the same Borg repo.
+		if _, err := store.EnsurePrincipal(ctx, testBobPrincipal, "alice-dev"); err != nil {
+			t.Fatalf("EnsurePrincipal alice-dev: %v", err)
+		}
+		if err := store.CreateBench(ctx, db.Bench{
+			SandboxID:      "alice-dev",
+			OwnerPrincipal: testBobPrincipal,
+			Track:          "guest",
+			WorkspaceName:  "alice-dev",
+			Port:           8802,
+			Phase:          "running",
+			UpdatedAt:      now,
+		}); err != nil {
+			t.Fatalf("CreateBench alice-dev: %v", err)
+		}
+
+		for _, s := range []db.BackupSnapshot{
+			{
+				SnapshotID: "daily-01",
+				SandboxID:  "alice",
+				Method:     BackupMethodBorg,
+				CreatedAt:  now.Add(-20 * 24 * time.Hour),
+				SizeBytes:  100,
+				Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000021",
+				Status:     BackupStatusVerified,
+			},
+			{
+				SnapshotID: "sbx:alice:20261201T000000Z-aaaa1111",
+				SandboxID:  "alice",
+				Method:     BackupMethodBorg,
+				CreatedAt:  now.Add(-25 * 24 * time.Hour),
+				SizeBytes:  100,
+				Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000022",
+				Status:     BackupStatusVerified,
+			},
+			{
+				SnapshotID: "sbx:alice:20261225T000000Z-bbbb2222",
+				SandboxID:  "alice",
+				Method:     BackupMethodBorg,
+				CreatedAt:  now.Add(-1 * 24 * time.Hour),
+				SizeBytes:  100,
+				Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000023",
+				Status:     BackupStatusVerified,
+			},
+			{
+				SnapshotID: "sbx:alice-dev:20261201T000000Z-cccc3333",
+				SandboxID:  "alice-dev",
+				Method:     BackupMethodBorg,
+				CreatedAt:  now.Add(-25 * 24 * time.Hour),
+				SizeBytes:  100,
+				Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000024",
+				Status:     BackupStatusVerified,
+			},
+			{
+				SnapshotID: "snap-alice-dev-old",
+				SandboxID:  "alice-dev",
+				Method:     BackupMethodBorg,
+				CreatedAt:  now.Add(-25 * 24 * time.Hour),
+				SizeBytes:  100,
+				Checksum:   "sha256:0000000000000000000000000000000000000000000000000000000000000025",
+				Status:     BackupStatusVerified,
+			},
+		} {
+			if err := store.RecordBackupSnapshot(ctx, s); err != nil {
+				t.Fatalf("RecordBackupSnapshot(%s): %v", s.SnapshotID, err)
+			}
+		}
+
+		var deletedArchives []string
+		sys := newFakeBackupSystemOps()
+		sys.envHandler = func(_ context.Context, _ []string, name string, args []string) ([]byte, error) {
+			if name != "borg" || len(args) != 3 || args[0] != "delete" || args[1] != "--" {
+				return nil, fmt.Errorf("unexpected borg prune cmd: %s %v", name, args)
+			}
+			deletedArchives = append(deletedArchives, args[2])
+			return nil, nil
+		}
+
+		mgr := NewManager(sys)
+		res, err := mgr.PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodBorg,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Store:         store,
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("PruneSnapshots borg failed: %v", err)
+		}
+
+		// Must prune BOTH generated and custom expired alice archives, and ZERO alice-dev archives!
+		wantPruned := []string{"sbx:alice:20261201T000000Z-aaaa1111", "daily-01"}
+		if !slices.Equal(res.Pruned, wantPruned) {
+			t.Fatalf("Pruned = %v, want %v", res.Pruned, wantPruned)
+		}
+		if !slices.Equal(res.Kept, []string{"sbx:alice:20261225T000000Z-bbbb2222"}) {
+			t.Fatalf("Kept = %v, want fresh alice snapshot only", res.Kept)
+		}
+		wantDeleted := []string{
+			repoDir + "::sbx:alice:20261201T000000Z-aaaa1111",
+			repoDir + "::daily-01",
+		}
+		if !slices.Equal(deletedArchives, wantDeleted) {
+			t.Fatalf("deleted borg archives = %v, want %v", deletedArchives, wantDeleted)
+		}
+
+		// Sibling sandbox alice-dev MUST retain all of its snapshots untouched!
+		devSnaps, err := store.ListBackupSnapshots(ctx, "alice-dev")
+		if err != nil || len(devSnaps) != 2 {
+			t.Fatalf("alice-dev snapshots unexpectedly modified: %+v err=%v", devSnaps, err)
+		}
+
+		// Storeless borg prune MUST use colon-delimited namespace glob sbx:alice:* (cannot match sbx:alice-dev:*).
+		sys2 := newFakeBackupSystemOps()
+		var gotGlob string
+		sys2.envHandler = func(_ context.Context, _ []string, _ string, args []string) ([]byte, error) {
+			idx := slices.Index(args, "--glob-archives")
+			if idx >= 0 && idx+1 < len(args) {
+				gotGlob = args[idx+1]
+			}
+			return nil, nil
+		}
+		mgr2 := NewManager(sys2)
+		if _, err := mgr2.PruneSnapshots(ctx, PruneSnapshotsRequest{
+			SandboxID:     "alice",
+			Method:        BackupMethodBorg,
+			TargetDir:     repoDir,
+			PasswordFile:  passwordFile,
+			RetentionDays: 14,
+			Now:           func() time.Time { return now },
+		}); err != nil {
+			t.Fatalf("storeless borg prune failed: %v", err)
+		}
+		if gotGlob != "sbx:alice:*" {
+			t.Fatalf("storeless borg --glob-archives = %q, want %q", gotGlob, "sbx:alice:*")
 		}
 	})
 
@@ -1656,6 +2618,9 @@ func TestSystemdBackupTimerStaticValidation(t *testing.T) {
 	}
 	if got := sections["Install"]["WantedBy"]; got != "timers.target" {
 		t.Fatalf("[Install] WantedBy = %q, want %q", got, "timers.target")
+	}
+	if !strings.Contains(raw, "anvil-bench backup") {
+		t.Fatal("anvil-bench-backup.timer should document companion anvil-bench-backup.service invoking anvil-bench backup")
 	}
 
 	// Strict public-safe hygiene checks.

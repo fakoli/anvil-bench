@@ -57,7 +57,8 @@ const (
 	// defaultFreezeTimeout bounds the guest write-pause window during xfs-reflink snapshots.
 	defaultFreezeTimeout = 30 * time.Second
 
-	// defaultUnfreezeTimeout bounds the deferred fsfreeze -u call using context.WithoutCancel.
+	// defaultUnfreezeTimeout bounds deferred fsfreeze -u and snapshot rollback calls using
+	// context.WithoutCancel.
 	defaultUnfreezeTimeout = 15 * time.Second
 
 	// maxBackupPasswordFileBytes bounds password file reads for Borg passphrase loading.
@@ -67,6 +68,11 @@ const (
 	maxTarExtractBytes int64 = 16 << 30
 
 	canonicalBackupTimeLayout = "2006-01-02T15:04:05.000000Z"
+
+	// borgSandboxPrefix namespaces generated Borg archive names using ":" (which is forbidden
+	// in SandboxID), guaranteeing sbx:<sandboxID>:* never matches sibling hyphenated sandboxes
+	// such as "alice" vs "alice-dev".
+	borgSandboxPrefix = "sbx:"
 )
 
 var (
@@ -322,22 +328,28 @@ func (m *Manager) BackupVolume(ctx context.Context, req BackupRequest) (BackupRe
 	}
 
 	createdAt := norm.Now().UTC()
-	snapshotID := norm.SnapshotID
-	if snapshotID == "" {
-		var genErr error
-		snapshotID, genErr = generateSnapshotID(norm.SandboxID, createdAt)
-		if genErr != nil {
-			return BackupResult{}, genErr
-		}
-	}
 
 	var result BackupResult
 	switch norm.Method {
 	case BackupMethodRestic:
-		result, err = m.backupRestic(ctx, norm, mountInfo, snapshotID, createdAt)
+		result, err = m.backupRestic(ctx, norm, mountInfo, createdAt)
 	case BackupMethodXFSReflink:
+		snapshotID := norm.SnapshotID
+		if snapshotID == "" {
+			snapshotID, err = generateSnapshotID(norm.SandboxID, createdAt)
+			if err != nil {
+				return BackupResult{}, err
+			}
+		}
 		result, err = m.backupXFSReflink(ctx, norm, mountInfo, snapshotID, createdAt)
 	case BackupMethodBorg:
+		snapshotID := norm.SnapshotID
+		if snapshotID == "" {
+			snapshotID, err = generateBorgSnapshotID(norm.SandboxID, createdAt)
+			if err != nil {
+				return BackupResult{}, err
+			}
+		}
 		result, err = m.backupBorg(ctx, norm, mountInfo, snapshotID, createdAt)
 	default:
 		return BackupResult{}, fmt.Errorf("%w: %q", ErrBackupMethodUnsupported, norm.Method)
@@ -348,10 +360,11 @@ func (m *Manager) BackupVolume(ctx context.Context, req BackupRequest) (BackupRe
 
 	if norm.Store != nil {
 		if err := norm.Store.RecordBackupSnapshot(ctx, result.DBSnapshot()); err != nil {
-			if norm.Method == BackupMethodXFSReflink && result.ArtifactPath != "" {
-				_ = os.Remove(result.ArtifactPath)
+			regErr := fmt.Errorf("record backup snapshot %q in sqlite: %w", result.SnapshotID, err)
+			if rollbackErr := m.rollbackCapturedSnapshot(ctx, norm, result); rollbackErr != nil {
+				return BackupResult{}, errors.Join(regErr, rollbackErr)
 			}
-			return BackupResult{}, fmt.Errorf("record backup snapshot in sqlite: %w", err)
+			return BackupResult{}, regErr
 		}
 	}
 
@@ -423,10 +436,11 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 	}
 
 	// Defense-in-depth: also check DB volume_receipts so callers cannot restore over a
-	// recorded live mount_target even if LiveMountTarget was omitted.
+	// recorded live mount_target even if LiveMountTarget was omitted, and so mounted-tree
+	// restores always resolve the exact recorded mount subpath.
 	if req.Store != nil {
 		if volRec, recErr := req.Store.GetVolumeReceipt(ctx, req.SandboxID); recErr == nil && volRec.MountTarget != "" {
-			if recMount, pathErr := validatePathSyntax(volRec.MountTarget); pathErr == nil {
+			if recMount, pathErr := validateNonRootDirPath(volRec.MountTarget, "volume_receipt.mount_target"); pathErr == nil {
 				if pathsOverlap(absRestoreTarget, recMount) {
 					return RestoreResult{}, fmt.Errorf(
 						"%w: restore_target %q overlaps recorded volume mount_target %q",
@@ -505,6 +519,17 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 	}
 	if !isValidSHA256Checksum(expectedChecksum) {
 		return RestoreResult{}, fmt.Errorf("%w: valid expected sha256 checksum is required for restore verification", ErrInvalidInput)
+	}
+
+	// F8: Mounted-tree restores (restic/borg) must know the exact captured mount path
+	// (from LiveMountTarget or volume_receipts) BEFORE invoking the backend, so verification
+	// never hashes a staging wrapper hierarchy by mistake.
+	if (method == BackupMethodRestic || method == BackupMethodBorg) && absLiveMount == "" {
+		return RestoreResult{}, fmt.Errorf(
+			"%w: live_mount_target (or recorded volume_receipt) is required for %s restore verification",
+			ErrInvalidInput,
+			method,
+		)
 	}
 
 	var passwordFile string
@@ -613,8 +638,8 @@ func (m *Manager) RestoreAndVerify(ctx context.Context, req RestoreRequest) (Res
 }
 
 // PruneSnapshots enforces retention_days (1..365) on backup snapshots for a sandbox,
-// pruning expired snapshots in the backing restic/borg repository or xfs-reflink directory
-// and removing expired rows from SQLite backup_snapshots when Store is provided.
+// using a single authoritative cutoff (Now - retention_days) across both the backing
+// restic/borg/xfs-reflink store and SQLite backup_snapshots.
 func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest) (PruneSnapshotsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PruneSnapshotsResult{}, err
@@ -680,53 +705,86 @@ func (m *Manager) PruneSnapshots(ctx context.Context, req PruneSnapshotsRequest)
 		Cutoff:        cutoff,
 	}
 
-	// Execute backend repository pruning for restic and borg.
-	switch method {
-	case BackupMethodRestic:
-		if err := m.pruneResticRepo(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
-			return res, err
-		}
-	case BackupMethodBorg:
-		if err := m.pruneBorgRepo(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
-			return res, err
-		}
-	case BackupMethodXFSReflink:
-		if req.Store == nil {
+	// Storeless pruning fallback when no SQLite store is supplied.
+	if req.Store == nil {
+		switch method {
+		case BackupMethodRestic:
+			if err := m.pruneResticRepoByWindow(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
+				return res, err
+			}
+		case BackupMethodBorg:
+			if err := m.pruneBorgRepoByNamespace(ctx, absTargetDir, req.SandboxID, passwordFile, retentionDays); err != nil {
+				return res, err
+			}
+		case BackupMethodXFSReflink:
 			pruned, kept, err := pruneXFSReflinkDirByMTime(absTargetDir, req.SandboxID, cutoff)
 			if err != nil {
 				return res, err
 			}
 			res.Pruned = pruned
 			res.Kept = kept
-			return res, nil
 		}
-	}
-
-	if req.Store == nil {
 		return res, nil
 	}
 
+	// Authoritative Store-backed pruning: compute the exact expired snapshot set once
+	// against Now - retention_days, remove those exact snapshots from the backend first,
+	// and only then remove their SQLite metadata rows.
 	snaps, err := req.Store.ListBackupSnapshots(ctx, req.SandboxID)
 	if err != nil {
 		return res, fmt.Errorf("list backup snapshots for pruning: %w", err)
 	}
 
+	var expired []db.BackupSnapshot
 	for _, snap := range snaps {
 		if snap.Method != method {
 			continue
 		}
 		if snap.CreatedAt.UTC().Before(cutoff) {
-			if method == BackupMethodXFSReflink {
-				if err := removeXFSReflinkArtifact(absTargetDir, req.SandboxID, snap.SnapshotID); err != nil {
-					return res, err
-				}
+			expired = append(expired, snap)
+		} else {
+			res.Kept = append(res.Kept, snap.SnapshotID)
+		}
+	}
+
+	if len(expired) == 0 {
+		return res, nil
+	}
+
+	switch method {
+	case BackupMethodRestic:
+		expiredIDs := make([]string, len(expired))
+		for i, snap := range expired {
+			expiredIDs[i] = snap.SnapshotID
+		}
+		if err := m.forgetResticSnapshots(ctx, absTargetDir, passwordFile, expiredIDs); err != nil {
+			return res, err
+		}
+		for _, snap := range expired {
+			if err := deleteBackupSnapshotRow(ctx, req.Store, req.SandboxID, snap.SnapshotID); err != nil {
+				return res, fmt.Errorf("delete expired backup snapshot %q from sqlite: %w", snap.SnapshotID, err)
+			}
+			res.Pruned = append(res.Pruned, snap.SnapshotID)
+		}
+	case BackupMethodBorg:
+		for _, snap := range expired {
+			if err := m.deleteBorgArchive(ctx, absTargetDir, passwordFile, snap.SnapshotID); err != nil {
+				return res, err
 			}
 			if err := deleteBackupSnapshotRow(ctx, req.Store, req.SandboxID, snap.SnapshotID); err != nil {
 				return res, fmt.Errorf("delete expired backup snapshot %q from sqlite: %w", snap.SnapshotID, err)
 			}
 			res.Pruned = append(res.Pruned, snap.SnapshotID)
-		} else {
-			res.Kept = append(res.Kept, snap.SnapshotID)
+		}
+	case BackupMethodXFSReflink:
+		for _, snap := range expired {
+			if err := removeXFSReflinkArtifact(absTargetDir, req.SandboxID, snap.SnapshotID); err != nil {
+				return res, err
+			}
+			if err := deleteBackupSnapshotRow(ctx, req.Store, req.SandboxID, snap.SnapshotID); err != nil {
+				return res, fmt.Errorf("delete expired backup snapshot %q from sqlite: %w", snap.SnapshotID, err)
+			}
+			res.Pruned = append(res.Pruned, snap.SnapshotID)
 		}
 	}
 
@@ -737,7 +795,6 @@ func (m *Manager) backupRestic(
 	ctx context.Context,
 	req BackupRequest,
 	mountInfo MountInfo,
-	snapshotID string,
 	createdAt time.Time,
 ) (BackupResult, error) {
 	if !mountInfo.Mounted {
@@ -777,15 +834,27 @@ func (m *Manager) backupRestic(
 		return BackupResult{}, fmt.Errorf("run restic mounted-tree backup for %q: %w", req.SandboxID, err)
 	}
 
-	if req.SnapshotID == "" {
-		if parsedID := parseResticSummarySnapshotID(out); isValidSnapshotID(parsedID) {
-			snapshotID = parsedID
-		}
+	// F3: Require the authoritative snapshot_id emitted by restic's JSON summary;
+	// never fall back to a synthetic unrestorable ID.
+	snapshotID := parseResticSummarySnapshotID(out)
+	if !isValidSnapshotID(snapshotID) {
+		return BackupResult{}, fmt.Errorf(
+			"%w: restic backup JSON summary missing valid snapshot_id",
+			ErrInvalidInput,
+		)
 	}
 
-	checksum, totalBytes, err := hashDirectoryTree(req.MountTarget)
+	// F2: Compute SHA-256 checksum & size from the immutable captured snapshot itself
+	// (isolated restore into a private temp directory), never from the mutable live MountTarget.
+	checksum, totalBytes, err := m.digestCapturedResticSnapshot(ctx, req.TargetDir, snapshotID, req.PasswordFile, req.MountTarget)
 	if err != nil {
-		return BackupResult{}, fmt.Errorf("checksum mounted volume tree %q: %w", req.MountTarget, err)
+		digestErr := fmt.Errorf("digest captured restic snapshot %q: %w", snapshotID, err)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultUnfreezeTimeout)
+		defer cancel()
+		if rbErr := m.forgetResticSnapshots(cleanupCtx, req.TargetDir, req.PasswordFile, []string{snapshotID}); rbErr != nil {
+			return BackupResult{}, errors.Join(digestErr, fmt.Errorf("rollback restic snapshot %q: %w", snapshotID, rbErr))
+		}
+		return BackupResult{}, digestErr
 	}
 
 	return BackupResult{
@@ -813,6 +882,12 @@ func (m *Manager) backupXFSReflink(
 	}
 	if !imageExists {
 		return BackupResult{}, fmt.Errorf("%w: ext4 image %q does not exist", ErrInvalidInput, req.ImagePath)
+	}
+
+	// F1: Verify MountTarget is backed by ImagePath (when mounted) and prove ImagePath
+	// is not attached to any other loop device / mounted elsewhere before freezing or copying.
+	if err := m.verifyXFSReflinkBacking(ctx, req, mountInfo); err != nil {
+		return BackupResult{}, err
 	}
 
 	snapDir := filepath.Join(req.TargetDir, req.SandboxID)
@@ -874,6 +949,109 @@ func (m *Manager) backupXFSReflink(
 		Status:       BackupStatusCompleted,
 		ArtifactPath: destPath,
 	}, nil
+}
+
+// verifyXFSReflinkBacking proves fail-closed that an xfs-reflink snapshot cannot copy a
+// live mounted ext4 image without freezing its exact filesystem:
+//   - Always queries `losetup -n -O NAME -j <ImagePath>` to discover all loop devices attached
+//     to ImagePath.
+//   - If MountTarget is not mounted, fails closed with ErrRawLiveCopyForbidden whenever ANY
+//     loop device is still attached to ImagePath.
+//   - If MountTarget is mounted, verifies FSType == "ext4", verifies MountTarget's source
+//     backs ImagePath (`losetup -n -O BACK-FILE <loopDev>`), and fails closed if ImagePath
+//     is attached to any other loop device.
+func (m *Manager) verifyXFSReflinkBacking(ctx context.Context, req BackupRequest, mountInfo MountInfo) error {
+	attachedOut, err := m.sys.RunCommand(ctx, "losetup", "-n", "-O", "NAME", "-j", req.ImagePath)
+	if err != nil {
+		return fmt.Errorf("inspect loop devices backing %q: %w", req.ImagePath, err)
+	}
+	var attachedLoops []string
+	for _, line := range strings.Split(string(attachedOut), "\n") {
+		dev := strings.TrimSpace(line)
+		if dev != "" {
+			attachedLoops = append(attachedLoops, filepath.Clean(dev))
+		}
+	}
+
+	if !mountInfo.Mounted {
+		if len(attachedLoops) > 0 {
+			return fmt.Errorf(
+				"%w: image_path %q is attached to loop device(s) %v while mount_target %q is not mounted (refusing unguarded reflink copy)",
+				ErrRawLiveCopyForbidden,
+				req.ImagePath,
+				attachedLoops,
+				req.MountTarget,
+			)
+		}
+		return nil
+	}
+
+	if mountInfo.FSType != "ext4" {
+		return fmt.Errorf(
+			"%w: mount_target %q has fstype %q, expected \"ext4\" backing %q",
+			ErrRawLiveCopyForbidden,
+			req.MountTarget,
+			mountInfo.FSType,
+			req.ImagePath,
+		)
+	}
+
+	src := strings.TrimSpace(mountInfo.Source)
+	if src == "" {
+		return fmt.Errorf("%w: mount_target %q reported empty mount source", ErrRawLiveCopyForbidden, req.MountTarget)
+	}
+	cleanSrc := filepath.Clean(src)
+
+	if cleanSrc == req.ImagePath {
+		if len(attachedLoops) > 0 {
+			return fmt.Errorf(
+				"%w: image_path %q has additional attached loop device(s) %v",
+				ErrRawLiveCopyForbidden,
+				req.ImagePath,
+				attachedLoops,
+			)
+		}
+		return nil
+	}
+
+	if !strings.HasPrefix(cleanSrc, "/dev/loop") {
+		return fmt.Errorf(
+			"%w: mount_target %q source %q is not a loop device backing %q",
+			ErrRawLiveCopyForbidden,
+			req.MountTarget,
+			cleanSrc,
+			req.ImagePath,
+		)
+	}
+
+	backOut, err := m.sys.RunCommand(ctx, "losetup", "-n", "-O", "BACK-FILE", cleanSrc)
+	if err != nil {
+		return fmt.Errorf("inspect loop backing file for %q: %w", cleanSrc, err)
+	}
+	backFile := strings.TrimSpace(string(backOut))
+	if backFile == "" || filepath.Clean(backFile) != req.ImagePath {
+		return fmt.Errorf(
+			"%w: mount_target %q loop device %q backs %q, expected %q",
+			ErrRawLiveCopyForbidden,
+			req.MountTarget,
+			cleanSrc,
+			backFile,
+			req.ImagePath,
+		)
+	}
+
+	if len(attachedLoops) != 1 || attachedLoops[0] != cleanSrc {
+		return fmt.Errorf(
+			"%w: image_path %q attached loop devices %v do not match mount_target %q source %q",
+			ErrRawLiveCopyForbidden,
+			req.ImagePath,
+			attachedLoops,
+			req.MountTarget,
+			cleanSrc,
+		)
+	}
+
+	return nil
 }
 
 // copyReflinkCrashConsistent executes fsfreeze -f <mountTarget> -> cp --reflink=always
@@ -963,9 +1141,17 @@ func (m *Manager) backupBorg(
 		return BackupResult{}, fmt.Errorf("run borg mounted-tree backup for %q: %w", req.SandboxID, err)
 	}
 
-	checksum, totalBytes, err := hashDirectoryTree(req.MountTarget)
+	// F2: Compute SHA-256 checksum & size from the immutable captured Borg archive itself
+	// (isolated export-tar + extract), never from the mutable live MountTarget.
+	checksum, totalBytes, err := m.digestCapturedBorgSnapshot(ctx, req.TargetDir, snapshotID, req.PasswordFile, req.MountTarget)
 	if err != nil {
-		return BackupResult{}, fmt.Errorf("checksum mounted volume tree %q: %w", req.MountTarget, err)
+		digestErr := fmt.Errorf("digest captured borg snapshot %q: %w", snapshotID, err)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultUnfreezeTimeout)
+		defer cancel()
+		if rbErr := m.deleteBorgArchive(cleanupCtx, req.TargetDir, req.PasswordFile, snapshotID); rbErr != nil {
+			return BackupResult{}, errors.Join(digestErr, fmt.Errorf("rollback borg archive %q: %w", snapshotID, rbErr))
+		}
+		return BackupResult{}, digestErr
 	}
 
 	return BackupResult{
@@ -978,6 +1164,72 @@ func (m *Manager) backupBorg(
 		Status:       BackupStatusCompleted,
 		ArtifactPath: archiveSpec,
 	}, nil
+}
+
+func (m *Manager) digestCapturedResticSnapshot(
+	ctx context.Context,
+	repoDir string,
+	snapshotID string,
+	passwordFile string,
+	mountTarget string,
+) (string, int64, error) {
+	stagingDir, err := os.MkdirTemp("", "anvil-restic-digest-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("create restic digest staging dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+	if err := os.Chmod(stagingDir, 0o700); err != nil {
+		return "", 0, fmt.Errorf("chmod restic digest staging dir: %w", err)
+	}
+	return m.restoreResticToStaging(ctx, repoDir, snapshotID, passwordFile, mountTarget, stagingDir)
+}
+
+func (m *Manager) digestCapturedBorgSnapshot(
+	ctx context.Context,
+	repoDir string,
+	snapshotID string,
+	passwordFile string,
+	mountTarget string,
+) (string, int64, error) {
+	stagingDir, err := os.MkdirTemp("", "anvil-borg-digest-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("create borg digest staging dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+	if err := os.Chmod(stagingDir, 0o700); err != nil {
+		return "", 0, fmt.Errorf("chmod borg digest staging dir: %w", err)
+	}
+	return m.restoreBorgToStaging(ctx, repoDir, snapshotID, passwordFile, mountTarget, stagingDir)
+}
+
+// rollbackCapturedSnapshot removes a newly captured snapshot when SQLite registration fails
+// so untracked snapshots do not leak silently in the filesystem or backup repository (F7).
+func (m *Manager) rollbackCapturedSnapshot(ctx context.Context, req BackupRequest, res BackupResult) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultUnfreezeTimeout)
+	defer cancel()
+
+	switch req.Method {
+	case BackupMethodXFSReflink:
+		if res.ArtifactPath == "" {
+			return nil
+		}
+		if err := os.Remove(res.ArtifactPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("rollback xfs-reflink artifact %q: %w", res.ArtifactPath, err)
+		}
+		return nil
+	case BackupMethodRestic:
+		if err := m.forgetResticSnapshots(cleanupCtx, req.TargetDir, req.PasswordFile, []string{res.SnapshotID}); err != nil {
+			return fmt.Errorf("rollback untracked restic snapshot %q: %w", res.SnapshotID, err)
+		}
+		return nil
+	case BackupMethodBorg:
+		if err := m.deleteBorgArchive(cleanupCtx, req.TargetDir, req.PasswordFile, res.SnapshotID); err != nil {
+			return fmt.Errorf("rollback untracked borg archive %q: %w", res.SnapshotID, err)
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 func (m *Manager) restoreResticToStaging(
@@ -998,7 +1250,10 @@ func (m *Manager) restoreResticToStaging(
 		return "", 0, fmt.Errorf("restic restore %q: %w", snapshotID, err)
 	}
 
-	treeRoot := locateRestoredTreeRoot(stagingDir, liveMountTarget)
+	treeRoot, err := resolveRestoredTreeRoot(stagingDir, liveMountTarget)
+	if err != nil {
+		return "", 0, err
+	}
 	return hashDirectoryTree(treeRoot)
 }
 
@@ -1053,11 +1308,27 @@ func (m *Manager) restoreBorgToStaging(
 		return "", 0, fmt.Errorf("cleanup temporary borg archive %q: %w", tarPath, err)
 	}
 
-	treeRoot := locateRestoredTreeRoot(extractDir, liveMountTarget)
+	treeRoot, err := resolveRestoredTreeRoot(extractDir, liveMountTarget)
+	if err != nil {
+		return "", 0, err
+	}
 	return hashDirectoryTree(treeRoot)
 }
 
-func (m *Manager) pruneResticRepo(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
+func (m *Manager) forgetResticSnapshots(ctx context.Context, repoDir, passwordFile string, snapshotIDs []string) error {
+	if len(snapshotIDs) == 0 {
+		return nil
+	}
+	args := make([]string, 0, 5+len(snapshotIDs))
+	args = append(args, "-r", repoDir, "forget", "--prune", "--")
+	args = append(args, snapshotIDs...)
+	if _, err := m.runRestic(ctx, passwordFile, args...); err != nil {
+		return fmt.Errorf("forget restic snapshots %v: %w", snapshotIDs, err)
+	}
+	return nil
+}
+
+func (m *Manager) pruneResticRepoByWindow(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
 	keepWithin := strconv.Itoa(retentionDays) + "d"
 	if _, err := m.runRestic(
 		ctx,
@@ -1073,13 +1344,24 @@ func (m *Manager) pruneResticRepo(ctx context.Context, repoDir, sandboxID, passw
 	return nil
 }
 
-func (m *Manager) pruneBorgRepo(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
+func (m *Manager) deleteBorgArchive(ctx context.Context, repoDir, passwordFile, snapshotID string) error {
+	archiveSpec := repoDir + "::" + snapshotID
+	if _, err := m.runBorg(ctx, passwordFile, "delete", "--", archiveSpec); err != nil {
+		return fmt.Errorf("delete borg archive %q: %w", snapshotID, err)
+	}
+	return nil
+}
+
+func (m *Manager) pruneBorgRepoByNamespace(ctx context.Context, repoDir, sandboxID, passwordFile string, retentionDays int) error {
 	keepWithin := strconv.Itoa(retentionDays) + "d"
+	// ":" is disallowed in SandboxID, so "sbx:<sandboxID>:*" cannot match sibling
+	// hyphenated sandboxes such as "alice" vs "alice-dev".
+	globPattern := borgSandboxPrefix + sandboxID + ":*"
 	if _, err := m.runBorg(
 		ctx,
 		passwordFile,
 		"prune",
-		"--glob-archives", "snap-"+sandboxID+"-*",
+		"--glob-archives", globPattern,
 		"--keep-within", keepWithin,
 		"--",
 		repoDir,
@@ -1184,8 +1466,15 @@ func normalizeBackupRequest(req BackupRequest) (BackupRequest, error) {
 		req.PasswordFile = pwFile
 	}
 
-	if req.SnapshotID != "" && !isValidSnapshotID(req.SnapshotID) {
-		return BackupRequest{}, fmt.Errorf("%w: invalid snapshot_id %q", ErrInvalidInput, req.SnapshotID)
+	// F3: restic assigns its own content-addressed snapshot_id; reject caller-supplied
+	// SnapshotID for restic so callers cannot assume an unrestorable custom ID was persisted.
+	if req.SnapshotID != "" {
+		if req.Method == BackupMethodRestic {
+			return BackupRequest{}, fmt.Errorf("%w: snapshot_id must be omitted for restic backups (restic assigns its own snapshot_id)", ErrInvalidInput)
+		}
+		if !isValidSnapshotID(req.SnapshotID) {
+			return BackupRequest{}, fmt.Errorf("%w: invalid snapshot_id %q", ErrInvalidInput, req.SnapshotID)
+		}
 	}
 
 	if req.Now == nil {
@@ -1295,7 +1584,7 @@ func isValidSnapshotID(id string) bool {
 	if len(id) == 0 || len(id) > 128 || strings.TrimSpace(id) != id {
 		return false
 	}
-	if strings.HasPrefix(id, "-") || strings.Contains(id, "..") {
+	if strings.HasPrefix(id, "-") || strings.Contains(id, "..") || strings.Contains(id, "::") {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -1385,6 +1674,14 @@ func generateSnapshotID(sandboxID string, createdAt time.Time) (string, error) {
 		return "", fmt.Errorf("generate snapshot nonce: %w", err)
 	}
 	return fmt.Sprintf("snap-%s-%s-%s", sandboxID, createdAt.UTC().Format("20060102T150405Z"), hex.EncodeToString(nonce[:])), nil
+}
+
+func generateBorgSnapshotID(sandboxID string, createdAt time.Time) (string, error) {
+	var nonce [4]byte
+	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+		return "", fmt.Errorf("generate borg snapshot nonce: %w", err)
+	}
+	return fmt.Sprintf("%s%s:%s-%s", borgSandboxPrefix, sandboxID, createdAt.UTC().Format("20060102T150405Z"), hex.EncodeToString(nonce[:])), nil
 }
 
 func parseResticSummarySnapshotID(stdout []byte) string {
@@ -1518,19 +1815,35 @@ func hashDirectoryTree(root string) (string, int64, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), totalBytes, nil
 }
 
-func locateRestoredTreeRoot(stagingDir, liveMountTarget string) string {
-	if liveMountTarget == "" {
-		return stagingDir
+// resolveRestoredTreeRoot strictly resolves the restored mount subtree inside stagingDir
+// matching liveMountTarget, failing closed if liveMountTarget is empty or if the expected
+// restored subpath is missing or symlinked (F8).
+func resolveRestoredTreeRoot(stagingDir, liveMountTarget string) (string, error) {
+	if strings.TrimSpace(liveMountTarget) == "" {
+		return "", fmt.Errorf("%w: live_mount_target is required to locate restored volume tree", ErrInvalidInput)
 	}
 	relMount := strings.TrimPrefix(filepath.Clean(liveMountTarget), string(filepath.Separator))
 	if relMount == "" || relMount == "." {
-		return stagingDir
+		return "", fmt.Errorf("%w: invalid live_mount_target %q", ErrInvalidInput, liveMountTarget)
 	}
 	candidate := filepath.Join(stagingDir, relMount)
-	if info, err := os.Lstat(candidate); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		return candidate
+	if !isStrictSubpath(candidate, stagingDir) {
+		return "", fmt.Errorf("%w: restored mount subpath %q escapes staging root", ErrRestoreTargetUnsafe, candidate)
 	}
-	return stagingDir
+	if err := rejectSymlinkDir(candidate); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: restored mount subpath %q missing in snapshot archive: %v", ErrRestoreTargetUnsafe, relMount, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: restored mount subpath %q is a symlink", ErrSymlinkPath, candidate)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%w: restored mount subpath %q is not a directory", ErrRestoreTargetUnsafe, candidate)
+	}
+	return candidate, nil
 }
 
 func extractTarSafely(tarPath, destDir string) error {
