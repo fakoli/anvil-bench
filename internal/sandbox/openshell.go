@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DefaultOpenShellBinary is the CLI binary executed by OpenShellDriver when
@@ -182,7 +183,7 @@ func NewOpenShellDriver(cfg OpenShellConfig) (*OpenShellDriver, error) {
 
 	var extraBindSources []string
 	for _, raw := range cfg.AllowedBindSourcePrefixes {
-		clean, err := cleanStrictAbsPath(raw)
+		clean, err := cleanStrictMountPath(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid allowed bind source prefix %q: %v", ErrForbiddenMount, raw, err)
 		}
@@ -343,22 +344,29 @@ func ValidateMount(m MountSpec) error {
 }
 
 func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
-	dest, err := cleanStrictAbsPath(m.Destination)
+	dest, err := cleanStrictMountPath(m.Destination)
 	if err != nil {
 		return fmt.Errorf("%w: invalid mount destination %q: %v", ErrForbiddenMount, m.Destination, err)
 	}
 
-	// /etc/pi must stay immutable from the container image layer.
-	if hasPathPrefix(dest, "/etc/pi") {
+	// /etc/pi must stay immutable from the container image layer; reject both
+	// mounts inside /etc/pi and ancestor mounts (/, /etc) that would shadow it.
+	if hasPathPrefix(dest, "/etc/pi") || hasPathPrefix("/etc/pi", dest) {
 		return fmt.Errorf("%w: mount destination %q cannot shadow immutable /etc/pi", ErrForbiddenMount, dest)
 	}
 
 	switch m.Type {
 	case MountTypeBind:
+		if m.Name != "" {
+			return fmt.Errorf("%w: bind mount at %q must not specify volume name", ErrForbiddenMount, dest)
+		}
+		if m.Subpath != "" {
+			return fmt.Errorf("%w: bind mount at %q must not specify subpath", ErrForbiddenMount, dest)
+		}
 		if !hasPathPrefix(dest, OpenShellMountPrefix) {
 			return fmt.Errorf("%w: host bind mount destination %q is outside %s/", ErrForbiddenMount, dest, OpenShellMountPrefix)
 		}
-		src, err := cleanStrictAbsPath(m.Source)
+		src, err := cleanStrictMountPath(m.Source)
 		if err != nil {
 			return fmt.Errorf("%w: invalid bind mount source %q: %v", ErrForbiddenMount, m.Source, err)
 		}
@@ -377,7 +385,7 @@ func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
 			}
 		}
 		if m.Source != "" {
-			if strings.ContainsAny(m.Source, "\x00\r\n\\") || hasDotDotSegment(m.Source) {
+			if strings.ContainsAny(m.Source, "\x00\r\n\\") || containsMountOptionDelimiter(m.Source) || hasDotDotSegment(m.Source) {
 				return fmt.Errorf("%w: invalid volume source %q", ErrForbiddenMount, m.Source)
 			}
 		}
@@ -391,6 +399,12 @@ func validateMountWithAllowlist(m MountSpec, extraBindSources []string) error {
 	case MountTypeTmpfs:
 		if m.Source != "" {
 			return fmt.Errorf("%w: tmpfs mount at %q must not specify host source", ErrForbiddenMount, dest)
+		}
+		if m.Name != "" {
+			return fmt.Errorf("%w: tmpfs mount at %q must not specify volume name", ErrForbiddenMount, dest)
+		}
+		if m.Subpath != "" {
+			return fmt.Errorf("%w: tmpfs mount at %q must not specify subpath", ErrForbiddenMount, dest)
 		}
 		return nil
 
@@ -479,8 +493,11 @@ func normalizeAndValidateDataVolume(dv DataVolumeSpec) (DataVolumeSpec, error) {
 // ValidateProviderSpec enforces L7 protocol="rest", enforcement="enforce",
 // clean endpoint/path syntax, and zero embedded literal API keys or secrets.
 func ValidateProviderSpec(spec ProviderSpec) error {
+	if containsLiteralSecret(spec.Name) {
+		return fmt.Errorf("%w: provider name must not contain a literal credential", ErrInvalidProvider)
+	}
 	if !reSafeIdentifier.MatchString(spec.Name) || strings.Contains(spec.Name, "..") {
-		return fmt.Errorf("%w: invalid provider name %q", ErrInvalidProvider, spec.Name)
+		return fmt.Errorf("%w: invalid provider name", ErrInvalidProvider)
 	}
 
 	if spec.Protocol != ProviderProtocolREST {
@@ -494,16 +511,16 @@ func ValidateProviderSpec(spec ProviderSpec) error {
 		return err
 	}
 
-	if !reEnvVarName.MatchString(spec.CredentialEnv) || isHexOnlyLongToken(spec.CredentialEnv) {
+	if containsLiteralSecret(spec.CredentialEnv) || !reEnvVarName.MatchString(spec.CredentialEnv) || isHexOnlyLongToken(spec.CredentialEnv) {
 		return fmt.Errorf("%w: provider %q credential_env must be an uppercase env variable name, not a literal key", ErrInvalidProvider, spec.Name)
 	}
 
 	if spec.CredentialFile != "" {
-		if _, err := cleanStrictAbsPath(spec.CredentialFile); err != nil {
-			return fmt.Errorf("%w: provider %q credential_file must be a clean absolute path", ErrInvalidProvider, spec.Name)
-		}
 		if containsLiteralSecret(spec.CredentialFile) {
 			return fmt.Errorf("%w: provider %q credential_file appears to contain a literal secret", ErrInvalidProvider, spec.Name)
+		}
+		if _, err := cleanStrictAbsPath(spec.CredentialFile); err != nil {
+			return fmt.Errorf("%w: provider %q credential_file must be a clean absolute path", ErrInvalidProvider, spec.Name)
 		}
 	}
 
@@ -512,23 +529,29 @@ func ValidateProviderSpec(spec ProviderSpec) error {
 	}
 
 	for _, bin := range spec.Binaries {
+		if containsLiteralSecret(bin) {
+			return fmt.Errorf("%w: provider %q binary path must not contain a literal credential", ErrInvalidProvider, spec.Name)
+		}
 		if _, err := cleanStrictAbsPath(bin); err != nil {
-			return fmt.Errorf("%w: provider %q binary %q must be a clean absolute path", ErrInvalidProvider, spec.Name, bin)
+			return fmt.Errorf("%w: provider %q binary must be a clean absolute path", ErrInvalidProvider, spec.Name)
 		}
 	}
 
 	for _, ap := range spec.AllowedPaths {
-		if strings.ContainsAny(ap, " ?#\x00\r\n\\") || hasDotDotSegment(ap) || !strings.HasPrefix(ap, "/") {
-			return fmt.Errorf("%w: provider %q allowed_path %q must be a clean path starting with '/'", ErrInvalidProvider, spec.Name, ap)
-		}
 		if containsLiteralSecret(ap) {
 			return fmt.Errorf("%w: provider %q allowed_path must not contain a literal credential", ErrInvalidProvider, spec.Name)
+		}
+		if strings.ContainsAny(ap, " ?#\x00\r\n\\") || hasDotDotSegment(ap) || !strings.HasPrefix(ap, "/") {
+			return fmt.Errorf("%w: provider %q allowed_path must be a clean path starting with '/'", ErrInvalidProvider, spec.Name)
 		}
 	}
 
 	for k, v := range spec.Headers {
+		if containsLiteralSecret(k) {
+			return fmt.Errorf("%w: provider %q header name must not contain a literal credential", ErrInvalidProvider, spec.Name)
+		}
 		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, ":\x00\r\n ") {
-			return fmt.Errorf("%w: provider %q has invalid header name %q", ErrInvalidProvider, spec.Name, k)
+			return fmt.Errorf("%w: provider %q has invalid header name", ErrInvalidProvider, spec.Name)
 		}
 		if strings.ContainsAny(v, "\x00\r\n") {
 			return fmt.Errorf("%w: provider %q header %q contains control characters", ErrInvalidProvider, spec.Name, k)
@@ -733,6 +756,9 @@ func verifyContainerInspectWithAllowlist(inspect ContainerInspect, extraBindSour
 	}
 
 	for _, p := range inspect.Providers {
+		if !p.Attached {
+			return fmt.Errorf("%w: inspected provider %q is not attached", ErrInvalidProvider, p.Name)
+		}
 		if p.Protocol != ProviderProtocolREST {
 			return fmt.Errorf("%w: inspected provider %q has protocol %q, want %q", ErrInvalidProvider, p.Name, p.Protocol, ProviderProtocolREST)
 		}
@@ -870,12 +896,6 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 		return EnsureResult{}, fmt.Errorf("sandbox create %q: %w", ws, err)
 	}
 
-	for _, p := range spec.Providers {
-		if err := d.attachProviderValidated(ctx, ws, p); err != nil {
-			return EnsureResult{}, err
-		}
-	}
-
 	created, err := d.inspector.Inspect(ctx, ws)
 	if err != nil {
 		return EnsureResult{}, fmt.Errorf("sandbox ensure post-create inspect %q: %w", ws, err)
@@ -885,6 +905,24 @@ func (d *OpenShellDriver) Ensure(ctx context.Context, spec SandboxSpec) (EnsureR
 	}
 	if err := verifyDataVolumeMount(created.Mounts, dataVol); err != nil {
 		return EnsureResult{}, err
+	}
+
+	if len(spec.Providers) > 0 {
+		for _, p := range spec.Providers {
+			if err := d.attachProviderValidated(ctx, ws, p); err != nil {
+				return EnsureResult{}, err
+			}
+		}
+		created, err = d.inspector.Inspect(ctx, ws)
+		if err != nil {
+			return EnsureResult{}, fmt.Errorf("sandbox ensure post-provider inspect %q: %w", ws, err)
+		}
+		if err := verifyContainerInspectWithAllowlist(created, d.allowedBindSourcePrefixes); err != nil {
+			return EnsureResult{}, err
+		}
+		if err := verifyDataVolumeMount(created.Mounts, dataVol); err != nil {
+			return EnsureResult{}, err
+		}
 	}
 
 	return EnsureResult{
@@ -925,7 +963,13 @@ func (d *OpenShellDriver) Start(ctx context.Context, sandboxID string) error {
 	if err != nil {
 		return fmt.Errorf("sandbox start post-inspect %q: %w", ws, err)
 	}
-	return verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes)
+	if err := verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes); err != nil {
+		return err
+	}
+	if normalizeState(after) != StateRunning {
+		return fmt.Errorf("sandbox start %q: expected state %q after start, got %q", ws, StateRunning, normalizeState(after))
+	}
+	return nil
 }
 
 // Stop halts a running sandbox without removing its container metadata or
@@ -1028,12 +1072,6 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 		return UpgradeResult{}, fmt.Errorf("sandbox upgrade %q: %w", ws, err)
 	}
 
-	for _, p := range spec.Providers {
-		if err := d.attachProviderValidated(ctx, ws, p); err != nil {
-			return UpgradeResult{}, err
-		}
-	}
-
 	after, err := d.inspector.Inspect(ctx, ws)
 	if err != nil {
 		return UpgradeResult{}, fmt.Errorf("sandbox upgrade post-inspect %q: %w", ws, err)
@@ -1043,6 +1081,24 @@ func (d *OpenShellDriver) Upgrade(ctx context.Context, spec UpgradeSpec) (Upgrad
 	}
 	if err := verifyDataVolumeMount(after.Mounts, dataVol); err != nil {
 		return UpgradeResult{}, fmt.Errorf("post-upgrade data mount preservation check failed: %w", err)
+	}
+
+	if len(spec.Providers) > 0 {
+		for _, p := range spec.Providers {
+			if err := d.attachProviderValidated(ctx, ws, p); err != nil {
+				return UpgradeResult{}, err
+			}
+		}
+		after, err = d.inspector.Inspect(ctx, ws)
+		if err != nil {
+			return UpgradeResult{}, fmt.Errorf("sandbox upgrade post-provider inspect %q: %w", ws, err)
+		}
+		if err := verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes); err != nil {
+			return UpgradeResult{}, err
+		}
+		if err := verifyDataVolumeMount(after.Mounts, dataVol); err != nil {
+			return UpgradeResult{}, fmt.Errorf("post-upgrade data mount preservation check failed: %w", err)
+		}
 	}
 
 	return UpgradeResult{
@@ -1091,10 +1147,21 @@ func (d *OpenShellDriver) AttachProvider(ctx context.Context, sandboxID string, 
 	}
 	ws := DeriveWorkspaceName(sandboxID)
 
-	if _, err := d.inspector.Inspect(ctx, ws); err != nil {
+	before, err := d.inspector.Inspect(ctx, ws)
+	if err != nil {
 		return err
 	}
-	return d.attachProviderValidated(ctx, ws, spec)
+	if err := verifyContainerInspectWithAllowlist(before, d.allowedBindSourcePrefixes); err != nil {
+		return err
+	}
+	if err := d.attachProviderValidated(ctx, ws, spec); err != nil {
+		return err
+	}
+	after, err := d.inspector.Inspect(ctx, ws)
+	if err != nil {
+		return fmt.Errorf("attach provider post-inspect %q: %w", ws, err)
+	}
+	return verifyContainerInspectWithAllowlist(after, d.allowedBindSourcePrefixes)
 }
 
 func (d *OpenShellDriver) attachProviderValidated(ctx context.Context, ws string, spec ProviderSpec) error {
@@ -1226,6 +1293,9 @@ func (d *OpenShellDriver) validateExtraMounts(mounts []MountSpec) error {
 		if cleanDest == DataMountDestination {
 			return fmt.Errorf("%w: extra_mounts must not override %s", ErrForbiddenMount, DataMountDestination)
 		}
+		if cleanDest == "/tmp" {
+			return fmt.Errorf("%w: extra_mounts must not override mandatory noexec /tmp tmpfs", ErrForbiddenMount)
+		}
 		if _, dup := seen[cleanDest]; dup {
 			return fmt.Errorf("%w: duplicate mount destination %q", ErrForbiddenMount, cleanDest)
 		}
@@ -1267,7 +1337,7 @@ func (d *OpenShellDriver) toStatus(sandboxID, ws string, in ContainerInspect) Sa
 func verifyDataVolumeMount(mounts []MountSpec, want DataVolumeSpec) error {
 	var found *MountSpec
 	for i := range mounts {
-		cleanDest, err := cleanStrictAbsPath(mounts[i].Destination)
+		cleanDest, err := cleanStrictMountPath(mounts[i].Destination)
 		if err != nil {
 			continue
 		}
@@ -1320,14 +1390,24 @@ func formatDataVolumeFlag(dv DataVolumeSpec) string {
 
 func formatMountFlag(m MountSpec) string {
 	parts := []string{"type=" + string(m.Type)}
-	if m.Source != "" {
+	switch m.Type {
+	case MountTypeBind:
 		parts = append(parts, "src="+path.Clean(m.Source))
-	} else if m.Name != "" {
-		parts = append(parts, "src="+m.Name)
-	}
-	parts = append(parts, "dst="+path.Clean(m.Destination))
-	if m.Subpath != "" {
-		parts = append(parts, "subpath="+m.Subpath)
+		parts = append(parts, "dst="+path.Clean(m.Destination))
+	case MountTypeVolume:
+		if m.Name != "" {
+			parts = append(parts, "src="+m.Name)
+		} else {
+			parts = append(parts, "src="+m.Source)
+		}
+		parts = append(parts, "dst="+path.Clean(m.Destination))
+		if m.Subpath != "" {
+			parts = append(parts, "subpath="+m.Subpath)
+		}
+	case MountTypeTmpfs:
+		parts = append(parts, "dst="+path.Clean(m.Destination))
+	default:
+		parts = append(parts, "dst="+path.Clean(m.Destination))
 	}
 	if m.ReadOnly {
 		parts = append(parts, "readonly")
@@ -1401,9 +1481,25 @@ func cleanStrictAbsPath(raw string) (string, error) {
 	return path.Clean(raw), nil
 }
 
+func cleanStrictMountPath(raw string) (string, error) {
+	if containsMountOptionDelimiter(raw) {
+		return "", errors.New("contains forbidden mount delimiter or whitespace")
+	}
+	return cleanStrictAbsPath(raw)
+}
+
+func containsMountOptionDelimiter(s string) bool {
+	for _, r := range s {
+		if r == ',' || r == '=' || r == ':' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateRelativeSubpath(sub string) error {
-	if strings.HasPrefix(sub, "/") || strings.ContainsAny(sub, "\x00\r\n\\ ") || hasDotDotSegment(sub) {
-		return errors.New("must be a clean relative path without '..'")
+	if strings.HasPrefix(sub, "/") || strings.ContainsAny(sub, "\x00\r\n\\") || containsMountOptionDelimiter(sub) || hasDotDotSegment(sub) {
+		return errors.New("must be a clean relative path without '..', delimiters, or whitespace")
 	}
 	return nil
 }
@@ -1418,6 +1514,9 @@ func hasDotDotSegment(p string) bool {
 }
 
 func hasPathPrefix(cleanPath, prefix string) bool {
+	if prefix == "/" {
+		return strings.HasPrefix(cleanPath, "/")
+	}
 	return cleanPath == prefix || strings.HasPrefix(cleanPath, prefix+"/")
 }
 

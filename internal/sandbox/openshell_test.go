@@ -53,14 +53,11 @@ func (f *fakeRunner) Calls() []recordedCommand {
 type fakeInspector struct {
 	mu      sync.Mutex
 	records map[string]ContainerInspect
-	errFor  map[string]error
-	hook    func(ws string) (ContainerInspect, error, bool)
 }
 
 func newFakeInspector() *fakeInspector {
 	return &fakeInspector{
 		records: make(map[string]ContainerInspect),
-		errFor:  make(map[string]error),
 	}
 }
 
@@ -70,23 +67,9 @@ func (f *fakeInspector) Set(ws string, rec ContainerInspect) {
 	f.records[ws] = rec
 }
 
-func (f *fakeInspector) SetErr(ws string, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.errFor[ws] = err
-}
-
 func (f *fakeInspector) Inspect(_ context.Context, ws string) (ContainerInspect, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.hook != nil {
-		if rec, err, handled := f.hook(ws); handled {
-			return rec, err
-		}
-	}
-	if err, ok := f.errFor[ws]; ok {
-		return ContainerInspect{}, err
-	}
 	rec, ok := f.records[ws]
 	if !ok {
 		return ContainerInspect{}, fmt.Errorf("%w: workspace %q", ErrNotFound, ws)
@@ -1084,6 +1067,208 @@ func TestOpenShellDriver_Lifecycle(t *testing.T) {
 			}(i)
 		}
 		wg.Wait()
+	})
+}
+
+func TestReviewRegressions_F1ToF8(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("F1 and F3 mount option injection, invalid fields, and /etc/pi ancestor shadowing fail closed", func(t *testing.T) {
+		badMounts := []struct {
+			name  string
+			mount MountSpec
+		}{
+			{"comma in bind destination", MountSpec{Type: MountTypeBind, Source: "/.openshell/a", Destination: "/.openshell/a,dst=/etc"}},
+			{"equals in bind source", MountSpec{Type: MountTypeBind, Source: "/.openshell/a=b", Destination: "/.openshell/a"}},
+			{"colon in bind destination", MountSpec{Type: MountTypeBind, Source: "/.openshell/a", Destination: "/.openshell/a:rw"}},
+			{"whitespace in bind source", MountSpec{Type: MountTypeBind, Source: "/.openshell/a b", Destination: "/.openshell/a"}},
+			{"comma in volume source", MountSpec{Type: MountTypeVolume, Source: "vol,type=bind,src=/etc", Destination: "/sandbox/extra"}},
+			{"equals in volume subpath", MountSpec{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox/extra", Subpath: "sub,dst=/etc"}},
+			{"colon in volume subpath", MountSpec{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox/extra", Subpath: "sub:rw"}},
+			{"whitespace in volume subpath", MountSpec{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox/extra", Subpath: "sub dir"}},
+			{"tmpfs with Name rejected", MountSpec{Type: MountTypeTmpfs, Name: "x,type=bind,src=/etc", Destination: "/var/cache/test"}},
+			{"tmpfs with Subpath rejected", MountSpec{Type: MountTypeTmpfs, Destination: "/var/cache/test", Subpath: "sub"}},
+			{"bind with Name rejected", MountSpec{Type: MountTypeBind, Name: "vol", Source: "/.openshell/a", Destination: "/.openshell/a"}},
+			{"bind with Subpath rejected", MountSpec{Type: MountTypeBind, Source: "/.openshell/a", Destination: "/.openshell/a", Subpath: "sub"}},
+			{"volume shadowing /etc ancestor of /etc/pi", MountSpec{Type: MountTypeVolume, Name: "vol-1", Destination: "/etc"}},
+			{"tmpfs shadowing /etc ancestor of /etc/pi", MountSpec{Type: MountTypeTmpfs, Destination: "/etc"}},
+			{"volume shadowing root ancestor of /etc/pi", MountSpec{Type: MountTypeVolume, Name: "vol-1", Destination: "/"}},
+			{"tmpfs shadowing root ancestor of /etc/pi", MountSpec{Type: MountTypeTmpfs, Destination: "/"}},
+		}
+		for _, tc := range badMounts {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := ValidateMount(tc.mount); !errors.Is(err, ErrForbiddenMount) {
+					t.Fatalf("ValidateMount(%+v) = %v, want ErrForbiddenMount", tc.mount, err)
+				}
+			})
+		}
+
+		// formatMountFlag serializes only valid fields per MountType.
+		if got := formatMountFlag(MountSpec{Type: MountTypeTmpfs, Name: "ignored", Source: "/ignored", Destination: "/var/cache/x", Subpath: "ignored", NoExec: true}); got != "type=tmpfs,dst=/var/cache/x,noexec" {
+			t.Fatalf("tmpfs formatMountFlag = %q", got)
+		}
+		if got := formatMountFlag(MountSpec{Type: MountTypeBind, Name: "ignored", Source: "/.openshell/rt", Destination: "/.openshell/rt", Subpath: "ignored", ReadOnly: true}); got != "type=bind,src=/.openshell/rt,dst=/.openshell/rt,readonly" {
+			t.Fatalf("bind formatMountFlag = %q", got)
+		}
+	})
+
+	t.Run("F2 AttachProvider verifies security before and after attachment", func(t *testing.T) {
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		ws := DeriveWorkspaceName("alice")
+
+		// Pre-attach tampered container (GPU) must fail BEFORE running CLI.
+		bad := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+		bad.DeviceRequests = []DeviceRequest{{Driver: "nvidia", Count: 1}}
+		insp.Set(ws, bad)
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+
+		if err := drv.AttachProvider(ctx, "alice", validRouterProvider()); !errors.Is(err, ErrForbiddenDevice) {
+			t.Fatalf("AttachProvider pre-verify: got %v, want ErrForbiddenDevice", err)
+		}
+		if len(runner.Calls()) != 0 {
+			t.Fatalf("AttachProvider must not invoke CLI on tampered container, got %d calls", len(runner.Calls()))
+		}
+
+		// Post-attach unattached provider (F7) must fail closed after attach.
+		insp.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning))
+		runner.handler = func(_ context.Context, _ CommandRequest) (CommandResult, error) {
+			post := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+			post.Providers = []ProviderStatus{{Name: "anvil_router", Protocol: ProviderProtocolREST, Enforcement: ProviderEnforcementEnforce, Attached: false}}
+			insp.Set(ws, post)
+			return CommandResult{ExitCode: 0}, nil
+		}
+		if err := drv.AttachProvider(ctx, "alice", validRouterProvider()); !errors.Is(err, ErrInvalidProvider) {
+			t.Fatalf("AttachProvider post-verify Attached=false: got %v, want ErrInvalidProvider", err)
+		}
+	})
+
+	t.Run("F4 Ensure and Upgrade verify container security before attaching providers", func(t *testing.T) {
+		// Ensure create path: tampered post-create container must NOT receive provider attach.
+		insp := newFakeInspector()
+		runner := &fakeRunner{}
+		runner.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "create" {
+				ws := argValue(req.Args, "--workspace")
+				bad := compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-bob", StateRunning)
+				bad.DeviceRequests = []DeviceRequest{{Driver: "nvidia", Count: 1}}
+				insp.Set(ws, bad)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner, Inspector: insp})
+
+		_, err := drv.Ensure(ctx, SandboxSpec{
+			SandboxID:  "bob",
+			Image:      "anvil-bench/guest:v1",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-bob"},
+			Providers:  []ProviderSpec{validRouterProvider()},
+		})
+		if !errors.Is(err, ErrForbiddenDevice) {
+			t.Fatalf("Ensure tampered create: got %v, want ErrForbiddenDevice", err)
+		}
+		for _, c := range runner.Calls() {
+			if len(c.Req.Args) > 0 && c.Req.Args[0] == "provider" {
+				t.Fatalf("Ensure attached provider before verifying container security: %v", c.Req.Args)
+			}
+		}
+
+		// Upgrade path: tampered post-upgrade container must NOT receive provider attach.
+		insp2 := newFakeInspector()
+		runner2 := &fakeRunner{}
+		ws := DeriveWorkspaceName("alice")
+		insp2.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateRunning))
+		runner2.handler = func(_ context.Context, req CommandRequest) (CommandResult, error) {
+			if len(req.Args) >= 2 && req.Args[0] == "sandbox" && req.Args[1] == "upgrade" {
+				bad := compliantInspect(ws, "anvil-bench/guest:v2", "bench-vol-alice", StateRunning)
+				bad.Mounts = append(bad.Mounts, MountSpec{Type: MountTypeBind, Source: "/home/operator", Destination: "/mnt/host"})
+				insp2.Set(ws, bad)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		drv2, _ := NewOpenShellDriver(OpenShellConfig{Runner: runner2, Inspector: insp2})
+
+		_, err = drv2.Upgrade(ctx, UpgradeSpec{
+			SandboxID:  "alice",
+			Image:      "anvil-bench/guest:v2",
+			DataVolume: DataVolumeSpec{VolumeName: "bench-vol-alice", Subpath: "data"},
+			Providers:  []ProviderSpec{validRouterProvider()},
+		})
+		if !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("Upgrade tampered container: got %v, want ErrForbiddenMount", err)
+		}
+		for _, c := range runner2.Calls() {
+			if len(c.Req.Args) > 0 && c.Req.Args[0] == "provider" {
+				t.Fatalf("Upgrade attached provider before verifying container security: %v", c.Req.Args)
+			}
+		}
+	})
+
+	t.Run("F5 ExtraMounts cannot override /tmp", func(t *testing.T) {
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: &fakeRunner{}, Inspector: newFakeInspector()})
+		_, err := drv.Ensure(ctx, SandboxSpec{
+			SandboxID:   "alice",
+			Image:       "anvil-bench/guest:v1",
+			DataVolume:  DataVolumeSpec{VolumeName: "bench-vol-alice"},
+			ExtraMounts: []MountSpec{{Type: MountTypeTmpfs, Destination: "/tmp"}},
+		})
+		if !errors.Is(err, ErrForbiddenMount) {
+			t.Fatalf("Ensure /tmp override: got %v, want ErrForbiddenMount", err)
+		}
+	})
+
+	t.Run("F6 ValidateProviderSpec scans Name, CredentialEnv, Binaries, and header keys without secret leakage", func(t *testing.T) {
+		secret := "sk-live-secret9876543210"
+		cases := []struct {
+			name   string
+			mutate func(*ProviderSpec)
+		}{
+			{"secret in Name", func(p *ProviderSpec) { p.Name = secret }},
+			{"secret in CredentialEnv", func(p *ProviderSpec) { p.CredentialEnv = "ghp_1234567890abcdef1234567890" }},
+			{"secret in Binaries", func(p *ProviderSpec) { p.Binaries = []string{"/opt/bin/" + secret} }},
+			{"secret in header key", func(p *ProviderSpec) { p.Headers[secret] = "ok" }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := validRouterProvider()
+				p.Headers = map[string]string{"Authorization": "Bearer $ANVIL_ROUTER_KEY"}
+				tc.mutate(&p)
+				err := ValidateProviderSpec(p)
+				if !errors.Is(err, ErrInvalidProvider) {
+					t.Fatalf("got %v, want ErrInvalidProvider", err)
+				}
+				if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "ghp_") {
+					t.Fatalf("error leaked secret: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("F7 VerifyContainerInspect rejects Attached=false provider", func(t *testing.T) {
+		rec := compliantInspect("guest-alice", "anvil-bench/guest:v1", "bench-vol-alice", StateRunning)
+		rec.Providers = []ProviderStatus{{
+			Name:        "anvil_router",
+			Protocol:    ProviderProtocolREST,
+			Enforcement: ProviderEnforcementEnforce,
+			Attached:    false,
+		}}
+		if err := VerifyContainerInspect(rec); !errors.Is(err, ErrInvalidProvider) {
+			t.Fatalf("got %v, want ErrInvalidProvider", err)
+		}
+	})
+
+	t.Run("F8 Start fails when post-start state is not running", func(t *testing.T) {
+		insp := newFakeInspector()
+		ws := DeriveWorkspaceName("alice")
+		insp.Set(ws, compliantInspect(ws, "anvil-bench/guest:v1", "bench-vol-alice", StateStopped))
+		// Runner succeeds but container stays stopped.
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: &fakeRunner{}, Inspector: insp})
+
+		err := drv.Start(ctx, "alice")
+		if err == nil || !strings.Contains(err.Error(), "expected state") {
+			t.Fatalf("Start with non-running post-state: got %v, want non-running error", err)
+		}
 	})
 }
 
