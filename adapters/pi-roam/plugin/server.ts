@@ -53,7 +53,10 @@ const PRINCIPAL_RE = /^human:[0-9a-f]{64}$/;
 const LOWER_HEX_32_RE = /^[0-9a-f]{32}$/;
 const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const POSITIVE_INT_RE = /^(?:0|[1-9][0-9]*)$/;
-const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
 
 export type AriRole = "member" | "admin";
 
@@ -280,18 +283,6 @@ function isSafeInviteToken(token: string): boolean {
     }
   }
   return true;
-}
-
-function decodeStrictUtf8(bytes: Uint8Array): string {
-  try {
-    return UTF8_FATAL_DECODER.decode(bytes);
-  } catch {
-    throw new AriVerificationError(
-      "malformed_token",
-      "payload is not valid UTF-8",
-      403,
-    );
-  }
 }
 
 export function decodeStrictBase64URL(segment: string): Buffer {
@@ -954,15 +945,6 @@ export function parseEd25519PublicKeyPEM(pemInput: string | Buffer): KeyObject {
     throw new AriVerificationError(
       "invalid_key",
       "expected a single SPKI PUBLIC KEY PEM block",
-      500,
-    );
-  }
-  const beginCount = (pemText.match(/-----BEGIN PUBLIC KEY-----/g) ?? []).length;
-  const endCount = (pemText.match(/-----END PUBLIC KEY-----/g) ?? []).length;
-  if (beginCount !== 1 || endCount !== 1) {
-    throw new AriVerificationError(
-      "invalid_key",
-      "multiple PEM blocks are forbidden",
       500,
     );
   }
@@ -1667,11 +1649,25 @@ export class InMemoryAccessStore implements AccessStore {
         500,
       );
     }
+    let expiresAtMs: number | null = null;
+    if (options.expiresAtMs !== undefined) {
+      if (
+        typeof options.expiresAtMs !== "number" ||
+        !Number.isFinite(options.expiresAtMs)
+      ) {
+        throw new AriVerificationError(
+          "invalid_config",
+          "invite expiresAtMs must be a finite timestamp",
+          500,
+        );
+      }
+      expiresAtMs = options.expiresAtMs;
+    }
     const record: InviteRecord = {
       token,
       sandbox_id: this.sandboxId,
       role,
-      expires_at_ms: options.expiresAtMs ?? null,
+      expires_at_ms: expiresAtMs,
       max_uses: maxUses,
       uses: 0,
     };
@@ -1772,19 +1768,14 @@ function makeDeniedResponse(
 }
 
 function extractSingleIdentityHeader(req: RequestLike): string {
+  let value: string | undefined;
+
   if (Array.isArray(req.rawHeaders)) {
     const matches: string[] = [];
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
       if (req.rawHeaders[i].toLowerCase() === ARI1_HEADER_NAME) {
         matches.push(req.rawHeaders[i + 1]);
       }
-    }
-    if (matches.length === 0) {
-      throw new AriVerificationError(
-        "missing_identity",
-        "missing x-anvil-roam-identity header",
-        403,
-      );
     }
     if (matches.length > 1) {
       throw new AriVerificationError(
@@ -1793,40 +1784,43 @@ function extractSingleIdentityHeader(req: RequestLike): string {
         403,
       );
     }
-    return matches[0];
-  }
-
-  let found: string | string[] | undefined;
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (k.toLowerCase() === ARI1_HEADER_NAME) {
-      if (found !== undefined) {
+    value = matches[0];
+  } else {
+    let found: string | string[] | undefined;
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === ARI1_HEADER_NAME) {
+        if (found !== undefined) {
+          throw new AriVerificationError(
+            "malformed_token",
+            "duplicate x-anvil-roam-identity header",
+            403,
+          );
+        }
+        found = v;
+      }
+    }
+    if (Array.isArray(found)) {
+      if (found.length > 1) {
         throw new AriVerificationError(
           "malformed_token",
           "duplicate x-anvil-roam-identity header",
           403,
         );
       }
-      found = v;
+      value = found[0];
+    } else {
+      value = found;
     }
   }
-  if (Array.isArray(found)) {
-    if (found.length !== 1) {
-      throw new AriVerificationError(
-        "malformed_token",
-        "missing or duplicate x-anvil-roam-identity header",
-        403,
-      );
-    }
-    return found[0];
-  }
-  if (typeof found !== "string" || found.length === 0) {
+
+  if (typeof value !== "string" || value.length === 0) {
     throw new AriVerificationError(
       "missing_identity",
       "missing x-anvil-roam-identity header",
       403,
     );
   }
-  return found;
+  return value;
 }
 
 export class AnvilConnectRuntime {
@@ -2076,13 +2070,31 @@ export class AnvilConnectRuntime {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
-    const result = await this.authenticateRequest(req);
-    const payload = JSON.stringify(result.body);
-    res.writeHead(result.status, {
-      ...result.headers,
-      "content-length": String(Buffer.byteLength(payload, "utf8")),
-    });
-    res.end(payload);
+    try {
+      const result = await this.authenticateRequest(req);
+      const payload = JSON.stringify(result.body);
+      res.writeHead(result.status, {
+        ...result.headers,
+        "content-length": String(Buffer.byteLength(payload, "utf8")),
+      });
+      res.end(payload);
+    } catch {
+      if (!res.headersSent) {
+        const body = JSON.stringify({
+          ok: false,
+          makes: "none",
+          code: "invalid_config",
+          error: "internal verifier error",
+        });
+        res.writeHead(500, {
+          ...buildSecurityHeaders(),
+          "content-length": String(Buffer.byteLength(body, "utf8")),
+        });
+        res.end(body);
+      } else {
+        res.end();
+      }
+    }
   };
 
   private async finalizeAdmission(
@@ -2115,23 +2127,7 @@ export function createAnvilConnectServer(
 ): { server: Server; runtime: AnvilConnectRuntime } {
   const runtime = new AnvilConnectRuntime(options);
   const server = http.createServer((req, res) => {
-    void runtime.handleRequest(req, res).catch(() => {
-      if (!res.headersSent) {
-        const body = JSON.stringify({
-          ok: false,
-          makes: "none",
-          code: "invalid_config",
-          error: "internal verifier error",
-        });
-        res.writeHead(500, {
-          ...buildSecurityHeaders(),
-          "content-length": String(Buffer.byteLength(body, "utf8")),
-        });
-        res.end(body);
-      } else {
-        res.end();
-      }
-    });
+    void runtime.handleRequest(req, res);
   });
   return { server, runtime };
 }

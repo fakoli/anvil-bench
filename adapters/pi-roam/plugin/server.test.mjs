@@ -18,6 +18,7 @@ import {
   ReplayCache,
   SIGN_IN_PREFIX,
   constantTimeStringEqual,
+  createAnvilConnectHandler,
   createAnvilConnectServer,
   decodeStrictBase64URL,
   loadEd25519PublicKeyFile,
@@ -393,12 +394,60 @@ describe("ari1 cryptographic, base64url, UTF-8, JSON, and temporal verification"
     ]);
     const token = signRawAri1(privateKey, invalidUtf8Json);
 
+    // Invalid UTF-8 bytes rejected BEFORE JSON.parse
     assert.throws(
       () => verifier.verify(token),
       (err) =>
         err instanceof AriVerificationError &&
         err.code === "malformed_token" &&
         /UTF-8/.test(err.message),
+    );
+
+    // UTF-8 BOM-prefixed JSON payload rejected fail-closed (F003 regression)
+    const bomPrefixedJson = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          sandbox_id: "alice",
+          sub: OWNER_SUB,
+          username: "alice",
+          role: "member",
+          iat: BASE_NOW_SEC,
+          exp: BASE_NOW_SEC + 30,
+          jti: randomJti(),
+        }),
+        "utf8",
+      ),
+    ]);
+    const bomToken = signRawAri1(privateKey, bomPrefixedJson);
+    assert.throws(
+      () => verifier.verify(bomToken),
+      (err) =>
+        err instanceof AriVerificationError &&
+        err.code === "malformed_token" &&
+        /BOM/.test(err.message),
+    );
+
+    // BOM-prefixed sandbox.json also rejected fail-closed
+    const bomSandbox = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(
+        JSON.stringify({
+          sandbox_id: "alice",
+          owner_principal: OWNER_SUB,
+          owner_username: "alice",
+          public_origin: PUBLIC_ORIGIN,
+        }),
+        "utf8",
+      ),
+    ]);
+    assert.throws(
+      () => parseSandboxConfig(bomSandbox),
+      (err) =>
+        err instanceof AriVerificationError &&
+        err.code === "malformed_token" &&
+        /BOM/.test(err.message),
     );
   });
 
@@ -930,6 +979,26 @@ describe("anvil.connect HTTP admission, invites, and admin_only Track A enforcem
     assert.equal(missing.body.makes, "none");
     assert.equal(missing.body.code, "missing_identity");
 
+    // Empty header in both normalized headers and rawHeaders classified consistently as missing_identity (F006)
+    const emptyRaw = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: { [ARI1_HEADER_NAME]: "" },
+      rawHeaders: [ARI1_HEADER_NAME, ""],
+    });
+    assert.equal(emptyRaw.status, 403);
+    assert.equal(emptyRaw.body.makes, "none");
+    assert.equal(emptyRaw.body.code, "missing_identity");
+
+    const emptyNormalized = await runtime.authenticateRequest({
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: { [ARI1_HEADER_NAME]: "" },
+    });
+    assert.equal(emptyNormalized.status, 403);
+    assert.equal(emptyNormalized.body.makes, "none");
+    assert.equal(emptyNormalized.body.code, "missing_identity");
+
     // Duplicate header via rawHeaders
     const valid = signAri1Claims(privateKey, {});
     const dup = await runtime.authenticateRequest({
@@ -991,6 +1060,123 @@ describe("anvil.connect HTTP admission, invites, and admin_only Track A enforcem
     assert.equal(future.status, 403);
     assert.equal(future.body.makes, "none");
     assert.equal(future.body.code, "token_not_yet_valid");
+  });
+
+  it("rejects non-finite invite expiresAtMs timestamps fail-closed (F002 regression)", () => {
+    const store = new InMemoryAccessStore("alice", () => BASE_NOW_SEC * 1000);
+    for (const badTs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null]) {
+      assert.throws(
+        () => store.createInvite({ expiresAtMs: badTs }),
+        (err) => err instanceof AriVerificationError && err.code === "invalid_config",
+      );
+    }
+    const neverExpires = store.createInvite();
+    assert.equal(neverExpires.expires_at_ms, null);
+  });
+
+  it("catches async rejections from accessStore and onAdmit directly inside handleRequest with sanitized 500 makes:none (F001 regression)", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    const baseSandbox = {
+      sandbox_id: "alice",
+      owner_principal: OWNER_SUB,
+      owner_username: "alice",
+      public_origin: PUBLIC_ORIGIN,
+      admin_only: false,
+    };
+
+    const runDirectHandler = async (handler, req) => {
+      let status = 0;
+      let headers = {};
+      let bodyText = "";
+      const res = {
+        headersSent: false,
+        writeHead(s, h) {
+          status = s;
+          headers = h;
+          this.headersSent = true;
+        },
+        end(chunk = "") {
+          bodyText += String(chunk);
+        },
+      };
+      await handler(req, res);
+      return { status, headers, body: JSON.parse(bodyText) };
+    };
+
+    // 1. Failing getCollaboratorRole
+    const failingLookupHandler = createAnvilConnectHandler({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      now: () => nowMs,
+      accessStore: {
+        async getCollaboratorRole() {
+          throw new Error("secret db password leaked");
+        },
+        async redeemInvite() {
+          return { ok: false, error: "unused" };
+        },
+      },
+    });
+    const lookupRes = await runDirectHandler(failingLookupHandler, {
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: COLLAB_SUB, username: "bob" }),
+      },
+    });
+    assert.equal(lookupRes.status, 500);
+    assert.equal(lookupRes.headers["cache-control"], "no-store");
+    assert.equal(lookupRes.body.ok, false);
+    assert.equal(lookupRes.body.makes, "none");
+    assert.equal(lookupRes.body.error, "internal verifier error");
+
+    // 2. Failing redeemInvite
+    const failingRedeemHandler = createAnvilConnectHandler({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      now: () => nowMs,
+      accessStore: {
+        async getCollaboratorRole() {
+          return null;
+        },
+        async redeemInvite() {
+          throw new Error("internal storage crash");
+        },
+      },
+    });
+    const redeemRes = await runDirectHandler(failingRedeemHandler, {
+      method: "GET",
+      url: `${REDEEM_PATH}?token=inv_tok_1`,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: COLLAB_SUB, username: "bob" }),
+      },
+    });
+    assert.equal(redeemRes.status, 500);
+    assert.equal(redeemRes.body.ok, false);
+    assert.equal(redeemRes.body.makes, "none");
+    assert.equal(redeemRes.body.error, "internal verifier error");
+
+    // 3. Failing onAdmit callback via plugin provider registration
+    const plugin = createAnvilConnectPlugin({
+      publicKeyPem: publicPem,
+      sandboxConfig: baseSandbox,
+      now: () => nowMs,
+      async onAdmit() {
+        throw new Error("session backend exploded");
+      },
+    });
+    const admitRes = await runDirectHandler(plugin.provider.handleRequest, {
+      method: "GET",
+      url: SIGN_IN_PREFIX,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, { sub: OWNER_SUB, username: "alice" }),
+      },
+    });
+    assert.equal(admitRes.status, 500);
+    assert.equal(admitRes.body.ok, false);
+    assert.equal(admitRes.body.makes, "none");
+    assert.equal(admitRes.body.error, "internal verifier error");
   });
 });
 
