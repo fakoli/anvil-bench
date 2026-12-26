@@ -489,11 +489,28 @@ export class AnvilApiClient {
     const bench = await this.request<BenchResponse>("GET", "/me/bench", {
       signal,
     });
+    const runtimeUi = bench?.runtime?.ui;
+    const storage = bench?.storage;
     if (
       !bench ||
       typeof bench !== "object" ||
       typeof bench.sandbox_id !== "string" ||
-      typeof bench.status !== "string"
+      typeof bench.status !== "string" ||
+      typeof bench.username !== "string" ||
+      !storage ||
+      typeof storage !== "object" ||
+      typeof storage.used_bytes !== "number" ||
+      typeof storage.limit_bytes !== "number" ||
+      typeof storage.used_inodes !== "number" ||
+      typeof storage.limit_inodes !== "number" ||
+      !bench.runtime ||
+      typeof bench.runtime !== "object" ||
+      typeof bench.runtime.adapter !== "string" ||
+      !runtimeUi ||
+      typeof runtimeUi !== "object" ||
+      typeof runtimeUi.display_name !== "string" ||
+      typeof runtimeUi.version !== "string" ||
+      typeof runtimeUi.embed_url !== "string"
     ) {
       throw new ApiError(
         200,
@@ -504,8 +521,36 @@ export class AnvilApiClient {
     return bench;
   }
 
-  listMyBenches(signal?: AbortSignal): Promise<BenchesResponse> {
-    return this.request<BenchesResponse>("GET", "/me/benches", { signal });
+  async listMyBenches(signal?: AbortSignal): Promise<BenchesResponse> {
+    const data = await this.request<BenchesResponse>("GET", "/me/benches", {
+      signal,
+    });
+    const isValidSummary = (item: unknown): boolean =>
+      Boolean(
+        item &&
+          typeof item === "object" &&
+          typeof (item as BenchSummary).sandbox_id === "string" &&
+          typeof (item as BenchSummary).owner_username === "string" &&
+          typeof (item as BenchSummary).status === "string" &&
+          typeof (item as BenchSummary).switch_path === "string"
+      );
+
+    if (
+      !data ||
+      typeof data !== "object" ||
+      !Array.isArray(data.owned) ||
+      !Array.isArray(data.invited) ||
+      !Array.isArray(data.invites) ||
+      !data.owned.every(isValidSummary) ||
+      !data.invited.every(isValidSummary)
+    ) {
+      throw new ApiError(
+        200,
+        "invalid_response",
+        "Anvil Bench returned an invalid benches payload. Refresh the page and try again."
+      );
+    }
+    return data;
   }
 
   createInvite(

@@ -35,7 +35,7 @@ export interface WorkspaceSlotContext {
   activeBenchId: string | null;
   theme: ThemeMode;
   navigate: (workspace: WorkspaceId) => void;
-  selectBench: (sandboxId: string) => void;
+  selectBench: (sandboxId: string) => Promise<boolean>;
   refreshBench: () => Promise<void>;
   notify: (message: string, kind?: ToastKind) => void;
 }
@@ -194,7 +194,7 @@ export function App({
   skipBootstrap = false,
   onSwitchBench,
   onSignOut,
-  signOutUrl = "/logout",
+  signOutUrl,
 }: AppProps) {
   const [workspace, setWorkspace] = useState<WorkspaceId>(() => {
     if (initialWorkspace) return initialWorkspace;
@@ -333,16 +333,15 @@ export function App({
     };
   }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
-  const role: UserRole | null =
-    session?.role ?? bench?.role ?? (authResolved ? "member" : null);
+  const role: UserRole | null = session?.role ?? bench?.role ?? null;
   const username: string | null = session?.username ?? bench?.username ?? null;
 
-  // Enforce admin-only workspace only AFTER session role has resolved
+  // Enforce admin-only workspace only AFTER a confirmed non-admin role has resolved (R2-1)
   useEffect(() => {
-    if (authResolved && workspace === "admin" && role !== "admin") {
+    if (workspace === "admin" && role !== null && role !== "admin") {
       navigate("active");
     }
-  }, [authResolved, workspace, role, navigate]);
+  }, [workspace, role, navigate]);
 
   const switcherBenches = useMemo<SwitcherBenchItem[]>(() => {
     const items: SwitcherBenchItem[] = [];
@@ -406,13 +405,13 @@ export function App({
   }, [bench, loadState]);
 
   const selectBench = useCallback(
-    (sandboxId: string) => {
+    async (sandboxId: string): Promise<boolean> => {
       const chosen = switcherBenches.find(
         (item) => item.sandboxId === sandboxId
       );
       if (!chosen) {
         notify("Unable to switch bench: target bench was not found.", "error");
-        return;
+        return false;
       }
 
       const targetPath = chosen.isOwn ? "/_anvil/mine" : (chosen.switchPath ?? "");
@@ -421,24 +420,26 @@ export function App({
           "Unable to switch bench: invalid same-origin switch path.",
           "error"
         );
-        return;
+        return false;
       }
 
       if (onSwitchBench) {
-        void Promise.resolve(onSwitchBench(targetPath, sandboxId))
-          .then(() => {
-            setActiveBenchId(sandboxId);
-            notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
-          })
-          .catch((err) => {
-            notify(toUserErrorMessage(err), "error");
-          });
-        return;
+        try {
+          await Promise.resolve(onSwitchBench(targetPath, sandboxId));
+          setActiveBenchId(sandboxId);
+          notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
+          return true;
+        } catch (err) {
+          notify(toUserErrorMessage(err), "error");
+          return false;
+        }
       }
 
       if (typeof window !== "undefined") {
         window.location.assign(targetPath);
+        return true;
       }
+      return false;
     },
     [switcherBenches, onSwitchBench, notify]
   );
@@ -446,7 +447,7 @@ export function App({
   const handleReturnOwnBench = useCallback(() => {
     const own = switcherBenches.find((item) => item.isOwn);
     if (own) {
-      selectBench(own.sandboxId);
+      void selectBench(own.sandboxId);
     }
   }, [switcherBenches, selectBench]);
 
@@ -470,13 +471,17 @@ export function App({
       return;
     }
 
-    if (typeof window !== "undefined" && isSafeSameOriginPath(signOutUrl)) {
+    if (
+      signOutUrl &&
+      typeof window !== "undefined" &&
+      isSafeSameOriginPath(signOutUrl)
+    ) {
       window.location.assign(signOutUrl);
       return;
     }
 
     setSignedOutMessage(
-      "Local bench view cleared. Sign out through your identity provider to terminate your browser session."
+      "Local bench view locked and session cache cleared. Your upstream identity provider session remains active until you sign out there."
     );
     setSignedOut(true);
   }, [clearSessionState, onSignOut, signOutUrl]);
@@ -567,14 +572,14 @@ export function App({
       );
       break;
     case "admin":
-      if (!authResolved) {
+      if (!authResolved || role !== "admin") {
         content = renderSlot(
           undefined,
           slotContext,
           "Operator Console",
           "Verifying administrator session before opening Operator Console.",
-          "loading",
-          null
+          loadState,
+          bootstrapError
         );
       } else {
         content = renderSlot(

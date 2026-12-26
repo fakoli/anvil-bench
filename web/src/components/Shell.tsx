@@ -56,7 +56,7 @@ export interface ShellProps {
   guestOwnerLabel?: string;
   onReturnOwnBench?: () => void;
   benches?: SwitcherBenchItem[];
-  onSelectBench?: (sandboxId: string) => void;
+  onSelectBench?: (sandboxId: string) => void | boolean | Promise<boolean | void>;
   onShareBench?: () => void;
   storageSummary?: StorageSummary;
   swarmBadgeCount?: number;
@@ -340,8 +340,19 @@ export function Shell({
           `${bench.ownerLabel} ${bench.label} ${bench.status} ${bench.runtimeName ?? ""}`.toLowerCase(),
         onSelect: () => {
           closePalette();
-          onSelectBench?.(bench.sandboxId);
-          navigate("active");
+          if (!onSelectBench) {
+            navigate("active");
+            return;
+          }
+          void Promise.resolve(onSelectBench(bench.sandboxId))
+            .then((result) => {
+              if (result === true) {
+                navigate("active");
+              }
+            })
+            .catch(() => {
+              // Caller surfaces the error; keep current workspace active.
+            });
         },
       });
     }

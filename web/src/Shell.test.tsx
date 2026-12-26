@@ -693,4 +693,153 @@ describe("Shell and pluggable App workspace slots", () => {
     fireEvent.click(screen.getByRole("button", { name: "Capabilities" }));
     expect(screen.getByTestId("slot-capabilities")).toBeTruthy();
   });
+
+  it("uses local-lock recovery screen by default on sign-out without navigating to /logout (F2)", async () => {
+    const session: SessionResponse = {
+      principal: "human:" + "a".repeat(64),
+      username: "alice",
+      role: "admin",
+      csrf_token: "csrf1.a.sig",
+      expires_at: "2026-12-27T00:00:00Z",
+    };
+
+    render(<App skipBootstrap={true} initialSession={session} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Admin @alice/i }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Sign out of Anvil Bench" })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("signed-out-screen")).toBeTruthy();
+    });
+    expect(screen.getByTestId("signed-out-screen").textContent).toContain(
+      "upstream identity provider session remains active"
+    );
+  });
+
+  it("preserves #admin hash on transient 503 session failure without mounting admin slot (R2-1)", async () => {
+    window.history.replaceState(null, "", "#admin");
+
+    const mockFetch: typeof fetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ error: "backend_unavailable", message: "down" }),
+          { status: 503, headers: { "Content-Type": "application/json" } }
+        )
+    );
+
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    render(
+      <App
+        apiClient={client}
+        slots={{
+          admin: <div data-testid="slot-admin">Admin Console Loaded</div>,
+        }}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "temporarily unavailable"
+      );
+    });
+    expect(window.location.hash).toBe("#admin");
+    expect(screen.queryByTestId("slot-admin")).toBeNull();
+  });
+
+  it("rejects structurally incomplete getMyBench and listMyBenches payloads with typed ApiError (R2-2)", async () => {
+    const incompleteBenchFetch: typeof fetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ sandbox_id: "sbx-1", status: "Ready" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+    );
+    const benchClient = new AnvilApiClient({ fetchImpl: incompleteBenchFetch });
+    await expect(benchClient.getMyBench()).rejects.toMatchObject({
+      name: "ApiError",
+      code: "invalid_response",
+    });
+
+    const incompleteBenchesFetch: typeof fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+    );
+    const benchesClient = new AnvilApiClient({
+      fetchImpl: incompleteBenchesFetch,
+    });
+    await expect(benchesClient.listMyBenches()).rejects.toMatchObject({
+      name: "ApiError",
+      code: "invalid_response",
+    });
+  });
+
+  it("keeps current workspace active when command palette bench switch fails (R2-4)", async () => {
+    const onSwitchBench = vi.fn(async () => {
+      throw new ApiError(503, "backend_unavailable", "Switch failed.");
+    });
+    const session: SessionResponse = {
+      principal: "human:" + "a".repeat(64),
+      username: "alice",
+      role: "admin",
+      csrf_token: "csrf1.a.sig",
+      expires_at: "2026-12-27T00:00:00Z",
+    };
+    const benches: BenchesResponse = {
+      active_sandbox_id: "sbx-alice",
+      owned: [
+        {
+          sandbox_id: "sbx-alice",
+          owner_principal: session.principal,
+          owner_username: "alice",
+          track: "admin",
+          status: "Ready",
+          relationship: "owner",
+          switch_path: "/_anvil/mine",
+        },
+      ],
+      invited: [
+        {
+          sandbox_id: "sbx-bob",
+          owner_principal: "human:" + "b".repeat(64),
+          owner_username: "bob",
+          track: "guest",
+          status: "Ready",
+          relationship: "collaborator",
+          switch_path: "/_anvil/switch/sbx-bob",
+        },
+      ],
+      invites: [],
+    };
+
+    render(
+      <App
+        skipBootstrap={true}
+        initialWorkspace="swarm"
+        initialSession={session}
+        initialBenches={benches}
+        onSwitchBench={onSwitchBench}
+        slots={{
+          active: <div data-testid="slot-active">Active slot</div>,
+          swarm: <div data-testid="slot-swarm">Swarm slot</div>,
+        }}
+      />
+    );
+
+    expect(screen.getByTestId("slot-swarm")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
+
+    await waitFor(() => {
+      expect(onSwitchBench).toHaveBeenCalledTimes(1);
+    });
+    // Must stay on Swarm workspace when switch fails
+    expect(screen.getByTestId("slot-swarm")).toBeTruthy();
+    expect(screen.queryByTestId("slot-active")).toBeNull();
+  });
 });
