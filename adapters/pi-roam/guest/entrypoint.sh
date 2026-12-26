@@ -58,7 +58,7 @@ if [[ -z "${SANDBOX_DATA_ROOT}" || "${SANDBOX_DATA_ROOT}" != /* ]]; then
     echo "error: SANDBOX_DATA_ROOT must be a non-root absolute path" >&2
     exit 1
 fi
-if [[ "/${SANDBOX_DATA_ROOT}/" == *"/../"* || "${SANDBOX_DATA_ROOT}" == *"/.." ]]; then
+if [[ "/${SANDBOX_DATA_ROOT}/" == *"/../"* ]]; then
     echo "error: SANDBOX_DATA_ROOT must not contain '..' segments" >&2
     exit 1
 fi
@@ -157,7 +157,6 @@ EGRESS_PID=""
 ANVIL_WEB_PID=""
 MAIN_PID=""
 CLEANED_UP=0
-SHUTDOWN_SIGNAL=""
 
 pid_is_alive() {
     local pid="$1"
@@ -204,8 +203,7 @@ cleanup() {
         return
     fi
     CLEANED_UP=1
-    local main_sig="${SHUTDOWN_SIGNAL:-TERM}"
-    stop_pid "${MAIN_PID}" "${main_sig}"
+    stop_pid "${MAIN_PID}" "TERM"
     stop_pid "${ANVIL_WEB_PID}" "TERM"
     stop_pid "${EGRESS_PID}" "TERM"
     wait_for_exit "${MAIN_PID}"
@@ -215,7 +213,6 @@ cleanup() {
 
 on_signal() {
     local sig="$1"
-    SHUTDOWN_SIGNAL="${sig}"
     cleanup
     if [[ "${sig}" == "INT" ]]; then
         exit 130
@@ -227,8 +224,16 @@ trap 'on_signal TERM' SIGTERM
 trap 'on_signal INT' SIGINT
 trap cleanup EXIT
 
+egress_relay_listening() {
+    if [[ -r /proc/net/tcp ]]; then
+        grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]+(0100007F|7F000001):4825[[:space:]]+[0-9A-F]{8}:[0-9A-F]{4}[[:space:]]+0A([[:space:]]|$)' /proc/net/tcp
+        return $?
+    fi
+    return 0
+}
+
 ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/run/anvil-bench/egress.sock}"
-if [[ ! "${ANVIL_EGRESS_SOCKET}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "/${ANVIL_EGRESS_SOCKET}/" == *"/../"* || "${ANVIL_EGRESS_SOCKET}" == *"/.." ]]; then
+if [[ ! "${ANVIL_EGRESS_SOCKET}" =~ ^/[A-Za-z0-9._/-]+$ || "/${ANVIL_EGRESS_SOCKET}/" == *"/../"* ]]; then
     echo "error: invalid ANVIL_EGRESS_SOCKET path (${ANVIL_EGRESS_SOCKET})" >&2
     exit 1
 fi
@@ -244,6 +249,23 @@ if [[ -S "${ANVIL_EGRESS_SOCKET}" ]]; then
     socat "TCP-LISTEN:18469,bind=127.0.0.1,reuseaddr,fork" \
         "UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}" &
     EGRESS_PID=$!
+
+    egress_ready=0
+    for (( attempt = 1; attempt <= 20; attempt++ )); do
+        if ! pid_is_alive "${EGRESS_PID}"; then
+            echo "error: egress relay (socat) exited prematurely; failed to bind 127.0.0.1:18469" >&2
+            exit 1
+        fi
+        if egress_relay_listening; then
+            egress_ready=1
+            break
+        fi
+        sleep 0.05
+    done
+    if (( egress_ready != 1 )) || ! pid_is_alive "${EGRESS_PID}"; then
+        echo "error: egress relay (socat) failed readiness check on 127.0.0.1:18469" >&2
+        exit 1
+    fi
 fi
 
 readonly ANVIL_RS_WEB_URL="http://127.0.0.1:${ANVIL_RS_WEB_PORT}"
@@ -270,6 +292,10 @@ probe_anvil_web_health() {
 
 healthy=0
 for (( attempt = 1; attempt <= ANVIL_RS_WEB_HEALTH_ATTEMPTS; attempt++ )); do
+    if [[ -n "${EGRESS_PID}" ]] && ! pid_is_alive "${EGRESS_PID}"; then
+        echo "error: egress relay (socat) exited prematurely during startup" >&2
+        exit 1
+    fi
     if ! pid_is_alive "${ANVIL_WEB_PID}"; then
         echo "error: anvil-rs web exited prematurely before passing health check" >&2
         exit 1
@@ -283,6 +309,11 @@ done
 
 if (( healthy != 1 )); then
     echo "error: anvil-rs web failed startup health check at ${ANVIL_RS_WEB_HEALTH_URL}" >&2
+    exit 1
+fi
+
+if [[ -n "${EGRESS_PID}" ]] && ! pid_is_alive "${EGRESS_PID}"; then
+    echo "error: egress relay (socat) exited before launching command" >&2
     exit 1
 fi
 

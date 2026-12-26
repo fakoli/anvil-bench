@@ -87,6 +87,12 @@ def _write_fake_anvil_rs(
         args_file = {args_file_literal}
         healthy = {healthy!r}
 
+        if len(sys.argv) < 2 or sys.argv[1] != "web":
+            sys.exit(2)
+
+        if len(sys.argv) >= 3 and sys.argv[2] == "healthcheck":
+            sys.exit(0 if healthy else 1)
+
         if pid_file:
             with open(pid_file, "w", encoding="utf-8") as fh:
                 fh.write(str(os.getpid()))
@@ -103,12 +109,6 @@ def _write_fake_anvil_rs(
                     }},
                     fh,
                 )
-
-        if len(sys.argv) < 2 or sys.argv[1] != "web":
-            sys.exit(2)
-
-        if len(sys.argv) >= 3 and sys.argv[2] == "healthcheck":
-            sys.exit(0 if healthy else 1)
 
         host = "127.0.0.1"
         port = 18472
@@ -345,6 +345,17 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
             web_pid = int(pid_file.read_text(encoding="utf-8").strip())
             self.assertFalse(_pid_exists(web_pid), f"anvil-rs web PID {web_pid} leaked after exit")
 
+            # F003 regression: healthcheck subcommand must not overwrite server pid/args metadata
+            hc_proc = subprocess.run(
+                [str(fake_bin), "web", "healthcheck", "--host", "127.0.0.1", "--port", str(port)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(hc_proc.returncode, 0)
+            self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), web_pid)
+            self.assertEqual(json.loads(args_file.read_text(encoding="utf-8")), web_meta)
+
     def test_refuses_symlinks_for_anvil_rs_home_parent_root_and_egress_socket(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -476,6 +487,7 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
                 fake_bin = tmp_path / "anvil-rs"
                 web_pid_file = tmp_path / "web.pid"
                 child_pid_file = tmp_path / "child.pid"
+                graceful_file = tmp_path / "child.graceful"
                 _write_fake_anvil_rs(fake_bin, healthy=True, pid_file=web_pid_file)
 
                 env = _clean_base_env()
@@ -491,11 +503,18 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
                     "python3",
                     "-c",
                     (
-                        "import os, sys, time; "
-                        "open(sys.argv[1], 'w').write(str(os.getpid())); "
-                        "time.sleep(60)"
+                        "import os, signal, sys, time\n"
+                        "def _on_term(s, f):\n"
+                        "    with open(sys.argv[2], 'w', encoding='utf-8') as fh:\n"
+                        "        fh.write('graceful-term')\n"
+                        "    sys.exit(0)\n"
+                        "signal.signal(signal.SIGTERM, _on_term)\n"
+                        "with open(sys.argv[1], 'w', encoding='utf-8') as fh:\n"
+                        "    fh.write(str(os.getpid()))\n"
+                        "time.sleep(60)\n"
                     ),
                     str(child_pid_file),
+                    str(graceful_file),
                 ]
                 proc = subprocess.Popen(
                     [str(ENTRYPOINT_SH), *child_cmd],
@@ -519,15 +538,104 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
                     web_pid = int(web_pid_file.read_text(encoding="utf-8").strip())
                     child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
 
+                    t0 = time.monotonic()
                     proc.send_signal(sig)
                     _, err = proc.communicate(timeout=10)
+                    elapsed = time.monotonic() - t0
                     self.assertEqual(proc.returncode, expected_rc, f"stderr: {err}")
+                    self.assertTrue(
+                        graceful_file.is_file() and graceful_file.read_text(encoding="utf-8") == "graceful-term",
+                        f"main child was not gracefully stopped via SIGTERM on {sig.name}",
+                    )
+                    self.assertLess(
+                        elapsed,
+                        2.0,
+                        f"shutdown on {sig.name} stalled ({elapsed:.2f}s); expected graceful SIGTERM without SIGKILL timeout",
+                    )
                     self.assertFalse(_pid_exists(web_pid), f"anvil-rs web PID {web_pid} still alive after {sig.name}")
                     self.assertFalse(_pid_exists(child_pid), f"child PID {child_pid} still alive after {sig.name}")
                 finally:
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=5)
+
+    def test_egress_relay_startup_failure_and_timeout_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fake_bin = tmp_path / "anvil-rs"
+            _write_fake_anvil_rs(fake_bin, healthy=True)
+
+            egress_sock_path = tmp_path / "egress.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(egress_sock_path))
+                srv.listen(1)
+
+                # Case 1: socat exits immediately (e.g., EADDRINUSE / bind permission error)
+                bin_fail = tmp_path / "bin-fail"
+                bin_fail.mkdir()
+                fake_socat_fail = bin_fail / "socat"
+                fake_socat_fail.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                fake_socat_fail.chmod(0o755)
+
+                env_fail = _clean_base_env()
+                env_fail["PATH"] = f"{bin_fail}:{env_fail['PATH']}"
+                env_fail.update(
+                    {
+                        "ANVIL_BENCH_DATA_ROOT": str(tmp_path / "data-fail"),
+                        "ANVIL_RS_BIN": str(fake_bin),
+                        "ANVIL_RS_WEB_PORT": str(_pick_free_port()),
+                        "ANVIL_EGRESS_SOCKET": str(egress_sock_path),
+                    }
+                )
+                p_fail = subprocess.run(
+                    [str(ENTRYPOINT_SH), "true"],
+                    env=env_fail,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(p_fail.returncode, 0, "immediate socat exit must fail closed")
+                self.assertIn("egress relay", p_fail.stderr.lower())
+
+                # Case 2: socat hangs without binding 127.0.0.1:18469 (if /proc/net/tcp readable & 18469 free)
+                proc_tcp = pathlib.Path("/proc/net/tcp")
+                if proc_tcp.is_file() and not re.search(
+                    r"^\s*\d+:\s+(?:0100007F|7F000001):4825\s+[0-9A-F]{8}:[0-9A-F]{4}\s+0A(?:\s|$)",
+                    proc_tcp.read_text(encoding="utf-8"),
+                    re.MULTILINE,
+                ):
+                    bin_hang = tmp_path / "bin-hang"
+                    bin_hang.mkdir()
+                    socat_pid_file = tmp_path / "hang-socat.pid"
+                    fake_socat_hang = bin_hang / "socat"
+                    fake_socat_hang.write_text(
+                        f"#!/usr/bin/env bash\necho $$ > '{socat_pid_file}'\nexec sleep 60\n",
+                        encoding="utf-8",
+                    )
+                    fake_socat_hang.chmod(0o755)
+
+                    env_hang = _clean_base_env()
+                    env_hang["PATH"] = f"{bin_hang}:{env_hang['PATH']}"
+                    env_hang.update(
+                        {
+                            "ANVIL_BENCH_DATA_ROOT": str(tmp_path / "data-hang"),
+                            "ANVIL_RS_BIN": str(fake_bin),
+                            "ANVIL_RS_WEB_PORT": str(_pick_free_port()),
+                            "ANVIL_EGRESS_SOCKET": str(egress_sock_path),
+                        }
+                    )
+                    p_hang = subprocess.run(
+                        [str(ENTRYPOINT_SH), "true"],
+                        env=env_hang,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(p_hang.returncode, 0, "hung socat not binding 127.0.0.1:18469 must fail closed")
+                    self.assertIn("egress relay", p_hang.stderr.lower())
+                    if socat_pid_file.is_file():
+                        hung_pid = int(socat_pid_file.read_text(encoding="utf-8").strip())
+                        self.assertFalse(_pid_exists(hung_pid), f"hung socat PID {hung_pid} leaked")
 
     def test_real_anvil_rs_binary_mcp_tools_and_entrypoint_if_installed(self) -> None:
         anvil_bin = shutil.which("anvil-rs")
@@ -556,7 +664,12 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         ]
-        out, err = mcp_proc.communicate("\n".join(json.dumps(r) for r in reqs) + "\n", timeout=10)
+        try:
+            out, err = mcp_proc.communicate("\n".join(json.dumps(r) for r in reqs) + "\n", timeout=10)
+        finally:
+            if mcp_proc.poll() is None:
+                mcp_proc.kill()
+                mcp_proc.wait(timeout=5)
         listed_tools: list[str] = []
         for line in out.splitlines():
             if not line.strip():
