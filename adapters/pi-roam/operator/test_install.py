@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,7 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             "https://bench.example.test?foo=bar",
             "https://bench.example.test#frag",
             "https://[::1",  # malformed IPv6 URL -> clean JSON error (F3/F7)
+            "https://[not:ipv6]",  # invalid IPv6 literal rejected by ipaddress (r2 F2)
             "not-a-url",
         ]
         for origin in bad_origins:
@@ -255,6 +257,12 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             "https://[2001:db8::1]",
         )
         self.assertEqual(
+            operator_install.validate_public_origin(
+                "https://[2001:0db8:0000:0000:0000:0000:0000:0001]"
+            ),
+            "https://[2001:db8::1]",
+        )
+        self.assertEqual(
             operator_install.validate_public_origin("https://[2001:db8::1]:8443"),
             "https://[2001:db8::1]:8443",
         )
@@ -265,6 +273,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             "./operator",
             "/tmp/anvil/../operator",
             "/",
+            "//",
+            "/tmp//operator",
             "/tmp/dir with space",
             "/tmp/dir%specifier",
         ]
@@ -342,6 +352,11 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             self.assertTrue(sandbox_path.is_file())
             self.assertTrue(pairing_path.is_file())
             self.assertTrue(service_path.is_file())
+            # r2 F1: non-secret operator dir and configs are readable by User=anvil-operator
+            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(sandbox_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(pairing_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(service_path.stat().st_mode), 0o644)
 
             sandbox_data = json.loads(sandbox_path.read_text(encoding="utf-8"))
             self.assertIs(sandbox_data["admin_only"], True)
@@ -461,8 +476,19 @@ class TestTrackAOperatorInstall(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = pathlib.Path(tmpdir) / "operator"
+            # Fail on the 2nd fsync (after sandbox.json staged) to verify all-or-nothing
+            # staging: neither sandbox.json nor any temp file may remain on disk (r2 F4).
+            real_fsync = os.fsync
+            calls = {"count": 0}
+
+            def fail_second_fsync(fd: int) -> None:
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise OSError("simulated I/O error on second file")
+                real_fsync(fd)
+
             with mock.patch.object(
-                operator_install.os, "fsync", side_effect=OSError("simulated I/O error")
+                operator_install.os, "fsync", side_effect=fail_second_fsync
             ):
                 code, payload = operator_install.run_install(
                     [
@@ -475,7 +501,7 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                 )
             self.assertNotEqual(code, 0)
             self.assertFalse(payload["ok"])
-            self.assertIn("simulated I/O error", payload["error"])
+            self.assertIn("simulated I/O error on second file", payload["error"])
             self.assertEqual(list(out_dir.iterdir()), [])
 
     def test_systemd_unit_hardening_and_zero_secrets(self) -> None:

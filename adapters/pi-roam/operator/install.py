@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import json
 import os
 import pathlib
@@ -170,7 +171,16 @@ def validate_public_origin(origin: str) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise OperatorInstallError(f"public_origin port out of range: {port}")
 
-    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if ":" in hostname:
+        try:
+            ipv6 = ipaddress.IPv6Address(hostname)
+        except ValueError as exc:
+            raise OperatorInstallError(
+                f"public_origin has invalid IPv6 host: {exc}"
+            ) from exc
+        host_part = f"[{ipv6.compressed}]"
+    else:
+        host_part = hostname
     netloc = host_part if port is None or port == 443 else f"{host_part}:{port}"
     return f"https://{netloc}"
 
@@ -350,6 +360,10 @@ def validate_output_dir(output_dir: str) -> pathlib.Path:
         raise OperatorInstallError(
             "output_dir must not contain whitespace, control characters, or '%' specifiers"
         )
+    if "//" in output_dir:
+        raise OperatorInstallError(
+            f"output_dir must not contain '//' path segments, got {output_dir!r}"
+        )
     posix_path = pathlib.PurePosixPath(output_dir)
     if not posix_path.is_absolute():
         raise OperatorInstallError(
@@ -357,7 +371,7 @@ def validate_output_dir(output_dir: str) -> pathlib.Path:
         )
     if ".." in posix_path.parts:
         raise OperatorInstallError("output_dir must not contain '..' traversal segments")
-    if str(posix_path) == "/":
+    if len(posix_path.parts) <= 1:
         raise OperatorInstallError("output_dir must not be '/'")
     return pathlib.Path(str(posix_path))
 
@@ -387,12 +401,13 @@ def _ensure_safe_output_dir(output_dir: pathlib.Path) -> int:
                     dir_fd=cur_fd,
                 )
             except FileNotFoundError:
-                os.mkdir(part, 0o750, dir_fd=cur_fd)
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
                 next_fd = os.open(
                     part,
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=cur_fd,
                 )
+                os.fchmod(next_fd, 0o755)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     try:
@@ -450,59 +465,71 @@ def _write_files_safely(
                     f"{output_dir / filename}"
                 )
 
-        for filename, (content, mode) in files.items():
-            data = content.encode("utf-8")
-            tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
-            fd = os.open(
-                tmp_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                mode,
-                dir_fd=dir_fd,
-            )
-            try:
-                _write_all(fd, data)
-                os.fsync(fd)
-            except Exception:
-                os.close(fd)
+        staged: list[tuple[str, str]] = []
+        try:
+            # Stage, chmod, and fsync ALL temp files before publishing ANY target
+            # so a failure on a later file never leaves earlier targets published.
+            for filename, (content, mode) in files.items():
+                data = content.encode("utf-8")
+                tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=dir_fd,
+                )
+                staged.append((filename, tmp_name))
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-                raise
-            os.close(fd)
-
-            if not force:
-                try:
-                    os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                except FileExistsError as exc:
-                    raise OperatorInstallError(
-                        f"refusing to overwrite existing file without --force: "
-                        f"{output_dir / filename}"
-                    ) from exc
+                    _write_all(fd, data)
+                    os.fchmod(fd, mode)
+                    os.fsync(fd)
                 finally:
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-            else:
-                try:
-                    try:
-                        st = os.lstat(filename, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        st = None
-                    if st is not None and stat.S_ISLNK(st.st_mode):
-                        raise OperatorInstallError(
-                            f"refusing to replace symlink target: {output_dir / filename}"
-                        )
-                    os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                except Exception:
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                    raise
+                    os.close(fd)
 
-            written.append(str(output_dir / filename))
+            # Publish all staged files after every temp file is durably written.
+            published_non_force: list[str] = []
+            try:
+                for idx, (filename, tmp_name) in enumerate(staged):
+                    if not force:
+                        try:
+                            os.link(
+                                tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                            )
+                        except FileExistsError as exc:
+                            raise OperatorInstallError(
+                                f"refusing to overwrite existing file without --force: "
+                                f"{output_dir / filename}"
+                            ) from exc
+                        published_non_force.append(filename)
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    else:
+                        try:
+                            st = os.lstat(filename, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            st = None
+                        if st is not None and stat.S_ISLNK(st.st_mode):
+                            raise OperatorInstallError(
+                                f"refusing to replace symlink target: {output_dir / filename}"
+                            )
+                        os.replace(
+                            tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                        )
+                    staged[idx] = (filename, "")
+                    written.append(str(output_dir / filename))
+            except Exception:
+                for pub_name in published_non_force:
+                    try:
+                        os.unlink(pub_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            for _filename, tmp_name in staged:
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
     finally:
         os.close(dir_fd)
 
@@ -624,8 +651,8 @@ def _run_install_args(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
         files_to_write: dict[str, tuple[str, int]] = {
-            SANDBOX_FILENAME: (json.dumps(sandbox_config, indent=2) + "\n", 0o640),
-            PAIRING_FILENAME: (json.dumps(pairing_metadata, indent=2) + "\n", 0o640),
+            SANDBOX_FILENAME: (json.dumps(sandbox_config, indent=2) + "\n", 0o644),
+            PAIRING_FILENAME: (json.dumps(pairing_metadata, indent=2) + "\n", 0o644),
             SERVICE_FILENAME: (service_unit, 0o644),
         }
 
@@ -644,10 +671,10 @@ def _run_install_args(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "service_unit": service_unit,
         }
         return 0, payload
-    except (OperatorInstallError, ValueError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         return 1, {
             "ok": False,
-            "dry_run": bool(getattr(args, "dry_run", False)),
+            "dry_run": bool(args.dry_run),
             "error": str(exc),
         }
 
