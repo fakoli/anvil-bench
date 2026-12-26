@@ -124,7 +124,12 @@ func TestControlSocketPermissionsLifecycleAndFallbackBind(t *testing.T) {
 	dir := shortControlDir(t)
 	sockPath := filepath.Join(dir, "control.sock")
 
-	// 1. Start control server and verify exact 0600 permissions and socket type.
+	// 1. DefaultControlSocketPath matches 4-UID layout.
+	if DefaultControlSocketPath != "/run/anvil-bench/proxy/control.sock" {
+		t.Fatalf("DefaultControlSocketPath = %q, want /run/anvil-bench/proxy/control.sock", DefaultControlSocketPath)
+	}
+
+	// 2. Start control server and verify exact 0600 permissions and socket type.
 	srv, err := StartControlServer(ControlConfig{
 		SocketPath: sockPath,
 		Proxy:      p,
@@ -629,16 +634,60 @@ func TestControlRevocationSurvivesProxyRestartUntilTTLExpiry(t *testing.T) {
 	assertHTTPStatus(t, p2, f, aliceSub, http.StatusOK)
 }
 
+func openControlTestRevocationStore(t *testing.T, dbPath string, f *testFixture) *db.RevocationStore {
+	t.Helper()
+	store, err := db.OpenRevocationStore(dbPath,
+		db.WithMountDetector(func(string) (string, error) { return "ext4", nil }),
+		db.WithClock(f.currentNow),
+	)
+	if err != nil {
+		t.Fatalf("db.OpenRevocationStore(%s): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func startStreamingHTTPUpstream(t *testing.T) (*httptest.Server, chan struct{}, chan struct{}) {
+	t.Helper()
+	started := make(chan struct{}, 8)
+	canceled := make(chan struct{}, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = io.WriteString(w, "data: open\n\n")
+			fl.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case canceled <- struct{}{}:
+		default:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, started, canceled
+}
+
 func TestControlRevokeFailsClosedOnStoreError(t *testing.T) {
-	f := newTestFixture(t, 128)
+	f := newTestFixture(t, 256)
 	aliceWSUp, _ := startMockWSUpstream(t, "alice", f)
+	bobStreamUp, bobStreamStarted, bobStreamCanceled := startStreamingHTTPUpstream(t)
 
 	routes := []Route{
 		{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: aliceWSUp.URL},
+		{SandboxID: "bob", OwnerPrincipal: bobSub, OwnerUsername: "bob", Upstream: bobStreamUp.URL},
 	}
 
-	// 1. Nil store -> revoke fails closed (never acks ok: true).
+	// 1. Nil store -> revoke returns store_unavailable, STILL cuts live WS and cancels active HTTP stream!
 	pNoStore := f.newProxy(t, routes, nil)
+	noStoreSrv := httptest.NewServer(pNoStore)
+	t.Cleanup(noStoreSrv.Close)
+	noStoreAddr := strings.TrimPrefix(noStoreSrv.URL, "http://")
+
 	sockNoStore := filepath.Join(shortControlDir(t), "nostore.sock")
 	ctrlNoStore, err := StartControlServer(ControlConfig{
 		SocketPath: sockNoStore,
@@ -648,6 +697,12 @@ func TestControlRevokeFailsClosedOnStoreError(t *testing.T) {
 		t.Fatalf("StartControlServer(no store): %v", err)
 	}
 	t.Cleanup(func() { _ = ctrlNoStore.Close() })
+
+	wsConn1, wsBR1, wsResp1 := dialProxyWebSocket(t, noStoreAddr, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+	defer func() { _ = wsConn1.Close() }()
+	if wsResp1.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("alice WS before nil-store revoke = %d, want 101", wsResp1.StatusCode)
+	}
 
 	resp, err := SendControlCommand(context.Background(), sockNoStore, ControlRequest{
 		Action:     "revoke",
@@ -660,65 +715,353 @@ func TestControlRevokeFailsClosedOnStoreError(t *testing.T) {
 	if resp.OK || resp.Error != "store_unavailable" {
 		t.Fatalf("expected store_unavailable fail-closed response, got %+v", resp)
 	}
+	if resp.ClosedConnections == nil || *resp.ClosedConnections != 1 {
+		t.Fatalf("expected 1 closed WS even on store_unavailable, got %+v", resp)
+	}
+	_ = wsConn1.SetReadDeadline(time.Now().Add(1 * time.Second))
+	if _, err := wsBR1.ReadString('\n'); err == nil {
+		t.Fatal("expected Alice's live WS to close even on store_unavailable")
+	}
+	if !pNoStore.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected fail-closed in-memory revocation even on store_unavailable")
+	}
 
-	// 2. Closed SQLite store -> revoke fails closed without claiming success.
-	dbPath := filepath.Join(t.TempDir(), "broken.db")
-	store := openControlTestStore(t, dbPath, f)
-	seedPrincipalAndBench(t, store, aliceSub, "alice", "alice", 19301)
+	// 2. Closed standalone db.RevocationStore -> returns persistence_failed, STILL cuts live WS AND active HTTP stream!
+	revDBPath := filepath.Join(t.TempDir(), "broken-rev.db")
+	revStore := openControlTestRevocationStore(t, revDBPath, f)
 
-	pBroken := f.newProxy(t, routes, func(cfg *Config) { cfg.Store = store })
+	pBroken := f.newProxy(t, routes, func(cfg *Config) { cfg.RevocationStore = revStore })
+	brokenSrv := httptest.NewServer(pBroken)
+	t.Cleanup(brokenSrv.Close)
+	brokenAddr := strings.TrimPrefix(brokenSrv.URL, "http://")
+
 	sockBroken := filepath.Join(shortControlDir(t), "broken.sock")
 	ctrlBroken, err := StartControlServer(ControlConfig{
-		SocketPath: sockBroken,
-		Proxy:      pBroken,
-		Store:      store,
+		SocketPath:      sockBroken,
+		Proxy:           pBroken,
+		RevocationStore: revStore,
 	})
 	if err != nil {
 		t.Fatalf("StartControlServer(broken): %v", err)
 	}
 	t.Cleanup(func() { _ = ctrlBroken.Close() })
 
-	// Unknown principal triggers FK failure -> persistence_failed.
-	fkResp, err := SendControlCommand(context.Background(), sockBroken, ControlRequest{
-		Action:     "revoke",
-		Sub:        charlieSub,
-		TTLSeconds: int64Ptr(300),
-	})
-	if err != nil {
-		t.Fatalf("SendControlCommand(fk): %v", err)
-	}
-	if fkResp.OK || fkResp.Error != "persistence_failed" {
-		t.Fatalf("expected persistence_failed on unknown principal FK, got %+v", fkResp)
+	// Open live WS for Alice and active streaming HTTP request for Bob.
+	wsConn2, wsBR2, wsResp2 := dialProxyWebSocket(t, brokenAddr, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+	defer func() { _ = wsConn2.Close() }()
+	if wsResp2.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("alice WS before persistence error = %d, want 101", wsResp2.StatusCode)
 	}
 
-	// Unknown sandbox_id on sandbox-only revoke -> persistence_failed.
-	sbResp, err := SendControlCommand(context.Background(), sockBroken, ControlRequest{
-		Action:    "revoke",
-		SandboxID: "nonexistent",
-	})
-	if err != nil {
-		t.Fatalf("SendControlCommand(unknown sandbox): %v", err)
-	}
-	if sbResp.OK || sbResp.Error != "persistence_failed" {
-		t.Fatalf("expected persistence_failed on unknown sandbox_id, got %+v", sbResp)
+	httpReqDone := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest(http.MethodGet, brokenSrv.URL+"/_runtime/stream", nil)
+		if err != nil {
+			httpReqDone <- err
+			return
+		}
+		req.Host = testPublicHost
+		req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, bobSub, "member", http.MethodGet, "/_runtime/stream"))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			httpReqDone <- err
+			return
+		}
+		defer func() { _ = res.Body.Close() }()
+		_, err = io.ReadAll(res.Body)
+		httpReqDone <- err
+	}()
+	select {
+	case <-bobStreamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active HTTP stream to start")
 	}
 
-	// Close DB completely -> persistence_failed.
-	_ = store.Close()
-	closedResp, err := SendControlCommand(context.Background(), sockBroken, ControlRequest{
+	// Close RevocationStore completely -> persistence_failed, yet STILL cuts Alice's WS and Bob's HTTP stream!
+	_ = revStore.Close()
+
+	closedWSResp, err := SendControlCommand(context.Background(), sockBroken, ControlRequest{
 		Action:     "revoke",
 		Sub:        aliceSub,
 		TTLSeconds: int64Ptr(300),
 	})
 	if err != nil {
-		t.Fatalf("SendControlCommand(closed db): %v", err)
+		t.Fatalf("SendControlCommand(closed rev store ws): %v", err)
 	}
-	if closedResp.OK || closedResp.Error != "persistence_failed" {
-		t.Fatalf("expected persistence_failed on closed store, got %+v", closedResp)
+	if closedWSResp.OK || closedWSResp.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on closed RevocationStore, got %+v", closedWSResp)
 	}
-	if pBroken.IsRevoked(context.Background(), aliceSub, "alice") {
-		t.Fatal("failed store write must not mutate in-memory revocations")
+	if closedWSResp.ClosedConnections == nil || *closedWSResp.ClosedConnections != 1 {
+		t.Fatalf("expected live WS closed despite persistence_failed, got %+v", closedWSResp)
 	}
+	_ = wsConn2.SetReadDeadline(time.Now().Add(1 * time.Second))
+	if _, err := wsBR2.ReadString('\n'); err == nil {
+		t.Fatal("expected Alice's live WS to close despite persistence_failed")
+	}
+	if !pBroken.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected fail-closed in-memory revocation despite persistence_failed")
+	}
+
+	closedHTTPResp, err := SendControlCommand(context.Background(), sockBroken, ControlRequest{
+		Action:     "revoke",
+		SandboxID:  "bob",
+		TTLSeconds: int64Ptr(300),
+	})
+	if err != nil {
+		t.Fatalf("SendControlCommand(closed rev store http): %v", err)
+	}
+	if closedHTTPResp.OK || closedHTTPResp.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on closed RevocationStore for sandbox revoke, got %+v", closedHTTPResp)
+	}
+	if closedHTTPResp.ClosedConnections == nil || *closedHTTPResp.ClosedConnections != 1 {
+		t.Fatalf("expected active HTTP stream cancelled despite persistence_failed, got %+v", closedHTTPResp)
+	}
+	select {
+	case <-bobStreamCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected active proxyHTTP request context to be cancelled on revoke despite persistence_failed")
+	}
+	select {
+	case <-httpReqDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cancelled HTTP stream client to finish")
+	}
+
+	// 3. Regression F1: a successful reload after a failed persistence MUST preserve
+	// unexpired local-only revocations (never re-admitting the revoked principal/sandbox),
+	// and prune them cleanly once their TTL expires.
+	reloadDBPath := filepath.Join(t.TempDir(), "reload-local-only.db")
+	reloadRevStore := openControlTestRevocationStore(t, reloadDBPath, f)
+	if _, err := reloadRevStore.DB().Exec(`
+		CREATE TRIGGER trg_fail_insert_once
+		BEFORE INSERT ON revocations
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated transient write failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	pReload := f.newProxy(t, routes, func(cfg *Config) { cfg.RevocationStore = reloadRevStore })
+	sockReload := filepath.Join(shortControlDir(t), "reload-f1.sock")
+	ctrlReload, err := StartControlServer(ControlConfig{
+		SocketPath:      sockReload,
+		Proxy:           pReload,
+		RevocationStore: reloadRevStore,
+	})
+	if err != nil {
+		t.Fatalf("StartControlServer(reload f1): %v", err)
+	}
+	t.Cleanup(func() { _ = ctrlReload.Close() })
+
+	failRev, err := SendControlCommand(context.Background(), sockReload, ControlRequest{
+		Action:     "revoke",
+		Sub:        aliceSub,
+		TTLSeconds: int64Ptr(120),
+		Reason:     "transient write error revoke",
+	})
+	if err != nil || failRev.OK || failRev.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on trigger abort, got resp=%+v err=%v", failRev, err)
+	}
+	if !pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected local-only revocation active after failed persistence")
+	}
+
+	// Successful reload from the (empty) SQLite store MUST NOT drop the unexpired local-only revocation!
+	reloadResp, err := SendControlCommand(context.Background(), sockReload, ControlRequest{Action: "reload"})
+	if err != nil || !reloadResp.OK {
+		t.Fatalf("reload after failed persistence failed: resp=%+v err=%v", reloadResp, err)
+	}
+	if !pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("successful reload dropped unexpired local-only revocation and re-admitted revoked principal")
+	}
+	assertHTTPStatus(t, pReload, f, aliceSub, http.StatusForbidden)
+
+	// Once TTL expires, reload prunes the expired local-only entry cleanly.
+	f.advance(125 * time.Second)
+	reloadAfterExpiry, err := SendControlCommand(context.Background(), sockReload, ControlRequest{Action: "reload"})
+	if err != nil || !reloadAfterExpiry.OK {
+		t.Fatalf("reload after expiry failed: resp=%+v err=%v", reloadAfterExpiry, err)
+	}
+	if reloadAfterExpiry.ActiveRevocations == nil || *reloadAfterExpiry.ActiveRevocations != 0 {
+		t.Fatalf("expected expired local-only revocation pruned on reload, got %+v", reloadAfterExpiry)
+	}
+	if pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected expired local-only revocation cleared after TTL expiry")
+	}
+}
+
+func TestControlRevocationStoreWildcardSurvivesReloadSIGHUPAndRestart(t *testing.T) {
+	f := newTestFixture(t, 512)
+	aliceWSUp, _ := startMockWSUpstream(t, "alice", f)
+	bobWSUp, _ := startMockWSUpstream(t, "bob", f)
+	charlieUp, _ := startCaptureUpstream(t, "charlie")
+
+	revDBPath := filepath.Join(t.TempDir(), "revocations.db")
+	revStore1 := openControlTestRevocationStore(t, revDBPath, f)
+
+	routesPath := filepath.Join(t.TempDir(), "routes.json")
+	routes := []Route{
+		{
+			SandboxID:      "alice",
+			OwnerPrincipal: aliceSub,
+			OwnerUsername:  "alice",
+			Upstream:       aliceWSUp.URL,
+			Collaborators:  []string{bobSub},
+		},
+		{
+			SandboxID:      "bob",
+			OwnerPrincipal: bobSub,
+			OwnerUsername:  "bob",
+			Upstream:       bobWSUp.URL,
+			Collaborators:  []string{aliceSub, charlieSub},
+		},
+		{
+			SandboxID:      "charlie",
+			OwnerPrincipal: charlieSub,
+			OwnerUsername:  "charlie",
+			Upstream:       charlieUp.URL,
+		},
+	}
+	writeRoutesJSON(t, routesPath, routes)
+
+	p1 := f.newProxy(t, nil, func(cfg *Config) {
+		cfg.RoutesPath = routesPath
+		cfg.RevocationStore = revStore1
+	})
+	srv1 := httptest.NewServer(p1)
+	t.Cleanup(srv1.Close)
+	addr1 := strings.TrimPrefix(srv1.URL, "http://")
+
+	sockPath := filepath.Join(shortControlDir(t), "control.sock")
+	ctrl1, err := StartControlServer(ControlConfig{
+		SocketPath:      sockPath,
+		Proxy:           p1,
+		RevocationStore: revStore1,
+	})
+	if err != nil {
+		t.Fatalf("StartControlServer: %v", err)
+	}
+
+	// Open WebSockets:
+	// 1. Alice on alice (own bench)
+	// 2. Alice on bob (collaborator)
+	// 3. Bob on bob (own bench)
+	// 4. Charlie on bob (collaborator)
+	aliceOnBobHRT, err := f.hrtCodec.Sign(crypto.HRT1Claims{
+		Sub: aliceSub, Epoch: testEpoch, PG: 1, TargetSandboxID: "bob", Exp: f.currentNow().Unix() + 600,
+	})
+	if err != nil {
+		t.Fatalf("sign alice-on-bob hrt1: %v", err)
+	}
+	charlieOnBobHRT, err := f.hrtCodec.Sign(crypto.HRT1Claims{
+		Sub: charlieSub, Epoch: testEpoch, PG: 1, TargetSandboxID: "bob", Exp: f.currentNow().Unix() + 600,
+	})
+	if err != nil {
+		t.Fatalf("sign charlie-on-bob hrt1: %v", err)
+	}
+
+	aOwnConn, aOwnBR, r1 := dialProxyWebSocket(t, addr1, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+	defer func() { _ = aOwnConn.Close() }()
+	aOnBobConn, aOnBobBR, r2 := dialProxyWebSocket(t, addr1, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), crypto.HRT1CookieName+"="+aliceOnBobHRT)
+	defer func() { _ = aOnBobConn.Close() }()
+	bOwnConn, bOwnBR, r3 := dialProxyWebSocket(t, addr1, "/chord", f.signACAI(t, bobSub, "member", http.MethodGet, "/chord"), "")
+	defer func() { _ = bOwnConn.Close() }()
+	cOnBobConn, cOnBobBR, r4 := dialProxyWebSocket(t, addr1, "/chord", f.signACAI(t, charlieSub, "member", http.MethodGet, "/chord"), crypto.HRT1CookieName+"="+charlieOnBobHRT)
+	defer func() { _ = cOnBobConn.Close() }()
+	for i, resp := range []*http.Response{r1, r2, r3, r4} {
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("ws[%d] status = %d, want 101", i, resp.StatusCode)
+		}
+	}
+
+	// 1. sub-only revoke for Alice cuts Alice across BOTH alice AND bob (2 sockets), leaving Bob & Charlie open!
+	revAlice, err := SendControlCommand(context.Background(), sockPath, ControlRequest{
+		Action:     "revoke",
+		Sub:        aliceSub,
+		TTLSeconds: int64Ptr(300),
+		Reason:     "global principal cutoff",
+	})
+	if err != nil || !revAlice.OK || revAlice.ClosedConnections == nil || *revAlice.ClosedConnections != 2 {
+		t.Fatalf("sub-only revoke alice = %+v, err=%v (want 2 closed)", revAlice, err)
+	}
+	for _, pair := range []struct {
+		c  net.Conn
+		br *bufio.Reader
+	}{{aOwnConn, aOwnBR}, {aOnBobConn, aOnBobBR}} {
+		_ = pair.c.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if _, err := pair.br.ReadString('\n'); err == nil {
+			t.Fatal("expected Alice's cross-bench WS to close on sub-only revoke")
+		}
+	}
+	assertWSEcho(t, bOwnConn, bOwnBR, "bob", "alive")
+	assertWSEcho(t, cOnBobConn, cOnBobBR, "bob", "alive")
+
+	// 2. sandbox_id-only revoke for "bob" cuts owner (Bob) + ALL collaborators (Charlie) -> 2 sockets!
+	revBobSB, err := SendControlCommand(context.Background(), sockPath, ControlRequest{
+		Action:     "revoke",
+		SandboxID:  "bob",
+		TTLSeconds: int64Ptr(180),
+		Reason:     "sandbox-wide cutoff",
+	})
+	if err != nil || !revBobSB.OK || revBobSB.ClosedConnections == nil || *revBobSB.ClosedConnections != 2 {
+		t.Fatalf("sandbox-only revoke bob = %+v, err=%v (want 2 closed)", revBobSB, err)
+	}
+	for _, pair := range []struct {
+		c  net.Conn
+		br *bufio.Reader
+	}{{bOwnConn, bOwnBR}, {cOnBobConn, cOnBobBR}} {
+		_ = pair.c.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if _, err := pair.br.ReadString('\n'); err == nil {
+			t.Fatal("expected owner & collaborator WS on bob to close on sandbox_id-only revoke")
+		}
+	}
+
+	// 3. Reload over control.sock AND SIGHUP preserve both wildcard rows.
+	reloadResp, err := SendControlCommand(context.Background(), sockPath, ControlRequest{Action: "reload"})
+	if err != nil || !reloadResp.OK || *reloadResp.ActiveRevocations != 2 {
+		t.Fatalf("reload after wildcard revokes = %+v, err=%v", reloadResp, err)
+	}
+	sighupDone := make(chan error, 1)
+	stopSIGHUP := ctrl1.InstallSIGHUPHandler(context.Background(), func(res ReloadResult, err error) {
+		if err != nil || res.ActiveRevocations != 2 {
+			sighupDone <- fmt.Errorf("unexpected sighup res=%+v err=%v", res, err)
+			return
+		}
+		sighupDone <- nil
+	})
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		stopSIGHUP()
+		t.Fatalf("kill SIGHUP: %v", err)
+	}
+	select {
+	case err := <-sighupDone:
+		stopSIGHUP()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		stopSIGHUP()
+		t.Fatal("timed out waiting for SIGHUP reload")
+	}
+
+	// 4. Full restart with fresh RevocationStore: both wildcard rows survive!
+	_ = ctrl1.Close()
+	_ = revStore1.Close()
+
+	revStore2 := openControlTestRevocationStore(t, revDBPath, f)
+	p2 := f.newProxy(t, nil, func(cfg *Config) {
+		cfg.RoutesPath = routesPath
+		cfg.RevocationStore = revStore2
+	})
+	if !p2.IsRevoked(context.Background(), aliceSub, "alice") || !p2.IsRevoked(context.Background(), aliceSub, "bob") {
+		t.Fatal("sub-only wildcard revocation did not survive restart across all benches")
+	}
+	if !p2.IsRevoked(context.Background(), bobSub, "bob") || !p2.IsRevoked(context.Background(), charlieSub, "bob") || !p2.IsRevoked(context.Background(), operatorSub, "bob") {
+		t.Fatal("sandbox_id-only wildcard revocation did not survive restart for owner and all collaborators")
+	}
+	// Charlie's own bench remains unaffected.
+	assertHTTPStatus(t, p2, f, charlieSub, http.StatusOK)
 }
 
 func TestControlReloadRoutesAndRevocationsFailClosedWithoutDroppingRevocations(t *testing.T) {
@@ -1256,7 +1599,7 @@ func TestControlSandboxRevocationFailClosedOnRoutesErrorAndAtomicTxRollback(t *t
 		t.Fatalf("expected persistence_failed on mid-tx abort, got %+v", txFailResp)
 	}
 
-	// Owner's row MUST have rolled back cleanly — zero partial rows committed.
+	// Owner's row MUST have rolled back cleanly — zero partial rows committed in SQLite.
 	revs, err = store.ListActiveRevocations(context.Background(), f.currentNow())
 	if err != nil {
 		t.Fatalf("ListActiveRevocations after rollback: %v", err)
@@ -1264,8 +1607,9 @@ func TestControlSandboxRevocationFailClosedOnRoutesErrorAndAtomicTxRollback(t *t
 	if len(revs) != 0 {
 		t.Fatalf("partial revocation rows leaked after transaction rollback: %+v", revs)
 	}
-	if p.IsRevoked(context.Background(), aliceSub, "alice") {
-		t.Fatal("rolled-back revocation must not mutate in-memory state")
+	// In-memory fail-closed revocation remains active even when SQLite persistence fails.
+	if !p.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected fail-closed in-memory revocation even on persistence rollback")
 	}
 
 	// 3. Canceled context fails closed immediately during sandbox revocation persistence.

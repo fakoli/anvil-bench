@@ -26,7 +26,7 @@ import (
 
 const (
 	// DefaultControlSocketPath is the default private Unix control socket path for bench-proxy.
-	DefaultControlSocketPath = "/run/anvil-bench/control.sock"
+	DefaultControlSocketPath = "/run/anvil-bench/proxy/control.sock"
 
 	// DefaultControlReadTimeout bounds how long control.sock waits to read a single command.
 	DefaultControlReadTimeout = 5 * time.Second
@@ -53,10 +53,10 @@ const (
 	maxControlActionLen            = 64
 	maxUnixSocketPathLen           = 107
 
-	acceptBackoffInitial     = 5 * time.Millisecond
-	acceptBackoffMax         = 1 * time.Second
-	busyRejectWriteTimeout   = 250 * time.Millisecond
-	canonicalSQLiteTimeFmt   = "2006-01-02T15:04:05.000000Z"
+	acceptBackoffInitial   = 5 * time.Millisecond
+	acceptBackoffMax       = 1 * time.Second
+	busyRejectWriteTimeout = 250 * time.Millisecond
+	canonicalSQLiteTimeFmt = "2006-01-02T15:04:05.000000Z"
 )
 
 var (
@@ -76,6 +76,7 @@ var (
 type ControlConfig struct {
 	SocketPath         string
 	Proxy              *Proxy
+	RevocationStore    *db.RevocationStore
 	Store              *db.Store
 	ReadTimeout        time.Duration
 	WriteTimeout       time.Duration
@@ -132,6 +133,7 @@ type ControlServer struct {
 	sockInfo           os.FileInfo
 	ln                 net.Listener
 	proxy              *Proxy
+	revStore           *db.RevocationStore
 	store              *db.Store
 	readTimeout        time.Duration
 	writeTimeout       time.Duration
@@ -191,6 +193,10 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 		maxCmds = defaultMaxCommandsPerConn
 	}
 
+	revStore := cfg.RevocationStore
+	if revStore == nil {
+		revStore = cfg.Proxy.revStore
+	}
 	store := cfg.Store
 	if store == nil {
 		store = cfg.Proxy.store
@@ -220,6 +226,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 		sockInfo:           sockInfo,
 		ln:                 ln,
 		proxy:              cfg.Proxy,
+		revStore:           revStore,
 		store:              store,
 		readTimeout:        readTimeout,
 		writeTimeout:       writeTimeout,
@@ -290,7 +297,7 @@ func (s *ControlServer) Reload(ctx context.Context) (ReloadResult, error) {
 	if s == nil || s.proxy == nil {
 		return ReloadResult{}, fmt.Errorf("%w: control server is nil", ErrInvalidConfig)
 	}
-	return ReloadProxy(ctx, s.proxy, s.store)
+	return reloadProxyStores(ctx, s.proxy, s.revStore, s.store)
 }
 
 // InstallSIGHUPHandler registers a SIGHUP handler invoking this control server's Reload
@@ -298,6 +305,9 @@ func (s *ControlServer) Reload(ctx context.Context) (ReloadResult, error) {
 func (s *ControlServer) InstallSIGHUPHandler(ctx context.Context, onReload func(ReloadResult, error)) func() {
 	if s == nil {
 		return func() {}
+	}
+	if s.revStore != nil {
+		return InstallSIGHUPHandlerWithRevocationStore(ctx, s.proxy, s.revStore, onReload)
 	}
 	return InstallSIGHUPHandler(ctx, s.proxy, s.store, onReload)
 }
@@ -601,36 +611,35 @@ func (s *ControlServer) handleRevoke(ctx context.Context, req ControlRequest) Co
 		}
 	}
 
-	if s.store == nil {
-		return ControlResponse{
-			OK:      false,
-			Action:  "revoke",
-			Error:   "store_unavailable",
-			Message: "revocation persistence store is not configured",
-		}
-	}
-
 	controlOpMu.Lock()
 	defer controlOpMu.Unlock()
 
-	// Persist into SQLite BEFORE acking ok: true or mutating live state (fail closed on write error).
-	if err := s.persistRevocation(ctx, revID, sub, sandboxID, expiresAt, reason); err != nil {
+	// Always cut matching live WebSockets and active HTTP request contexts AND
+	// enforce in-memory revocation immediately (fail closed), even if persistence fails.
+	// Entries remain marked local-only on persistence failure so reload/SIGHUP never
+	// re-admits a revoked principal or sandbox before TTL expiry.
+	closed, markPersisted := s.proxy.revokeUntilPending(sub, sandboxID, expiresAt, reason)
+
+	if s.revStore == nil && s.store == nil {
 		return ControlResponse{
-			OK:      false,
-			Action:  "revoke",
-			Error:   "persistence_failed",
-			Message: fmt.Sprintf("failed to persist revocation: %v", err),
+			OK:                false,
+			Action:            "revoke",
+			Error:             "store_unavailable",
+			Message:           "revocation persistence store is not configured",
+			ClosedConnections: intPtr(closed),
 		}
 	}
 
-	// Enforce immediately in memory and close ONLY matching live WebSockets.
-	remaining := expiresAt.Sub(s.proxy.now().UTC())
-	var closed int
-	if remaining > 0 {
-		closed = s.proxy.Revoke(sub, sandboxID, remaining, reason)
-	} else {
-		closed = s.proxy.conns.RevokeMatching(sub, sandboxID)
+	if err := s.persistRevocation(ctx, revID, sub, sandboxID, expiresAt, reason); err != nil {
+		return ControlResponse{
+			OK:                false,
+			Action:            "revoke",
+			Error:             "persistence_failed",
+			Message:           fmt.Sprintf("failed to persist revocation: %v", err),
+			ClosedConnections: intPtr(closed),
+		}
 	}
+	markPersisted()
 
 	return ControlResponse{
 		OK:                true,
@@ -649,6 +658,15 @@ func (s *ControlServer) persistRevocation(
 	expiresAt time.Time,
 	reason string,
 ) error {
+	if s.revStore != nil {
+		return s.revStore.AddRevocation(ctx, db.Revocation{
+			ID:        revID,
+			Sub:       sub,
+			SandboxID: sandboxID,
+			ExpiresAt: expiresAt,
+			Reason:    reason,
+		})
+	}
 	if sub != "" {
 		return s.store.AddRevocation(ctx, db.Revocation{
 			ID:        revID,
@@ -746,7 +764,7 @@ func (s *ControlServer) handleReload(ctx context.Context, req ControlRequest) Co
 		}
 	}
 
-	res, err := ReloadProxy(ctx, s.proxy, s.store)
+	res, err := reloadProxyStores(ctx, s.proxy, s.revStore, s.store)
 	if err != nil {
 		return ControlResponse{
 			OK:      false,
@@ -785,21 +803,40 @@ func (s *ControlServer) handleStatus(req ControlRequest) ControlResponse {
 }
 
 // ReloadProxy atomically reloads routes.json (via Proxy.ReloadRoutes when configured)
-// and reloads persisted SQLite revocations (via Proxy.LoadRevocations when store is configured).
+// and reloads persisted SQLite revocations (via Proxy.LoadRevocationStore or Proxy.LoadRevocations).
 // Existing in-memory revocations are never dropped if the SQLite query or route reload fails.
 func ReloadProxy(ctx context.Context, p *Proxy, store *db.Store) (ReloadResult, error) {
+	if p == nil {
+		return ReloadResult{}, fmt.Errorf("%w: Proxy is required", ErrInvalidConfig)
+	}
+	if store != nil {
+		return reloadProxyStores(ctx, p, nil, store)
+	}
+	return reloadProxyStores(ctx, p, p.revStore, p.store)
+}
+
+// ReloadProxyWithRevocationStore atomically reloads routes.json and bench-proxy's
+// standalone FK-free revocations.db store without dropping existing revocations on failure.
+func ReloadProxyWithRevocationStore(ctx context.Context, p *Proxy, revStore *db.RevocationStore) (ReloadResult, error) {
+	return reloadProxyStores(ctx, p, revStore, nil)
+}
+
+func reloadProxyStores(ctx context.Context, p *Proxy, revStore *db.RevocationStore, store *db.Store) (ReloadResult, error) {
 	if p == nil {
 		return ReloadResult{}, fmt.Errorf("%w: Proxy is required", ErrInvalidConfig)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if store == nil {
-		store = p.store
+	if revStore == nil && store == nil {
+		revStore = p.revStore
+		if revStore == nil {
+			store = p.store
+		}
 	}
 
 	hasRoutesPath := strings.TrimSpace(p.RoutesPath()) != ""
-	if !hasRoutesPath && store == nil {
+	if !hasRoutesPath && revStore == nil && store == nil {
 		return ReloadResult{}, fmt.Errorf("%w: neither routes path nor revocation store is configured", ErrInvalidConfig)
 	}
 
@@ -812,7 +849,12 @@ func ReloadProxy(ctx context.Context, p *Proxy, store *db.Store) (ReloadResult, 
 		closed   int
 	)
 
-	if store != nil {
+	if revStore != nil {
+		revErr = p.LoadRevocationStore(ctx, revStore)
+		if revErr == nil {
+			closed = p.enforceActiveRevocationsOnLiveConns()
+		}
+	} else if store != nil {
 		revErr = p.LoadRevocations(ctx, store)
 		if revErr == nil {
 			closed = p.enforceActiveRevocationsOnLiveConns()
@@ -844,6 +886,27 @@ func InstallSIGHUPHandler(
 	store *db.Store,
 	onReload func(ReloadResult, error),
 ) func() {
+	return installSIGHUPHandlerStores(ctx, p, nil, store, onReload)
+}
+
+// InstallSIGHUPHandlerWithRevocationStore registers an OS SIGHUP listener backed
+// by bench-proxy's standalone FK-free revocations.db store.
+func InstallSIGHUPHandlerWithRevocationStore(
+	ctx context.Context,
+	p *Proxy,
+	revStore *db.RevocationStore,
+	onReload func(ReloadResult, error),
+) func() {
+	return installSIGHUPHandlerStores(ctx, p, revStore, nil, onReload)
+}
+
+func installSIGHUPHandlerStores(
+	ctx context.Context,
+	p *Proxy,
+	revStore *db.RevocationStore,
+	store *db.Store,
+	onReload func(ReloadResult, error),
+) func() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -866,7 +929,7 @@ func InstallSIGHUPHandler(
 				return
 			case <-sigCh:
 				reloadCtx, cancel := context.WithTimeout(ctx, DefaultControlReloadTimeout)
-				res, err := ReloadProxy(reloadCtx, p, store)
+				res, err := reloadProxyStores(reloadCtx, p, revStore, store)
 				cancel()
 				if p != nil && p.logger != nil {
 					if err != nil {
@@ -999,6 +1062,7 @@ func (p *Proxy) enforceActiveRevocationsOnLiveConns() int {
 	closed := 0
 	for _, e := range active {
 		closed += p.conns.RevokeMatching(e.sub, e.sandboxID)
+		closed += p.httpStreams.RevokeMatching(e.sub, e.sandboxID)
 	}
 	return closed
 }
