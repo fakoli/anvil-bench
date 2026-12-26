@@ -931,23 +931,25 @@ func (p *Proxy) CloseActiveWebSockets() int {
 
 // ServeHTTP handles every incoming HTTP and WebSocket request from Anvil Connect.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	errW := wrapNegotiatingWriter(w, r)
+
 	// 1. Require exact public Host match before touching the replay cache.
 	if r.Host != p.publicHost {
-		writeProxyError(w, http.StatusUnauthorized, "invalid_host", "request host does not match configured public host")
+		writeProxyError(errW, http.StatusUnauthorized, "invalid_host", "request host does not match configured public host")
 		return
 	}
 
 	// 2. Validate canonical safe request target (reject //, \, \0, traversal encodings, non-origin-form).
 	rawTarget := extractRawRequestTarget(r)
 	if err := validateRequestTarget(rawTarget); err != nil {
-		writeProxyError(w, http.StatusBadRequest, "invalid_target", "unsafe request target")
+		writeProxyError(errW, http.StatusBadRequest, "invalid_target", "unsafe request target")
 		return
 	}
 
 	// 3. Require exactly one X-Anvil-Connect-Identity header and verify acai1.
 	acaiValues := r.Header.Values(crypto.ACAI1HeaderName)
 	if len(acaiValues) != 1 {
-		writeProxyError(w, http.StatusUnauthorized, "missing_identity", "missing or duplicate connect identity header")
+		writeProxyError(errW, http.StatusUnauthorized, "missing_identity", "missing or duplicate connect identity header")
 		return
 	}
 
@@ -959,11 +961,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, crypto.ErrReplayCacheFull) {
-			w.Header().Set("Retry-After", "5")
-			writeProxyError(w, http.StatusServiceUnavailable, "replay_cache_full", "identity replay protection temporarily saturated")
+			errW.Header().Set("Retry-After", "5")
+			writeProxyError(errW, http.StatusServiceUnavailable, "replay_cache_full", "identity replay protection temporarily saturated")
 			return
 		}
-		writeProxyError(w, http.StatusUnauthorized, "invalid_identity", "identity verification failed")
+		writeProxyError(errW, http.StatusUnauthorized, "invalid_identity", "identity verification failed")
 		return
 	}
 
@@ -973,41 +975,41 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Enforce global sub revocations immediately after identity verification.
 	if p.IsRevoked(r.Context(), claims.Sub, "") {
-		writeProxyError(w, http.StatusForbidden, "revoked", "session has been revoked")
+		writeProxyError(errW, http.StatusForbidden, "revoked", "session has been revoked")
 		return
 	}
 
 	// 6. Block direct unrelayed invite and legacy prefixes unconditionally.
 	if p.isBlockedPath(r.URL.Path) {
-		writeProxyError(w, http.StatusForbidden, "blocked_path", "direct path access is forbidden")
+		writeProxyError(errW, http.StatusForbidden, "blocked_path", "direct path access is forbidden")
 		return
 	}
 
 	// 7. Handle single-origin switching and invite join routes.
 	switch {
 	case r.URL.Path == RouteMine:
-		p.handleMine(w, r, claims)
+		p.handleMine(errW, r, claims)
 		return
 	case strings.HasPrefix(r.URL.Path, RouteSwitchPrefix):
-		p.handleSwitch(w, r, claims)
+		p.handleSwitch(errW, r, claims)
 		return
 	case strings.HasPrefix(r.URL.Path, RouteJoinPrefix):
-		p.handleJoin(w, r, claims)
+		p.handleJoin(errW, r, claims)
 		return
 	case r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/"):
-		writeProxyError(w, http.StatusNotFound, "unknown_control_route", "unknown proxy control route")
+		writeProxyError(errW, http.StatusNotFound, "unknown_control_route", "unknown proxy control route")
 		return
 	}
 
 	// 8. Check WebSocket / Upgrade classification before forwarding.
 	isWS, upgradeInvalid := classifyUpgrade(r)
 	if upgradeInvalid {
-		writeProxyError(w, http.StatusForbidden, "unsupported_upgrade", "unsupported upgrade protocol")
+		writeProxyError(errW, http.StatusForbidden, "unsupported_upgrade", "unsupported upgrade protocol")
 		return
 	}
 	if isWS {
 		if r.Method != http.MethodGet || !isAllowedWebSocketPath(r.URL.Path, p.wsPrefix) {
-			writeProxyError(w, http.StatusForbidden, "websocket_path_forbidden", "websocket upgrade not allowed on this path")
+			writeProxyError(errW, http.StatusForbidden, "websocket_path_forbidden", "websocket upgrade not allowed on this path")
 			return
 		}
 	}
@@ -1015,22 +1017,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 9. Resolve target bench (via __Host-roam-target or caller's own route).
 	table, routesErr := p.currentRoutes()
 	if routesErr != nil {
-		writeRoutesError(w, routesErr)
+		writeRoutesError(errW, routesErr)
 		return
 	}
 
-	targetRoute, handled := p.resolveTargetRoute(w, r, claims, table, isWS)
+	targetRoute, handled := p.resolveTargetRoute(errW, r, claims, table, isWS)
 	if handled {
 		return
 	}
 
 	// 10. Enforce per-route revocations, admin_only isolation, and redeem guards.
 	if p.IsRevoked(r.Context(), claims.Sub, targetRoute.SandboxID) {
-		writeProxyError(w, http.StatusForbidden, "revoked", "access to target bench is revoked")
+		writeProxyError(errW, http.StatusForbidden, "revoked", "access to target bench is revoked")
 		return
 	}
 	if !p.authorizeRoute(claims, targetRoute, r.URL.Path) {
-		writeProxyError(w, http.StatusForbidden, "forbidden", "caller is not authorized for target bench")
+		writeProxyError(errW, http.StatusForbidden, "forbidden", "caller is not authorized for target bench")
 		return
 	}
 
@@ -1043,7 +1045,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Role:      claims.Role,
 	})
 	if err != nil {
-		writeProxyError(w, http.StatusInternalServerError, "signing_error", "failed to sign bench identity assertion")
+		writeProxyError(errW, http.StatusInternalServerError, "signing_error", "failed to sign bench identity assertion")
 		return
 	}
 
@@ -1458,6 +1460,9 @@ func fallbackUsernameFromSub(sub string) string {
 }
 
 func writeProxyError(w http.ResponseWriter, status int, code, message string) {
+	if writeNegotiatedErrorHTML(w, status, code) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

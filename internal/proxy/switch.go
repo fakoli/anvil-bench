@@ -103,9 +103,9 @@ func (p *Proxy) handleMine(w http.ResponseWriter, r *http.Request, claims *crypt
 }
 
 func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is allowed")
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
+		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET and POST are allowed")
 		return
 	}
 	if isWS, invalid := classifyUpgrade(r); isWS || invalid {
@@ -114,7 +114,8 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 	}
 
 	sandboxID := strings.TrimPrefix(r.URL.Path, RouteSwitchPrefix)
-	if strings.Contains(sandboxID, "/") || !isSafeSandboxID(sandboxID) {
+	actionPath := RouteSwitchPrefix + sandboxID
+	if strings.Contains(sandboxID, "/") || !isSafeSandboxID(sandboxID) || !isSafeRelativePath(actionPath) {
 		writeProxyError(w, http.StatusBadRequest, "invalid_sandbox_id", "invalid target sandbox_id")
 		return
 	}
@@ -140,6 +141,21 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 		return
 	}
 
+	if r.Method == http.MethodPost {
+		if !isSameOriginPost(r, p.publicOrigin) {
+			writeProxyError(w, http.StatusForbidden, errCodeCrossSiteForbidden, "cross-site bench switch submission is forbidden")
+			return
+		}
+	} else if isCrossSiteRequest(r, p.publicOrigin) {
+		p.writeCrossSiteSwitchInterstitial(w, r, targetRoute, actionPath)
+		return
+	}
+
+	if !isSafeRelativePath(p.signInPrefix) {
+		writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe sign-in redirect path")
+		return
+	}
+
 	cookie, err := p.mintTargetCookie(claims, targetRoute.SandboxID)
 	if err != nil {
 		writeProxyError(w, http.StatusUnauthorized, "session_expired", "cannot mint target cookie for expired session")
@@ -151,9 +167,9 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 }
 
 func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is allowed")
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
+		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET and POST are allowed")
 		return
 	}
 	if isWS, invalid := classifyUpgrade(r); isWS || invalid {
@@ -168,7 +184,8 @@ func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypt
 		return
 	}
 	sandboxID, token := parts[0], parts[1]
-	if !isSafeSandboxID(sandboxID) || !isSafeInviteToken(token) {
+	actionPath := RouteJoinPrefix + sandboxID + "/" + token
+	if !isSafeSandboxID(sandboxID) || !isSafeInviteToken(token) || !isSafeRelativePath(actionPath) {
 		writeProxyError(w, http.StatusBadRequest, "invalid_join_params", "invalid sandbox_id or invite token")
 		return
 	}
@@ -202,13 +219,28 @@ func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypt
 		return
 	}
 
+	if r.Method == http.MethodPost {
+		if !isSameOriginPost(r, p.publicOrigin) {
+			writeProxyError(w, http.StatusForbidden, errCodeCrossSiteForbidden, "cross-site invite submission is forbidden")
+			return
+		}
+	} else if isCrossSiteRequest(r, p.publicOrigin) {
+		p.writeCrossSiteJoinInterstitial(w, r, targetRoute, actionPath)
+		return
+	}
+
+	redeemURL := redeemPath + "?token=" + url.QueryEscape(token)
+	if !isSafeRelativePath(redeemURL) {
+		writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe invite redirect path")
+		return
+	}
+
 	cookie, err := p.mintTargetCookie(claims, targetRoute.SandboxID)
 	if err != nil {
 		writeProxyError(w, http.StatusUnauthorized, "session_expired", "cannot mint target cookie for expired session")
 		return
 	}
 
-	redeemURL := strings.TrimRight(p.signInPrefix, "/") + "/redeem?token=" + url.QueryEscape(token)
 	http.SetCookie(w, cookie)
 	p.writeHandoffHTML(w, redeemURL, "Joining bench")
 }
