@@ -714,7 +714,10 @@ export function resolveRoleOverrides(
 }
 
 function encodeBoardIdSegment(segment: string): string {
-  return segment.replace(/%/g, "%25").replace(/:/g, "%3A");
+  return segment
+    .replace(/%/g, "%25")
+    .replace(/:/g, "%3A")
+    .replace(/~/g, "%7E");
 }
 
 /**
@@ -747,7 +750,8 @@ export function buildPrdBoardId(projectId: string, prdId: string): string {
     .slice(0, 24);
   const suffix = `~${digest}`;
   const prefixLen = MAX_BOARD_ID_LEN - suffix.length;
-  return `${candidate.slice(0, prefixLen)}${suffix}`;
+  const hashedBody = `prd-h:${encodedProject}:${encodedPrd}`;
+  return `${hashedBody.slice(0, prefixLen)}${suffix}`;
 }
 
 /**
@@ -1080,22 +1084,28 @@ export class RoleInheritanceRegistry {
       },
     );
 
-    const effectiveModel =
-      input.model !== undefined ? input.model : resolved.role.model;
-    if (effectiveModel !== null) {
-      assertModelAllowed(effectiveModel, policy, {
+    const modelToValidate =
+      input.model !== undefined
+        ? input.model
+        : resolved.role.model ?? policy.defaultModel;
+    if (modelToValidate !== null) {
+      assertModelAllowed(modelToValidate, policy, {
         budget: effectiveBudget,
         meteredOptIn: effectiveMeteredOptIn,
       });
     }
 
-    return this.#store.hireMember({
+    const hireInput: HireMemberInput = {
       ...input,
       roleSpec: resolved.role,
       workspaceMode: effectiveWorkspaceMode,
       budget: effectiveBudget,
-      model: effectiveModel,
       meteredOptIn: effectiveMeteredOptIn,
-    });
+    };
+    if (input.model === undefined) {
+      delete hireInput.model;
+    }
+
+    return this.#store.hireMember(hireInput);
   }
 }

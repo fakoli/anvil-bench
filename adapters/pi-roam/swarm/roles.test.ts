@@ -694,3 +694,63 @@ describe("roles.ts — R1 review regressions (F001, F002, F004, F005)", () => {
     assert.equal(registry.getProjectOverride("implementer"), undefined);
   });
 });
+
+describe("roles.ts — R2 review regressions (F001, F002)", () => {
+  it("R2-F001: truncated hashed PRD board IDs use prd-h: prefix and escape ~ so they never collide with unshortened prd: IDs", () => {
+    const longProj = "p".repeat(64);
+    const longPrd = "q".repeat(64);
+    const shortened = buildPrdBoardId(longProj, longPrd);
+    assert.ok(shortened.startsWith("prd-h:"));
+    assert.equal(shortened.length, 128);
+
+    // An ordinary ID containing a literal ~<24-hex> suffix keeps prd: prefix and escapes ~
+    const digestPart = shortened.slice(shortened.lastIndexOf("~") + 1);
+    const literalId = buildPrdBoardId(
+      "p".repeat(64),
+      `${"q".repeat(30)}~${digestPart}`,
+    );
+    assert.ok(literalId.startsWith("prd:"));
+    assert.ok(literalId.includes("%7E"));
+    assert.notEqual(shortened, literalId);
+  });
+
+  it("R2-F002: hireInheritedMember falls back to policy.defaultModel and validates budget when resolved role.model is null", () => {
+    const policy = {
+      ...createDefaultPolicyConfig(),
+      allowedProviders: ["anvil", "local-alt"],
+    };
+    const store = new SwarmStore({ policy });
+    const registry = new RoleInheritanceRegistry(store);
+    const { boardId } = registry.ensurePrdBoard({
+      projectId: "proj-demo",
+      prdId: "PRD-r2-f002",
+    });
+    assert.ok(boardId);
+
+    // Override role model to null ("defer to policy.defaultModel at hire time")
+    registry.setSwarmOverride(boardId, "implementer", { model: null });
+    assert.equal(registry.resolveRole("implementer", boardId).role.model, null);
+
+    // Omitting input.model must resolve to policy.defaultModel (not literal null)
+    const member = registry.hireInheritedMember({
+      boardId,
+      name: "impl-default-fallback",
+      roleId: "implementer",
+    });
+    assert.equal(member.model, "anvil/llm.primary");
+
+    // Passing a budget that excludes policy.defaultModel's provider must fail closed
+    assert.throws(
+      () =>
+        registry.hireInheritedMember({
+          boardId,
+          name: "impl-bad-budget",
+          roleId: "implementer",
+          budget: { allowedProviders: ["local-alt"] },
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "ROLE_PROVIDER_NOT_ALLOWED",
+    );
+  });
+});
