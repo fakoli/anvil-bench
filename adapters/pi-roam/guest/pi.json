@@ -4,9 +4,7 @@
   "plugins": {
     "allowDir": "/etc/pi/plugins",
     "required": [
-      "anvil.connect",
-      "anvil.pi-swarm",
-      "anvil.workbench"
+      "anvil.connect"
     ],
     "disabled": [
       "pi.radius",
