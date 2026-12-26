@@ -1,0 +1,246 @@
+/*
+ * Anvil Bench — Zero-Fork Pi Roam 1.11.0 Reskin (anvil.bench-shell)
+ * Vellum Drafting (daylight) & Blueprint Night semantic CSS overrides.
+ *
+ * Strictly self-hosted: zero external CDNs, zero external webfonts, zero inline <style>.
+ */
+
+:root,
+:root[data-anvil-theme="vellum"],
+.anvil-theme-vellum {
+  /* Anvil Bench Vellum Drafting daylight tokens (DESIGN.md) */
+  --anvil-prussian-frame: #0e1b2a;
+  --anvil-prussian-elevated: #152538;
+  --anvil-prussian-line: #273e59;
+  --anvil-prussian-ink: #e8eef5;
+  --anvil-prussian-muted: #93a7be;
+
+  --anvil-ground: #f0f4f8;
+  --anvil-plate: #fafcfe;
+  --anvil-alt: #e8eff6;
+  --anvil-hairline: #c2d2e2;
+  --anvil-strong: #94aec7;
+  --anvil-ink: #112031;
+  --anvil-ink-muted: #4b6178;
+
+  --anvil-drafting-red: #b83226;
+  --anvil-drafting-red-hover: #96271d;
+  --anvil-signal-teal: #0f766e;
+  --anvil-signal-amber: #a86408;
+  --anvil-signal-cobalt: #1d4ed8;
+  --anvil-focus-amber: #f5ad35;
+
+  /* Elanor semantic CSS variable overrides */
+  --semantic-color-bg-canvas: var(--anvil-ground);
+  --semantic-color-bg-primary: var(--anvil-ground);
+  --semantic-color-bg-secondary: var(--anvil-alt);
+  --semantic-color-bg-surface: var(--anvil-plate);
+  --semantic-color-bg-elevated: var(--anvil-plate);
+  --semantic-color-bg-frame: var(--anvil-prussian-frame);
+  --semantic-color-bg-frame-elevated: var(--anvil-prussian-elevated);
+
+  --semantic-color-text-primary: var(--anvil-ink);
+  --semantic-color-text-secondary: var(--anvil-ink-muted);
+  --semantic-color-text-muted: var(--anvil-ink-muted);
+  --semantic-color-text-on-frame: var(--anvil-prussian-ink);
+  --semantic-color-text-on-accent: var(--anvil-prussian-ink);
+  --semantic-color-text-on-danger: var(--anvil-plate);
+
+  --semantic-color-border-subtle: var(--anvil-hairline);
+  --semantic-color-border-default: var(--anvil-strong);
+  --semantic-color-border-strong: var(--anvil-prussian-line);
+
+  --semantic-color-accent-primary: var(--anvil-prussian-frame);
+  --semantic-color-accent-primary-hover: var(--anvil-prussian-elevated);
+  --semantic-color-accent-danger: var(--anvil-drafting-red);
+  --semantic-color-accent-danger-hover: var(--anvil-drafting-red-hover);
+
+  --semantic-color-status-success: var(--anvil-signal-teal);
+  --semantic-color-status-warning: var(--anvil-signal-amber);
+  --semantic-color-status-info: var(--anvil-signal-cobalt);
+  --semantic-color-status-error: var(--anvil-drafting-red);
+  --semantic-color-focus-ring: var(--anvil-focus-amber);
+
+  /* Typography & architectural geometry */
+  --semantic-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Liberation Sans", sans-serif;
+  --semantic-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --semantic-font-size-min: 12px;
+  --semantic-font-size-label: 12px;
+  --semantic-font-size-body: 13px;
+  --semantic-font-size-title: 14px;
+  --semantic-font-size-headline: 20px;
+
+  --semantic-radius-none: 0px;
+  --semantic-radius-sm: 0px;
+  --semantic-radius-md: 0px;
+  --semantic-radius-lg: 0px;
+  --semantic-radius-pill: 9999px;
+
+  color-scheme: light;
+}
+
+:root[data-anvil-theme="night"],
+.anvil-theme-night {
+  /* Anvil Bench Blueprint Night tokens (DESIGN.md) */
+  --anvil-prussian-frame: #09121d;
+  --anvil-prussian-elevated: #122133;
+  --anvil-prussian-line: #233b56;
+  --anvil-prussian-ink: #e8eef5;
+  --anvil-prussian-muted: #93a7be;
+
+  --anvil-ground: #0d1826;
+  --anvil-plate: #122133;
+  --anvil-alt: #172a40;
+  --anvil-hairline: #233b56;
+  --anvil-strong: #36577c;
+  --anvil-ink: #e8eef5;
+  --anvil-ink-muted: #93a7be;
+
+  --anvil-drafting-red: #f06558;
+  --anvil-drafting-red-hover: #f58176;
+  --anvil-signal-teal: #2dd4bf;
+  --anvil-signal-amber: #f5ad35;
+  --anvil-signal-cobalt: #60a5fa;
+  --anvil-focus-amber: #f5ad35;
+
+  --semantic-color-bg-canvas: var(--anvil-ground);
+  --semantic-color-bg-primary: var(--anvil-ground);
+  --semantic-color-bg-secondary: var(--anvil-alt);
+  --semantic-color-bg-surface: var(--anvil-plate);
+  --semantic-color-bg-elevated: var(--anvil-plate);
+  --semantic-color-bg-frame: var(--anvil-prussian-frame);
+  --semantic-color-bg-frame-elevated: var(--anvil-prussian-elevated);
+
+  --semantic-color-text-primary: var(--anvil-ink);
+  --semantic-color-text-secondary: var(--anvil-ink-muted);
+  --semantic-color-text-muted: var(--anvil-ink-muted);
+  --semantic-color-text-on-frame: var(--anvil-prussian-ink);
+  --semantic-color-text-on-accent: var(--anvil-prussian-ink);
+  --semantic-color-text-on-danger: var(--anvil-prussian-frame);
+
+  --semantic-color-border-subtle: var(--anvil-hairline);
+  --semantic-color-border-default: var(--anvil-strong);
+  --semantic-color-border-strong: var(--anvil-strong);
+
+  --semantic-color-accent-primary: var(--anvil-prussian-elevated);
+  --semantic-color-accent-primary-hover: var(--anvil-alt);
+  --semantic-color-accent-danger: var(--anvil-drafting-red);
+  --semantic-color-accent-danger-hover: var(--anvil-drafting-red-hover);
+
+  --semantic-color-status-success: var(--anvil-signal-teal);
+  --semantic-color-status-warning: var(--anvil-signal-amber);
+  --semantic-color-status-info: var(--anvil-signal-cobalt);
+  --semantic-color-status-error: var(--anvil-drafting-red);
+  --semantic-color-focus-ring: var(--anvil-focus-amber);
+
+  color-scheme: dark;
+}
+
+/* Base typography & contrast floor */
+html,
+body {
+  background-color: var(--semantic-color-bg-canvas);
+  color: var(--semantic-color-text-primary);
+  font-family: var(--semantic-font-sans);
+  font-size: var(--semantic-font-size-body);
+  line-height: 1.45;
+  overflow-x: clip;
+}
+
+small,
+caption,
+label,
+code,
+pre,
+kbd,
+samp,
+.anvil-mono {
+  font-size: var(--semantic-font-size-min);
+}
+
+code,
+pre,
+kbd,
+samp,
+.anvil-mono {
+  font-family: var(--semantic-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Architectural 0px drafting geometry */
+button,
+input,
+select,
+textarea,
+dialog,
+[role="dialog"],
+.anvil-surface,
+.anvil-card {
+  border-radius: var(--semantic-radius-none);
+}
+
+.anvil-status-dot {
+  border-radius: var(--semantic-radius-pill);
+}
+
+/* Interactive controls with explicit >= 4.5:1 :hover text contrast */
+button,
+.anvil-btn {
+  min-height: 44px;
+  font-size: var(--semantic-font-size-label);
+  font-weight: 650;
+  border: 1px solid var(--semantic-color-border-default);
+  background-color: var(--semantic-color-bg-surface);
+  color: var(--semantic-color-text-primary);
+}
+
+button:hover:not(:disabled),
+.anvil-btn:hover:not(:disabled) {
+  background-color: var(--semantic-color-bg-secondary);
+  color: var(--semantic-color-text-primary);
+}
+
+.anvil-btn-primary,
+button[data-variant="primary"] {
+  background-color: var(--semantic-color-accent-primary);
+  border-color: var(--semantic-color-accent-primary);
+  color: var(--semantic-color-text-on-accent);
+}
+
+.anvil-btn-primary:hover:not(:disabled),
+button[data-variant="primary"]:hover:not(:disabled) {
+  background-color: var(--semantic-color-accent-primary-hover);
+  border-color: var(--semantic-color-accent-primary-hover);
+  color: var(--semantic-color-text-on-accent);
+}
+
+.anvil-btn-danger,
+button[data-variant="danger"] {
+  background-color: var(--semantic-color-accent-danger);
+  border-color: var(--semantic-color-accent-danger);
+  color: var(--semantic-color-text-on-danger);
+}
+
+.anvil-btn-danger:hover:not(:disabled),
+button[data-variant="danger"]:hover:not(:disabled) {
+  background-color: var(--semantic-color-accent-danger-hover);
+  border-color: var(--semantic-color-accent-danger-hover);
+  color: var(--semantic-color-text-on-danger);
+}
+
+/* Unmistakable 3px amber keyboard focus ring */
+:focus-visible {
+  outline: 3px solid var(--semantic-color-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Instant state transitions under reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

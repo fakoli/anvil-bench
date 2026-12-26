@@ -1,0 +1,18 @@
+{
+  "name": "@anvil-bench/pi-roam-bench-shell",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-fork Pi Roam 1.11.0 reskin and origin-pinned postMessage bridge plugin (anvil.bench-shell)",
+  "main": "./web.tsx",
+  "exports": {
+    ".": "./web.tsx",
+    "./theme.css": "./theme.css"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test web.test.ts"
+  }
+}
