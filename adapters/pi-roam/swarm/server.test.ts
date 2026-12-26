@@ -1382,4 +1382,158 @@ describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and sn
     assert.ok(observedByHealthy.includes("member.updated"));
     assert.ok(listenerErrors.some((e) => e.type === "member.updated"));
   });
+
+  it("F11–F13 regressions: defaultModel rotation migrates fallback members, setMemberModel below limit clears fallbackActive, and async listener rejections are isolated", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const asyncErrors: Array<{ message: string; type: string }> = [];
+      const store = new SwarmStore({
+        policy: {
+          defaultModel: "anvil/llm.primary",
+          allowedProviders: ["anvil", "local-alt", "openrouter"],
+          meteredProviders: ["openrouter"],
+          requireOptInForMetered: true,
+          maxWorkers: 4,
+          defaultOnLimit: "fallback-local",
+        },
+        onListenerError: async (err, event) => {
+          asyncErrors.push({
+            message: err instanceof Error ? err.message : String(err),
+            type: event.type,
+          });
+          // Rejecting from onListenerError must also never escape as unhandledRejection
+          throw new Error("nested-error-handler-rejection");
+        },
+      });
+
+      store.putRole(
+        makeRole({
+          roleId: "metered-worker",
+          budget: {
+            allowedProviders: ["openrouter"],
+            maxTokens: 100,
+            onLimit: "fallback-local",
+          },
+        }),
+      );
+      store.putRole(
+        makeRole({
+          roleId: "local-worker",
+          budget: {
+            allowedProviders: ["anvil", "local-alt"],
+            maxTokens: 100,
+            onLimit: "fallback-local",
+          },
+        }),
+      );
+      store.createBoard({ boardId: "b-r2" });
+
+      // Member whose role budget ONLY allows "openrouter" falls back to "anvil/llm.primary"
+      store.hireMember({
+        boardId: "b-r2",
+        name: "fb-1",
+        roleId: "metered-worker",
+        model: "openrouter/model-a",
+        meteredOptIn: true,
+      });
+      const hit1 = store.recordUsage({
+        boardId: "b-r2",
+        memberName: "fb-1",
+        deltaTokens: 100,
+      });
+      assert.equal(hit1.member.fallbackActive, true);
+      assert.equal(hit1.member.model, "anvil/llm.primary");
+
+      // F11: rotating defaultModel migrates existing fallback member atomically even when
+      // role budget omits the fallback provider, and round-trips through snapshot cleanly
+      store.updatePolicy({ defaultModel: "local-alt/llm.v2" });
+      assert.equal(store.getMember("b-r2", "fb-1")?.model, "local-alt/llm.v2");
+      assert.equal(store.getMember("b-r2", "fb-1")?.fallbackActive, true);
+
+      const roundTripped = SwarmStore.fromSnapshot(
+        JSON.parse(JSON.stringify(store.exportSnapshot())),
+      );
+      assert.equal(
+        roundTripped.getMember("b-r2", "fb-1")?.model,
+        "local-alt/llm.v2",
+      );
+      assert.equal(roundTripped.getMember("b-r2", "fb-1")?.fallbackActive, true);
+
+      // F12: after raising budget above tokensUsed, explicitly selecting defaultModel clears fallbackActive
+      store.hireMember({
+        boardId: "b-r2",
+        name: "fb-2",
+        roleId: "local-worker",
+        model: "anvil/llm.secondary",
+      });
+      store.recordUsage({ boardId: "b-r2", memberName: "fb-2", deltaTokens: 100 });
+      assert.equal(store.getMember("b-r2", "fb-2")?.fallbackActive, true);
+      assert.equal(store.getMember("b-r2", "fb-2")?.model, "local-alt/llm.v2");
+
+      store.updateMemberBudget({
+        boardId: "b-r2",
+        memberName: "fb-2",
+        budget: { maxTokens: 500 },
+      });
+      const cleared = store.setMemberModel({
+        boardId: "b-r2",
+        memberName: "fb-2",
+        model: "local-alt/llm.v2",
+      });
+      assert.equal(cleared.model, "local-alt/llm.v2");
+      assert.equal(cleared.fallbackActive, false);
+
+      // And for fb-1 (whose budget omits local-alt), raising budget and explicitly selecting
+      // defaultModel rejects with ROLE_PROVIDER_NOT_ALLOWED instead of keeping the fallback exemption
+      store.updateMemberBudget({
+        boardId: "b-r2",
+        memberName: "fb-1",
+        budget: { maxTokens: 500 },
+      });
+      assert.throws(
+        () =>
+          store.setMemberModel({
+            boardId: "b-r2",
+            memberName: "fb-1",
+            model: "local-alt/llm.v2",
+          }),
+        (err: unknown) =>
+          err instanceof PolicyViolationError &&
+          err.code === "ROLE_PROVIDER_NOT_ALLOWED",
+      );
+
+      // F13: async listener returning rejected Promise is caught and routed to onListenerError
+      const observedAfterAsync: string[] = [];
+      store.subscribe(async () => {
+        throw new Error("async-listener-boom");
+      });
+      store.subscribe((ev) => {
+        observedAfterAsync.push(ev.type);
+      });
+
+      const post = store.postMessage({
+        boardId: "b-r2",
+        from: "operator",
+        body: "@fb-2 check status",
+      });
+      assert.equal(post.seq, store.getPosts("b-r2").at(-1)?.seq);
+      assert.ok(observedAfterAsync.includes("board.post"));
+
+      // Flush microtask + macrotask queues so any unhandledRejection would surface
+      await new Promise((resolveTick) => setTimeout(resolveTick, 10));
+      assert.equal(unhandled.length, 0);
+      assert.ok(
+        asyncErrors.some(
+          (e) => e.message === "async-listener-boom" && e.type === "board.post",
+        ),
+      );
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

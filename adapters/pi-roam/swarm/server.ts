@@ -89,7 +89,7 @@ export interface SwarmStoreOptions {
   policy?: PolicyConfig;
   roles?: readonly RoleSpec[];
   now?: () => number;
-  onListenerError?: (error: unknown, event: SwarmStoreEvent) => void;
+  onListenerError?: (error: unknown, event: SwarmStoreEvent) => void | Promise<void>;
 }
 
 export interface CreateBoardInput {
@@ -197,7 +197,33 @@ export type SwarmStoreEvent =
       alertPost: BoardPost;
     };
 
-export type SwarmStoreListener = (event: SwarmStoreEvent) => void;
+export type SwarmStoreListener = (event: SwarmStoreEvent) => void | Promise<void>;
+
+type StagedBudgetResult =
+  | {
+      member: SwarmMember;
+      effectiveLimit: number;
+      limitReached: boolean;
+      actionApplied: "none";
+      alertPost: null;
+      latchKey: null;
+    }
+  | {
+      member: SwarmMember;
+      effectiveLimit: number;
+      limitReached: true;
+      actionApplied: "pause" | "fallback-local";
+      alertPost: BoardPost;
+      latchKey: string;
+    };
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
 
 interface StoredBoard {
   board: SwarmBoard;
@@ -356,7 +382,7 @@ export class SwarmStore {
   #boards = new Map<string, StoredBoard>();
   #listeners = new Set<SwarmStoreListener>();
   #now: () => number;
-  #onListenerError?: (error: unknown, event: SwarmStoreEvent) => void;
+  #onListenerError?: (error: unknown, event: SwarmStoreEvent) => void | Promise<void>;
 
   constructor(options: SwarmStoreOptions = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -379,18 +405,33 @@ export class SwarmStore {
     };
   }
 
+  #reportListenerError(err: unknown, event: SwarmStoreEvent): void {
+    if (!this.#onListenerError) {
+      return;
+    }
+    try {
+      const result: unknown = this.#onListenerError(err, event);
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).catch(() => {
+          // Isolate async listener error handler rejections.
+        });
+      }
+    } catch {
+      // Isolate synchronous listener error handler failures.
+    }
+  }
+
   #emit(event: SwarmStoreEvent): void {
     for (const listener of [...this.#listeners]) {
       try {
-        listener(event);
-      } catch (err) {
-        if (this.#onListenerError) {
-          try {
-            this.#onListenerError(err, event);
-          } catch {
-            // Isolate listener error handler failures from committed state.
-          }
+        const result: unknown = listener(event);
+        if (isPromiseLike(result)) {
+          void Promise.resolve(result).catch((err: unknown) => {
+            this.#reportListenerError(err, event);
+          });
         }
+      } catch (err) {
+        this.#reportListenerError(err, event);
       }
     }
   }
@@ -405,6 +446,13 @@ export class SwarmStore {
 
   setPolicy(policy: PolicyConfig): ResolvedPolicyConfig {
     const resolved = assertPolicyEnforceable(policy);
+    const currentDefaultModel = this.#policy.defaultModel;
+    const defaultModelRotated = resolved.defaultModel !== currentDefaultModel;
+    const migratedFallbackMembers: Array<{
+      boardId: string;
+      entry: StoredBoard;
+      member: SwarmMember;
+    }> = [];
 
     for (const [boardId, entry] of this.#boards.entries()) {
       const activeWorkers = this.#countActiveWorkers(entry.board);
@@ -415,11 +463,17 @@ export class SwarmStore {
         );
       }
       for (const member of entry.board.members) {
+        const isCurrentFallback =
+          member.fallbackActive && member.model === currentDefaultModel;
+        if (isCurrentFallback) {
+          if (defaultModelRotated) {
+            migratedFallbackMembers.push({ boardId, entry, member });
+          }
+          continue;
+        }
         if (!member.archived && member.model !== null) {
-          const isFallbackLocal =
-            member.fallbackActive && member.model === resolved.defaultModel;
           assertModelAllowed(member.model, resolved, {
-            budget: isFallbackLocal ? undefined : member.budget,
+            budget: member.budget,
             meteredOptIn: entry.meteredOptInMembers.has(member.name),
           });
         }
@@ -427,8 +481,20 @@ export class SwarmStore {
     }
 
     this.#policy = clonePolicy(resolved);
+    for (const { entry, member } of migratedFallbackMembers) {
+      member.model = this.#policy.defaultModel;
+      entry.meteredOptInMembers.delete(member.name);
+    }
+
     const out = clonePolicy(this.#policy);
     this.#emit({ type: "policy.updated", policy: out });
+    for (const { boardId, member } of migratedFallbackMembers) {
+      this.#emit({
+        type: "member.updated",
+        boardId,
+        member: cloneMember(member),
+      });
+    }
     return clonePolicy(this.#policy);
   }
 
@@ -1024,9 +1090,7 @@ export class SwarmStore {
     }
 
     const nextFallbackActive =
-      input.model === this.#policy.defaultModel
-        ? overFallbackLimit || member.fallbackActive
-        : false;
+      overFallbackLimit && input.model === this.#policy.defaultModel;
 
     const nextCandidate: SwarmMember = {
       ...cloneMember(member),
@@ -1054,17 +1118,9 @@ export class SwarmStore {
 
   #stageBudgetGuardrail(
     entry: StoredBoard,
-    candidateMember: SwarmMember,
+    stagedMember: SwarmMember,
     at?: number,
-  ): {
-    member: SwarmMember;
-    effectiveLimit: number;
-    limitReached: boolean;
-    actionApplied: "none" | "pause" | "fallback-local";
-    alertPost: BoardPost | null;
-    latchKey: string | null;
-  } {
-    const stagedMember = cloneMember(candidateMember);
+  ): StagedBudgetResult {
     const limit = effectiveMaxTokens(stagedMember.budget, this.#policy);
     const limitReached = limit > 0 && stagedMember.tokensUsed >= limit;
     if (!limitReached) {
@@ -1132,14 +1188,7 @@ export class SwarmStore {
     boardId: string,
     entry: StoredBoard,
     member: SwarmMember,
-    staged: {
-      member: SwarmMember;
-      effectiveLimit: number;
-      limitReached: boolean;
-      actionApplied: "none" | "pause" | "fallback-local";
-      alertPost: BoardPost | null;
-      latchKey: string | null;
-    },
+    staged: StagedBudgetResult,
   ): void {
     member.budget = cloneBudget(staged.member.budget);
     member.tokensUsed = staged.member.tokensUsed;
@@ -1150,7 +1199,7 @@ export class SwarmStore {
       entry.meteredOptInMembers.delete(member.name);
     }
 
-    if (staged.alertPost !== null && staged.latchKey !== null) {
+    if (staged.alertPost !== null) {
       entry.board.posts.push(staged.alertPost);
       entry.budgetAlertLatches.add(staged.latchKey);
       this.#emit({
@@ -1158,16 +1207,14 @@ export class SwarmStore {
         boardId,
         post: clonePost(staged.alertPost),
       });
-      if (staged.actionApplied !== "none") {
-        this.#emit({
-          type: "member.budget_limit",
-          boardId,
-          member: cloneMember(member),
-          effectiveLimit: staged.effectiveLimit,
-          action: staged.actionApplied,
-          alertPost: clonePost(staged.alertPost),
-        });
-      }
+      this.#emit({
+        type: "member.budget_limit",
+        boardId,
+        member: cloneMember(member),
+        effectiveLimit: staged.effectiveLimit,
+        action: staged.actionApplied,
+        alertPost: clonePost(staged.alertPost),
+      });
     }
 
     this.#emit({
