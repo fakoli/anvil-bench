@@ -37,8 +37,8 @@ The working lab setup splits configuration across Connect manifests, Cloudflare 
 
 - R001: The `anvil-bench` binary exposes `init`, `validate`, `proxy`, `egress`, `api`, `provisioner`, `backup`, and `restore` subcommands with machine-readable `--json` output and non-zero exit codes on invalid input.
 - R002: Manifest loading rejects unknown fields, invalid port ranges, `localhost` URLs, missing required sections, and insecure `trust_cf_connecting_ip_on_loopback: true` when `edge.mode` is `direct-acme`.
-- R003: `anvil-bench init` runs an interactive step-by-step TUI supporting `--yes`, `--dry-run`, and `--json`, writing non-secret config to a conventional path and emitting secret-file references without printing secret values.
-- R004: `internal/crypto` verifies `acai1` HMAC-SHA256, signs and verifies Ed25519 `ari1`, and signs and verifies `__Host-roam-target` (`hrt1`) with constant-time comparison, bounded clock skew (`<= 5s`), and fail-closed bounded JTI replay caches returning saturation errors.
+- R003: `anvil-bench init` runs an interactive step-by-step TUI supporting `--yes`, `--dry-run`, and `--json`, defaulting `edge.mode` to `"cloudflare"` (with `"direct-acme"` selectable) and `identity.mode` to `"bundled-connect"` (with `"shared-connect"` supported), writing non-secret config to a conventional path and emitting secret-file references without printing secret values.
+- R004: `internal/crypto` verifies `acai1` HMAC-SHA256, signs and verifies Ed25519 `ari1`, and signs and verifies `__Host-roam-target` (`hrt1`) with constant-time comparison, bounded clock skew (`<= 5s`), and fail-closed bounded JTI replay caches (default capacity `50000` entries per service) returning saturation errors (`HTTP 503`).
 - R005: Control-plane SQLite WAL storage enforces foreign keys, immutable `principal_id` bindings, `principal_aliases` lookup for future IdP migrations, persisted revocations, append-only secret-scrubbed `audit_events`, and rejects unsafe WAL mounts (`virtiofs`, `nfs`, `cifs`, `9p`).
 - R006: Systemd deployment templates define four distinct OS users (`bench-proxy`, `bench-egress`, `bench-api`, `root` for `provisioner`), `IPAddressDeny=any` on `bench-proxy`, `InaccessiblePaths` isolating `bench-egress` from proxy and provisioner paths, and per-resource `0600` HMAC env files.
 
@@ -75,11 +75,11 @@ The working lab setup splits configuration across Connect manifests, Cloudflare 
 - Emit structured JSON logs with secret redaction across every subcommand.
 - Rollback restores previous binary and manifest snapshot without mutating existing `owners.json` or user volumes.
 
-## Open Questions
+## Decisions
 
-- Should `anvil-bench init` default to `edge.mode: "cloudflare"` or `edge.mode: "direct-acme"` for fresh single-host installs?
-- Should `identity.mode` default to `bundled-connect` for external adopters while supporting `shared-connect` on existing multi-app hosts?
-- Confirm maximum default JTI replay cache capacity per service (`16384` vs `50000` entries) before returning HTTP `503`.
+- D001: `anvil-bench init` defaults `edge.mode` to `"cloudflare"` (zero open inbound ports, hides host IP), with `"direct-acme"` selectable as a first-class option.
+- D002: `anvil-bench init` defaults `identity.mode` to `"bundled-connect"` for turnkey single-host installs, while supporting `"shared-connect"` on existing multi-app hosts.
+- D003: Default maximum JTI replay cache capacity per service is `50000` entries before returning fail-closed `ErrReplayCacheFull` (`HTTP 503`).
 
 ## Features
 
@@ -142,7 +142,7 @@ Parse and validate deployment manifests strictly against `contracts/bench-manife
 **Likely files:** internal/initcli/wizard.go, internal/initcli/wizard_test.go, internal/initcli/render.go
 **Dependencies:** T102
 
-Implement the step-by-step interactive TUI wizard supporting `--yes`, `--dry-run`, and `--json`, writing secret references only and refusing to overwrite an existing manifest unless `--force` is set.
+Implement the step-by-step interactive TUI wizard supporting `--yes`, `--dry-run`, and `--json`, defaulting `edge.mode` to `"cloudflare"` and `identity.mode` to `"bundled-connect"`, writing secret references only, and refusing to overwrite an existing manifest unless `--force` is set.
 
 **Acceptance criteria:**
 - When `init --yes --dry-run --json` runs in a clean temp directory, then it returns a schema-valid manifest, four rendered unit paths, and zero literal secrets.
@@ -158,7 +158,7 @@ Implement the step-by-step interactive TUI wizard supporting `--yes`, `--dry-run
 **Likely files:** internal/crypto/acai.go, internal/crypto/ari.go, internal/crypto/hrt.go, internal/crypto/replay.go, internal/crypto/crypto_test.go
 **Dependencies:** T101
 
-Implement constant-time HMAC-SHA256 `acai1` verification, Ed25519 `ari1` signing/verification, HMAC-SHA256 `hrt1` target-cookie signing/verification, consistent `<= 5s` clock skew, and bounded fail-closed JTI replay cache returning `ErrReplayCacheFull`.
+Implement constant-time HMAC-SHA256 `acai1` verification, Ed25519 `ari1` signing/verification, HMAC-SHA256 `hrt1` target-cookie signing/verification, consistent `<= 5s` clock skew, and bounded fail-closed JTI replay cache (default `50000` entries per service) returning `ErrReplayCacheFull`.
 
 **Acceptance criteria:**
 - When valid `acai1`, `ari1`, and `hrt1` tokens are verified inside TTL and skew bounds, then verification succeeds and records each `jti` once.

@@ -87,6 +87,13 @@ Even after backend layers are unified, fragmented portals, raw `/_anvil/*` URLs,
 - Record UI/admin actions in SQLite `audit_events` with actor principal and outcome.
 - Roll back to prior `anvil-bench` binary release without mutating `control.db` or user volumes.
 
+## Decisions
+
+- D001: Frontend stack is locked to React 19 + Vite + TypeScript compiled into deterministic `web/dist/` assets and embedded via Go `embed.FS`.
+- D002: Default post-login landing opens **Active Bench** immediately when `ready`, or transitions through inline 6-step SSE provisioning when cold/stopped/upgrading.
+- D003: Visual system is locked to **Vellum Drafting** daylight + paired **Blueprint Night** (`DESIGN.md`, `PRODUCT.md`, `.impeccable/design.json`).
+- D004: Runtime integration uses an origin-isolated embedded viewport (`https://runtime.bench.example.test`, `frame-ancestors https://bench.example.test`) over the 6-message `postMessage` `RuntimeBridgeMessage` contract (`docs/design/15-web-ui-and-runtime-shell-design.md`).
+
 ## Features
 
 ### F001: Authenticated Control API (`anvil-bench api`)

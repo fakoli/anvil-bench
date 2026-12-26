@@ -64,7 +64,10 @@
         "meteredProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
         "requireOptInForMetered": { "type": "boolean" },
         "maxWorkers": { "type": "integer", "minimum": 1, "maximum": 64 },
-        "defaultOnLimit": { "$ref": "#/$defs/BudgetLimitAction" }
+        "defaultOnLimit": { "$ref": "#/$defs/BudgetLimitAction" },
+        "defaultMaxTokens": { "type": "integer", "minimum": 0, "default": 200000 },
+        "monitorIntervalSeconds": { "type": "integer", "minimum": 30, "default": 300 },
+        "autoCreateBoardOnPrdInit": { "type": "boolean", "default": true }
       }
     },
     "SwarmMember": {

@@ -39,16 +39,16 @@ First-time customers adopting AI developer workbenches need structured multi-age
 
 - R001: Every guest and operator bench ships `/opt/anvil-rs/bin/anvil-rs` (`0755`, read-only), sets `ANVIL_RS_HOME=/sandbox/data/d/anvil-rs`, configures the 12-tool `anvil-rs` stdio MCP server, and exposes loopback-only `anvil-rs web` API v2.
 - R002: `anvil.swarm` defines `anvil.swarm.role`, `anvil.swarm.board`, and `anvil.swarm.policy` Chord Kinds strictly matching `contracts/swarm-board.v1.json`, supporting idempotent `requestId` posting, automatic `@mention` extraction, and role provenance tracking (`source: "anvil.state"`).
-- R003: The persistent bot worker extension injects role prompts exclusively into the target bot's system prompt via `section()`, enforces tool allowlists via `AgentKind.setTools`, manages per-bot git worktrees (`inherit` / `branch` / `share`) with safe merge-before-delete guards, and enforces `RoleBudget` (`pause` or `fallback-local` via `AgentKind.setModel`).
-- R004: `anvil.state` contributes standing inherited roles (`prd-lead`, `implementer`, `verifier`, `monitor`) at the Project Workspace Place so any swarm started there inherits them with editable field overrides.
-- R005: Swarm workers coordinate strictly through board-only `@mention` posts via a durable wakeup carrier (omitting direct `send` DMs), backed by a deterministic stall monitor and `board.jsonl` / `members.json` replay exporter.
+- R003: The persistent bot worker extension injects role prompts exclusively into the target bot's system prompt via `section()`, enforces tool allowlists via `AgentKind.setTools`, manages per-bot git worktrees (`inherit` / `branch` / `share`) with safe merge-before-delete guards, and enforces `RoleBudget` (default `200000` `maxTokens` per spawned bot on `anvil/llm.primary`, `pause` or `fallback-local` via `AgentKind.setModel`).
+- R004: `anvil.state` contributes standing inherited roles (`prd-lead`, `implementer`, `verifier`, `monitor`) at the Project Workspace Place with editable field overrides, and auto-creates a linked `SwarmBoard` whenever a user initializes a new PRD in a bench (zero bots auto-started until hired).
+- R005: Swarm workers coordinate strictly through board-only `@mention` posts via a durable wakeup carrier (omitting direct `send` DMs), backed by a deterministic stall `monitor` (configurable timer defaulting to `5` minutes / `300s` plus immediate wakeup on budget/stall events) and `board.jsonl` / `members.json` replay exporter.
 - R006: `internal/swarmbridge` proxies authorized user-scoped requests from `bench-api` to the bench's `anvil-rs web` API v2 and `anvil.swarm.board` SSE/POST endpoints (`/api/v1/me/state/*` and `/api/v1/me/swarms/*`), rejecting cross-tenant bench IDs fail closed.
 
 ## Architecture & Technical Constraints
 
 - All swarm board posts and member records conform strictly to `contracts/swarm-board.v1.json`.
 - Never read, write, or lock legacy Python `~/.anvil` or `.anvil` state.
-- `anvil.swarm.policy` defaults to `defaultModel: "anvil/llm.primary"`, `allowedProviders: ["anvil"]`, `requireOptInForMetered: true`, `maxWorkers: 4`, and `defaultOnLimit: "pause"`.
+- `anvil.swarm.policy` defaults to `defaultModel: "anvil/llm.primary"`, `allowedProviders: ["anvil"]`, `requireOptInForMetered: true`, `maxWorkers: 4`, `defaultOnLimit: "pause"`, `defaultMaxTokens: 200000`, `monitorIntervalSeconds: 300`, and `autoCreateBoardOnPrdInit: true`.
 - Cross-tenant requests in `internal/swarmbridge` must resolve the target loopback upstream solely from the verified `acai1` principal's owned or collaborated bench route.
 
 ## Edge Cases & Failure Modes
@@ -78,11 +78,11 @@ First-time customers adopting AI developer workbenches need structured multi-age
 - Roll back swarm plugin upgrades cleanly without deleting Chord SQLite boards or `$ANVIL_RS_HOME/events.jsonl`.
 - Keep `swarm_enabled` toggleable per manifest so operators can stage rollout incrementally.
 
-## Open Questions
+## Decisions
 
-- Should the default v1.0 per-role `maxTokens` cap for newly spawned bots be `200000` tokens or `0` (inherit policy-only) on local `anvil/llm.primary`?
-- Should `monitor` wake on a configurable timer (e.g., `5` minutes) or only on board stall events?
-- Confirm whether `anvil.state` should auto-create a default `SwarmBoard` whenever a user initializes a new PRD in a bench.
+- D001: Default v1.0 per-role `maxTokens` cap for newly spawned bots on local `anvil/llm.primary` is `200000` tokens (`onLimit: "pause"`, adjustable in the Control Room).
+- D002: `monitor` wakes on a configurable timer (default `5` minutes / `300` seconds) plus immediate wakeup on board budget/stall alerts.
+- D003: `anvil.state` auto-creates a linked `SwarmBoard` whenever a user initializes a new PRD in a bench (inherited role blueprints ready; zero bots auto-started until hired).
 
 ## Features
 
@@ -161,7 +161,7 @@ Wire `@earendil-works/pi-durable` role prompt `section()` injection, `AgentKind.
 **Likely files:** adapters/pi-roam/swarm/roles.ts, adapters/pi-roam/swarm/roles.test.ts
 **Dependencies:** T402
 
-Contribute standing `anvil.state` role blueprints at the Project Workspace Place with explicit provenance (`source: "anvil.state"`), read-only posture for `prd-lead`/`verifier`/`monitor`, and per-project/per-swarm field overrides.
+Contribute standing `anvil.state` role blueprints at the Project Workspace Place with explicit provenance (`source: "anvil.state"`), read-only posture for `prd-lead`/`verifier`/`monitor`, per-project/per-swarm field overrides, and automatic linked `SwarmBoard` creation when initializing a new PRD (zero bots auto-started until hired).
 
 **Acceptance criteria:**
 - When a swarm opens in an `anvil.state`-enabled workspace, then all four standing roles appear with `source: "anvil.state"` and correct tool allowlists.
@@ -177,7 +177,7 @@ Contribute standing `anvil.state` role blueprints at the Project Workspace Place
 **Likely files:** adapters/pi-roam/swarm/wake.ts, adapters/pi-roam/swarm/replay.ts, adapters/pi-roam/swarm/wake.test.ts
 **Dependencies:** T402, T403
 
-Dispatch board-only `@mention` posts into matching persistent bot conversations, suppress direct peer DMs, run deterministic stall detection, and export deterministic `board.jsonl` and `members.json` snapshots.
+Dispatch board-only `@mention` posts into matching persistent bot conversations, suppress direct peer DMs, run deterministic stall detection (configurable timer defaulting to `300s` plus immediate wakeup on budget/stall events), and export deterministic `board.jsonl` and `members.json` snapshots.
 
 **Acceptance criteria:**
 - When a post mentions `@verifier` or `@all`, then only targeted active non-paused members receive durable wakeup events with idempotent dedupe.

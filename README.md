@@ -40,11 +40,11 @@ flowchart LR
 
 | PRD | Phase | Rev | Status | Open Questions | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`bench-foundation`](prds/bench-foundation.md) | Phase 0 | `1` | `draft` | 3 | Go binary scaffold, `contracts/` validator, `anvil-bench init` TUI, canonical `acai1`/`ari1`/`hrt1`, 4-UID systemd units, SQLite WAL + `principal_aliases`. |
-| [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `3` | `draft` | 3 | `anvil-bench proxy`, dedicated-UID host-local `anvil-bench egress` (no `tailscaled`), Caddy renderer, optional Cloudflare / direct ACME, health probes. |
-| [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `2` | `draft` | 3 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + crash-consistent backups, `PiRoamRuntime` images, `anvil.connect`, Track A pairing. |
-| [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `2` | `draft` | 3 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}`, persistent bots + worktrees + budgets, `@mention` Agent Message Board, `internal/swarmbridge`. |
-| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `4` | `draft` | 0 | `anvil-bench api` + embedded `web/dist/` (**Vellum Drafting** / **Blueprint Night**), Active Bench/SSE, **State & Swarm Control Room**, Benches/Capabilities, Operator Console, `anvil.bench-shell` plugin, MVP gate. |
+| [`bench-foundation`](prds/bench-foundation.md) | Phase 0 | `2` | `draft` | 0 | Go binary scaffold, `contracts/` validator, `anvil-bench init` TUI (`cloudflare` + `bundled-connect` defaults), canonical `acai1`/`ari1`/`hrt1` (`50000` JTI cap), 4-UID systemd units, SQLite WAL + `principal_aliases`. |
+| [`bench-edge-and-egress`](prds/bench-edge-and-egress.md) | Phase 1 | `4` | `draft` | 0 | `anvil-bench proxy`, dedicated-UID UDS `anvil-bench egress` (`allow_direct_registries: false`, zero `tailscaled`), Caddy renderer, Cloudflare (`LoadCredential`-only) / direct ACME, health probes. |
+| [`bench-runtime-and-storage`](prds/bench-runtime-and-storage.md) | Phase 2 | `3` | `draft` | 0 | `SandboxBackend` + OpenShell v1, `anvil-bench provisioner`, `16 GiB` ext4 + mounted-tree `restic` default backups, `PiRoamRuntime` images, `anvil.connect`, opt-in Track A pairing. |
+| [`bench-state-and-swarm`](prds/bench-state-and-swarm.md) | Phase 3 | `3` | `draft` | 0 | Direct `anvil-rs` + 12 MCP tools, `anvil.swarm.{role,board,policy}` (`200k` default cap, `300s` monitor, auto-board on PRD init), persistent bots + worktrees + `@mention` board, `internal/swarmbridge`. |
+| [`bench-web-mvp`](prds/bench-web-mvp.md) | Phase 4 | `5` | `draft` | 0 | `anvil-bench api` + embedded `web/dist/` (**Vellum Drafting** / **Blueprint Night**), Active Bench/SSE, **State & Swarm Control Room**, Benches/Capabilities, Operator Console, `anvil.bench-shell` plugin, MVP gate. |
 
 ## Design Documents & Contracts
 

@@ -26,20 +26,20 @@
       "additionalProperties": false,
       "required": ["mode", "caddy_listen", "local_tunnel_enabled"],
       "properties": {
-        "mode": { "enum": ["cloudflare", "direct-acme"] },
+        "mode": { "enum": ["cloudflare", "direct-acme"], "default": "cloudflare" },
         "caddy_listen": { "type": "string", "minLength": 1 },
         "local_tunnel_enabled": { "type": "boolean" },
         "trust_cf_connecting_ip_on_loopback": { "type": "boolean" },
         "cloudflare": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["account_id", "zone_name", "tunnel_id", "ca_pool_path", "token_env"],
+          "required": ["account_id", "zone_name", "tunnel_id", "ca_pool_path", "token_credential_name"],
           "properties": {
             "account_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
             "zone_name": { "type": "string", "minLength": 3 },
             "tunnel_id": { "type": "string", "pattern": "^[0-9a-f-]{36}$" },
             "ca_pool_path": { "type": "string", "minLength": 1 },
-            "token_env": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,63}$" }
+            "token_credential_name": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,64}$" }
           }
         }
       }
@@ -49,7 +49,7 @@
       "additionalProperties": false,
       "required": ["mode", "connect_manifest_path", "auth_origin"],
       "properties": {
-        "mode": { "enum": ["shared-connect", "bundled-connect"] },
+        "mode": { "enum": ["shared-connect", "bundled-connect"], "default": "bundled-connect" },
         "connect_manifest_path": { "type": "string", "minLength": 1 },
         "auth_origin": { "type": "string", "pattern": "^https://[a-z0-9.-]+$" },
         "admin_host_principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" }
@@ -80,14 +80,14 @@
       "additionalProperties": false,
       "required": ["transport", "bind_addr", "allowed_ports", "allow_direct_registries"],
       "properties": {
-        "transport": { "enum": ["host-bridge", "unix-socket"] },
+        "transport": { "enum": ["host-bridge", "unix-socket"], "default": "unix-socket" },
         "bind_addr": { "type": "string", "minLength": 1 },
         "allowed_ports": {
           "type": "array",
           "items": { "type": "integer", "enum": [80, 443] },
           "minItems": 1
         },
-        "allow_direct_registries": { "type": "boolean" }
+        "allow_direct_registries": { "type": "boolean", "default": false }
       }
     },
     "runtime": {
@@ -121,7 +121,7 @@
       "required": ["enabled", "method", "schedule", "retention_days", "target_dir"],
       "properties": {
         "enabled": { "type": "boolean" },
-        "method": { "enum": ["xfs-reflink", "restic", "borg"] },
+        "method": { "enum": ["xfs-reflink", "restic", "borg"], "default": "restic" },
         "schedule": { "type": "string", "minLength": 1 },
         "retention_days": { "type": "integer", "minimum": 1, "maximum": 365 },
         "target_dir": { "type": "string", "minLength": 1 }

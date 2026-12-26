@@ -4,7 +4,7 @@
 
 ## Summary
 
-Implement Anvil Bench's complete edge ingress, zero-trust authenticating proxy (`anvil-bench proxy`), and host-local SSRF-hardened internet egress proxy (`anvil-bench egress`). Keep Caddy for Anvil Connect's two-UID `SO_PEERCRED` edge boundary and `h2c` normalization, enable `local_tunnel` by default to remove the four-hop Cloudflare boomerang, support optional direct ACME `:443` alongside Cloudflare Named Tunnels, and remove `tailscaled` from the same-host guest egress path.
+Implement Anvil Bench's complete edge ingress, zero-trust authenticating proxy (`anvil-bench proxy`), and host-local SSRF-hardened internet egress proxy (`anvil-bench egress`). Keep Caddy for Anvil Connect's two-UID `SO_PEERCRED` edge boundary and `h2c` normalization, enable `local_tunnel` by default to remove the four-hop Cloudflare boomerang, support optional direct ACME `:443` alongside Cloudflare Named Tunnels (tokens supplied exclusively via systemd `LoadCredential`), disable the 44-domain direct `tls: skip` allowlist completely, and route guest egress over a Unix-socket forwarder (UDS) + in-container loopback relay with zero `tailscaled` dependency.
 
 ## Problem Statement & Why Now
 
@@ -39,15 +39,18 @@ The live lab setup currently bounces all 17 tunnel connections through Cloudflar
 
 - R001: `anvil-bench proxy` verifies and strips `X-Anvil-Connect-Identity` (`acai1`), preserves public `Host`, mints 30-second Ed25519 `X-Anvil-Roam-Identity` (`ari1`), handles `/_anvil/mine`, `/_anvil/switch/<id>`, `/_anvil/join/<id>/<token>`, blocks direct `/_pi-roam/invite/` and `/_p4/`, strips upstream `Set-Cookie`, and triggers on-demand provisioning via `provision.sock` with HTTP `202` responses.
 - R002: `anvil-bench proxy` enforces `admin_only: true` strictly (`sub === owner_principal && role === "admin"`, invites disabled), persists active revocations in SQLite via `internal/db`, terminates matching live WebSockets via `control.sock`, and reloads `routes.json` on `SIGHUP`.
-- R003: `anvil-bench egress` runs on its own dedicated `bench-egress` UID over a host-local bridge or Unix socket (zero `tailscaled` dependency), validates non-empty `ALLOWED_PEER_IPS` (fail-closed), restricts destinations to ports `80` and `443`, validates every resolved A/AAAA record as public unicast, dials the validated IP literal directly, and brackets only literal IPv6 `Host` headers.
+- R003: `anvil-bench egress` runs on its own dedicated `bench-egress` UID defaulting to a Unix-socket forwarder (UDS) paired with an in-container loopback-to-UDS relay (optional `host-bridge` supported; zero `tailscaled` dependency), sets `allow_direct_registries: false` so 100% of guest public HTTP/HTTPS traffic traverses `anvil-bench egress`, validates non-empty `ALLOWED_PEER_IPS` when in bridge mode (fail-closed), restricts destinations to ports `80` and `443`, validates every resolved A/AAAA record as public unicast, dials the validated IP literal directly, and brackets only literal IPv6 `Host` headers.
 - R004: `internal/edge` renders hardened Caddy JSON (`admin.disabled: true`, `grace_period: 15s`, filtered JSON logs deleting sensitive headers/URIs, 23-header anti-spoof scrub, `h2c` vs HTTP/1.1 WebSocket split, `origin_proxy` `preserve_identity` gating) supporting both `cloudflare` (`provided` TLS on `127.0.0.1:19443`) and `direct-acme` (`:443`).
-- R005: Cloudflare publishing derives DNS CNAMEs and ingress rules from the unified manifest with verified `caPool` and `noTLSVerify: false`, preserves unrelated rules, keeps `http_status:404` catch-all last, supports `--retire-orphans`, and enables `local_tunnel: true` on colocated Connect deployments.
+- R005: Cloudflare publishing derives DNS CNAMEs and ingress rules from the unified manifest with verified `caPool` and `noTLSVerify: false`, supplies `cloudflared` tunnel tokens exclusively via systemd `LoadCredential` (`token_credential_name`, zero token exposure in `/proc/<pid>/cmdline` or env vars), preserves unrelated rules, keeps `http_status:404` catch-all last, supports `--retire-orphans`, and enables `local_tunnel: true` on colocated Connect deployments.
 - R006: `internal/health` reports live readiness for Cloudflare tunnel connectors, Caddy leaf cert expiry, Connect 24-hour gateway cert restart window, Authelia, `bench-proxy`, `bench-egress`, and `bench-provisioner`.
 
 ## Architecture & Technical Constraints
 
 - Keep `anvil-bench proxy` bound to loopback `127.0.0.1:18470` with `IPAddressDeny=any` / `IPAddressAllow=localhost`.
 - Never allow `bench-egress` to read `/etc/anvil-bench/proxy` or connect to `control.sock` or `provision.sock`.
+- Default `egress.transport` to `"unix-socket"` with an in-container loopback-to-UDS relay (avoiding bridge subnet allocation); keep `"host-bridge"` as an explicit opt-in transport.
+- Default `egress.allow_direct_registries` to `false` (disabling the 44-domain direct `tls: skip` allowlist completely).
+- Supply `cloudflared` tunnel tokens exclusively through systemd `LoadCredential` (`token_credential_name`); never pass tunnel tokens in CLI flags or environment variables.
 - In `direct-acme` mode, set `trust_cf_connecting_ip_on_loopback` to `false` so spoofed headers cannot poison anonymous rate-limit buckets.
 - Always keep `http.Handle` WebSocket upgrades restricted to the adapter-declared path prefix (e.g., `/chord`).
 
@@ -78,11 +81,11 @@ The live lab setup currently bounces all 17 tunnel connections through Cloudflar
 - Emit structured JSON logs with destination-port and deny-reason fields (never raw tokens, cookies, or query strings).
 - Rollback restores the prior Caddy/Connect manifest backup and leaves user volumes untouched.
 
-## Open Questions
+## Decisions
 
-- Should guest egress disable the 44-domain direct `tls: skip` allowlist entirely so 100% of public HTTP/HTTPS traffic traverses `anvil-bench egress`?
-- Which host-local bridge subnet (`172.30.0.0/24` vs Unix-socket forwarder) should be the default guest-to-`bench-egress` transport on fresh Linux hosts?
-- Should `anvil-bench edge` manage `cloudflared` tunnel tokens via systemd `LoadCredential` exclusively?
+- D001: Disable the 44-domain direct `tls: skip` allowlist entirely (`allow_direct_registries: false`) so 100% of guest public HTTP/HTTPS traffic traverses `anvil-bench egress` under uniform SSRF enforcement and logging.
+- D002: Default guest-to-`bench-egress` transport is a Unix-socket forwarder (UDS) paired with an in-container loopback-to-UDS relay (avoiding host bridge subnet allocation and `tailscaled`), with `host-bridge` remaining an optional transport.
+- D003: `anvil-bench edge` supplies `cloudflared` tunnel tokens exclusively via systemd `LoadCredential` (`0600` root-owned credential file; zero token exposure in `/proc/<pid>/cmdline` or environment variables).
 
 ## Features
 
@@ -145,7 +148,7 @@ Add the `0600` Unix control socket supporting targeted `revoke` (`sub` / `sandbo
 **Likely files:** internal/egress/proxy.go, internal/egress/filter.go, internal/egress/egress_test.go
 **Dependencies:** None
 
-Build the HTTP and `CONNECT` egress proxy binding a host-local bridge or Unix socket (zero `tailscaled` dependency), failing closed on empty `ALLOWED_PEER_IPS`, allowing only ports `80`/`443`, validating every resolved A/AAAA IP as public unicast, dialing the validated IP directly, and bracketing only literal IPv6 `Host` headers.
+Build the HTTP and `CONNECT` egress proxy defaulting to Unix-socket (UDS) transport with an in-container loopback-to-UDS relay (optional `host-bridge` supported; zero `tailscaled` dependency), enforcing `allow_direct_registries: false`, failing closed on empty `ALLOWED_PEER_IPS` in bridge mode, allowing only ports `80`/`443`, validating every resolved A/AAAA IP as public unicast, dialing the validated IP directly, and bracketing only literal IPv6 `Host` headers.
 
 **Acceptance criteria:**
 - When a permitted peer fetches a public HTTP/HTTPS target, then DNS validates all records and dials the validated IP with a properly formatted `Host` header (never bracketing DNS hostnames).
@@ -177,7 +180,7 @@ Render deterministic Caddy JSON with `admin.disabled: true`, `grace_period: 15s`
 **Likely files:** internal/edge/cloudflare.go, internal/edge/local_tunnel.go, internal/edge/cloudflare_test.go, deploy/cloudflare/README.md
 **Dependencies:** T204
 
-Derive DNS CNAMEs and tunnel ingress rules from the unified manifest (`caPool`, `noTLSVerify: false`, `originServerName`, preserving unrelated rules, `http_status:404` catch-all last, `--retire-orphans`), and emit colocated Connect configs with `local_tunnel: true`.
+Derive DNS CNAMEs and tunnel ingress rules from the unified manifest (`caPool`, `noTLSVerify: false`, `originServerName`, systemd `LoadCredential` via `token_credential_name`, preserving unrelated rules, `http_status:404` catch-all last, `--retire-orphans`), and emit colocated Connect configs with `local_tunnel: true`.
 
 **Acceptance criteria:**
 - When a host is added or removed against a fixture Cloudflare state, then unrelated ingress rules are preserved, `http_status:404` stays last, and removed hosts retire only with `--retire-orphans`.

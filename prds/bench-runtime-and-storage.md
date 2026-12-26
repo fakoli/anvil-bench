@@ -4,7 +4,7 @@
 
 ## Summary
 
-Implement the `SandboxBackend` abstraction (OpenShell v1 driver), the privilege-dropping `anvil-bench provisioner` daemon, the `16 GiB / 524,288`-inode persistent `ext4` volume manager with crash-consistent backups (`fsfreeze` + XFS reflink or mounted-tree `restic`), the digest-pinned `PiRoamRuntime` two-layer guest image stack (Node `v26.15.1`, Rust, Zig, Pixi, Headless Chrome, `uv`, `gh`), the root-owned `anvil.connect` Ed25519 verifier plugin, and Track A host-native operator pairing.
+Implement the `SandboxBackend` abstraction (OpenShell v1 driver), the privilege-dropping `anvil-bench provisioner` daemon, the `16 GiB / 524,288`-inode persistent `ext4` volume manager with crash-consistent backups (defaulting to **mounted-tree `restic`** for encrypted deduplicated snapshots, with optional `fsfreeze` + XFS reflink local snapshots), the digest-pinned `PiRoamRuntime` two-layer guest image stack (Node `v26.15.1`, Rust, Zig, Pixi, Headless Chrome, `uv`, `gh`, loopback-to-UDS egress relay), the root-owned `anvil.connect` Ed25519 verifier plugin, and opt-in Track A host-native operator pairing.
 
 ## Problem Statement & Why Now
 
@@ -19,9 +19,9 @@ Live guest provisioning is currently duplicated verbatim across 1,104 lines of A
 
 - Abstract sandbox execution behind `SandboxBackend` with an OpenShell v1 implementation enforcing resource ceilings, L7 credential injection, and 19-character workspace hashing.
 - Run one authoritative `anvil-bench provisioner` reconciling Connect grants every 60 seconds and handling instant first-visit `provision.sock` requests with strict privilege drop.
-- Manage `16 GiB / 524,288`-inode persistent `ext4` volumes with durable `owners.json` custody, retired `.mount` cleanup, and crash-consistent backups (`fsfreeze` + XFS reflink or mounted-tree `restic`).
+- Manage `16 GiB / 524,288`-inode persistent `ext4` volumes with durable `owners.json` custody, retired `.mount` cleanup, and crash-consistent backups defaulting to mounted-tree `restic` (optional `fsfreeze` + XFS reflink supported).
 - Build digest-pinned two-layer `PiRoamRuntime` guest images plus immutable `/etc/pi/` policies and root-owned `anvil.connect` Ed25519 verification.
-- Pair a designated operator `admin` principal to a host-native Track A bench (`admin_only: true`) without counting against guest capacity.
+- Support opt-in pairing of a designated operator `admin` principal (`identity.admin_host_principal`) to a host-native Track A bench (`admin_only: true`) without counting against guest capacity.
 
 ## Non-Goals
 
@@ -40,9 +40,9 @@ Live guest provisioning is currently duplicated verbatim across 1,104 lines of A
 - R001: `internal/sandbox` defines `SandboxBackend` (`Ensure`, `Start`, `Stop`, `Upgrade`, `Inspect`, `AttachProvider`, `Exec`) and ships the OpenShell v1 driver enforcing `2` CPU, `4 GiB` RAM, `0` swap, `256` supervisor PIDs, zero GPU, zero host bind mounts, deterministic `<= 19`-char workspace names (`g-<sha256[:12]>`), and L7 `rest`/`enforce` credential injection.
 - R002: `anvil-bench provisioner` reconciles Connect grants every 60 seconds and serves `0660 root:bench-proxy` `provision.sock` (`ensure` re-verifying against Connect's roster), drops root privileges to runtime UID `1000` for `openshell`/`systemctl --user`/router-key commands, enforces single-flight locking, `max_sandboxes`, `24 GiB` `/data` floor, and `owners.json` non-reassignment.
 - R003: Grant revocation cuts active sessions via `control.sock`, stops the forward unit and sandbox, removes the route, and reloads `bench-proxy` while preserving the `16 GiB` volume and durable ownership record. Base-image/policy upgrades run only via explicit `--upgrade-existing`.
-- R004: `internal/storage` creates `16 GiB / 524,288`-inode loop-backed `ext4` volumes (`nosuid,nodev`), cleans verified-retired `.mount` units only, and executes crash-consistent backups (`fsfreeze -f` + XFS `cp --reflink=always` + `fsfreeze -u` or mounted-tree `restic`/`borg`—never raw copies of live mounted `.ext4` files) with isolated restore verification.
-- R005: `adapters/pi-roam/guest/` defines digest-pinned Layer 1 toolchain (`ubuntu:26.04`, Rust `1.101.0`, Zig `0.17.1`, Pixi `v0.87.0`, Headless Chrome `159.0.8154.112`, C/C++/Python/CLI tools) and `--network=none` Layer 2 runtime (Node `v26.15.1`, `pi-roam 1.11.0`, `uv 0.12.10`, `gh 2.100.0`, `PI_ROAM_MODEL_CATALOG=disabled`, short XDG paths, persistent `/sandbox/data` env vars, immutable `/etc/pi/`).
-- R006: `adapters/pi-roam/plugin/` verifies Ed25519 `ari1` against `/etc/pi/roam-proxy.pub` and `/etc/pi/sandbox.json`, rejects uninvited callers (`403`, `makes: "none"`), enforces `admin_only: true` on Track A host-native operator pairing, and disables invites on Track A.
+- R004: `internal/storage` creates `16 GiB / 524,288`-inode loop-backed `ext4` volumes (`nosuid,nodev`) as the default customer tier, cleans verified-retired `.mount` units only, and executes crash-consistent backups defaulting to mounted-tree `restic` (encrypted, deduplicated, off-host ready; optional `fsfreeze -f` + XFS `cp --reflink=always` + `fsfreeze -u` supported—never raw copies of live mounted `.ext4` files) with isolated restore verification.
+- R005: `adapters/pi-roam/guest/` defines digest-pinned Layer 1 toolchain (`ubuntu:26.04`, Rust `1.101.0`, Zig `0.17.1`, Pixi `v0.87.0`, Headless Chrome `159.0.8154.112`, C/C++/Python/CLI tools) and `--network=none` Layer 2 runtime (Node `v26.15.1`, `pi-roam 1.11.0`, `uv 0.12.10`, `gh 2.100.0`, `PI_ROAM_MODEL_CATALOG=disabled`, short XDG paths, persistent `/sandbox/data` env vars, in-container loopback-to-UDS egress relay targeting `127.0.0.1` with `allow_direct_registries: false`, immutable `/etc/pi/`).
+- R006: `adapters/pi-roam/plugin/` verifies Ed25519 `ari1` against `/etc/pi/roam-proxy.pub` and `/etc/pi/sandbox.json`, rejects uninvited callers (`403`, `makes: "none"`), enforces `admin_only: true` on opt-in Track A host-native operator pairing (`identity.admin_host_principal`), and disables invites on Track A.
 
 ## Architecture & Technical Constraints
 
@@ -77,11 +77,11 @@ Live guest provisioning is currently duplicated verbatim across 1,104 lines of A
 - Run scheduled backup timer daily with automated retention and periodic isolated restore verification.
 - Rollback on image upgrade preserves `/sandbox/data` and reverts only the container image tag.
 
-## Open Questions
+## Decisions
 
-- Should the default guest backup method on XFS hosts be `xfs-reflink` (`fsfreeze` + `cp --reflink=always`) or mounted-tree `restic` for deduplicated off-host replication?
-- Should guest `volume_size_bytes` remain `16 GiB` / `524,288` inodes as the v1.0 default customer tier?
-- Should `Track A` operator pairing be enabled by default or opt-in via `identity.admin_host_principal`?
+- D001: Default guest volume backup method is mounted-tree `restic` (encrypted, deduplicated snapshots ready for off-host replication), with optional `fsfreeze` + XFS reflink local snapshots supported and raw copies of live mounted `.ext4` images strictly forbidden fail-closed.
+- D002: Default v1.0 guest customer tier remains `16 GiB / 524,288` inodes.
+- D003: Track A host-native operator pairing (`admin_only: true`) is opt-in via `identity.admin_host_principal` so fresh installs start every user in an isolated Track B guest bench unless explicitly configured.
 
 ## Features
 
@@ -144,7 +144,7 @@ Implement the 60-second grant reconciler, single-flight `provision.sock` handler
 **Likely files:** internal/storage/volume.go, internal/storage/backup.go, internal/storage/storage_test.go, deploy/systemd/anvil-bench-backup.timer
 **Dependencies:** None
 
-Implement idempotent `16 GiB / 524,288`-inode `ext4` creation, `owners.json` custody checks, verified-retired `.mount` pruning, and crash-consistent backup/restore (`fsfreeze -f` + XFS `cp --reflink=always` + guaranteed `fsfreeze -u` or mounted-tree `restic`/`borg`).
+Implement idempotent `16 GiB / 524,288`-inode `ext4` creation, `owners.json` custody checks, verified-retired `.mount` pruning, and crash-consistent backup/restore defaulting to mounted-tree `restic` (with optional `fsfreeze -f` + XFS `cp --reflink=always` + guaranteed `fsfreeze -u` supported).
 
 **Acceptance criteria:**
 - When a backup runs on a volume fixture, then `fsfreeze` unfreezes even if copying fails, records `backup_snapshots`, and restores cleanly into an isolated verification path.
@@ -160,7 +160,7 @@ Implement idempotent `16 GiB / 524,288`-inode `ext4` creation, `owners.json` cus
 **Likely files:** adapters/pi-roam/guest/Dockerfile.toolchain, adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/policy.yaml, adapters/pi-roam/guest/pi.json, adapters/pi-roam/guest/models.json, adapters/pi-roam/guest/mcp.json
 **Dependencies:** None
 
-Move and parameterize the two-layer guest image stack (Node `v26.15.1`, Rust `1.101.0`, Zig `0.17.1`, Pixi `v0.87.0`, Headless Chrome `159.0.8154.112`, `uv 0.12.10`, `gh 2.100.0`, `PI_ROAM_MODEL_CATALOG=disabled`, persistent `/sandbox/data` env vars, host-local egress/router placeholders, immutable `/etc/pi/`).
+Move and parameterize the two-layer guest image stack (Node `v26.15.1`, Rust `1.101.0`, Zig `0.17.1`, Pixi `v0.87.0`, Headless Chrome `159.0.8154.112`, `uv 0.12.10`, `gh 2.100.0`, `PI_ROAM_MODEL_CATALOG=disabled`, persistent `/sandbox/data` env vars, in-container loopback-to-UDS egress relay with `allow_direct_registries: false`, host-local router placeholders, immutable `/etc/pi/`).
 
 **Acceptance criteria:**
 - When static guest image contract checks run, then every downloaded archive has a pinned SHA-256, `Dockerfile` sets `PI_ROAM_MODEL_CATALOG=disabled`, and `/etc/pi/models.json` and `mcp.json` contain env placeholders only.
@@ -192,7 +192,7 @@ Package the root-owned `anvil.connect` plugin verifying Ed25519 `ari1` against `
 **Likely files:** adapters/pi-roam/operator/install.py, adapters/pi-roam/operator/anvil-bench-operator.service, adapters/pi-roam/operator/test_install.py
 **Dependencies:** T302, T305
 
-Package the optional Track A isolated Node `v26.15.1` operator bench setup with `admin_only: true` Connect routing, leaving host default Node `v24.20.0` untouched and excluding Track A from `max_sandboxes`.
+Package the opt-in Track A isolated Node `v26.15.1` operator bench setup (activated via `identity.admin_host_principal`) with `admin_only: true` Connect routing, leaving host default Node `v24.20.0` untouched and excluding Track A from `max_sandboxes`.
 
 **Acceptance criteria:**
 - When `install.py --dry-run` renders the operator config, then `sandbox.json` sets `"admin_only": true`, `PI_ROAM_MODEL_CATALOG=disabled`, and binds loopback `127.0.0.1:8799`.
