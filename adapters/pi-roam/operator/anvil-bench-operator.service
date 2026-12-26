@@ -14,6 +14,7 @@ Group=anvil-operator
 # Excluded from guest max_sandboxes capacity; Connect route enforces admin_only: true.
 # Zero literal secrets and zero shared gateway.env files are loaded here.
 Environment=PATH=/opt/anvil-bench/node-v26.15.1/bin:/opt/anvil-bench/pi-roam-1.11.0/bin:/usr/bin:/bin
+Environment=HOME=/var/lib/anvil-bench/operator
 Environment=PI_ROAM_MODEL_CATALOG=disabled
 Environment=PI_ROAM_HOST=127.0.0.1
 Environment=PI_ROAM_PORT=8799
@@ -21,10 +22,20 @@ Environment=ANVIL_BENCH_TRACK=track-a
 Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH=/etc/anvil-bench/operator/sandbox.json
 Environment=ANVIL_CONNECT_PUBKEY_PATH=/etc/pi/roam-proxy.pub
 Environment=ANVIL_BENCH_PUBLIC_ORIGIN=https://bench.example.test
+Environment=ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress/egress.sock
+Environment=ANVIL_STATE_SOCKET=/run/anvil-bench/operator/state.sock
+Environment=ANVIL_SWARM_SOCKET=/run/anvil-bench/operator/swarm.sock
 
 ExecStart=/opt/anvil-bench/node-v26.15.1/bin/node /opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam server --host 127.0.0.1 --port 8799
 Restart=on-failure
 RestartSec=2s
+
+# Writable operator state and singleton Track A UDS runtime directories under ProtectSystem=strict.
+StateDirectory=anvil-bench/operator
+StateDirectoryMode=0750
+RuntimeDirectory=anvil-bench/operator
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 
 # Loopback-only network isolation (127.0.0.1:8799).
 IPAddressDeny=any
@@ -53,6 +64,7 @@ UMask=0077
 
 # Read-only access to operator sandbox config and isolated Node v26.15.1 runtime.
 ReadOnlyPaths=/etc/anvil-bench/operator /opt/anvil-bench/node-v26.15.1 /opt/anvil-bench/pi-roam-1.11.0
+ReadWritePaths=/var/lib/anvil-bench/operator /run/anvil-bench/operator -/run/anvil-bench/egress
 InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/api /etc/anvil-bench/provisioner /run/anvil-bench/proxy /run/anvil-bench/provisioner
 
 [Install]

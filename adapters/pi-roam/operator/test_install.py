@@ -47,6 +47,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc = _run_cli(
                 "--dry-run",
                 "--json",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--username",
@@ -206,6 +208,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         proc_other = _run_cli(
             "--dry-run",
             "--json",
+            "--admin-host-principal",
+            VALID_OPERATOR_PRINCIPAL,
             "--principal",
             VALID_OPERATOR_PRINCIPAL,
             "--role",
@@ -245,6 +249,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                 proc = _run_cli(
                     "--dry-run",
                     "--json",
+                    "--admin-host-principal",
+                    VALID_OPERATOR_PRINCIPAL,
                     "--principal",
                     VALID_OPERATOR_PRINCIPAL,
                     "--public-origin",
@@ -298,6 +304,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                 proc = _run_cli(
                     "--dry-run",
                     "--json",
+                    "--admin-host-principal",
+                    VALID_OPERATOR_PRINCIPAL,
                     "--principal",
                     VALID_OPERATOR_PRINCIPAL,
                     "--output-dir",
@@ -322,6 +330,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                 proc = _run_cli(
                     "--dry-run",
                     "--json",
+                    "--admin-host-principal",
+                    VALID_OPERATOR_PRINCIPAL,
                     "--principal",
                     VALID_OPERATOR_PRINCIPAL,
                     "--node-bin",
@@ -334,6 +344,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         proc_ok = _run_cli(
             "--dry-run",
             "--json",
+            "--admin-host-principal",
+            VALID_OPERATOR_PRINCIPAL,
             "--principal",
             VALID_OPERATOR_PRINCIPAL,
             "--node-bin",
@@ -351,6 +363,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             # First install writes all 3 files
             proc1 = _run_cli(
                 "--json",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--username",
@@ -380,6 +394,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             # Second install without --force MUST fail closed and leave files untouched
             proc2 = _run_cli(
                 "--json",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--username",
@@ -400,6 +416,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc3 = _run_cli(
                 "--json",
                 "--force",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--username",
@@ -427,6 +445,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc_dir = _run_cli(
                 "--json",
                 "--force",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--output-dir",
@@ -440,6 +460,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc_nested = _run_cli(
                 "--json",
                 "--force",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--output-dir",
@@ -455,6 +477,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc_existing_nested = _run_cli(
                 "--json",
                 "--force",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--output-dir",
@@ -474,6 +498,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             proc_file = _run_cli(
                 "--json",
                 "--force",
+                "--admin-host-principal",
+                VALID_OPERATOR_PRINCIPAL,
                 "--principal",
                 VALID_OPERATOR_PRINCIPAL,
                 "--output-dir",
@@ -508,6 +534,8 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                 code, payload = operator_install.run_install(
                     [
                         "--json",
+                        "--admin-host-principal",
+                        VALID_OPERATOR_PRINCIPAL,
                         "--principal",
                         VALID_OPERATOR_PRINCIPAL,
                         "--output-dir",
@@ -531,12 +559,18 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         required_directives = [
             "User=anvil-operator",
             "Group=anvil-operator",
+            "Environment=HOME=/var/lib/anvil-bench/operator",
             "Environment=PI_ROAM_MODEL_CATALOG=disabled",
             "Environment=PI_ROAM_HOST=127.0.0.1",
             "Environment=PI_ROAM_PORT=8799",
             "Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH=/etc/anvil-bench/operator/sandbox.json",
             "Environment=ANVIL_CONNECT_PUBKEY_PATH=/etc/pi/roam-proxy.pub",
+            "Environment=ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress/egress.sock",
+            "Environment=ANVIL_STATE_SOCKET=/run/anvil-bench/operator/state.sock",
+            "Environment=ANVIL_SWARM_SOCKET=/run/anvil-bench/operator/swarm.sock",
             "ExecStart=/opt/anvil-bench/node-v26.15.1/bin/node /opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam server --host 127.0.0.1 --port 8799",
+            "StateDirectory=anvil-bench/operator",
+            "RuntimeDirectory=anvil-bench/operator",
             "NoNewPrivileges=true",
             "ProtectSystem=strict",
             "IPAddressDeny=any",
@@ -563,6 +597,185 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         self.assertNotIn("localhost:", unit_text)
         self.assertNotIn("http://localhost", unit_text)
         self.assertNotIn("https://localhost", unit_text)
+
+    def test_fail_closed_when_config_and_admin_host_principal_both_omitted(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = pathlib.Path(tmpdir) / "must-not-be-created"
+            proc = _run_cli(
+                "--json",
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+                "--output-dir",
+                str(out_dir),
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            err_payload = json.loads(proc.stderr)
+            self.assertFalse(err_payload["ok"])
+            self.assertIn("--config", err_payload["error"])
+            self.assertIn("--admin-host-principal", err_payload["error"])
+            self.assertFalse(
+                out_dir.exists(),
+                "installer must fail closed before creating output_dir or writing files",
+            )
+
+        # Direct API call without admin_host_principal must also fail closed
+        with self.assertRaises(operator_install.OperatorInstallError):
+            operator_install.evaluate_track_a_pairing(
+                VALID_OPERATOR_PRINCIPAL, role="admin"
+            )
+
+        # Empty or invalid --admin-host-principal must fail closed
+        for bad_admin in (
+            "",
+            "operator",
+            "human:short",
+            "human:" + ("A" * 64),
+            "bot:" + ("a" * 64),
+        ):
+            with self.subTest(admin_host_principal=bad_admin):
+                proc_bad = _run_cli(
+                    "--dry-run",
+                    "--json",
+                    "--admin-host-principal",
+                    bad_admin,
+                    "--principal",
+                    VALID_OPERATOR_PRINCIPAL,
+                )
+                self.assertNotEqual(proc_bad.returncode, 0)
+                self.assertFalse(json.loads(proc_bad.stderr)["ok"])
+
+    def test_config_manifest_loads_and_validates_admin_host_principal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            out_dir = tmp / "operator"
+
+            # Valid manifest with identity.admin_host_principal succeeds
+            manifest_ok = tmp / "manifest.json"
+            manifest_ok.write_text(
+                json.dumps(
+                    {
+                        "schema": "anvil-bench-manifest/v1",
+                        "identity": {
+                            "admin_host_principal": VALID_OPERATOR_PRINCIPAL,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc_ok = _run_cli(
+                "--json",
+                "--config",
+                str(manifest_ok),
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+                "--output-dir",
+                str(out_dir),
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            self.assertTrue((out_dir / "sandbox.json").is_file())
+
+            # Mismatch between --config and --admin-host-principal fails closed
+            proc_mismatch = _run_cli(
+                "--dry-run",
+                "--json",
+                "--config",
+                str(manifest_ok),
+                "--admin-host-principal",
+                OTHER_ADMIN_PRINCIPAL,
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+            )
+            self.assertNotEqual(proc_mismatch.returncode, 0)
+            self.assertFalse(json.loads(proc_mismatch.stderr)["ok"])
+
+            # Manifest missing identity.admin_host_principal fails closed before writing files
+            manifest_missing = tmp / "manifest-missing.json"
+            manifest_missing.write_text(
+                json.dumps({"schema": "anvil-bench-manifest/v1", "identity": {}}),
+                encoding="utf-8",
+            )
+            no_write_dir = tmp / "no-write"
+            proc_missing = _run_cli(
+                "--json",
+                "--config",
+                str(manifest_missing),
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+                "--output-dir",
+                str(no_write_dir),
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertFalse(no_write_dir.exists())
+
+            # Manifest with invalid principal format fails closed
+            manifest_invalid = tmp / "manifest-invalid.json"
+            manifest_invalid.write_text(
+                json.dumps(
+                    {
+                        "schema": "anvil-bench-manifest/v1",
+                        "identity": {"admin_host_principal": "human:not-64-hex"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc_invalid = _run_cli(
+                "--dry-run",
+                "--json",
+                "--config",
+                str(manifest_invalid),
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+            )
+            self.assertNotEqual(proc_invalid.returncode, 0)
+
+            # Symlinked --config path refused fail-closed
+            manifest_link = tmp / "manifest-link.json"
+            os.symlink(manifest_ok, manifest_link)
+            proc_link = _run_cli(
+                "--dry-run",
+                "--json",
+                "--config",
+                str(manifest_link),
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+            )
+            self.assertNotEqual(proc_link.returncode, 0)
+            self.assertIn("symlink", proc_link.stderr.lower())
+
+    def test_rendered_service_unit_has_writable_dirs_home_egress_and_uds_wiring(
+        self,
+    ) -> None:
+        proc = _run_cli(
+            "--dry-run",
+            "--json",
+            "--admin-host-principal",
+            VALID_OPERATOR_PRINCIPAL,
+            "--principal",
+            VALID_OPERATOR_PRINCIPAL,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        payload = json.loads(proc.stdout)
+        unit = payload["service_unit"]
+
+        for expected in (
+            "StateDirectory=anvil-bench/operator",
+            "RuntimeDirectory=anvil-bench/operator",
+            "Environment=HOME=/var/lib/anvil-bench/operator",
+            "Environment=ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress/egress.sock",
+            "Environment=ANVIL_STATE_SOCKET=/run/anvil-bench/operator/state.sock",
+            "Environment=ANVIL_SWARM_SOCKET=/run/anvil-bench/operator/swarm.sock",
+            "ProtectSystem=strict",
+        ):
+            self.assertIn(expected, unit, f"rendered unit missing: {expected}")
+
+        runtime = payload["pairing"]["runtime"]
+        self.assertEqual(runtime["state_dir"], "/var/lib/anvil-bench/operator")
+        self.assertEqual(runtime["runtime_dir"], "/run/anvil-bench/operator")
+        self.assertEqual(runtime["egress_socket"], "/run/anvil-bench/egress/egress.sock")
+        self.assertEqual(runtime["state_socket"], "/run/anvil-bench/operator/state.sock")
+        self.assertEqual(runtime["swarm_socket"], "/run/anvil-bench/operator/swarm.sock")
 
 
 if __name__ == "__main__":

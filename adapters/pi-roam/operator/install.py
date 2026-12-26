@@ -41,6 +41,12 @@ DEFAULT_SANDBOX_ID = "operator"
 DEFAULT_USERNAME = "operator"
 DEFAULT_PUBLIC_ORIGIN = "https://bench.example.test"
 DEFAULT_OUTPUT_DIR = "/etc/anvil-bench/operator"
+DEFAULT_STATE_DIR = "/var/lib/anvil-bench/operator"
+DEFAULT_RUNTIME_DIR = "/run/anvil-bench/operator"
+DEFAULT_EGRESS_SOCKET = "/run/anvil-bench/egress/egress.sock"
+DEFAULT_STATE_SOCKET = "/run/anvil-bench/operator/state.sock"
+DEFAULT_SWARM_SOCKET = "/run/anvil-bench/operator/swarm.sock"
+MAX_CONFIG_BYTES = 1024 * 1024
 PI_ROAM_MODEL_CATALOG = "disabled"
 TRACK_NAME = "track-a"
 COUNTS_AGAINST_MAX_SANDBOXES = False
@@ -73,6 +79,136 @@ class OperatorInstallError(ValueError):
     """Fail-closed validation or installation error."""
 
 
+def load_admin_host_principal_from_config(config_path: str) -> str:
+    """Load and validate identity.admin_host_principal from a bench manifest JSON file.
+
+    Opens the manifest with O_NOFOLLOW to refuse symlink traversal and enforces
+    a strict regular-file and size bound before parsing.
+    """
+    if not isinstance(config_path, str) or not config_path or not config_path.strip():
+        raise OperatorInstallError(
+            "Track A pairing denied: --config must be a non-empty file path"
+        )
+    if "\0" in config_path:
+        raise OperatorInstallError(
+            "Track A pairing denied: --config path must not contain NUL bytes"
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(config_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OperatorInstallError(
+                f"Track A pairing denied: refusing symlink --config path: {config_path}"
+            ) from exc
+        raise OperatorInstallError(
+            f"Track A pairing denied: failed to open --config {config_path}: {exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OperatorInstallError(
+                f"Track A pairing denied: --config must be a regular file: {config_path}"
+            )
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise OperatorInstallError(
+                f"Track A pairing denied: --config exceeds maximum size ({MAX_CONFIG_BYTES} bytes)"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+    except OperatorInstallError:
+        raise
+    except OSError as exc:
+        raise OperatorInstallError(
+            f"Track A pairing denied: failed to read --config {config_path}: {exc}"
+        ) from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise OperatorInstallError(
+            f"Track A pairing denied: --config exceeds maximum size ({MAX_CONFIG_BYTES} bytes)"
+        )
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OperatorInstallError(
+            f"Track A pairing denied: --config is not valid UTF-8 JSON: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise OperatorInstallError(
+            "Track A pairing denied: --config must contain a JSON object"
+        )
+
+    identity = data.get("identity")
+    if not isinstance(identity, dict):
+        raise OperatorInstallError(
+            "Track A pairing denied: --config is missing 'identity' object "
+            "(Track A is opt-in and requires identity.admin_host_principal)"
+        )
+
+    principal = identity.get("admin_host_principal")
+    if not isinstance(principal, str) or not PRINCIPAL_RE.match(principal):
+        raise OperatorInstallError(
+            "Track A pairing denied: identity.admin_host_principal in --config is unset or invalid "
+            "(expected ^human:[0-9a-f]{64}$)"
+        )
+    return principal
+
+
+def resolve_admin_host_principal(
+    *,
+    config_path: str | None = None,
+    admin_host_principal: str | None = None,
+) -> str:
+    """Resolve and validate the required opt-in admin_host_principal fail-closed.
+
+    Requires either ``--config`` (manifest with valid ``identity.admin_host_principal``)
+    or an explicit non-empty ``--admin-host-principal`` matching ``^human:[0-9a-f]{64}$``.
+    When both are provided, they must match exactly.
+    """
+    if config_path is None and admin_host_principal is None:
+        raise OperatorInstallError(
+            "Track A pairing denied: either --config or explicit non-empty "
+            "--admin-host-principal is required (Track A is opt-in)"
+        )
+
+    config_principal: str | None = None
+    if config_path is not None:
+        config_principal = load_admin_host_principal_from_config(config_path)
+
+    flag_principal: str | None = None
+    if admin_host_principal is not None:
+        if (
+            not isinstance(admin_host_principal, str)
+            or not admin_host_principal
+            or not PRINCIPAL_RE.match(admin_host_principal)
+        ):
+            raise OperatorInstallError(
+                "Track A pairing denied: --admin-host-principal is unset or invalid "
+                "(expected ^human:[0-9a-f]{64}$)"
+            )
+        flag_principal = admin_host_principal
+
+    if config_principal is not None and flag_principal is not None:
+        if flag_principal != config_principal:
+            raise OperatorInstallError(
+                "Track A pairing denied: --admin-host-principal does not match "
+                "identity.admin_host_principal in --config"
+            )
+        return config_principal
+
+    resolved = config_principal if config_principal is not None else flag_principal
+    assert resolved is not None
+    return resolved
+
+
 def evaluate_track_a_pairing(
     principal: str | None,
     *,
@@ -84,14 +220,15 @@ def evaluate_track_a_pairing(
     Denies unset or malformed ``identity.admin_host_principal``, non-owner
     principals, and any role other than exact ``"admin"``.
     """
-    if admin_host_principal is not None:
-        if not isinstance(admin_host_principal, str) or not PRINCIPAL_RE.match(
-            admin_host_principal
-        ):
-            raise OperatorInstallError(
-                "Track A pairing denied: identity.admin_host_principal is unset or invalid "
-                "(expected ^human:[0-9a-f]{64}$)"
-            )
+    if (
+        not isinstance(admin_host_principal, str)
+        or not admin_host_principal
+        or not PRINCIPAL_RE.match(admin_host_principal)
+    ):
+        raise OperatorInstallError(
+            "Track A pairing denied: identity.admin_host_principal is unset or invalid "
+            "(expected ^human:[0-9a-f]{64}$)"
+        )
 
     if not isinstance(principal, str) or not principal:
         raise OperatorInstallError(
@@ -104,7 +241,7 @@ def evaluate_track_a_pairing(
             "Track A pairing denied: principal does not match ^human:[0-9a-f]{64}$"
         )
 
-    if admin_host_principal is not None and principal != admin_host_principal:
+    if principal != admin_host_principal:
         raise OperatorInstallError(
             "Track A pairing denied: principal does not match configured "
             "identity.admin_host_principal (non-owner denied)"
@@ -281,6 +418,11 @@ def render_pairing_metadata(
             "listen_port": DEFAULT_LISTEN_PORT,
             "listen_address": DEFAULT_LISTEN_ADDR,
             "upstream_url": f"http://{DEFAULT_LISTEN_ADDR}",
+            "state_dir": DEFAULT_STATE_DIR,
+            "runtime_dir": DEFAULT_RUNTIME_DIR,
+            "egress_socket": DEFAULT_EGRESS_SOCKET,
+            "state_socket": DEFAULT_STATE_SOCKET,
+            "swarm_socket": DEFAULT_SWARM_SOCKET,
         },
         "paths": {
             "output_dir": str(output_dir),
@@ -545,6 +687,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Path to bench manifest JSON file containing identity.admin_host_principal "
+            "(required unless --admin-host-principal is explicitly provided)."
+        ),
+    )
+    parser.add_argument(
         "--principal",
         default=None,
         help="Operator principal (must match ^human:[0-9a-f]{64}$).",
@@ -553,8 +703,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--admin-host-principal",
         default=None,
         help=(
-            "Configured identity.admin_host_principal from manifest; "
-            "when set, --principal must match it exactly."
+            "Explicit identity.admin_host_principal opt-in value matching "
+            "^human:[0-9a-f]{64}$ (required unless --config is provided)."
         ),
     )
     parser.add_argument(
@@ -616,10 +766,14 @@ def build_parser() -> argparse.ArgumentParser:
 def _run_install_args(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Execute the installer logic from parsed CLI args and return (exit_code, payload)."""
     try:
+        resolved_admin_principal = resolve_admin_host_principal(
+            config_path=args.config,
+            admin_host_principal=args.admin_host_principal,
+        )
         principal = evaluate_track_a_pairing(
             args.principal,
             role=args.role,
-            admin_host_principal=args.admin_host_principal,
+            admin_host_principal=resolved_admin_principal,
         )
         username = validate_username(args.username)
         sandbox_id = validate_sandbox_id(args.sandbox_id)
