@@ -285,6 +285,7 @@ export class SwarmWorkerExtension {
   readonly #store: SwarmStore;
   readonly #worktreeManager: WorktreeManager | null;
   readonly #workersByConversation = new Map<string, InternalWorkerRecord>();
+  readonly #spawningConversations = new Set<string>();
 
   constructor(options: SwarmWorkerExtensionOptions) {
     this.#store = options.store;
@@ -319,119 +320,127 @@ export class SwarmWorkerExtension {
         `AgentKind handle conversation "${input.agent.conversationId}" does not match "${conversationId}"`,
       );
     }
-    if (this.#workersByConversation.has(conversationId)) {
+    if (
+      this.#workersByConversation.has(conversationId) ||
+      this.#spawningConversations.has(conversationId)
+    ) {
       throw new WorkerExtensionError(
         "WORKER_ALREADY_BOUND",
         `Conversation "${conversationId}" is already bound to a swarm worker`,
       );
     }
 
-    let role: RoleSpec;
-    if (input.roleSpec !== undefined) {
-      assertRoleSpec(input.roleSpec);
-      role = cloneRoleSpec(input.roleSpec);
-    } else {
-      const found = this.#store.getRole(input.roleId);
-      if (!found) {
-        throw new WorkerExtensionError(
-          "ROLE_NOT_FOUND",
-          `Role "${input.roleId}" is not registered in SwarmStore`,
-        );
-      }
-      role = found;
-    }
-
-    const workspaceMode: WorkspaceMode = input.workspaceMode ?? role.workspaceMode;
-    let worktree: WorktreeInfo | null = null;
-    if (this.#worktreeManager !== null) {
-      worktree = this.#worktreeManager.createWorktree({
-        mode: workspaceMode,
-        boardId: input.boardId,
-        memberName: input.memberName,
-        baseRef: input.baseRef,
-        branchName: input.branchName,
-      });
-    }
-
-    let member: SwarmMember;
+    this.#spawningConversations.add(conversationId);
     try {
-      member = this.#store.hireMember({
-        boardId: input.boardId,
-        name: input.memberName,
-        roleId: input.roleId,
-        roleSpec: input.roleSpec,
-        conversation: conversationId,
-        workspaceMode,
-        worktreePath: worktree ? worktree.path : null,
-        model: input.model,
-        budget: input.budget,
-        meteredOptIn: input.meteredOptIn,
-        joinedAt: input.joinedAt,
-      });
-    } catch (err) {
-      // Roll back newly created managed worktree if hiring failed.
-      if (worktree !== null && worktree.managed && this.#worktreeManager !== null) {
-        try {
-          this.#worktreeManager.removeWorktree({
-            worktreePath: worktree.path,
-            mode: worktree.mode,
-            deleteBranch: true,
-            force: true,
-          });
-        } catch {
-          // Preserve original hire error.
+      let role: RoleSpec;
+      if (input.roleSpec !== undefined) {
+        assertRoleSpec(input.roleSpec);
+        role = cloneRoleSpec(input.roleSpec);
+      } else {
+        const found = this.#store.getRole(input.roleId);
+        if (!found) {
+          throw new WorkerExtensionError(
+            "ROLE_NOT_FOUND",
+            `Role "${input.roleId}" is not registered in SwarmStore`,
+          );
         }
+        role = found;
       }
-      throw err;
-    }
 
-    const allowedTools = computeAllowedTools(role.tools, input.availableTools);
-    try {
-      await input.agent.setTools([...allowedTools]);
-      if (member.model !== null) {
-        await input.agent.setModel(member.model);
-      }
-    } catch (err) {
-      try {
-        this.#store.archiveMember({
+      const workspaceMode: WorkspaceMode = input.workspaceMode ?? role.workspaceMode;
+      let worktree: WorktreeInfo | null = null;
+      if (this.#worktreeManager !== null) {
+        worktree = this.#worktreeManager.createWorktree({
+          mode: workspaceMode,
           boardId: input.boardId,
-          memberName: member.name,
+          memberName: input.memberName,
+          baseRef: input.baseRef,
+          branchName: input.branchName,
         });
-      } catch {
-        // Preserve original setup error.
       }
-      if (worktree !== null && worktree.managed && this.#worktreeManager !== null) {
+
+      let member: SwarmMember;
+      try {
+        member = this.#store.hireMember({
+          boardId: input.boardId,
+          name: input.memberName,
+          roleId: input.roleId,
+          roleSpec: input.roleSpec,
+          conversation: conversationId,
+          workspaceMode,
+          worktreePath: worktree ? worktree.path : null,
+          model: input.model,
+          budget: input.budget,
+          meteredOptIn: input.meteredOptIn,
+          joinedAt: input.joinedAt,
+        });
+      } catch (err) {
+        // Roll back newly created managed worktree if hiring failed.
+        if (worktree !== null && worktree.managed && this.#worktreeManager !== null) {
+          try {
+            this.#worktreeManager.removeWorktree({
+              worktreePath: worktree.path,
+              mode: worktree.mode,
+              deleteBranch: true,
+              force: true,
+            });
+          } catch {
+            // Preserve original hire error.
+          }
+        }
+        throw err;
+      }
+
+      const allowedTools = computeAllowedTools(role.tools, input.availableTools);
+      try {
+        await input.agent.setTools([...allowedTools]);
+        if (member.model !== null) {
+          await input.agent.setModel(member.model);
+        }
+      } catch (err) {
         try {
-          this.#worktreeManager.removeWorktree({
-            worktreePath: worktree.path,
-            mode: worktree.mode,
-            deleteBranch: true,
-            force: true,
+          this.#store.archiveMember({
+            boardId: input.boardId,
+            memberName: member.name,
           });
         } catch {
           // Preserve original setup error.
         }
+        if (worktree !== null && worktree.managed && this.#worktreeManager !== null) {
+          try {
+            this.#worktreeManager.removeWorktree({
+              worktreePath: worktree.path,
+              mode: worktree.mode,
+              deleteBranch: true,
+              force: true,
+            });
+          } catch {
+            // Preserve original setup error.
+          }
+        }
+        throw err;
       }
-      throw err;
+
+      const record: InternalWorkerRecord = {
+        conversationId,
+        boardId: input.boardId,
+        memberName: member.name,
+        role,
+        allowedTools,
+        allowedToolSet: new Set(allowedTools),
+        workspaceMode,
+        worktree,
+        agent: input.agent,
+      };
+      this.#workersByConversation.set(conversationId, record);
+
+      return {
+        binding: toPublicBinding(record),
+        member,
+      };
+    } finally {
+      this.#spawningConversations.delete(conversationId);
     }
-
-    const record: InternalWorkerRecord = {
-      conversationId,
-      boardId: input.boardId,
-      memberName: member.name,
-      role,
-      allowedTools,
-      allowedToolSet: new Set(allowedTools),
-      workspaceMode,
-      worktree,
-      agent: input.agent,
-    };
-    this.#workersByConversation.set(conversationId, record);
-
-    return {
-      binding: toPublicBinding(record),
-      member,
-    };
   }
 
   /**

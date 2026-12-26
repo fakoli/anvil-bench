@@ -207,6 +207,21 @@ function resolveFutureDirectory(rawDir: string): string {
     );
   }
   const abs = resolve(rawDir);
+  try {
+    const leafStat = lstatSync(abs);
+    if (leafStat.isSymbolicLink()) {
+      throw new WorktreeError(
+        "SYMLINK_ESCAPE",
+        `worktreesDir "${abs}" must not be a symlink`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof WorktreeError) {
+      throw err;
+    }
+    // ENOENT: leaf does not exist yet; continue to ancestor resolution.
+  }
+
   if (existsSync(abs)) {
     return realpathSync(abs);
   }
@@ -512,7 +527,24 @@ export class WorktreeManager {
   }
 
   #ensureWorktreesDir(): string {
-    if (!existsSync(this.#worktreesDir)) {
+    let dirExists = false;
+    try {
+      const stat = lstatSync(this.#worktreesDir);
+      if (stat.isSymbolicLink()) {
+        throw new WorktreeError(
+          "SYMLINK_ESCAPE",
+          `worktreesDir "${this.#worktreesDir}" must not be a symlink`,
+        );
+      }
+      dirExists = true;
+    } catch (err) {
+      if (err instanceof WorktreeError) {
+        throw err;
+      }
+      // ENOENT: directory does not exist yet.
+    }
+
+    if (!dirExists) {
       mkdirSync(this.#worktreesDir, { recursive: true });
     }
     const stat = lstatSync(this.#worktreesDir);
@@ -774,11 +806,13 @@ export class WorktreeManager {
 
     let branchDeleted = false;
     if (deleteBranch && status.branch !== null) {
-      const branchFlag = force ? "-D" : "-d";
+      // Merge ancestry against `baseRef` was already verified above (unless
+      // `force: true`), so delete with `-D` so deletion agrees with `baseRef`
+      // even when `repoRoot`'s HEAD is checked out on a different branch.
       runGitOrThrow(
         this.#repoRoot,
-        ["branch", branchFlag, "--", status.branch],
-        `branch ${branchFlag}`,
+        ["branch", "-D", "--", status.branch],
+        "branch -D",
       );
       branchDeleted = true;
     }

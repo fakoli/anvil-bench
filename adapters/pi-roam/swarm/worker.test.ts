@@ -631,4 +631,136 @@ describe("worktree.ts — real git worktrees (inherit/branch/share), path safety
       env.cleanup();
     }
   });
+
+  it("F-001..F-003 regressions: concurrent spawnWorker reservation, non-HEAD baseRef branch deletion, and symlink worktreesDir rejection", async () => {
+    // F-001: Concurrent spawnWorker calls for the same conversationId fail closed.
+    const store = new SwarmStore();
+    store.putRole(makeRole({ roleId: "implementer", workspaceMode: "inherit" }));
+    store.createBoard({ boardId: "board-race" });
+    const ext = createSwarmWorkerExtension({ store });
+
+    let releaseTools!: () => void;
+    const toolsGate = new Promise<void>((resolve) => {
+      releaseTools = resolve;
+    });
+    const slowAgent: AgentKindHandle = {
+      conversationId: "conv-race",
+      async setTools() {
+        await toolsGate;
+      },
+      setModel() {},
+    };
+    const rivalAgent = new FakeAgentKind("conv-race");
+
+    const firstSpawn = ext.spawnWorker({
+      boardId: "board-race",
+      memberName: "impl-1",
+      roleId: "implementer",
+      conversationId: "conv-race",
+      agent: slowAgent,
+    });
+
+    await assert.rejects(
+      () =>
+        ext.spawnWorker({
+          boardId: "board-race",
+          memberName: "impl-2",
+          roleId: "implementer",
+          conversationId: "conv-race",
+          agent: rivalAgent,
+        }),
+      (err: unknown) =>
+        err instanceof WorkerExtensionError && err.code === "WORKER_ALREADY_BOUND",
+    );
+
+    releaseTools();
+    const spawned = await firstSpawn;
+    assert.equal(spawned.member.name, "impl-1");
+    assert.equal(store.listMembers("board-race").length, 1);
+
+    // F-002: Branch merged into non-HEAD baseRef deletes cleanly without force.
+    const env = createTempGitRepo();
+    try {
+      // Create a separate `release` branch ahead of `main`, while repoRoot HEAD stays on `main`.
+      runGit(env.repoRoot, ["checkout", "-b", "release"]);
+      writeFileSync(join(env.repoRoot, "release.txt"), "release base\n", "utf8");
+      runGit(env.repoRoot, ["add", "release.txt"]);
+      runGit(env.repoRoot, ["commit", "-m", "release base"]);
+      runGit(env.repoRoot, ["checkout", "main"]);
+
+      const mgr = new WorktreeManager({
+        repoRoot: env.repoRoot,
+        worktreesDir: env.worktreesDir,
+        defaultBaseRef: "release",
+      });
+      const wt = mgr.createWorktree({
+        mode: "branch",
+        boardId: "board-rel",
+        memberName: "impl-rel",
+        baseRef: "release",
+      });
+      writeFileSync(join(wt.path, "patch.txt"), "hotfix\n", "utf8");
+      runGit(wt.path, ["add", "patch.txt"]);
+      runGit(wt.path, ["commit", "-m", "hotfix for release"]);
+
+      // Fast-forward `release` ref to include wt's commit without switching repoRoot HEAD off `main`.
+      const wtHead = runGit(wt.path, ["rev-parse", "HEAD"]).trim();
+      runGit(env.repoRoot, ["update-ref", "refs/heads/release", wtHead]);
+
+      const removal = mgr.removeWorktree({
+        worktreePath: wt.path,
+        baseRef: "release",
+      });
+      assert.equal(removal.removed, true);
+      assert.equal(removal.branchDeleted, true);
+      assert.equal(removal.forced, false);
+      assert.equal(existsSync(wt.path), false);
+
+      // F-003: Pre-existing symlink and dangling symlink worktreesDir fail closed with SYMLINK_ESCAPE.
+      const existingSymWtDir = join(env.rootDir, "sym-worktrees");
+      symlinkSync(env.repoRoot, existingSymWtDir);
+      assert.throws(
+        () =>
+          new WorktreeManager({
+            repoRoot: env.repoRoot,
+            worktreesDir: existingSymWtDir,
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "SYMLINK_ESCAPE",
+      );
+
+      const danglingSymWtDir = join(env.rootDir, "dangling-worktrees");
+      symlinkSync(join(env.rootDir, "nonexistent-target"), danglingSymWtDir);
+      assert.throws(
+        () =>
+          new WorktreeManager({
+            repoRoot: env.repoRoot,
+            worktreesDir: danglingSymWtDir,
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "SYMLINK_ESCAPE",
+      );
+
+      // Symlink created after construction before createWorktree also fails closed.
+      const lateSymWtDir = join(env.rootDir, "late-sym-worktrees");
+      const lateMgr = new WorktreeManager({
+        repoRoot: env.repoRoot,
+        worktreesDir: lateSymWtDir,
+        defaultBaseRef: "main",
+      });
+      symlinkSync(join(env.rootDir, "missing-late-target"), lateSymWtDir);
+      assert.throws(
+        () =>
+          lateMgr.createWorktree({
+            mode: "share",
+            boardId: "board-late",
+            memberName: "impl-late",
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "SYMLINK_ESCAPE",
+      );
+    } finally {
+      env.cleanup();
+    }
+  });
 });
