@@ -1,0 +1,1706 @@
+// Package swarmbridge implements the authenticated loopback proxy bridging
+// bench-api user-scoped /api/v1/me/state/* and /api/v1/me/swarms/* routes
+// (including live Agent Message Board SSE streams, idempotent request_id POST
+// messages, persistent bot member controls, and replay exports) strictly to
+// the authenticated caller's authorized bench backends.
+package swarmbridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultBasePath is the default user-scoped Control API prefix mounted by bench-api.
+	DefaultBasePath = "/api/v1/me"
+
+	// DefaultStateUpstreamPrefix is the upstream anvil-rs web API v2 path prefix.
+	DefaultStateUpstreamPrefix = "/api/v2"
+
+	// DefaultSwarmUpstreamPrefix is the upstream anvil.swarm HTTP/SSE path prefix.
+	DefaultSwarmUpstreamPrefix = "/api/v1/swarms"
+
+	// DefaultMaxBodyBytes bounds request bodies (128 KiB accommodates max 64,000-rune
+	// board posts plus JSON escaping and metadata while blocking oversized payloads).
+	DefaultMaxBodyBytes int64 = 128 * 1024
+
+	// DefaultMaxResponseHeaderBytes bounds upstream response headers.
+	DefaultMaxResponseHeaderBytes int64 = 64 * 1024
+
+	// DefaultDialTimeout bounds loopback TCP connect latency.
+	DefaultDialTimeout = 5 * time.Second
+
+	// DefaultRequestTimeout bounds non-SSE upstream HTTP round-trips.
+	DefaultRequestTimeout = 30 * time.Second
+
+	// DefaultSSEResponseHeaderTimeout bounds how long an SSE upstream has to
+	// accept the stream and send response headers before failing closed with 503.
+	DefaultSSEResponseHeaderTimeout = 10 * time.Second
+
+	// DefaultMaxSSELineBytes bounds any single SSE line relayed from upstream.
+	DefaultMaxSSELineBytes = 128 * 1024
+
+	// DefaultMaxSSEEventBytes bounds any single accumulated SSE event block.
+	DefaultMaxSSEEventBytes = 256 * 1024
+
+	// DefaultRetryAfterSeconds is sent on structured 503 backend_unavailable responses.
+	DefaultRetryAfterSeconds = 3
+
+	// Contract limits aligned with contracts/control-api.v1.json and contracts/swarm-board.v1.json.
+	MaxBoardPostBodyRunes = 64000
+	MaxRequestIDRunes     = 128
+	MaxMemberNameRunes    = 32
+	MaxSwarmIDLen         = 128
+	MaxBenchIDLen         = 48
+	MaxLastEventIDBytes   = 128
+
+	// Verified caller metadata headers injected strictly by the bridge after
+	// stripping all client-supplied X-Anvil-* headers.
+	HeaderCallerPrincipal = "X-Anvil-Caller-Principal"
+	HeaderCallerUsername  = "X-Anvil-Caller-Username"
+	HeaderCallerRole      = "X-Anvil-Caller-Role"
+	HeaderCallerSandboxID = "X-Anvil-Sandbox-ID"
+)
+
+var (
+	// ErrInvalidConfig indicates invalid Bridge configuration.
+	ErrInvalidConfig = errors.New("swarmbridge: invalid configuration")
+
+	// ErrUnauthenticated indicates the request lacks a verified caller identity.
+	ErrUnauthenticated = errors.New("swarmbridge: unauthenticated caller")
+
+	// ErrForbidden indicates the caller is not authorized to access the target bench.
+	ErrForbidden = errors.New("swarmbridge: forbidden target bench")
+
+	// ErrNotFound indicates a target bench was not found; mapped fail-closed to HTTP 403
+	// so cross-tenant probes cannot distinguish sibling existence.
+	ErrNotFound = errors.New("swarmbridge: target bench not found")
+
+	// ErrBenchStopped indicates the target bench or its state/swarm backend is stopped.
+	ErrBenchStopped = errors.New("swarmbridge: bench backend stopped")
+
+	// ErrUpstreamUnavailable indicates the loopback bench backend could not be reached.
+	ErrUpstreamUnavailable = errors.New("swarmbridge: upstream backend unavailable")
+
+	// ErrInvalidUpstream indicates a RouteResolver returned an unsafe or non-loopback upstream URL.
+	ErrInvalidUpstream = errors.New("swarmbridge: invalid loopback upstream URL")
+)
+
+// Caller carries the authenticated caller identity verified upstream by bench-api (acai1).
+type Caller struct {
+	Principal string
+	Username  string
+	Role      string
+}
+
+type callerContextKey struct{}
+type targetBenchContextKey struct{}
+
+// WithCaller attaches a verified Caller identity to ctx.
+func WithCaller(ctx context.Context, caller Caller) context.Context {
+	return context.WithValue(ctx, callerContextKey{}, caller)
+}
+
+// CallerFromContext extracts a verified Caller identity from ctx.
+func CallerFromContext(ctx context.Context) (Caller, bool) {
+	if ctx == nil {
+		return Caller{}, false
+	}
+	c, ok := ctx.Value(callerContextKey{}).(Caller)
+	return c, ok
+}
+
+// WithTargetBenchID attaches an optional target bench/sandbox selector to ctx.
+func WithTargetBenchID(ctx context.Context, benchID string) context.Context {
+	return context.WithValue(ctx, targetBenchContextKey{}, benchID)
+}
+
+// TargetBenchIDFromContext extracts an optional target bench selector from ctx.
+func TargetBenchIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	id, ok := ctx.Value(targetBenchContextKey{}).(string)
+	return id, ok
+}
+
+// BenchRoute describes the authorized loopback upstream endpoints for a user's bench.
+type BenchRoute struct {
+	SandboxID      string
+	OwnerPrincipal string
+	StateUpstream  string // Loopback anvil-rs web API v2 base URL, e.g. http://127.0.0.1:18472
+	SwarmUpstream  string // Loopback anvil.swarm server base URL, e.g. http://127.0.0.1:18473
+}
+
+// RouteResolver resolves the authenticated caller's authorized loopback bench route.
+// benchID is empty when targeting the caller's default/own bench, or the requested
+// bench/sandbox ID when targeting an owned or collaborated bench.
+// Implementations MUST enforce tenant authorization for caller.Principal and return
+// ErrForbidden on unauthorized/cross-tenant access, and ErrBenchStopped or
+// ErrUpstreamUnavailable when the target backend is stopped or not ready.
+type RouteResolver interface {
+	Resolve(ctx context.Context, caller Caller, benchID string) (BenchRoute, error)
+}
+
+// RouteResolverFunc adapts a function to the RouteResolver interface.
+type RouteResolverFunc func(ctx context.Context, caller Caller, benchID string) (BenchRoute, error)
+
+// Resolve calls f(ctx, caller, benchID).
+func (f RouteResolverFunc) Resolve(ctx context.Context, caller Caller, benchID string) (BenchRoute, error) {
+	return f(ctx, caller, benchID)
+}
+
+// CreateBoardPostRequest matches $defs.CreateBoardPostRequest in contracts/control-api.v1.json.
+type CreateBoardPostRequest struct {
+	Body      string `json:"body"`
+	Kind      string `json:"kind,omitempty"`
+	RequestID string `json:"request_id"`
+}
+
+// ErrorResponse is the structured JSON error payload returned by the bridge.
+type ErrorResponse struct {
+	Error     string `json:"error"`
+	Message   string `json:"message"`
+	Status    string `json:"status,omitempty"`
+	Service   string `json:"service,omitempty"`
+	Retryable bool   `json:"retryable,omitempty"`
+}
+
+// Config configures a Bridge instance.
+type Config struct {
+	// Resolver resolves the authenticated caller's authorized loopback bench route (required).
+	Resolver RouteResolver
+
+	// CallerExtractor extracts the verified Caller for each request.
+	// Defaults to CallerFromContext(r.Context()).
+	CallerExtractor func(r *http.Request) (Caller, error)
+
+	// BasePath is the mounted user-scoped Control API prefix (default "/api/v1/me").
+	BasePath string
+
+	// StateUpstreamPrefix is the upstream anvil-rs web path prefix (default "/api/v2").
+	StateUpstreamPrefix string
+
+	// SwarmUpstreamPrefix is the upstream anvil.swarm path prefix (default "/api/v1/swarms").
+	SwarmUpstreamPrefix string
+
+	// MaxBodyBytes bounds incoming request bodies (default 128 KiB).
+	MaxBodyBytes int64
+
+	// MaxSSELineBytes bounds any single SSE line relayed from upstream (default 128 KiB).
+	MaxSSELineBytes int
+
+	// MaxSSEEventBytes bounds any single SSE event block relayed from upstream (default 256 KiB).
+	MaxSSEEventBytes int
+
+	// DialTimeout bounds TCP dial time to loopback bench upstreams (default 5s).
+	DialTimeout time.Duration
+
+	// RequestTimeout bounds non-SSE upstream HTTP requests (default 30s).
+	RequestTimeout time.Duration
+
+	// SSEResponseHeaderTimeout bounds upstream SSE handshake/header latency (default 10s).
+	SSEResponseHeaderTimeout time.Duration
+
+	// RetryAfterSeconds sets the Retry-After header on 503 responses (default 3).
+	RetryAfterSeconds int
+
+	// HTTPTransport optionally overrides the non-SSE upstream RoundTripper (primarily for tests).
+	HTTPTransport http.RoundTripper
+
+	// SSETransport optionally overrides the SSE upstream RoundTripper (primarily for tests).
+	SSETransport http.RoundTripper
+
+	// Logger receives internal diagnostic logs without leaking details to HTTP clients.
+	Logger *slog.Logger
+}
+
+type backendService string
+
+const (
+	serviceState backendService = "state"
+	serviceSwarm backendService = "swarm"
+)
+
+type routeKind int
+
+const (
+	routeStandard routeKind = iota
+	routeBoardSSE
+	routeStateSSE
+	routeBoardPost
+	routeMemberControl
+	routeMemberAction
+	routeReplayExport
+)
+
+type matchedRoute struct {
+	service      backendService
+	kind         routeKind
+	upstreamPath string
+	swarmID      string
+}
+
+// Bridge proxies user-scoped /api/v1/me/state/* and /api/v1/me/swarms/*
+// requests strictly to the authenticated caller's authorized loopback bench.
+type Bridge struct {
+	resolver            RouteResolver
+	callerExtractor     func(r *http.Request) (Caller, error)
+	basePath            string
+	stateUpstreamPrefix string
+	swarmUpstreamPrefix string
+
+	maxBodyBytes             int64
+	maxSSELineBytes          int
+	maxSSEEventBytes         int
+	requestTimeout           time.Duration
+	sseResponseHeaderTimeout time.Duration
+	retryAfterStr            string
+
+	httpTransport  http.RoundTripper
+	sseTransport   http.RoundTripper
+	ownedHTTPTrans *http.Transport
+	ownedSSETrans  *http.Transport
+
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
+	closeOnce     sync.Once
+	activeStreams atomic.Int64
+
+	logger *slog.Logger
+}
+
+// New constructs a validated Bridge handler. Missing Resolver or invalid path
+// prefixes fail closed immediately.
+func New(cfg Config) (*Bridge, error) {
+	if cfg.Resolver == nil {
+		return nil, fmt.Errorf("%w: Resolver is required", ErrInvalidConfig)
+	}
+
+	basePath := cfg.BasePath
+	if basePath == "" {
+		basePath = DefaultBasePath
+	}
+	basePath, err := normalizeCleanPrefix(basePath, "BasePath")
+	if err != nil {
+		return nil, err
+	}
+
+	statePrefix := cfg.StateUpstreamPrefix
+	if statePrefix == "" {
+		statePrefix = DefaultStateUpstreamPrefix
+	}
+	statePrefix, err = normalizeCleanPrefix(statePrefix, "StateUpstreamPrefix")
+	if err != nil {
+		return nil, err
+	}
+
+	swarmPrefix := cfg.SwarmUpstreamPrefix
+	if swarmPrefix == "" {
+		swarmPrefix = DefaultSwarmUpstreamPrefix
+	}
+	swarmPrefix, err = normalizeCleanPrefix(swarmPrefix, "SwarmUpstreamPrefix")
+	if err != nil {
+		return nil, err
+	}
+
+	maxBodyBytes := cfg.MaxBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = DefaultMaxBodyBytes
+	}
+
+	maxSSELineBytes := cfg.MaxSSELineBytes
+	if maxSSELineBytes <= 0 {
+		maxSSELineBytes = DefaultMaxSSELineBytes
+	}
+
+	maxSSEEventBytes := cfg.MaxSSEEventBytes
+	if maxSSEEventBytes <= 0 {
+		maxSSEEventBytes = DefaultMaxSSEEventBytes
+	}
+	if maxSSEEventBytes < maxSSELineBytes {
+		maxSSEEventBytes = maxSSELineBytes
+	}
+
+	dialTimeout := cfg.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = DefaultDialTimeout
+	}
+
+	requestTimeout := cfg.RequestTimeout
+	if requestTimeout <= 0 {
+		requestTimeout = DefaultRequestTimeout
+	}
+
+	sseHeaderTimeout := cfg.SSEResponseHeaderTimeout
+	if sseHeaderTimeout <= 0 {
+		sseHeaderTimeout = DefaultSSEResponseHeaderTimeout
+	}
+
+	retryAfter := cfg.RetryAfterSeconds
+	if retryAfter <= 0 {
+		retryAfter = DefaultRetryAfterSeconds
+	}
+
+	callerExtractor := cfg.CallerExtractor
+	if callerExtractor == nil {
+		callerExtractor = defaultCallerExtractor
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	var ownedHTTP, ownedSSE *http.Transport
+	httpRT := cfg.HTTPTransport
+	if httpRT == nil {
+		ownedHTTP = newLoopbackTransport(dialTimeout, requestTimeout, false)
+		httpRT = ownedHTTP
+	}
+
+	sseRT := cfg.SSETransport
+	if sseRT == nil {
+		ownedSSE = newLoopbackTransport(dialTimeout, sseHeaderTimeout, true)
+		sseRT = ownedSSE
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
+	return &Bridge{
+		resolver:                 cfg.Resolver,
+		callerExtractor:          callerExtractor,
+		basePath:                 basePath,
+		stateUpstreamPrefix:      statePrefix,
+		swarmUpstreamPrefix:      swarmPrefix,
+		maxBodyBytes:             maxBodyBytes,
+		maxSSELineBytes:          maxSSELineBytes,
+		maxSSEEventBytes:         maxSSEEventBytes,
+		requestTimeout:           requestTimeout,
+		sseResponseHeaderTimeout: sseHeaderTimeout,
+		retryAfterStr:            strconv.Itoa(retryAfter),
+		httpTransport:            httpRT,
+		sseTransport:             sseRT,
+		ownedHTTPTrans:           ownedHTTP,
+		ownedSSETrans:            ownedSSE,
+		baseCtx:                  baseCtx,
+		baseCancel:               baseCancel,
+		logger:                   logger,
+	}, nil
+}
+
+// Close cancels active SSE streams and closes idle upstream connections.
+func (b *Bridge) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.closeOnce.Do(func() {
+		b.baseCancel()
+		if b.ownedHTTPTrans != nil {
+			b.ownedHTTPTrans.CloseIdleConnections()
+		}
+		if b.ownedSSETrans != nil {
+			b.ownedSSETrans.CloseIdleConnections()
+		}
+	})
+	return nil
+}
+
+// ActiveStreams returns the number of currently open SSE streams relayed by the bridge.
+func (b *Bridge) ActiveStreams() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.activeStreams.Load()
+}
+
+// ServeHTTP authenticates the caller, validates the request path/query/body,
+// resolves and validates the caller's authorized loopback bench route, and
+// proxies the HTTP or SSE request fail-closed.
+func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 1. Require a verified caller identity (never derived from raw client headers).
+	caller, err := b.callerExtractor(r)
+	if err != nil || !isValidCaller(caller) {
+		writeJSONError(w, http.StatusUnauthorized, ErrorResponse{
+			Error:   "unauthenticated",
+			Message: "authenticated caller identity is required",
+		})
+		return
+	}
+
+	// 2. Validate canonical origin-form request target (reject .., //, \, NUL, encoded traversal).
+	rawTarget := extractRawRequestTarget(r)
+	if err := validateRequestTarget(rawTarget); err != nil {
+		writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+			Error:   "invalid_target",
+			Message: "unsafe or malformed request path",
+		})
+		return
+	}
+
+	// 3. Match route under /api/v1/me/state/* or /api/v1/me/swarms*.
+	route, statusCode, routeErrCode, routeErrMsg := b.matchRoute(r)
+	if statusCode != 0 {
+		writeJSONError(w, statusCode, ErrorResponse{
+			Error:   routeErrCode,
+			Message: routeErrMsg,
+		})
+		return
+	}
+
+	// 4. Parse and sanitize query parameters; extract optional target bench selector.
+	benchID, sanitizedQuery, queryErr := parseAndSanitizeQuery(r, route.kind == routeBoardSSE || route.kind == routeStateSSE)
+	if queryErr != nil {
+		writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+			Error:   "invalid_query",
+			Message: queryErr.Error(),
+		})
+		return
+	}
+	if benchID == "" {
+		if ctxBenchID, ok := TargetBenchIDFromContext(r.Context()); ok && ctxBenchID != "" {
+			if !isSafeBenchID(ctxBenchID) {
+				writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+					Error:   "invalid_bench_id",
+					Message: "invalid target bench identifier",
+				})
+				return
+			}
+			benchID = ctxBenchID
+		}
+	}
+
+	// 5. Enforce fast body-size bound before reading or dialing upstream.
+	if r.ContentLength > b.maxBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, ErrorResponse{
+			Error:   "request_too_large",
+			Message: "request body exceeds maximum allowed size",
+		})
+		return
+	}
+
+	// 6. Validate SSE resumption header early if SSE route.
+	var lastEventID string
+	if route.kind == routeBoardSSE || route.kind == routeStateSSE {
+		rawIDs := r.Header.Values("Last-Event-ID")
+		if len(rawIDs) > 1 {
+			writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+				Error:   "invalid_header",
+				Message: "duplicate Last-Event-ID header",
+			})
+			return
+		}
+		if len(rawIDs) == 1 {
+			id, idErr := sanitizeLastEventID(rawIDs[0])
+			if idErr != nil {
+				writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+					Error:   "invalid_header",
+					Message: idErr.Error(),
+				})
+				return
+			}
+			lastEventID = id
+		}
+	}
+
+	// 7. Read and strictly validate request body for mutations BEFORE resolving/dialing upstream.
+	var forwardBody []byte
+	var idempotencyKey string
+	if methodAllowsBody(r.Method) {
+		bodyBytes, idemKey, bodyStatus, bodyErrCode, bodyErrMsg := b.readAndValidateBody(w, r, route.kind)
+		if bodyStatus != 0 {
+			writeJSONError(w, bodyStatus, ErrorResponse{
+				Error:   bodyErrCode,
+				Message: bodyErrMsg,
+			})
+			return
+		}
+		forwardBody = bodyBytes
+		idempotencyKey = idemKey
+	}
+
+	// 8. Resolve authorized bench route strictly from injected RouteResolver.
+	resolved, err := b.resolver.Resolve(r.Context(), caller, benchID)
+	if err != nil {
+		b.writeResolveError(w, route.service, err)
+		return
+	}
+
+	// Defense in depth: verify resolved route metadata matches any explicitly requested benchID.
+	if !isSafeBenchID(resolved.SandboxID) {
+		b.logger.Warn("swarmbridge rejected route with invalid sandbox_id")
+		writeJSONError(w, http.StatusForbidden, ErrorResponse{
+			Error:   "forbidden",
+			Message: "not authorized for target bench",
+		})
+		return
+	}
+	if benchID != "" && resolved.SandboxID != benchID {
+		b.logger.Warn("swarmbridge rejected mismatched resolved sandbox_id", "requested", benchID, "resolved", resolved.SandboxID)
+		writeJSONError(w, http.StatusForbidden, ErrorResponse{
+			Error:   "forbidden",
+			Message: "not authorized for target bench",
+		})
+		return
+	}
+
+	// 9. Select service-specific upstream and strictly validate as http://127.0.0.1:<port>.
+	rawUpstream := resolved.StateUpstream
+	if route.service == serviceSwarm {
+		rawUpstream = resolved.SwarmUpstream
+	}
+	if strings.TrimSpace(rawUpstream) == "" {
+		b.writeBackendUnavailable(w, route.service)
+		return
+	}
+	upstreamBase, err := ValidateLoopbackURL(rawUpstream)
+	if err != nil {
+		b.logger.Warn("swarmbridge rejected unsafe upstream URL", "service", route.service, "error", err)
+		writeJSONError(w, http.StatusBadGateway, ErrorResponse{
+			Error:   "invalid_upstream",
+			Message: "bench upstream route failed safety validation",
+			Service: string(route.service),
+		})
+		return
+	}
+
+	// 10. Construct final validated upstream URL (path already validated against traversal).
+	targetURL := &url.URL{
+		Scheme:   upstreamBase.Scheme,
+		Host:     upstreamBase.Host,
+		Path:     route.upstreamPath,
+		RawQuery: sanitizedQuery,
+	}
+
+	// 11. Dispatch SSE stream or standard HTTP proxy.
+	if route.kind == routeBoardSSE || route.kind == routeStateSSE {
+		b.proxySSE(w, r, targetURL, caller, resolved.SandboxID, route.service, lastEventID)
+		return
+	}
+	b.proxyHTTP(w, r, targetURL, caller, resolved.SandboxID, route, forwardBody, idempotencyKey)
+}
+
+func (b *Bridge) proxyHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	targetURL *url.URL,
+	caller Caller,
+	sandboxID string,
+	route matchedRoute,
+	bodyBytes []byte,
+	idempotencyKey string,
+) {
+	reqCtx, cancel := context.WithTimeout(r.Context(), b.requestTimeout)
+	defer cancel()
+
+	var bodyReader io.Reader
+	if len(bodyBytes) > 0 {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+
+	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL.String(), bodyReader)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, ErrorResponse{
+			Error:   "invalid_request",
+			Message: "failed to construct upstream request",
+		})
+		return
+	}
+	outReq.Host = targetURL.Host
+	if len(bodyBytes) > 0 {
+		outReq.ContentLength = int64(len(bodyBytes))
+	} else {
+		outReq.ContentLength = 0
+	}
+
+	populateSafeRequestHeaders(outReq.Header, r.Header, caller, sandboxID, len(bodyBytes) > 0, idempotencyKey)
+
+	// Use RoundTrip directly so upstream 3xx redirects are NEVER followed (prevents SSRF).
+	resp, err := b.httpTransport.RoundTrip(outReq)
+	if err != nil {
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrInvalidUpstream) {
+			writeJSONError(w, http.StatusBadGateway, ErrorResponse{
+				Error:   "invalid_upstream",
+				Message: "bench upstream route failed safety validation",
+				Service: string(route.service),
+			})
+			return
+		}
+		b.logger.Warn("swarmbridge upstream HTTP request failed", "service", route.service, "error", err)
+		b.writeBackendUnavailable(w, route.service)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	// Normalize upstream 503 into structured readiness JSON when upstream body is empty or non-JSON.
+	if resp.StatusCode == http.StatusServiceUnavailable && !isJSONContentType(resp.Header.Get("Content-Type")) {
+		b.writeBackendUnavailable(w, route.service)
+		return
+	}
+
+	// Refuse upstream HTTP redirects (301/302/303/307/308) fail-closed so neither
+	// the bridge nor the browser follows untrusted redirect targets.
+	if isRedirectStatus(resp.StatusCode) {
+		b.logger.Warn("swarmbridge rejected upstream redirect", "service", route.service, "status", resp.StatusCode)
+		writeJSONError(w, http.StatusBadGateway, ErrorResponse{
+			Error:   "invalid_upstream_response",
+			Message: "bench upstream attempted a disallowed redirect",
+			Service: string(route.service),
+		})
+		return
+	}
+
+	dst := w.Header()
+	copySafeResponseHeaders(dst, resp.Header, route.kind == routeReplayExport)
+	dst.Set("Cache-Control", "no-store")
+	dst.Set("X-Content-Type-Options", "nosniff")
+	dst.Set("Content-Security-Policy", "default-src 'none'")
+
+	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil {
+		b.logger.Debug("swarmbridge response body copy interrupted", "service", route.service, "error", copyErr)
+	}
+}
+
+func (b *Bridge) writeResolveError(w http.ResponseWriter, service backendService, err error) {
+	switch {
+	case errors.Is(err, ErrUnauthenticated):
+		writeJSONError(w, http.StatusUnauthorized, ErrorResponse{
+			Error:   "unauthenticated",
+			Message: "authenticated caller identity is required",
+		})
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound):
+		// Always return uniform 403 with zero sibling/existence details.
+		writeJSONError(w, http.StatusForbidden, ErrorResponse{
+			Error:   "forbidden",
+			Message: "not authorized for target bench",
+		})
+	case errors.Is(err, ErrBenchStopped), errors.Is(err, ErrUpstreamUnavailable):
+		b.writeBackendUnavailable(w, service)
+	case errors.Is(err, ErrInvalidUpstream):
+		writeJSONError(w, http.StatusBadGateway, ErrorResponse{
+			Error:   "invalid_upstream",
+			Message: "bench upstream route failed safety validation",
+			Service: string(service),
+		})
+	default:
+		b.logger.Warn("swarmbridge route resolver failed", "service", service, "error", err)
+		b.writeBackendUnavailable(w, service)
+	}
+}
+
+func (b *Bridge) writeBackendUnavailable(w http.ResponseWriter, service backendService) {
+	w.Header().Set("Retry-After", b.retryAfterStr)
+	msg := "bench backend is stopped or unreachable"
+	if service == serviceState {
+		msg = "bench state backend (anvil-rs) is stopped or unreachable"
+	} else if service == serviceSwarm {
+		msg = "bench swarm backend is stopped or unreachable"
+	}
+	writeJSONError(w, http.StatusServiceUnavailable, ErrorResponse{
+		Error:     "backend_unavailable",
+		Message:   msg,
+		Status:    "unavailable",
+		Service:   string(service),
+		Retryable: true,
+	})
+}
+
+func writeJSONError(w http.ResponseWriter, status int, payload ErrorResponse) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string) {
+	p := r.URL.Path
+	if !strings.HasPrefix(p, b.basePath+"/") {
+		return matchedRoute{}, http.StatusNotFound, "not_found", "unknown swarmbridge route"
+	}
+	rel := strings.TrimPrefix(p, b.basePath)
+
+	// /api/v1/me/state/*
+	if strings.HasPrefix(rel, "/state/") {
+		subpath := strings.TrimPrefix(rel, "/state/")
+		if subpath == "" || strings.HasSuffix(subpath, "/") {
+			return matchedRoute{}, http.StatusNotFound, "not_found", "missing state resource path"
+		}
+		if !validateSafeSubpathSegments(subpath) {
+			return matchedRoute{}, http.StatusBadRequest, "invalid_path", "invalid state resource path"
+		}
+		if !isAllowedStandardMethod(r.Method) {
+			return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "HTTP method not allowed on state endpoint"
+		}
+		kind := routeStandard
+		if r.Method == http.MethodGet && (subpath == "events" || strings.HasSuffix(subpath, "/events")) && acceptsEventStream(r.Header) {
+			kind = routeStateSSE
+		}
+		return matchedRoute{
+			service:      serviceState,
+			kind:         kind,
+			upstreamPath: b.stateUpstreamPrefix + "/" + subpath,
+		}, 0, "", ""
+	}
+
+	// /api/v1/me/swarms (exact)
+	if rel == "/swarms" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+			return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "HTTP method not allowed on swarms endpoint"
+		}
+		return matchedRoute{
+			service:      serviceSwarm,
+			kind:         routeStandard,
+			upstreamPath: b.swarmUpstreamPrefix,
+		}, 0, "", ""
+	}
+
+	// /api/v1/me/swarms/{swarm_id}...
+	if strings.HasPrefix(rel, "/swarms/") {
+		subpath := strings.TrimPrefix(rel, "/swarms/")
+		if subpath == "" || strings.HasSuffix(subpath, "/") {
+			return matchedRoute{}, http.StatusNotFound, "not_found", "missing swarm identifier"
+		}
+		segments := strings.Split(subpath, "/")
+		swarmID := segments[0]
+		if !isSafeSwarmID(swarmID) {
+			return matchedRoute{}, http.StatusBadRequest, "invalid_swarm_id", "invalid swarm identifier"
+		}
+		rest := segments[1:]
+		for _, seg := range rest {
+			if !isSafePathSegment(seg) {
+				return matchedRoute{}, http.StatusBadRequest, "invalid_path", "invalid swarm subpath segment"
+			}
+		}
+
+		upstreamPath := b.swarmUpstreamPrefix + "/" + subpath
+
+		// /swarms/{swarm_id}/board/events (SSE)
+		if len(rest) == 2 && rest[0] == "board" && rest[1] == "events" {
+			if r.Method != http.MethodGet {
+				return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "board/events requires GET"
+			}
+			return matchedRoute{
+				service:      serviceSwarm,
+				kind:         routeBoardSSE,
+				upstreamPath: upstreamPath,
+				swarmID:      swarmID,
+			}, 0, "", ""
+		}
+
+		// /swarms/{swarm_id}/board/posts
+		if len(rest) == 2 && rest[0] == "board" && rest[1] == "posts" {
+			switch r.Method {
+			case http.MethodPost:
+				return matchedRoute{
+					service:      serviceSwarm,
+					kind:         routeBoardPost,
+					upstreamPath: upstreamPath,
+					swarmID:      swarmID,
+				}, 0, "", ""
+			case http.MethodGet, http.MethodHead:
+				return matchedRoute{
+					service:      serviceSwarm,
+					kind:         routeStandard,
+					upstreamPath: upstreamPath,
+					swarmID:      swarmID,
+				}, 0, "", ""
+			default:
+				return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "board/posts requires GET or POST"
+			}
+		}
+
+		// /swarms/{swarm_id}/members
+		if len(rest) == 1 && rest[0] == "members" {
+			switch r.Method {
+			case http.MethodPost:
+				return matchedRoute{
+					service:      serviceSwarm,
+					kind:         routeMemberControl,
+					upstreamPath: upstreamPath,
+					swarmID:      swarmID,
+				}, 0, "", ""
+			case http.MethodGet, http.MethodHead:
+				return matchedRoute{
+					service:      serviceSwarm,
+					kind:         routeStandard,
+					upstreamPath: upstreamPath,
+					swarmID:      swarmID,
+				}, 0, "", ""
+			default:
+				return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "members endpoint requires GET or POST"
+			}
+		}
+
+		// /swarms/{swarm_id}/members/{member_name}[/{action}]
+		if len(rest) >= 2 && rest[0] == "members" {
+			if len(rest) > 3 {
+				return matchedRoute{}, http.StatusNotFound, "not_found", "unknown swarm member route"
+			}
+			if !isSafeMemberName(rest[1]) {
+				return matchedRoute{}, http.StatusBadRequest, "invalid_member_name", "invalid swarm member name"
+			}
+			if len(rest) == 3 {
+				if !isAllowedMemberAction(rest[2]) {
+					return matchedRoute{}, http.StatusBadRequest, "invalid_member_action", "unsupported member control action"
+				}
+				if r.Method != http.MethodPost && r.Method != http.MethodPatch {
+					return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "member action requires POST or PATCH"
+				}
+				return matchedRoute{
+					service:      serviceSwarm,
+					kind:         routeMemberAction,
+					upstreamPath: upstreamPath,
+					swarmID:      swarmID,
+				}, 0, "", ""
+			}
+			if !isAllowedStandardMethod(r.Method) {
+				return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "HTTP method not allowed on member endpoint"
+			}
+			kind := routeStandard
+			if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
+				kind = routeMemberAction
+			}
+			return matchedRoute{
+				service:      serviceSwarm,
+				kind:         kind,
+				upstreamPath: upstreamPath,
+				swarmID:      swarmID,
+			}, 0, "", ""
+		}
+
+		// /swarms/{swarm_id}/replay
+		if len(rest) == 1 && rest[0] == "replay" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "replay export requires GET"
+			}
+			return matchedRoute{
+				service:      serviceSwarm,
+				kind:         routeReplayExport,
+				upstreamPath: upstreamPath,
+				swarmID:      swarmID,
+			}, 0, "", ""
+		}
+
+		// Other subpaths under /swarms/{swarm_id} (e.g. /swarms/{id}, /roles, /policy)
+		if !isAllowedStandardMethod(r.Method) {
+			return matchedRoute{}, http.StatusMethodNotAllowed, "method_not_allowed", "HTTP method not allowed on swarm endpoint"
+		}
+		return matchedRoute{
+			service:      serviceSwarm,
+			kind:         routeStandard,
+			upstreamPath: upstreamPath,
+			swarmID:      swarmID,
+		}, 0, "", ""
+	}
+
+	return matchedRoute{}, http.StatusNotFound, "not_found", "unknown swarmbridge route"
+}
+
+func (b *Bridge) readAndValidateBody(
+	w http.ResponseWriter,
+	r *http.Request,
+	kind routeKind,
+) (body []byte, idempotencyKey string, errStatus int, errCode string, errMsg string) {
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil || !strings.EqualFold(mediaType, "application/json") {
+			return nil, "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
+		}
+	}
+
+	if r.Body == nil {
+		if kind == routeBoardPost || kind == routeMemberControl {
+			return nil, "", http.StatusBadRequest, "invalid_json", "JSON request body is required"
+		}
+		return nil, "", 0, "", ""
+	}
+
+	limited := http.MaxBytesReader(w, r.Body, b.maxBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, "", http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size"
+		}
+		return nil, "", http.StatusBadRequest, "invalid_body", "failed to read request body"
+	}
+
+	if !utf8.Valid(raw) {
+		return nil, "", http.StatusBadRequest, "invalid_json", "request body must be valid UTF-8"
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if kind == routeBoardPost || kind == routeMemberControl {
+			return nil, "", http.StatusBadRequest, "invalid_json", "JSON request body is required"
+		}
+		return nil, "", 0, "", ""
+	}
+
+	switch kind {
+	case routeBoardPost:
+		validated, reqID, vErr := validateBoardPostBody(trimmed)
+		if vErr != nil {
+			return nil, "", http.StatusBadRequest, "invalid_request", vErr.Error()
+		}
+		return validated, reqID, 0, "", ""
+
+	case routeMemberControl, routeMemberAction:
+		reqID, vErr := validateMemberControlBody(trimmed)
+		if vErr != nil {
+			return nil, "", http.StatusBadRequest, "invalid_request", vErr.Error()
+		}
+		return trimmed, reqID, 0, "", ""
+
+	default:
+		if err := validateSingleJSONValue(trimmed); err != nil {
+			return nil, "", http.StatusBadRequest, "invalid_json", err.Error()
+		}
+		return trimmed, "", 0, "", ""
+	}
+}
+
+func validateBoardPostBody(raw []byte) ([]byte, string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	var req CreateBoardPostRequest
+	if err := dec.Decode(&req); err != nil {
+		return nil, "", fmt.Errorf("malformed board post JSON: %v", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, "", errors.New("unexpected trailing JSON data")
+	}
+
+	if err := validateRequestID(req.RequestID); err != nil {
+		return nil, "", err
+	}
+
+	bodyRunes := utf8.RuneCountInString(req.Body)
+	if bodyRunes < 1 || bodyRunes > MaxBoardPostBodyRunes {
+		return nil, "", fmt.Errorf("body length must be between 1 and %d characters", MaxBoardPostBodyRunes)
+	}
+	if strings.IndexByte(req.Body, 0) >= 0 {
+		return nil, "", errors.New("body must not contain NUL bytes")
+	}
+
+	if req.Kind != "" && !isValidBoardPostKind(req.Kind) {
+		return nil, "", fmt.Errorf("invalid post kind %q", req.Kind)
+	}
+
+	canonical, err := json.Marshal(req)
+	if err != nil {
+		return nil, "", errors.New("failed to encode validated board post")
+	}
+	return canonical, req.RequestID, nil
+}
+
+func validateMemberControlBody(raw []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var payload map[string]any
+	if err := dec.Decode(&payload); err != nil {
+		return "", fmt.Errorf("malformed member control JSON: %v", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return "", errors.New("unexpected trailing JSON data")
+	}
+	if payload == nil {
+		return "", errors.New("member control payload must be a JSON object")
+	}
+
+	if rawAction, exists := payload["action"]; exists {
+		action, ok := rawAction.(string)
+		if !ok || !isAllowedMemberAction(action) {
+			return "", errors.New("unsupported or invalid member control action")
+		}
+	}
+
+	for _, nameKey := range []string{"name", "member", "memberName"} {
+		if rawName, exists := payload[nameKey]; exists && rawName != nil {
+			name, ok := rawName.(string)
+			if !ok || !isSafeMemberName(name) {
+				return "", fmt.Errorf("invalid %s value", nameKey)
+			}
+		}
+	}
+
+	var reqID string
+	for _, idKey := range []string{"request_id", "requestId"} {
+		if rawID, exists := payload[idKey]; exists && rawID != nil {
+			id, ok := rawID.(string)
+			if !ok {
+				return "", fmt.Errorf("%s must be a string", idKey)
+			}
+			if err := validateRequestID(id); err != nil {
+				return "", err
+			}
+			if reqID != "" && reqID != id {
+				return "", errors.New("conflicting request_id and requestId fields")
+			}
+			reqID = id
+		}
+	}
+
+	if rawBudget, exists := payload["budget"]; exists && rawBudget != nil {
+		budgetObj, ok := rawBudget.(map[string]any)
+		if !ok {
+			return "", errors.New("budget must be a JSON object")
+		}
+		for _, tokKey := range []string{"maxTokens", "max_tokens"} {
+			if rawMax, ok := budgetObj[tokKey]; ok {
+				num, ok := rawMax.(json.Number)
+				if !ok {
+					return "", fmt.Errorf("budget.%s must be a non-negative integer", tokKey)
+				}
+				v, err := num.Int64()
+				if err != nil || v < 0 {
+					return "", fmt.Errorf("budget.%s must be a non-negative integer", tokKey)
+				}
+			}
+		}
+		for _, limKey := range []string{"onLimit", "on_limit"} {
+			if rawOnLimit, ok := budgetObj[limKey]; ok {
+				s, ok := rawOnLimit.(string)
+				if !ok || (s != "pause" && s != "fallback-local") {
+					return "", fmt.Errorf("budget.%s must be pause or fallback-local", limKey)
+				}
+			}
+		}
+	}
+
+	return reqID, nil
+}
+
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSingleJSONValue(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("malformed JSON body: %v", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+// ValidateLoopbackURL strictly validates that raw is an exact loopback HTTP base URL
+// of the form http://127.0.0.1:<port> with no userinfo, path, query, or fragment.
+func ValidateLoopbackURL(raw string) (*url.URL, error) {
+	if raw == "" || !utf8.ValidString(raw) {
+		return nil, fmt.Errorf("%w: empty or invalid UTF-8 upstream URL", ErrInvalidUpstream)
+	}
+	if strings.TrimSpace(raw) != raw {
+		return nil, fmt.Errorf("%w: upstream URL must not have surrounding whitespace", ErrInvalidUpstream)
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '\\' {
+			return nil, fmt.Errorf("%w: upstream URL contains forbidden byte", ErrInvalidUpstream)
+		}
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse error: %v", ErrInvalidUpstream, err)
+	}
+	if u.Scheme != "http" {
+		return nil, fmt.Errorf("%w: scheme must be http, got %q", ErrInvalidUpstream, u.Scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: userinfo is forbidden", ErrInvalidUpstream)
+	}
+	if u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("%w: opaque, query, and fragment components are forbidden", ErrInvalidUpstream)
+	}
+	if u.RawPath != "" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("%w: non-empty upstream path is forbidden", ErrInvalidUpstream)
+	}
+
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		return nil, fmt.Errorf("%w: authority must be 127.0.0.1:<port>", ErrInvalidUpstream)
+	}
+	if host != "127.0.0.1" {
+		return nil, fmt.Errorf("%w: host must be literal 127.0.0.1, got %q", ErrInvalidUpstream, host)
+	}
+	port, err := parseStrictPort(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidUpstream, err)
+	}
+
+	return &url.URL{
+		Scheme: "http",
+		Host:   "127.0.0.1:" + strconv.Itoa(port),
+	}, nil
+}
+
+func newLoopbackTransport(dialTimeout, responseHeaderTimeout time.Duration, isSSE bool) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Transport{
+		Proxy: nil, // Never consult ambient HTTP_PROXY/HTTPS_PROXY env vars for loopback upstreams.
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := validateLoopbackDialAddr(addr); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+		ForceAttemptHTTP2:      false,
+		DisableCompression:     isSSE,
+		MaxIdleConns:           64,
+		MaxIdleConnsPerHost:    16,
+		IdleConnTimeout:        60 * time.Second,
+		ResponseHeaderTimeout:  responseHeaderTimeout,
+		ExpectContinueTimeout:  1 * time.Second,
+		MaxResponseHeaderBytes: DefaultMaxResponseHeaderBytes,
+	}
+}
+
+func validateLoopbackDialAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host != "127.0.0.1" {
+		return fmt.Errorf("%w: refusing non-loopback dial target %q", ErrInvalidUpstream, addr)
+	}
+	if _, err := parseStrictPort(portStr); err != nil {
+		return fmt.Errorf("%w: invalid dial port %q", ErrInvalidUpstream, portStr)
+	}
+	return nil
+}
+
+func parseStrictPort(portStr string) (int, error) {
+	if portStr == "" {
+		return 0, errors.New("empty port")
+	}
+	if len(portStr) > 1 && portStr[0] == '0' {
+		return 0, errors.New("port must not have leading zeros")
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, errors.New("port must be numeric")
+		}
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, errors.New("port out of range 1..65535")
+	}
+	return p, nil
+}
+
+func defaultCallerExtractor(r *http.Request) (Caller, error) {
+	c, ok := CallerFromContext(r.Context())
+	if !ok {
+		return Caller{}, ErrUnauthenticated
+	}
+	return c, nil
+}
+
+func isValidCaller(c Caller) bool {
+	if c.Principal == "" || strings.TrimSpace(c.Principal) != c.Principal || len(c.Principal) > 128 {
+		return false
+	}
+	if !utf8.ValidString(c.Principal) || hasControlChars(c.Principal) {
+		return false
+	}
+	if c.Username != "" && (len(c.Username) > 64 || !utf8.ValidString(c.Username) || hasControlChars(c.Username)) {
+		return false
+	}
+	if c.Role != "" && (len(c.Role) > 32 || !utf8.ValidString(c.Role) || hasControlChars(c.Role)) {
+		return false
+	}
+	return true
+}
+
+func normalizeCleanPrefix(prefix, field string) (string, error) {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" || prefix[0] != '/' || prefix == "/" {
+		return "", fmt.Errorf("%w: %s must be a non-root absolute path prefix", ErrInvalidConfig, field)
+	}
+	if strings.Contains(prefix, "//") || strings.Contains(prefix, "..") || strings.Contains(prefix, "\\") || hasControlChars(prefix) {
+		return "", fmt.Errorf("%w: invalid %s %q", ErrInvalidConfig, field, prefix)
+	}
+	prefix = strings.TrimRight(prefix, "/")
+	if prefix == "" {
+		return "", fmt.Errorf("%w: %s must be a non-root absolute path prefix", ErrInvalidConfig, field)
+	}
+	return prefix, nil
+}
+
+func extractRawRequestTarget(r *http.Request) string {
+	if r.RequestURI != "" {
+		return r.RequestURI
+	}
+	return r.URL.RequestURI()
+}
+
+// validateRequestTarget enforces origin-form targets and rejects //, \, NUL,
+// CR/LF, fragments, dot-segment traversals, and percent-encoded traversal delimiters.
+func validateRequestTarget(rawTarget string) error {
+	if len(rawTarget) == 0 || rawTarget[0] != '/' {
+		return errors.New("request target must be origin-form starting with /")
+	}
+	if !utf8.ValidString(rawTarget) {
+		return errors.New("request target is not valid UTF-8")
+	}
+	for i := 0; i < len(rawTarget); i++ {
+		c := rawTarget[i]
+		if c == 0 || c == '\r' || c == '\n' || c == '#' || c < 0x20 || c == 0x7f {
+			return errors.New("request target contains forbidden control or fragment byte")
+		}
+	}
+
+	pathPart := rawTarget
+	if qIdx := strings.IndexByte(rawTarget, '?'); qIdx >= 0 {
+		pathPart = rawTarget[:qIdx]
+	}
+
+	if strings.Contains(pathPart, "//") || strings.Contains(pathPart, "\\") {
+		return errors.New("request path contains forbidden double slash or backslash")
+	}
+
+	for i := 0; i < len(pathPart); i++ {
+		if pathPart[i] != '%' {
+			continue
+		}
+		if i+2 >= len(pathPart) {
+			return errors.New("malformed percent-encoding in request path")
+		}
+		hi, okHi := fromHex(pathPart[i+1])
+		lo, okLo := fromHex(pathPart[i+2])
+		if !okHi || !okLo {
+			return errors.New("invalid hex digit in percent-encoding")
+		}
+		decoded := (hi << 4) | lo
+		if decoded == '.' || decoded == '/' || decoded == '\\' || decoded < 0x20 || decoded == 0x7f {
+			return errors.New("forbidden percent-encoded traversal or control byte in path")
+		}
+		i += 2
+	}
+
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == "." || seg == ".." {
+			return errors.New("dot traversal segment in path")
+		}
+	}
+	return nil
+}
+
+func fromHex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseAndSanitizeQuery(r *http.Request, validateSince bool) (benchID string, sanitizedQuery string, err error) {
+	rawQ := r.URL.RawQuery
+	if rawQ == "" {
+		return "", "", nil
+	}
+	if !utf8.ValidString(rawQ) || hasControlChars(rawQ) {
+		return "", "", errors.New("query string contains invalid characters")
+	}
+	vals, err := url.ParseQuery(rawQ)
+	if err != nil {
+		return "", "", errors.New("malformed query string")
+	}
+
+	benchVals := vals["bench_id"]
+	sandboxVals := vals["sandbox_id"]
+	if len(benchVals) > 1 || len(sandboxVals) > 1 {
+		return "", "", errors.New("duplicate bench identifier query parameter")
+	}
+	var bVal, sVal string
+	if len(benchVals) == 1 {
+		bVal = benchVals[0]
+		if !isSafeBenchID(bVal) {
+			return "", "", errors.New("invalid bench_id parameter")
+		}
+	}
+	if len(sandboxVals) == 1 {
+		sVal = sandboxVals[0]
+		if !isSafeBenchID(sVal) {
+			return "", "", errors.New("invalid sandbox_id parameter")
+		}
+	}
+	if bVal != "" && sVal != "" && bVal != sVal {
+		return "", "", errors.New("conflicting bench_id and sandbox_id parameters")
+	}
+	if bVal != "" {
+		benchID = bVal
+	} else {
+		benchID = sVal
+	}
+
+	// Never forward routing selector parameters or client-supplied upstream overrides.
+	vals.Del("bench_id")
+	vals.Del("sandbox_id")
+
+	if validateSince {
+		if sinceVals, ok := vals["since"]; ok {
+			if len(sinceVals) != 1 {
+				return "", "", errors.New("duplicate since query parameter")
+			}
+			if !isNonNegativeDecimalInt(sinceVals[0]) {
+				return "", "", errors.New("since must be a non-negative integer")
+			}
+		}
+	}
+
+	for k, list := range vals {
+		if hasControlChars(k) {
+			return "", "", errors.New("query key contains control characters")
+		}
+		for _, v := range list {
+			if hasControlChars(v) {
+				return "", "", errors.New("query value contains control characters")
+			}
+		}
+	}
+
+	return benchID, vals.Encode(), nil
+}
+
+func isNonNegativeDecimalInt(s string) bool {
+	if s == "" || len(s) > 19 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
+}
+
+func validateRequestID(id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return errors.New("request_id is required and must not have leading/trailing whitespace")
+	}
+	if !utf8.ValidString(id) || hasControlChars(id) {
+		return errors.New("request_id contains invalid characters")
+	}
+	n := utf8.RuneCountInString(id)
+	if n < 1 || n > MaxRequestIDRunes {
+		return fmt.Errorf("request_id length must be between 1 and %d characters", MaxRequestIDRunes)
+	}
+	return nil
+}
+
+func sanitizeLastEventID(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	id := strings.TrimSpace(raw)
+	if len(id) > MaxLastEventIDBytes {
+		return "", fmt.Errorf("Last-Event-ID exceeds %d bytes", MaxLastEventIDBytes)
+	}
+	if !utf8.ValidString(id) || hasControlChars(id) {
+		return "", errors.New("Last-Event-ID contains forbidden control characters")
+	}
+	return id, nil
+}
+
+func isValidBoardPostKind(k string) bool {
+	switch k {
+	case "message", "brief", "decision", "review", "budget", "system":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedMemberAction(action string) bool {
+	switch action {
+	case "hire", "pause", "resume", "archive", "restore", "model", "set_model", "budget", "set_budget", "update_budget":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedStandardMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func methodAllowsBody(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeBenchID(id string) bool {
+	if len(id) == 0 || len(id) > MaxBenchIDLen || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeSwarmID(id string) bool {
+	if len(id) == 0 || len(id) > MaxSwarmIDLen || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeMemberName(name string) bool {
+	n := utf8.RuneCountInString(name)
+	if n < 1 || n > MaxMemberNameRunes || name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	first := name[0]
+	return (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+}
+
+func validateSafeSubpathSegments(subpath string) bool {
+	for _, seg := range strings.Split(subpath, "/") {
+		if !isSafePathSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePathSegment(seg string) bool {
+	if len(seg) == 0 || len(seg) > 128 || seg == "." || seg == ".." {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsEventStream(h http.Header) bool {
+	for _, v := range h.Values("Accept") {
+		for _, part := range strings.Split(v, ",") {
+			mt, _, err := mime.ParseMediaType(strings.TrimSpace(part))
+			if err == nil && strings.EqualFold(mt, "text/event-stream") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSONContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mt, "application/json") || strings.HasSuffix(strings.ToLower(mt), "+json")
+}
+
+// Standard hop-by-hop headers (RFC 9110 §7.6.1).
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Proxy-Connection":    {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Trailers":            {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+func connectionNominatedHeaders(h http.Header) map[string]struct{} {
+	var nominated map[string]struct{}
+	for _, val := range h.Values("Connection") {
+		for _, tok := range strings.Split(val, ",") {
+			name := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(tok))
+			if name == "" {
+				continue
+			}
+			if nominated == nil {
+				nominated = make(map[string]struct{})
+			}
+			nominated[name] = struct{}{}
+		}
+	}
+	return nominated
+}
+
+// populateSafeRequestHeaders copies ONLY explicitly allowlisted, non-hop-by-hop
+// client headers to dst and injects verified caller metadata from the trusted
+// Caller struct (never forwarding client X-Anvil-*, Authorization, Cookie, or
+// routing/forwarded headers).
+func populateSafeRequestHeaders(
+	dst, src http.Header,
+	caller Caller,
+	sandboxID string,
+	hasJSONBody bool,
+	idempotencyKey string,
+) {
+	nominated := connectionNominatedHeaders(src)
+
+	allowedClientHeaders := []string{
+		"Accept",
+		"Accept-Language",
+		"If-None-Match",
+		"If-Modified-Since",
+	}
+	for _, key := range allowedClientHeaders {
+		if _, isHop := nominated[key]; isHop {
+			continue
+		}
+		for _, val := range src.Values(key) {
+			if !hasControlChars(val) {
+				dst.Add(key, val)
+			}
+		}
+	}
+
+	if hasJSONBody {
+		dst.Set("Content-Type", "application/json; charset=utf-8")
+	}
+
+	if idempotencyKey != "" {
+		dst.Set("Idempotency-Key", idempotencyKey)
+	} else if rawKey := strings.TrimSpace(src.Get("Idempotency-Key")); rawKey != "" {
+		if _, isHop := nominated["Idempotency-Key"]; !isHop && validateRequestID(rawKey) == nil {
+			dst.Set("Idempotency-Key", rawKey)
+		}
+	}
+
+	// Inject verified caller metadata (strictly from verified Caller, never client headers).
+	dst.Set(HeaderCallerPrincipal, caller.Principal)
+	if caller.Username != "" {
+		dst.Set(HeaderCallerUsername, caller.Username)
+	}
+	if caller.Role != "" {
+		dst.Set(HeaderCallerRole, caller.Role)
+	}
+	dst.Set(HeaderCallerSandboxID, sandboxID)
+}
+
+// copySafeResponseHeaders copies safe upstream response headers while stripping
+// hop-by-hop headers, Set-Cookie, authentication/server headers, and any
+// upstream-emitted X-Anvil-* headers.
+func copySafeResponseHeaders(dst, src http.Header, allowContentDisposition bool) {
+	nominated := connectionNominatedHeaders(src)
+
+	for k, vals := range src {
+		canon := textproto.CanonicalMIMEHeaderKey(k)
+		if _, isHop := hopByHopHeaders[canon]; isHop {
+			continue
+		}
+		if _, isNom := nominated[canon]; isNom {
+			continue
+		}
+		if strings.HasPrefix(canon, "X-Anvil-") {
+			continue
+		}
+		switch canon {
+		case "Set-Cookie",
+			"Www-Authenticate",
+			"Server",
+			"X-Powered-By",
+			"Cache-Control",
+			"X-Content-Type-Options",
+			"Content-Security-Policy":
+			continue
+		case "Content-Disposition":
+			if !allowContentDisposition {
+				continue
+			}
+		}
+		for _, v := range vals {
+			if !hasControlChars(v) {
+				dst.Add(canon, v)
+			}
+		}
+	}
+}
