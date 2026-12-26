@@ -346,16 +346,25 @@ func (p *Proxy) ListenAndServe() error {
 	return p.Serve(ln)
 }
 
-// Shutdown gracefully shuts down the HTTP server, terminates active CONNECT
-// tunnels, waits for tunnel goroutines within ctx, and removes any created UDS.
+// Shutdown gracefully shuts down the HTTP server, closes any pre-Serve bound
+// listener, terminates active CONNECT tunnels, waits for tunnel goroutines
+// within ctx, and removes any created UDS.
 func (p *Proxy) Shutdown(ctx context.Context) error {
 	p.mu.Lock()
 	p.closed = true
+	ln := p.listener
+	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
 	p.mu.Unlock()
 
 	srvErr := p.server.Shutdown(ctx)
+	var lnErr error
+	if ln != nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			lnErr = err
+		}
+	}
 	p.closeActiveConns()
 	p.transport.CloseIdleConnections()
 
@@ -379,18 +388,30 @@ func (p *Proxy) Shutdown(ctx context.Context) error {
 	if srvErr != nil {
 		return srvErr
 	}
+	if lnErr != nil {
+		return lnErr
+	}
 	return waitErr
 }
 
-// Close immediately closes the proxy listener, active tunnels, and UDS file.
+// Close immediately closes the proxy listener (even if Serve was never called),
+// active tunnels, and UDS file.
 func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.closed = true
+	ln := p.listener
+	p.listener = nil
 	socketPath := p.createdSocket
 	p.createdSocket = ""
 	p.mu.Unlock()
 
 	srvErr := p.server.Close()
+	var lnErr error
+	if ln != nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			lnErr = err
+		}
+	}
 	p.closeActiveConns()
 	p.transport.CloseIdleConnections()
 	p.tunnelWG.Wait()
@@ -398,23 +419,32 @@ func (p *Proxy) Close() error {
 	if socketPath != "" {
 		removeSocketIfSocket(socketPath)
 	}
-	return srvErr
+	if srvErr != nil {
+		return srvErr
+	}
+	return lnErr
 }
 
-func (p *Proxy) trackConn(c net.Conn) bool {
+func (p *Proxy) beginTunnel(clientConn, upstreamConn net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return false
 	}
-	p.activeConns[c] = struct{}{}
+	p.activeConns[clientConn] = struct{}{}
+	p.activeConns[upstreamConn] = struct{}{}
+	p.tunnelWG.Add(1)
 	return true
 }
 
-func (p *Proxy) untrackConn(c net.Conn) {
+func (p *Proxy) endTunnel(clientConn, upstreamConn net.Conn) {
 	p.mu.Lock()
-	delete(p.activeConns, c)
+	delete(p.activeConns, clientConn)
+	delete(p.activeConns, upstreamConn)
 	p.mu.Unlock()
+	_ = clientConn.Close()
+	_ = upstreamConn.Close()
+	p.tunnelWG.Done()
 }
 
 func (p *Proxy) closeActiveConns() {
@@ -540,19 +570,43 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, peer strin
 		return
 	}
 
-	if !p.trackConn(clientConn) || !p.trackConn(upstreamConn) {
-		p.untrackConn(clientConn)
-		p.untrackConn(upstreamConn)
+	// Register both connections and increment tunnelWG atomically under p.mu
+	// before writing the 200 response or logging so Shutdown/Close always wait
+	// for hijacked CONNECT cleanup.
+	if !p.beginTunnel(clientConn, upstreamConn) {
 		_ = clientConn.Close()
 		_ = upstreamConn.Close()
+		p.logAccess(AccessLogEntry{
+			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+			Method:     r.Method,
+			Transport:  p.cfg.Transport,
+			Peer:       peer,
+			DestHost:   target.Host,
+			DestPort:   target.Port,
+			ResolvedIP: dialedIP,
+			Action:     "deny",
+			StatusCode: http.StatusServiceUnavailable,
+			DenyReason: string(DenyReasonProxyClosed),
+			DurationMS: time.Since(start).Milliseconds(),
+		})
 		return
 	}
+	defer p.endTunnel(clientConn, upstreamConn)
 
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		p.untrackConn(clientConn)
-		p.untrackConn(upstreamConn)
-		_ = clientConn.Close()
-		_ = upstreamConn.Close()
+		p.logAccess(AccessLogEntry{
+			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+			Method:     r.Method,
+			Transport:  p.cfg.Transport,
+			Peer:       peer,
+			DestHost:   target.Host,
+			DestPort:   target.Port,
+			ResolvedIP: dialedIP,
+			Action:     "deny",
+			StatusCode: http.StatusBadGateway,
+			DenyReason: string(DenyReasonTransferInterrupted),
+			DurationMS: time.Since(start).Milliseconds(),
+		})
 		return
 	}
 
@@ -568,15 +622,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, peer strin
 		StatusCode: http.StatusOK,
 		DurationMS: time.Since(start).Milliseconds(),
 	})
-
-	p.tunnelWG.Add(1)
-	defer p.tunnelWG.Done()
-	defer func() {
-		p.untrackConn(clientConn)
-		p.untrackConn(upstreamConn)
-		_ = clientConn.Close()
-		_ = upstreamConn.Close()
-	}()
 
 	var src io.ReadWriteCloser = clientConn
 	if bufrw != nil && bufrw.Reader != nil && bufrw.Reader.Buffered() > 0 {
@@ -691,11 +736,28 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, peer string, 
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil {
+		p.logAccess(AccessLogEntry{
+			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+			Method:     sanitizeMethodForLog(r.Method),
+			Transport:  p.cfg.Transport,
+			Peer:       peer,
+			DestHost:   target.Host,
+			DestPort:   target.Port,
+			ResolvedIP: dialCtxVal.getDialedIP(),
+			Action:     "deny",
+			StatusCode: resp.StatusCode,
+			DenyReason: string(DenyReasonTransferInterrupted),
+			DurationMS: time.Since(start).Milliseconds(),
+		})
+		// Abort the downstream response so truncated chunked bodies never
+		// finalize as complete HTTP responses.
+		panic(http.ErrAbortHandler)
+	}
 
 	p.logAccess(AccessLogEntry{
 		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
-		Method:     r.Method,
+		Method:     sanitizeMethodForLog(r.Method),
 		Transport:  p.cfg.Transport,
 		Peer:       peer,
 		DestHost:   target.Host,
@@ -756,9 +818,6 @@ func (p *Proxy) dialValidatedTarget(ctx context.Context, target *Target) (net.Co
 			return conn, addr.String(), nil
 		}
 		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = errors.New("egress: no dialable validated address")
 	}
 	return nil, "", lastErr
 }

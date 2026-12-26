@@ -15,17 +15,19 @@ import (
 type DenyReason string
 
 const (
-	DenyReasonPeerUnauthorized  DenyReason = "peer_unauthorized"
-	DenyReasonInvalidRequest    DenyReason = "invalid_request"
-	DenyReasonHostMismatch      DenyReason = "host_mismatch"
-	DenyReasonUnsupportedScheme DenyReason = "unsupported_scheme"
-	DenyReasonDisallowedPort    DenyReason = "disallowed_port"
-	DenyReasonInvalidHost       DenyReason = "invalid_host"
-	DenyReasonDisallowedIP      DenyReason = "disallowed_ip"
-	DenyReasonDNSFailed         DenyReason = "dns_failed"
-	DenyReasonDNSEmpty          DenyReason = "dns_empty"
-	DenyReasonDialFailed        DenyReason = "dial_failed"
-	DenyReasonUpstreamFailed    DenyReason = "upstream_failed"
+	DenyReasonPeerUnauthorized    DenyReason = "peer_unauthorized"
+	DenyReasonInvalidRequest      DenyReason = "invalid_request"
+	DenyReasonHostMismatch        DenyReason = "host_mismatch"
+	DenyReasonUnsupportedScheme   DenyReason = "unsupported_scheme"
+	DenyReasonDisallowedPort      DenyReason = "disallowed_port"
+	DenyReasonInvalidHost         DenyReason = "invalid_host"
+	DenyReasonDisallowedIP        DenyReason = "disallowed_ip"
+	DenyReasonDNSFailed           DenyReason = "dns_failed"
+	DenyReasonDNSEmpty            DenyReason = "dns_empty"
+	DenyReasonDialFailed          DenyReason = "dial_failed"
+	DenyReasonUpstreamFailed      DenyReason = "upstream_failed"
+	DenyReasonProxyClosed         DenyReason = "proxy_closed"
+	DenyReasonTransferInterrupted DenyReason = "transfer_interrupted"
 )
 
 // Sentinel errors returned by egress configuration and SSRF filtering.
@@ -111,31 +113,28 @@ var deniedIPv4Prefixes = mustParsePrefixes(
 	"240.0.0.0/4",     // Reserved / Future use + 255.255.255.255 broadcast (RFC 1112)
 )
 
-// IPv6 Global Unicast space (RFC 4291 / IANA). Any IPv6 address outside this
-// range (including ::/96, ::ffff:0:0/96, 64:ff9b::/96, 100::/64, fc00::/7,
-// fe80::/10, fec0::/10, ff00::/8) is rejected.
+// IPv6 Global Unicast space (RFC 4291 / IANA). Any IPv6 address outside
+// 2000::/3 is rejected directly, which excludes:
+//   - ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible)
+//   - ::ffff:0:0/96 (IPv4-mapped IPv6; also explicitly rejected via Is4In6)
+//   - ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+//   - 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64 prefixes, RFC 6052 / RFC 8215)
+//   - 100::/64 (discard-only, RFC 6666)
+//   - fc00::/7 (ULA, RFC 4193)
+//   - fe80::/10 (link-local, RFC 4291) and fec0::/10 (deprecated site-local)
+//   - ff00::/8 (multicast, RFC 4291)
 var ipv6GlobalUnicastPrefix = netip.MustParsePrefix("2000::/3")
 
-// Non-public / special-purpose / transition IPv6 prefixes denied unconditionally.
+// Non-public / special-purpose / transition IPv6 prefixes carved out of 2000::/3.
 var deniedIPv6Prefixes = mustParsePrefixes(
-	"::/96",           // Unspecified (::), Loopback (::1), deprecated IPv4-compatible
-	"::ffff:0:0/96",   // IPv4-mapped IPv6 (ALL rejected, even if mapped IPv4 is public)
-	"::ffff:0:0:0/96", // IPv4-translated (RFC 2765)
-	"64:ff9b::/96",    // NAT64 Well-Known Prefix (RFC 6052)
-	"64:ff9b:1::/48",  // NAT64 Local-Use Prefix (RFC 8215)
-	"100::/64",        // Discard-Only (RFC 6666)
-	"2001::/32",       // Teredo tunneling (RFC 4380)
-	"2001:2::/48",     // Benchmarking (RFC 5180)
-	"2001:10::/28",    // Deprecated ORCHID (RFC 4843)
-	"2001:20::/28",    // ORCHIDv2 (RFC 7343)
-	"2001:30::/28",    // Drone Remote ID (RFC 9374)
-	"2001:db8::/32",   // Documentation (RFC 3849)
-	"2002::/16",       // 6to4 transition (RFC 3056)
-	"3fff::/20",       // Documentation (RFC 9637)
-	"fc00::/7",        // Unique Local Address ULA (RFC 4193)
-	"fe80::/10",       // Link-local unicast (RFC 4291)
-	"fec0::/10",       // Deprecated site-local (RFC 3879)
-	"ff00::/8",        // Multicast (RFC 4291)
+	"2001::/32",     // Teredo tunneling (RFC 4380)
+	"2001:2::/48",   // Benchmarking (RFC 5180)
+	"2001:10::/28",  // Deprecated ORCHID (RFC 4843)
+	"2001:20::/28",  // ORCHIDv2 (RFC 7343)
+	"2001:30::/28",  // Drone Remote ID (RFC 9374)
+	"2001:db8::/32", // Documentation (RFC 3849)
+	"2002::/16",     // 6to4 transition (RFC 3056)
+	"3fff::/20",     // Documentation (RFC 9637)
 )
 
 func mustParsePrefixes(cidrs ...string) []netip.Prefix {

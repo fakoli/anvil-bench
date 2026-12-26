@@ -1341,3 +1341,362 @@ func TestStaleUnixSocketReplacedAndPortSubsetEnforced(t *testing.T) {
 		t.Fatalf("port 80 with AllowedPorts=[443] status = %d, want 403", rec.Code)
 	}
 }
+
+// --- Regression tests for review findings F001-F004 ---
+
+type stubHijackWriter struct {
+	httptest.ResponseRecorder
+	hijackFn func() (net.Conn, *bufio.ReadWriter, error)
+}
+
+func (w *stubHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.hijackFn()
+}
+
+type blockingWriteConn struct {
+	net.Conn
+	writeStarted chan struct{}
+	unblockWrite chan struct{}
+	writeOnce    sync.Once
+	closed       atomic.Bool
+}
+
+func (c *blockingWriteConn) Write(p []byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeStarted) })
+	<-c.unblockWrite
+	return 0, errors.New("simulated client write failure")
+}
+
+func (c *blockingWriteConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestConnectTunnelShutdownWaitsForCleanup(t *testing.T) {
+	resolver := &stubResolver{
+		records: map[string][]netip.Addr{
+			"public.example.test": {netip.MustParseAddr("93.184.216.34")},
+		},
+	}
+	logBuf := &syncBuffer{}
+	upServer, upClient := net.Pipe()
+	defer upServer.Close()
+
+	p, err := New(Config{
+		Transport:      TransportHostBridge,
+		BindAddr:       "127.0.0.1:0",
+		AllowedPeerIPs: []string{"127.0.0.1"},
+		Resolver:       resolver,
+		LogOutput:      logBuf,
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return upClient, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	cliA, cliB := net.Pipe()
+	defer cliB.Close()
+	blockConn := &blockingWriteConn{
+		Conn:         cliA,
+		writeStarted: make(chan struct{}),
+		unblockWrite: make(chan struct{}),
+	}
+
+	hw := &stubHijackWriter{
+		hijackFn: func() (net.Conn, *bufio.ReadWriter, error) {
+			return blockConn, bufio.NewReadWriter(bufio.NewReader(blockConn), bufio.NewWriter(blockConn)), nil
+		},
+	}
+
+	connectReq := &http.Request{
+		Method:     http.MethodConnect,
+		URL:        &url.URL{Host: "public.example.test:443"},
+		Host:       "public.example.test:443",
+		Header:     make(http.Header),
+		RemoteAddr: "127.0.0.1:53001",
+	}
+
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		p.ServeHTTP(hw, connectReq)
+	}()
+
+	// Wait until beginTunnel has succeeded and ServeHTTP is inside clientConn.Write.
+	<-blockConn.writeStarted
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		shutdownDone <- p.Shutdown(ctx)
+	}()
+
+	// Shutdown MUST wait while the hijacked CONNECT handler is still active.
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before hijacked CONNECT handler finished cleanup (err=%v)", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release Write so endTunnel runs and Shutdown completes cleanly.
+	close(blockConn.unblockWrite)
+	<-handlerDone
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown error: %v", err)
+	}
+	if !blockConn.closed.Load() {
+		t.Fatalf("expected clientConn to be closed during cleanup")
+	}
+
+	// Verify activeConns is empty after cleanup.
+	p.mu.Lock()
+	remaining := len(p.activeConns)
+	p.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining activeConns, got %d", remaining)
+	}
+}
+
+func TestHTTPTruncatedChunkedResponseAbortedAndLogged(t *testing.T) {
+	// Raw TCP origin sends a chunked 200 response then drops the connection
+	// before sending the terminating 0\r\n\r\n chunk.
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw upstream: %v", err)
+	}
+	defer rawLn.Close()
+	go func() {
+		conn, acceptErr := rawLn.Accept()
+		if acceptErr != nil {
+			return
+		}
+		br := bufio.NewReader(conn)
+		_, _ = http.ReadRequest(br)
+		// Send >4 KiB so the proxy flushes response headers onto the wire before
+		// hitting EOF mid-chunked-stream without a terminating 0\r\n\r\n chunk.
+		payload := strings.Repeat("a", 16384)
+		_, _ = io.WriteString(conn,
+			fmt.Sprintf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(payload), payload))
+		_ = conn.Close()
+	}()
+
+	resolver := &stubResolver{
+		records: map[string][]netip.Addr{
+			"public.example.test": {netip.MustParseAddr("93.184.216.34")},
+		},
+	}
+	logBuf := &syncBuffer{}
+	p, err := New(Config{
+		Transport:      TransportHostBridge,
+		BindAddr:       "127.0.0.1:0",
+		AllowedPeerIPs: []string{"127.0.0.1"},
+		Resolver:       resolver,
+		LogOutput:      logBuf,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", rawLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	ln, err := p.Listen()
+	if err != nil {
+		t.Fatalf("Listen(): %v", err)
+	}
+	go func() { _ = p.Serve(ln) }()
+	defer p.Close()
+
+	proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+	cli := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := cli.Get("http://public.example.test/truncated")
+	if err != nil {
+		t.Fatalf("expected initial 200 headers before body truncation, got err: %v", err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr == nil {
+		t.Fatalf("truncated chunked response must not finalize cleanly; expected read error")
+	}
+
+	// Wait briefly for server handler goroutine to flush access log before reading.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(logBuf.Entries(t)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	entries := logBuf.Entries(t)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 access log entry, got %d: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.Action != "deny" || e.DenyReason != string(DenyReasonTransferInterrupted) || e.DestPort != 80 || e.ResolvedIP != "93.184.216.34" {
+		t.Fatalf("unexpected truncated-transfer log entry: %+v", e)
+	}
+}
+
+func TestListenWithoutServeClosedByCloseAndShutdown(t *testing.T) {
+	t.Run("Close closes pre-Serve TCP listener", func(t *testing.T) {
+		p, err := New(Config{
+			Transport:      TransportHostBridge,
+			BindAddr:       "127.0.0.1:0",
+			AllowedPeerIPs: []string{"127.0.0.1"},
+			LogOutput:      io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		ln, err := p.Listen()
+		if err != nil {
+			t.Fatalf("Listen(): %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed on pre-Serve listener after Close, got %v", acceptErr)
+		}
+		if p.Addr() != nil {
+			t.Fatalf("expected p.Addr() == nil after Close, got %v", p.Addr())
+		}
+	})
+
+	t.Run("Shutdown closes pre-Serve UDS listener and removes socket", func(t *testing.T) {
+		sockPath := shortSocketPath(t)
+		p, err := New(Config{
+			Transport: TransportUnixSocket,
+			BindAddr:  sockPath,
+			LogOutput: io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		ln, err := p.Listen()
+		if err != nil {
+			t.Fatalf("Listen(): %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := p.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown(): %v", err)
+		}
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed on pre-Serve UDS listener after Shutdown, got %v", acceptErr)
+		}
+		if _, statErr := os.Lstat(sockPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected UDS socket file removed after Shutdown, got %v", statErr)
+		}
+		if p.Addr() != nil {
+			t.Fatalf("expected p.Addr() == nil after Shutdown, got %v", p.Addr())
+		}
+	})
+}
+
+func TestConnectPostHijackFailureLogsAccessRecord(t *testing.T) {
+	resolver := &stubResolver{
+		records: map[string][]netip.Addr{
+			"public.example.test": {netip.MustParseAddr("93.184.216.34")},
+		},
+	}
+
+	t.Run("proxy closed before beginTunnel logs deny with resolved IP", func(t *testing.T) {
+		logBuf := &syncBuffer{}
+		upServer, upClient := net.Pipe()
+		defer upServer.Close()
+
+		var p *Proxy
+		var err error
+		p, err = New(Config{
+			Transport:      TransportHostBridge,
+			BindAddr:       "127.0.0.1:0",
+			AllowedPeerIPs: []string{"127.0.0.1"},
+			Resolver:       resolver,
+			LogOutput:      logBuf,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return upClient, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+
+		cliA, cliB := net.Pipe()
+		defer cliB.Close()
+		hw := &stubHijackWriter{
+			hijackFn: func() (net.Conn, *bufio.ReadWriter, error) {
+				// Simulate proxy closing right before beginTunnel runs.
+				_ = p.Close()
+				return cliA, bufio.NewReadWriter(bufio.NewReader(cliA), bufio.NewWriter(cliA)), nil
+			},
+		}
+
+		req := &http.Request{
+			Method:     http.MethodConnect,
+			URL:        &url.URL{Host: "public.example.test:443"},
+			Host:       "public.example.test:443",
+			Header:     make(http.Header),
+			RemoteAddr: "127.0.0.1:53002",
+		}
+		p.ServeHTTP(hw, req)
+
+		entries := logBuf.Entries(t)
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 log entry, got %d: %+v", len(entries), entries)
+		}
+		e := entries[0]
+		if e.Action != "deny" || e.DenyReason != string(DenyReasonProxyClosed) || e.DestHost != "public.example.test" || e.DestPort != 443 || e.ResolvedIP != "93.184.216.34" {
+			t.Fatalf("unexpected post-hijack proxy_closed log entry: %+v", e)
+		}
+	})
+
+	t.Run("clientConn write failure logs deny with resolved IP", func(t *testing.T) {
+		logBuf := &syncBuffer{}
+		upServer, upClient := net.Pipe()
+		defer upServer.Close()
+
+		p, err := New(Config{
+			Transport:      TransportHostBridge,
+			BindAddr:       "127.0.0.1:0",
+			AllowedPeerIPs: []string{"127.0.0.1"},
+			Resolver:       resolver,
+			LogOutput:      logBuf,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return upClient, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+
+		cliA, cliB := net.Pipe()
+		_ = cliB.Close() // Causes cliA.Write("HTTP/1.1 200 ...") to fail immediately.
+		hw := &stubHijackWriter{
+			hijackFn: func() (net.Conn, *bufio.ReadWriter, error) {
+				return cliA, bufio.NewReadWriter(bufio.NewReader(cliA), bufio.NewWriter(cliA)), nil
+			},
+		}
+
+		req := &http.Request{
+			Method:     http.MethodConnect,
+			URL:        &url.URL{Host: "public.example.test:443"},
+			Host:       "public.example.test:443",
+			Header:     make(http.Header),
+			RemoteAddr: "127.0.0.1:53003",
+		}
+		p.ServeHTTP(hw, req)
+
+		entries := logBuf.Entries(t)
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 log entry, got %d: %+v", len(entries), entries)
+		}
+		e := entries[0]
+		if e.Action != "deny" || e.DenyReason != string(DenyReasonTransferInterrupted) || e.DestHost != "public.example.test" || e.DestPort != 443 || e.ResolvedIP != "93.184.216.34" {
+			t.Fatalf("unexpected post-hijack write-failure log entry: %+v", e)
+		}
+	})
+}
