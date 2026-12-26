@@ -616,7 +616,9 @@ func (s *ControlServer) handleRevoke(ctx context.Context, req ControlRequest) Co
 
 	// Always cut matching live WebSockets and active HTTP request contexts AND
 	// enforce in-memory revocation immediately (fail closed), even if persistence fails.
-	closed := s.proxy.revokeUntil(sub, sandboxID, expiresAt, reason)
+	// Entries remain marked local-only on persistence failure so reload/SIGHUP never
+	// re-admits a revoked principal or sandbox before TTL expiry.
+	closed, markPersisted := s.proxy.revokeUntilPending(sub, sandboxID, expiresAt, reason)
 
 	if s.revStore == nil && s.store == nil {
 		return ControlResponse{
@@ -637,6 +639,7 @@ func (s *ControlServer) handleRevoke(ctx context.Context, req ControlRequest) Co
 			ClosedConnections: intPtr(closed),
 		}
 	}
+	markPersisted()
 
 	return ControlResponse{
 		OK:                true,
@@ -815,12 +818,6 @@ func ReloadProxy(ctx context.Context, p *Proxy, store *db.Store) (ReloadResult, 
 // ReloadProxyWithRevocationStore atomically reloads routes.json and bench-proxy's
 // standalone FK-free revocations.db store without dropping existing revocations on failure.
 func ReloadProxyWithRevocationStore(ctx context.Context, p *Proxy, revStore *db.RevocationStore) (ReloadResult, error) {
-	if p == nil {
-		return ReloadResult{}, fmt.Errorf("%w: Proxy is required", ErrInvalidConfig)
-	}
-	if revStore == nil {
-		revStore = p.revStore
-	}
 	return reloadProxyStores(ctx, p, revStore, nil)
 }
 

@@ -594,32 +594,59 @@ func (ir *idleActivityReader) Read(p []byte) (int, error) {
 }
 
 type activeRevocation struct {
+	seq       uint64
 	sub       string
 	sandboxID string
 	expiresAt time.Time
 	reason    string
+	localOnly bool
 }
 
 type revocationTable struct {
 	mu      sync.RWMutex
+	nextSeq uint64
 	entries []activeRevocation
 }
 
 func (rt *revocationTable) add(sub, sandboxID string, expiresAt time.Time, reason string) {
+	rt.addEntry(sub, sandboxID, expiresAt, reason, false)
+}
+
+func (rt *revocationTable) addEntry(sub, sandboxID string, expiresAt time.Time, reason string, localOnly bool) uint64 {
 	if sub == "" && sandboxID == "" {
-		return
+		return 0
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	rt.nextSeq++
+	seq := rt.nextSeq
 	rt.entries = append(rt.entries, activeRevocation{
+		seq:       seq,
 		sub:       sub,
 		sandboxID: sandboxID,
 		expiresAt: expiresAt.UTC(),
 		reason:    reason,
+		localOnly: localOnly,
 	})
+	return seq
 }
 
-func (rt *revocationTable) replaceFromDB(revs []db.Revocation) {
+func (rt *revocationTable) markPersisted(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for i := range rt.entries {
+		if rt.entries[i].seq == seq {
+			rt.entries[i].localOnly = false
+			return
+		}
+	}
+}
+
+func (rt *revocationTable) replaceFromDB(revs []db.Revocation, now time.Time) {
+	nowUTC := now.UTC()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	next := make([]activeRevocation, 0, len(revs))
@@ -630,6 +657,13 @@ func (rt *revocationTable) replaceFromDB(revs []db.Revocation) {
 			expiresAt: r.ExpiresAt.UTC(),
 			reason:    r.Reason,
 		})
+	}
+	// Preserve unexpired local-only entries whose persistence failed (or had no store)
+	// so a subsequent reload/SIGHUP never re-admits a revoked principal or sandbox.
+	for _, e := range rt.entries {
+		if e.localOnly && e.expiresAt.After(nowUTC) {
+			next = append(next, e)
+		}
 	}
 	rt.entries = next
 }
@@ -986,13 +1020,18 @@ func (p *Proxy) Revoke(sub, sandboxID string, ttl time.Duration, reason string) 
 	return p.conns.RevokeMatching(sub, sandboxID) + p.httpStreams.RevokeMatching(sub, sandboxID)
 }
 
-// revokeUntil records an in-memory revocation until expiresAt (when in the future)
-// and immediately closes matching live WebSockets and active HTTP streams.
-func (p *Proxy) revokeUntil(sub, sandboxID string, expiresAt time.Time, reason string) int {
+// revokeUntilPending records an in-memory local-only revocation until expiresAt
+// (when in the future), immediately closes matching live WebSockets and active HTTP
+// streams, and returns a callback to promote the entry to persisted once SQLite commits.
+func (p *Proxy) revokeUntilPending(sub, sandboxID string, expiresAt time.Time, reason string) (int, func()) {
+	var seq uint64
 	if expiresAt.UTC().After(p.now().UTC()) && (sub != "" || sandboxID != "") {
-		p.revocations.add(sub, sandboxID, expiresAt, reason)
+		seq = p.revocations.addEntry(sub, sandboxID, expiresAt, reason, true)
 	}
-	return p.conns.RevokeMatching(sub, sandboxID) + p.httpStreams.RevokeMatching(sub, sandboxID)
+	closed := p.conns.RevokeMatching(sub, sandboxID) + p.httpStreams.RevokeMatching(sub, sandboxID)
+	return closed, func() {
+		p.revocations.markPersisted(seq)
+	}
 }
 
 // AddRevocation registers an in-memory revocation cutoff until expiresAt.
@@ -1001,30 +1040,33 @@ func (p *Proxy) AddRevocation(sub, sandboxID string, expiresAt time.Time, reason
 }
 
 // LoadRevocations replaces the in-memory revocation table with all unexpired
-// revocations persisted in SQLite.
+// revocations persisted in SQLite while preserving unexpired local-only entries.
 func (p *Proxy) LoadRevocations(ctx context.Context, store *db.Store) error {
 	if store == nil {
 		return nil
 	}
-	revs, err := store.ListActiveRevocations(ctx, p.now().UTC())
+	now := p.now().UTC()
+	revs, err := store.ListActiveRevocations(ctx, now)
 	if err != nil {
 		return err
 	}
-	p.revocations.replaceFromDB(revs)
+	p.revocations.replaceFromDB(revs, now)
 	return nil
 }
 
 // LoadRevocationStore replaces the in-memory revocation table with all unexpired
-// revocations persisted in bench-proxy's standalone FK-free revocations.db store.
+// revocations persisted in bench-proxy's standalone FK-free revocations.db store
+// while preserving unexpired local-only entries.
 func (p *Proxy) LoadRevocationStore(ctx context.Context, store *db.RevocationStore) error {
 	if store == nil {
 		return nil
 	}
-	revs, err := store.ListActiveRevocations(ctx, p.now().UTC())
+	now := p.now().UTC()
+	revs, err := store.ListActiveRevocations(ctx, now)
 	if err != nil {
 		return err
 	}
-	p.revocations.replaceFromDB(revs)
+	p.revocations.replaceFromDB(revs, now)
 	return nil
 }
 
@@ -1063,7 +1105,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.URL.Path == RouteHealthz {
+	// Only dispatch /healthz ahead of Host + acai1 verification for direct
+	// (non-forwarded, unauthenticated) loopback-Host requests. Proxied requests
+	// carrying the public Host or forwarding/identity headers fall through to
+	// standard Host + acai1 verification.
+	if r.URL.Path == RouteHealthz && isLoopbackHostHeader(r.Host) && !hasForwardedOrIdentityHeaders(r.Header) {
 		p.handleHealthz(w, r)
 		return
 	}
@@ -1291,12 +1337,12 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims *crypto
 			enforceFrameAncestorsSelf(resp.Header)
 			return nil
 		},
-		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, _ error) {
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			if reqCtx.Err() != nil && r.Context().Err() == nil {
-				writeProxyError(wrapNegotiatingWriter(rw, req), http.StatusForbidden, "revoked", "access to target bench is revoked")
+				writeProxyError(wrapNegotiatingWriter(rw, r), http.StatusForbidden, "revoked", "access to target bench is revoked")
 				return
 			}
-			writeProxyError(wrapNegotiatingWriter(rw, req), http.StatusBadGateway, "upstream_error", "bench upstream unavailable")
+			writeProxyError(wrapNegotiatingWriter(rw, r), http.StatusBadGateway, "upstream_error", "bench upstream unavailable")
 		},
 	}
 	rp.ServeHTTP(w, r.WithContext(reqCtx))
@@ -1650,6 +1696,42 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func isLoopbackHostHeader(rawHost string) bool {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return false
+	}
+	host := rawHost
+	if h, portStr, err := net.SplitHostPort(rawHost); err == nil {
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || port < 1 || port > 65535 {
+			return false
+		}
+		host = h
+	} else if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		host = rawHost[1 : len(rawHost)-1]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasForwardedOrIdentityHeaders(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	if len(h.Values("Forwarded")) > 0 ||
+		len(h.Values("Cf-Connecting-Ip")) > 0 ||
+		len(h.Values(crypto.ACAI1HeaderName)) > 0 {
+		return true
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+			return true
+		}
+	}
+	return false
+}
+
 func stripRuntimePrefix(u *url.URL) (path, rawPath string, stripped bool) {
 	if u == nil {
 		return "", "", false
@@ -1662,9 +1744,6 @@ func stripRuntimePrefix(u *url.URL) (path, rawPath string, stripped bool) {
 		return p, u.RawPath, false
 	}
 	newPath := strings.TrimPrefix(p, RuntimePrefix)
-	if newPath == "" {
-		newPath = "/"
-	}
 	newRawPath := ""
 	if u.RawPath != "" {
 		if u.RawPath == RuntimePrefix {

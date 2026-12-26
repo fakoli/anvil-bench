@@ -826,6 +826,69 @@ func TestControlRevokeFailsClosedOnStoreError(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for cancelled HTTP stream client to finish")
 	}
+
+	// 3. Regression F1: a successful reload after a failed persistence MUST preserve
+	// unexpired local-only revocations (never re-admitting the revoked principal/sandbox),
+	// and prune them cleanly once their TTL expires.
+	reloadDBPath := filepath.Join(t.TempDir(), "reload-local-only.db")
+	reloadRevStore := openControlTestRevocationStore(t, reloadDBPath, f)
+	if _, err := reloadRevStore.DB().Exec(`
+		CREATE TRIGGER trg_fail_insert_once
+		BEFORE INSERT ON revocations
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated transient write failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	pReload := f.newProxy(t, routes, func(cfg *Config) { cfg.RevocationStore = reloadRevStore })
+	sockReload := filepath.Join(shortControlDir(t), "reload-f1.sock")
+	ctrlReload, err := StartControlServer(ControlConfig{
+		SocketPath:      sockReload,
+		Proxy:           pReload,
+		RevocationStore: reloadRevStore,
+	})
+	if err != nil {
+		t.Fatalf("StartControlServer(reload f1): %v", err)
+	}
+	t.Cleanup(func() { _ = ctrlReload.Close() })
+
+	failRev, err := SendControlCommand(context.Background(), sockReload, ControlRequest{
+		Action:     "revoke",
+		Sub:        aliceSub,
+		TTLSeconds: int64Ptr(120),
+		Reason:     "transient write error revoke",
+	})
+	if err != nil || failRev.OK || failRev.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on trigger abort, got resp=%+v err=%v", failRev, err)
+	}
+	if !pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected local-only revocation active after failed persistence")
+	}
+
+	// Successful reload from the (empty) SQLite store MUST NOT drop the unexpired local-only revocation!
+	reloadResp, err := SendControlCommand(context.Background(), sockReload, ControlRequest{Action: "reload"})
+	if err != nil || !reloadResp.OK {
+		t.Fatalf("reload after failed persistence failed: resp=%+v err=%v", reloadResp, err)
+	}
+	if !pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("successful reload dropped unexpired local-only revocation and re-admitted revoked principal")
+	}
+	assertHTTPStatus(t, pReload, f, aliceSub, http.StatusForbidden)
+
+	// Once TTL expires, reload prunes the expired local-only entry cleanly.
+	f.advance(125 * time.Second)
+	reloadAfterExpiry, err := SendControlCommand(context.Background(), sockReload, ControlRequest{Action: "reload"})
+	if err != nil || !reloadAfterExpiry.OK {
+		t.Fatalf("reload after expiry failed: resp=%+v err=%v", reloadAfterExpiry, err)
+	}
+	if reloadAfterExpiry.ActiveRevocations == nil || *reloadAfterExpiry.ActiveRevocations != 0 {
+		t.Fatalf("expected expired local-only revocation pruned on reload, got %+v", reloadAfterExpiry)
+	}
+	if pReload.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("expected expired local-only revocation cleared after TTL expiry")
+	}
 }
 
 func TestControlRevocationStoreWildcardSurvivesReloadSIGHUPAndRestart(t *testing.T) {

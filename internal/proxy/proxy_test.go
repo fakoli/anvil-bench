@@ -1730,10 +1730,10 @@ func TestProxyHealthzLoopbackOnly(t *testing.T) {
 		}
 	}
 
-	// 2. Non-loopback RemoteAddr fails closed with 403.
+	// 2. Non-loopback RemoteAddr with loopback Host fails closed with 403.
 	for _, addr := range []string{"192.0.2.1:1234", "10.0.0.5:443", ""} {
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-		req.Host = testPublicHost
+		req.Host = "127.0.0.1:18470"
 		req.RemoteAddr = addr
 		rr := httptest.NewRecorder()
 		p.ServeHTTP(rr, req)
@@ -1742,7 +1742,35 @@ func TestProxyHealthzLoopbackOnly(t *testing.T) {
 		}
 	}
 
-	// 3. Non-GET on loopback returns 405.
+	// 3. Proxied public-origin or forwarded /healthz from loopback MUST fall through to Host + acai1 auth (401 without acai1).
+	proxiedCases := []struct {
+		name string
+		host string
+		hdrs map[string]string
+	}{
+		{name: "public host without acai1", host: testPublicHost},
+		{name: "loopback host with X-Forwarded-For", host: "127.0.0.1:18470", hdrs: map[string]string{"X-Forwarded-For": "203.0.113.10"}},
+		{name: "loopback host with Forwarded", host: "127.0.0.1:18470", hdrs: map[string]string{"Forwarded": "for=203.0.113.10"}},
+		{name: "loopback host with Cf-Connecting-Ip", host: "127.0.0.1:18470", hdrs: map[string]string{"Cf-Connecting-Ip": "203.0.113.10"}},
+		{name: "loopback host with bogus acai1 header", host: "127.0.0.1:18470", hdrs: map[string]string{crypto.ACAI1HeaderName: "acai1.bogus.sig"}},
+	}
+	for _, tc := range proxiedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.Host = tc.host
+			req.RemoteAddr = "127.0.0.1:41234"
+			for k, v := range tc.hdrs {
+				req.Header.Set(k, v)
+			}
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, req)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("%s status = %d, want 401; body=%s", tc.name, rr.Code, rr.Body.String())
+			}
+		})
+	}
+
+	// 4. Non-GET on loopback returns 405.
 	postReq := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	postReq.Host = "127.0.0.1:18470"
 	postReq.RemoteAddr = "127.0.0.1:41234"

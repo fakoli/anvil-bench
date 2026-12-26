@@ -409,15 +409,7 @@ func (p *Proxy) tryOnDemandProvision(w http.ResponseWriter, r *http.Request, cla
 				}
 			}
 		}
-		retryAfter := resp.RetryAfter
-		if retryAfter <= 0 {
-			retryAfter = DefaultProvisionRetryAfter
-		}
-		if retryAfter > 60 {
-			retryAfter = 60
-		}
-		writeProvisioning202(w, r, retryAfter)
-		return nil, true
+		fallthrough
 	case "provisioning", "queued", "pending", "starting", "cold":
 		retryAfter := resp.RetryAfter
 		if retryAfter <= 0 {

@@ -934,14 +934,17 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 			Upstream:       deadURL,
 		}}, nil)
 
-		htmlReq := newOriginRequest(http.MethodGet, "/_runtime/")
-		htmlReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/"))
+		htmlReq := newOriginRequest(http.MethodGet, "/_runtime/workspace")
+		htmlReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/workspace"))
 		htmlReq.Header.Set("Accept", browserAccept)
 		htmlRR := httptest.NewRecorder()
 		p.ServeHTTP(htmlRR, htmlReq)
 		assertInterstitialHTMLContract(t, htmlRR, http.StatusBadGateway)
 		if !strings.Contains(htmlRR.Body.String(), "Bench upstream is temporarily unavailable") {
 			t.Fatal("502 HTML missing upstream unavailable copy")
+		}
+		if !strings.Contains(htmlRR.Body.String(), `<a class="btn btn-primary" href="/_runtime/workspace">Try again</a>`) {
+			t.Fatalf("502 HTML must preserve original /_runtime/workspace retry href, got body=%s", htmlRR.Body.String())
 		}
 
 		apiReq := newOriginRequest(http.MethodGet, "/_runtime/")
