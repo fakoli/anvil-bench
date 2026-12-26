@@ -981,11 +981,11 @@ func (b *Bridge) readAndValidateBody(
 		return validated, reqID, 0, "", ""
 
 	case routeMemberControl, routeMemberAction:
-		reqID, vErr := validateMemberControlBody(trimmed)
+		validated, reqID, vErr := validateMemberControlBody(trimmed)
 		if vErr != nil {
 			return nil, "", http.StatusBadRequest, "invalid_request", vErr.Error()
 		}
-		return trimmed, reqID, 0, "", ""
+		return validated, reqID, 0, "", ""
 
 	default:
 		if err := validateSingleJSONValue(trimmed); err != nil {
@@ -995,138 +995,203 @@ func (b *Bridge) readAndValidateBody(
 	}
 }
 
-type strictString struct {
-	set bool
-	val string
-}
-
-func (s *strictString) UnmarshalJSON(data []byte) error {
-	s.set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("must be a string, not null")
+var (
+	allowedBoardPostFields = map[string]struct{}{
+		"body":       {},
+		"kind":       {},
+		"request_id": {},
 	}
-	return json.Unmarshal(data, &s.val)
-}
-
-type nullableString struct {
-	set  bool
-	null bool
-	val  string
-}
-
-func (s *nullableString) UnmarshalJSON(data []byte) error {
-	s.set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		s.null = true
-		s.val = ""
-		return nil
+	allowedMemberControlFields = map[string]struct{}{
+		"action":         {},
+		"name":           {},
+		"member":         {},
+		"memberName":     {},
+		"roleId":         {},
+		"role_id":        {},
+		"workspaceMode":  {},
+		"workspace_mode": {},
+		"worktreePath":   {},
+		"worktree_path":  {},
+		"conversation":   {},
+		"model":          {},
+		"budget":         {},
+		"meteredOptIn":   {},
+		"metered_opt_in": {},
+		"force":          {},
+		"request_id":     {},
+		"requestId":      {},
 	}
-	return json.Unmarshal(data, &s.val)
-}
-
-type strictInt64 struct {
-	set bool
-	val int64
-}
-
-func (n *strictInt64) UnmarshalJSON(data []byte) error {
-	n.set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("must be an integer, not null")
+	allowedMemberBudgetFields = map[string]struct{}{
+		"allowedProviders":  {},
+		"allowed_providers": {},
+		"maxTokens":         {},
+		"max_tokens":        {},
+		"onLimit":           {},
+		"on_limit":          {},
 	}
-	return json.Unmarshal(data, &n.val)
-}
+)
 
-type strictBool struct {
-	set bool
-	val bool
-}
-
-func (b *strictBool) UnmarshalJSON(data []byte) error {
-	b.set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("must be a boolean, not null")
-	}
-	return json.Unmarshal(data, &b.val)
-}
-
-type strictStringSlice struct {
-	set bool
-	val []string
-}
-
-func (s *strictStringSlice) UnmarshalJSON(data []byte) error {
-	s.set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("must be an array of strings, not null")
-	}
-	var rawElems []json.RawMessage
-	if err := json.Unmarshal(data, &rawElems); err != nil {
-		return errors.New("must be an array of strings")
-	}
-	out := make([]string, len(rawElems))
-	for i, elem := range rawElems {
-		if bytes.Equal(bytes.TrimSpace(elem), []byte("null")) {
-			return fmt.Errorf("element %d must be a string, not null", i)
-		}
-		if err := json.Unmarshal(elem, &out[i]); err != nil {
-			return fmt.Errorf("element %d must be a string", i)
-		}
-	}
-	s.val = out
-	return nil
-}
-
-type boardPostWireRequest struct {
-	Body      strictString `json:"body"`
-	Kind      strictString `json:"kind"`
-	RequestID strictString `json:"request_id"`
-}
-
-func validateBoardPostBody(raw []byte) ([]byte, string, error) {
-	if bytes.Equal(raw, []byte("null")) {
-		return nil, "", errors.New("board post body must be a JSON object")
-	}
+// decodeStrictJSONObject parses raw as a single JSON object using exact
+// case-sensitive key matching, rejecting unknown keys, duplicate keys,
+// non-object roots, and trailing JSON data.
+func decodeStrictJSONObject(raw []byte, allowed map[string]struct{}) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("malformed JSON object: %v", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, errors.New("payload must be a JSON object")
+	}
 
-	var wire boardPostWireRequest
-	if err := dec.Decode(&wire); err != nil {
-		return nil, "", fmt.Errorf("malformed board post JSON: %v", err)
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("malformed JSON object key: %v", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("JSON object key must be a string")
+		}
+		if _, permitted := allowed[key]; !permitted {
+			return nil, fmt.Errorf("unknown field %q", key)
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("duplicate field %q", key)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("malformed value for field %q: %v", key, err)
+		}
+		fields[key] = val
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("malformed JSON object terminator: %v", err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, errors.New("expected closing brace for JSON object")
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, "", errors.New("unexpected trailing JSON data")
+		return nil, errors.New("unexpected trailing JSON data")
+	}
+	return fields, nil
+}
+
+func decodeStrictString(raw json.RawMessage) (string, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", errors.New("must be a string, not null")
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", errors.New("must be a string")
+	}
+	return s, nil
+}
+
+func decodeNullableString(raw json.RawMessage) (val string, isNull bool, err error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", true, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false, errors.New("must be a string or null")
+	}
+	return s, false, nil
+}
+
+func decodeStrictInt64(raw json.RawMessage) (int64, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, errors.New("must be an integer, not null")
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, errors.New("must be an integer")
+	}
+	return n, nil
+}
+
+func decodeStrictBool(raw json.RawMessage) (bool, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return false, errors.New("must be a boolean, not null")
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return false, errors.New("must be a boolean")
+	}
+	return b, nil
+}
+
+func decodeStrictStringSlice(raw json.RawMessage) ([]string, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("must be an array of strings, not null")
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawElems); err != nil {
+		return nil, errors.New("must be an array of strings")
+	}
+	out := make([]string, len(rawElems))
+	for i, elem := range rawElems {
+		s, err := decodeStrictString(elem)
+		if err != nil {
+			return nil, fmt.Errorf("element %d %v", i, err)
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
+func validateBoardPostBody(raw []byte) ([]byte, string, error) {
+	fields, err := decodeStrictJSONObject(raw, allowedBoardPostFields)
+	if err != nil {
+		return nil, "", fmt.Errorf("malformed board post JSON: %v", err)
 	}
 
-	if !wire.RequestID.set {
+	rawReqID, ok := fields["request_id"]
+	if !ok {
 		return nil, "", errors.New("request_id is required")
 	}
-	if err := validateRequestID(wire.RequestID.val); err != nil {
+	reqID, err := decodeStrictString(rawReqID)
+	if err != nil {
+		return nil, "", fmt.Errorf("request_id %v", err)
+	}
+	if err := validateRequestID(reqID); err != nil {
 		return nil, "", err
 	}
 
-	if !wire.Body.set {
+	rawBody, ok := fields["body"]
+	if !ok {
 		return nil, "", errors.New("body is required")
 	}
-	bodyRunes := utf8.RuneCountInString(wire.Body.val)
+	body, err := decodeStrictString(rawBody)
+	if err != nil {
+		return nil, "", fmt.Errorf("body %v", err)
+	}
+	bodyRunes := utf8.RuneCountInString(body)
 	if bodyRunes < 1 || bodyRunes > MaxBoardPostBodyRunes {
 		return nil, "", fmt.Errorf("body length must be between 1 and %d characters", MaxBoardPostBodyRunes)
 	}
-	if strings.IndexByte(wire.Body.val, 0) >= 0 {
+	if strings.IndexByte(body, 0) >= 0 {
 		return nil, "", errors.New("body must not contain NUL bytes")
 	}
 
-	if wire.Kind.set && !isValidBoardPostKind(wire.Kind.val) {
-		return nil, "", fmt.Errorf("invalid post kind %q", wire.Kind.val)
-	}
-
 	req := CreateBoardPostRequest{
-		Body:      wire.Body.val,
-		RequestID: wire.RequestID.val,
+		Body:      body,
+		RequestID: reqID,
 	}
-	if wire.Kind.set {
-		req.Kind = wire.Kind.val
+	if rawKind, hasKind := fields["kind"]; hasKind {
+		kind, err := decodeStrictString(rawKind)
+		if err != nil {
+			return nil, "", fmt.Errorf("kind %v", err)
+		}
+		if !isValidBoardPostKind(kind) {
+			return nil, "", fmt.Errorf("invalid post kind %q", kind)
+		}
+		req.Kind = kind
 	}
 
 	canonical, err := json.Marshal(req)
@@ -1136,220 +1201,250 @@ func validateBoardPostBody(raw []byte) ([]byte, string, error) {
 	return canonical, req.RequestID, nil
 }
 
-type memberBudgetPatch struct {
-	AllowedProviders      strictStringSlice `json:"allowedProviders"`
-	AllowedProvidersSnake strictStringSlice `json:"allowed_providers"`
-	MaxTokens             strictInt64       `json:"maxTokens"`
-	MaxTokensSnake        strictInt64       `json:"max_tokens"`
-	OnLimit               strictString      `json:"onLimit"`
-	OnLimitSnake          strictString      `json:"on_limit"`
-}
-
-type memberControlWireRequest struct {
-	Action             strictString    `json:"action"`
-	Name               strictString    `json:"name"`
-	Member             strictString    `json:"member"`
-	MemberName         strictString    `json:"memberName"`
-	RoleID             strictString    `json:"roleId"`
-	RoleIDSnake        strictString    `json:"role_id"`
-	WorkspaceMode      strictString    `json:"workspaceMode"`
-	WorkspaceModeSnake strictString    `json:"workspace_mode"`
-	WorktreePath       nullableString  `json:"worktreePath"`
-	WorktreePathSnake  nullableString  `json:"worktree_path"`
-	Conversation       nullableString  `json:"conversation"`
-	Model              nullableString  `json:"model"`
-	Budget             json.RawMessage `json:"budget"`
-	MeteredOptIn       strictBool      `json:"meteredOptIn"`
-	MeteredOptInSnake  strictBool      `json:"metered_opt_in"`
-	Force              strictBool      `json:"force"`
-	RequestID          strictString    `json:"request_id"`
-	RequestIDCamel     strictString    `json:"requestId"`
-}
-
-func validateMemberControlBody(raw []byte) (string, error) {
-	if bytes.Equal(raw, []byte("null")) {
-		return "", errors.New("member control payload must be a JSON object")
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-
-	var req memberControlWireRequest
-	if err := dec.Decode(&req); err != nil {
-		return "", fmt.Errorf("malformed member control JSON: %v", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return "", errors.New("unexpected trailing JSON data")
+func validateMemberControlBody(raw []byte) ([]byte, string, error) {
+	fields, err := decodeStrictJSONObject(raw, allowedMemberControlFields)
+	if err != nil {
+		return nil, "", fmt.Errorf("malformed member control JSON: %v", err)
 	}
 
-	if req.Action.set && !isAllowedMemberAction(req.Action.val) {
-		return "", errors.New("unsupported or invalid member control action")
+	canonical := make(map[string]any, len(fields))
+
+	if rawAction, ok := fields["action"]; ok {
+		action, err := decodeStrictString(rawAction)
+		if err != nil || !isAllowedMemberAction(action) {
+			return nil, "", errors.New("unsupported or invalid member control action")
+		}
+		canonical["action"] = action
 	}
 
-	// Validate member name aliases and reject conflicting values.
 	var memberName string
-	for _, entry := range []struct {
-		key string
-		f   strictString
-	}{
-		{"name", req.Name},
-		{"member", req.Member},
-		{"memberName", req.MemberName},
-	} {
-		if !entry.f.set {
+	for _, key := range []string{"name", "member", "memberName"} {
+		rawName, ok := fields[key]
+		if !ok {
 			continue
 		}
-		if !isSafeMemberName(entry.f.val) {
-			return "", fmt.Errorf("invalid %s value", entry.key)
+		name, err := decodeStrictString(rawName)
+		if err != nil || !isSafeMemberName(name) {
+			return nil, "", fmt.Errorf("invalid %s value", key)
 		}
-		if memberName != "" && memberName != entry.f.val {
-			return "", errors.New("conflicting member name fields")
+		if memberName != "" && memberName != name {
+			return nil, "", errors.New("conflicting member name fields")
 		}
-		memberName = entry.f.val
+		memberName = name
+		canonical[key] = name
 	}
 
-	if err := validateOptionalAliasString("roleId", req.RoleID, "role_id", req.RoleIDSnake, MaxRoleIDRunes); err != nil {
-		return "", err
+	if err := validateAliasBoundedString(fields, canonical, "roleId", "role_id", MaxRoleIDRunes); err != nil {
+		return nil, "", err
 	}
 
-	if req.WorkspaceMode.set && req.WorkspaceModeSnake.set {
-		return "", errors.New("conflicting workspaceMode and workspace_mode fields")
-	}
-	for _, wm := range []strictString{req.WorkspaceMode, req.WorkspaceModeSnake} {
-		if wm.set && !isValidWorkspaceMode(wm.val) {
-			return "", fmt.Errorf("invalid workspaceMode %q", wm.val)
-		}
-	}
-
-	if req.WorktreePath.set && req.WorktreePathSnake.set {
-		return "", errors.New("conflicting worktreePath and worktree_path fields")
-	}
-	for _, wp := range []nullableString{req.WorktreePath, req.WorktreePathSnake} {
-		if err := validateNullableBoundedString("worktreePath", wp, MaxWorktreePathRunes); err != nil {
-			return "", err
+	if _, hasA := fields["workspaceMode"]; hasA {
+		if _, hasB := fields["workspace_mode"]; hasB {
+			return nil, "", errors.New("conflicting workspaceMode and workspace_mode fields")
 		}
 	}
-
-	if err := validateNullableBoundedString("conversation", req.Conversation, MaxConversationRunes); err != nil {
-		return "", err
+	for _, key := range []string{"workspaceMode", "workspace_mode"} {
+		rawMode, ok := fields[key]
+		if !ok {
+			continue
+		}
+		mode, err := decodeStrictString(rawMode)
+		if err != nil || !isValidWorkspaceMode(mode) {
+			return nil, "", fmt.Errorf("invalid %s value", key)
+		}
+		canonical[key] = mode
 	}
-	if err := validateNullableBoundedString("model", req.Model, MaxModelRunes); err != nil {
-		return "", err
+
+	if _, hasA := fields["worktreePath"]; hasA {
+		if _, hasB := fields["worktree_path"]; hasB {
+			return nil, "", errors.New("conflicting worktreePath and worktree_path fields")
+		}
+	}
+	for _, key := range []string{"worktreePath", "worktree_path"} {
+		if err := validateNullableField(fields, canonical, key, MaxWorktreePathRunes); err != nil {
+			return nil, "", err
+		}
 	}
 
-	if req.MeteredOptIn.set && req.MeteredOptInSnake.set && req.MeteredOptIn.val != req.MeteredOptInSnake.val {
-		return "", errors.New("conflicting meteredOptIn and metered_opt_in fields")
+	if err := validateNullableField(fields, canonical, "conversation", MaxConversationRunes); err != nil {
+		return nil, "", err
+	}
+	if err := validateNullableField(fields, canonical, "model", MaxModelRunes); err != nil {
+		return nil, "", err
+	}
+
+	var meteredSet bool
+	var meteredVal bool
+	for _, key := range []string{"meteredOptIn", "metered_opt_in"} {
+		rawBool, ok := fields[key]
+		if !ok {
+			continue
+		}
+		v, err := decodeStrictBool(rawBool)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s %v", key, err)
+		}
+		if meteredSet && meteredVal != v {
+			return nil, "", errors.New("conflicting meteredOptIn and metered_opt_in fields")
+		}
+		meteredSet = true
+		meteredVal = v
+		canonical[key] = v
+	}
+
+	if rawForce, ok := fields["force"]; ok {
+		v, err := decodeStrictBool(rawForce)
+		if err != nil {
+			return nil, "", fmt.Errorf("force %v", err)
+		}
+		canonical["force"] = v
 	}
 
 	var reqID string
-	for _, entry := range []struct {
-		f strictString
-	}{
-		{req.RequestID},
-		{req.RequestIDCamel},
-	} {
-		if !entry.f.set {
+	for _, key := range []string{"request_id", "requestId"} {
+		rawID, ok := fields[key]
+		if !ok {
 			continue
 		}
-		if err := validateRequestID(entry.f.val); err != nil {
-			return "", err
+		id, err := decodeStrictString(rawID)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s %v", key, err)
 		}
-		if reqID != "" && reqID != entry.f.val {
-			return "", errors.New("conflicting request_id and requestId fields")
+		if err := validateRequestID(id); err != nil {
+			return nil, "", err
 		}
-		reqID = entry.f.val
+		if reqID != "" && reqID != id {
+			return nil, "", errors.New("conflicting request_id and requestId fields")
+		}
+		reqID = id
+		canonical[key] = id
 	}
 
-	if len(req.Budget) > 0 {
-		if err := validateMemberBudgetPatch(req.Budget); err != nil {
-			return "", err
+	if rawBudget, ok := fields["budget"]; ok {
+		budgetCanonical, err := validateMemberBudgetPatch(rawBudget)
+		if err != nil {
+			return nil, "", err
 		}
+		canonical["budget"] = budgetCanonical
 	}
 
-	return reqID, nil
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return nil, "", errors.New("failed to encode validated member control payload")
+	}
+	return encoded, reqID, nil
 }
 
-func validateMemberBudgetPatch(raw []byte) error {
-	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
-		return errors.New("budget must be a JSON object, not null")
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-
-	var patch memberBudgetPatch
-	if err := dec.Decode(&patch); err != nil {
-		return fmt.Errorf("invalid budget object: %v", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return errors.New("unexpected trailing JSON data in budget")
+func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
+	fields, err := decodeStrictJSONObject(raw, allowedMemberBudgetFields)
+	if err != nil {
+		return nil, fmt.Errorf("invalid budget object: %v", err)
 	}
 
-	if patch.MaxTokens.set && patch.MaxTokensSnake.set {
-		return errors.New("conflicting budget.maxTokens and budget.max_tokens fields")
-	}
-	if patch.MaxTokens.set && patch.MaxTokens.val < 0 {
-		return errors.New("budget.maxTokens must be a non-negative integer")
-	}
-	if patch.MaxTokensSnake.set && patch.MaxTokensSnake.val < 0 {
-		return errors.New("budget.max_tokens must be a non-negative integer")
-	}
+	canonical := make(map[string]any, len(fields))
 
-	if patch.OnLimit.set && patch.OnLimitSnake.set {
-		return errors.New("conflicting budget.onLimit and budget.on_limit fields")
-	}
-	for _, lim := range []strictString{patch.OnLimit, patch.OnLimitSnake} {
-		if lim.set && lim.val != "pause" && lim.val != "fallback-local" {
-			return errors.New("budget.onLimit must be pause or fallback-local")
+	if _, hasA := fields["maxTokens"]; hasA {
+		if _, hasB := fields["max_tokens"]; hasB {
+			return nil, errors.New("conflicting budget.maxTokens and budget.max_tokens fields")
 		}
 	}
-
-	if patch.AllowedProviders.set && patch.AllowedProvidersSnake.set {
-		return errors.New("conflicting budget.allowedProviders and budget.allowed_providers fields")
-	}
-	for _, ap := range []strictStringSlice{patch.AllowedProviders, patch.AllowedProvidersSnake} {
-		if !ap.set {
+	for _, key := range []string{"maxTokens", "max_tokens"} {
+		rawMax, ok := fields[key]
+		if !ok {
 			continue
 		}
-		for i, provider := range ap.val {
+		v, err := decodeStrictInt64(rawMax)
+		if err != nil || v < 0 {
+			return nil, fmt.Errorf("budget.%s must be a non-negative integer", key)
+		}
+		canonical[key] = v
+	}
+
+	if _, hasA := fields["onLimit"]; hasA {
+		if _, hasB := fields["on_limit"]; hasB {
+			return nil, errors.New("conflicting budget.onLimit and budget.on_limit fields")
+		}
+	}
+	for _, key := range []string{"onLimit", "on_limit"} {
+		rawLim, ok := fields[key]
+		if !ok {
+			continue
+		}
+		s, err := decodeStrictString(rawLim)
+		if err != nil || (s != "pause" && s != "fallback-local") {
+			return nil, fmt.Errorf("budget.%s must be pause or fallback-local", key)
+		}
+		canonical[key] = s
+	}
+
+	if _, hasA := fields["allowedProviders"]; hasA {
+		if _, hasB := fields["allowed_providers"]; hasB {
+			return nil, errors.New("conflicting budget.allowedProviders and budget.allowed_providers fields")
+		}
+	}
+	for _, key := range []string{"allowedProviders", "allowed_providers"} {
+		rawProviders, ok := fields[key]
+		if !ok {
+			continue
+		}
+		providers, err := decodeStrictStringSlice(rawProviders)
+		if err != nil {
+			return nil, fmt.Errorf("budget.%s %v", key, err)
+		}
+		for i, provider := range providers {
 			n := utf8.RuneCountInString(provider)
 			if n < 1 || n > MaxProviderRunes || strings.TrimSpace(provider) != provider || hasControlChars(provider) {
-				return fmt.Errorf("budget.allowedProviders[%d] is invalid", i)
+				return nil, fmt.Errorf("budget.%s[%d] is invalid", key, i)
 			}
 		}
+		canonical[key] = providers
 	}
 
-	return nil
+	return canonical, nil
 }
 
-func validateOptionalAliasString(nameA string, a strictString, nameB string, b strictString, maxRunes int) error {
-	if a.set && b.set {
+func validateAliasBoundedString(fields map[string]json.RawMessage, canonical map[string]any, nameA, nameB string, maxRunes int) error {
+	_, hasA := fields[nameA]
+	_, hasB := fields[nameB]
+	if hasA && hasB {
 		return fmt.Errorf("conflicting %s and %s fields", nameA, nameB)
 	}
-	for _, f := range []struct {
-		name string
-		s    strictString
-	}{{nameA, a}, {nameB, b}} {
-		if !f.s.set {
+	for _, name := range []string{nameA, nameB} {
+		rawVal, ok := fields[name]
+		if !ok {
 			continue
 		}
-		n := utf8.RuneCountInString(f.s.val)
-		if n < 1 || n > maxRunes || strings.TrimSpace(f.s.val) != f.s.val || hasControlChars(f.s.val) {
-			return fmt.Errorf("invalid %s value", f.name)
+		s, err := decodeStrictString(rawVal)
+		if err != nil {
+			return fmt.Errorf("invalid %s value", name)
 		}
+		n := utf8.RuneCountInString(s)
+		if n < 1 || n > maxRunes || strings.TrimSpace(s) != s || hasControlChars(s) {
+			return fmt.Errorf("invalid %s value", name)
+		}
+		canonical[name] = s
 	}
 	return nil
 }
 
-func validateNullableBoundedString(name string, s nullableString, maxRunes int) error {
-	if !s.set || s.null {
+func validateNullableField(fields map[string]json.RawMessage, canonical map[string]any, name string, maxRunes int) error {
+	rawVal, ok := fields[name]
+	if !ok {
 		return nil
 	}
-	n := utf8.RuneCountInString(s.val)
-	if n < 1 || n > maxRunes || hasControlChars(s.val) {
+	val, isNull, err := decodeNullableString(rawVal)
+	if err != nil {
 		return fmt.Errorf("invalid %s value", name)
 	}
+	if isNull {
+		canonical[name] = nil
+		return nil
+	}
+	n := utf8.RuneCountInString(val)
+	if n < 1 || n > maxRunes || hasControlChars(val) {
+		return fmt.Errorf("invalid %s value", name)
+	}
+	canonical[name] = val
 	return nil
 }
 
