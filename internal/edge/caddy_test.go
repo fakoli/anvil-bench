@@ -300,18 +300,18 @@ func TestRenderCaddyJSON_CloudflareMode(t *testing.T) {
 			if len(handles) != 1 {
 				t.Fatalf("/api/v1/* (preserve_identity=true) must have 1 handler, got %d", len(handles))
 			}
-		case "/":
+		case "/*":
 			foundRoot = true
 			if len(handles) != 1 {
-				t.Fatalf("/ (preserve_identity=true) must have 1 handler, got %d", len(handles))
+				t.Fatalf("/* (preserve_identity=true) must have 1 handler, got %d", len(handles))
 			}
 		}
 	}
 	if !foundHealthz || !foundAPI || !foundRoot {
 		t.Fatalf("missing expected origin_proxy routes: healthz=%v api=%v root=%v", foundHealthz, foundAPI, foundRoot)
 	}
-	if routeOrder[len(routeOrder)-1] != "/" {
-		t.Fatalf("expected catch-all \"/\" to be ordered after more specific prefixes, got %v", routeOrder)
+	if routeOrder[len(routeOrder)-1] != "/*" {
+		t.Fatalf("expected catch-all \"/*\" to be ordered after more specific prefixes, got %v", routeOrder)
 	}
 }
 
@@ -492,6 +492,80 @@ func TestRenderCaddyJSON_FailClosedValidation(t *testing.T) {
 				c.TLS.ACMECA = "http://acme.example.test/dir"
 			},
 			substr: "https URL",
+		},
+		{
+			name: "direct-acme rejects hostless acme_ca URL",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMECA = "https://:443/directory"
+			},
+			substr: "tls.acme_ca",
+		},
+		{
+			name: "direct-acme rejects acme_ca with out-of-range port",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMECA = "https://acme.example.test:99999/directory"
+			},
+			substr: "port",
+		},
+		{
+			name: "direct-acme rejects acme_ca with port zero",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMECA = "https://acme.example.test:0/directory"
+			},
+			substr: "port",
+		},
+		{
+			name: "direct-acme rejects acme_ca with empty port colon",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMECA = "https://acme.example.test:/directory"
+			},
+			substr: "port",
+		},
+		{
+			name: "direct-acme rejects bare @ acme_email",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMEEmail = "@"
+			},
+			substr: "tls.acme_email",
+		},
+		{
+			name: "direct-acme rejects missing domain acme_email",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMEEmail = "operator@"
+			},
+			substr: "tls.acme_email",
+		},
+		{
+			name: "direct-acme rejects display-name acme_email",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMEEmail = "Operator <operator@example.test>"
+			},
+			substr: "tls.acme_email",
+		},
+		{
+			name: "direct-acme rejects single-label domain acme_email",
+			mutate: func(c *CaddyConfig) {
+				*c = sampleDirectACMEConfig()
+				c.TLS.ACMEEmail = "operator@localhost"
+			},
+			substr: "tls.acme_email",
+		},
+		{
+			name: "duplicate origin_proxy catch-all / and /* rejected",
+			mutate: func(c *CaddyConfig) {
+				c.OriginProxy.Routes = append(c.OriginProxy.Routes, OriginProxyRoute{
+					PathPrefix: "/*",
+					Upstream:   "127.0.0.1:18470",
+				})
+			},
+			substr: "duplicate",
 		},
 		{
 			name: "unknown mode rejected",

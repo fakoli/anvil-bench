@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -384,15 +385,61 @@ func validateTLS(mode string, tls TLSConfig) error {
 			return errors.New("edge: tls.cert_file and tls.key_file must be empty in direct-acme mode")
 		}
 		if email := strings.TrimSpace(tls.ACMEEmail); email != "" {
-			if strings.ContainsAny(email, " \t\r\n\x00") || !strings.Contains(email, "@") {
-				return fmt.Errorf("edge: invalid tls.acme_email %q", email)
+			if err := validateACMEEmail(email); err != nil {
+				return err
 			}
 		}
 		if ca := strings.TrimSpace(tls.ACMECA); ca != "" {
-			u, err := url.Parse(ca)
-			if err != nil || u.Scheme != "https" || u.Host == "" {
-				return fmt.Errorf("edge: tls.acme_ca %q must be a valid https URL", ca)
+			if err := validateACMECA(ca); err != nil {
+				return err
 			}
+		}
+	}
+	return nil
+}
+
+func validateACMEEmail(email string) error {
+	if strings.ContainsAny(email, " \t\r\n\x00") {
+		return fmt.Errorf("edge: invalid tls.acme_email %q", email)
+	}
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Name != "" || addr.Address != email {
+		return fmt.Errorf("edge: invalid tls.acme_email %q", email)
+	}
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || !strings.Contains(domain, ".") {
+		return fmt.Errorf("edge: invalid tls.acme_email %q", email)
+	}
+	if err := validateHostname("tls.acme_email", strings.ToLower(domain)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateACMECA(ca string) error {
+	if strings.ContainsAny(ca, " \t\r\n\x00") {
+		return fmt.Errorf("edge: tls.acme_ca %q must be a valid https URL", ca)
+	}
+	u, err := url.Parse(ca)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return fmt.Errorf("edge: tls.acme_ca %q must be a valid https URL", ca)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("edge: tls.acme_ca %q has invalid empty port", ca)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("edge: tls.acme_ca %q must include a non-empty host", ca)
+	}
+	if net.ParseIP(host) == nil {
+		if err := validateHostname("tls.acme_ca", strings.ToLower(host)); err != nil {
+			return err
+		}
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("edge: tls.acme_ca %q has invalid port %q", ca, portStr)
 		}
 	}
 	return nil
@@ -515,6 +562,11 @@ func normalizeOriginProxy(cfg *OriginProxyConfig) (*OriginProxyConfig, error) {
 		prefix := strings.TrimSpace(r.PathPrefix)
 		if prefix == "" || !strings.HasPrefix(prefix, "/") || strings.ContainsAny(prefix, " \t\r\n\x00") {
 			return nil, fmt.Errorf("edge: origin_proxy.routes[%d].path_prefix %q is invalid", i, r.PathPrefix)
+		}
+		// In Caddy v2 JSON, http.matchers.path is exact unless "*" is present.
+		// Normalize catch-all "/" to "/*" so non-root paths match the fallback route.
+		if prefix == "/" {
+			prefix = "/*"
 		}
 		if _, dup := seen[prefix]; dup {
 			return nil, fmt.Errorf("edge: duplicate origin_proxy path_prefix %q", prefix)
