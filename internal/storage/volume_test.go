@@ -2,8 +2,10 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,12 +50,14 @@ type fakeSystemOps struct {
 
 	mounted       map[string]MountInfo // mountTarget -> MountInfo
 	isMountedErr  map[string]error
-	unitStates    map[string]string // unitName -> ActiveState
+	unitsDirs     []string // directories scanned when simulating systemctl enable --now
+	unitStates    map[string]string
 	unitStateErr  map[string]error
 	removeErr     map[string]error
 	removedPaths  []string
 	daemonReloads int
 	daemonErr     error
+	dockerVolumes map[string]dockerVolumeInspectEntry
 }
 
 func newFakeSystemOps() *fakeSystemOps {
@@ -71,6 +75,7 @@ func newFakeSystemOps() *fakeSystemOps {
 		unitStates:     make(map[string]string),
 		unitStateErr:   make(map[string]error),
 		removeErr:      make(map[string]error),
+		dockerVolumes:  make(map[string]dockerVolumeInspectEntry),
 	}
 }
 
@@ -146,6 +151,13 @@ func (f *fakeSystemOps) RunCommand(ctx context.Context, name string, args ...str
 		}
 		return []byte(formatFakeDumpe2fs(f.dumpe2fsInodes, f.dumpe2fsBytes)), nil
 	case "losetup":
+		// losetup -c <loopDev> (refresh loop capacity after backing file resize)
+		if len(cp) == 2 && cp[0] == "-c" {
+			if _, ok := f.loopBackFile[cp[1]]; !ok {
+				return nil, fmt.Errorf("losetup: %s not found", cp[1])
+			}
+			return nil, nil
+		}
 		// losetup -n -O BACK-FILE <loopDev>
 		dev := cp[len(cp)-1]
 		back, ok := f.loopBackFile[dev]
@@ -153,6 +165,47 @@ func (f *fakeSystemOps) RunCommand(ctx context.Context, name string, args ...str
 			return nil, fmt.Errorf("losetup: %s not found", dev)
 		}
 		return []byte(back + "\n"), nil
+	case "e2fsck":
+		return nil, nil
+	case "resize2fs":
+		target := cp[len(cp)-1]
+		imgPath := target
+		if back, ok := f.loopBackFile[target]; ok {
+			imgPath = back
+		}
+		if st, err := os.Lstat(imgPath); err == nil {
+			f.dumpe2fsBytes = st.Size()
+		}
+		return nil, nil
+	case "systemctl":
+		if len(cp) >= 4 && cp[0] == "enable" && cp[1] == "--now" && cp[2] == "--" {
+			unitName := cp[3]
+			f.unitStates[unitName] = "active"
+			if parsed, ok := f.findUnitOnDisk(unitName); ok {
+				loopDev := fmt.Sprintf("/dev/loop%d", f.nextLoopIndex)
+				f.nextLoopIndex++
+				f.loopBackFile[loopDev] = parsed.What
+				f.blkidByPath[loopDev] = fmt.Sprintf("TYPE=%s\nUUID=%s\n", f.blkidType, f.blkidUUID)
+				f.mounted[parsed.Where] = MountInfo{
+					Mounted: true,
+					FSType:  parsed.Type,
+					Source:  loopDev,
+					Options: "rw,nosuid,nodev,relatime",
+				}
+			}
+			return nil, nil
+		}
+		if len(cp) >= 4 && cp[0] == "disable" && cp[1] == "--now" && cp[2] == "--" {
+			unitName := cp[3]
+			f.unitStates[unitName] = "inactive"
+			if parsed, ok := f.findUnitOnDisk(unitName); ok {
+				delete(f.mounted, parsed.Where)
+			}
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unexpected systemctl args %v", cp)
+	case "docker":
+		return f.handleFakeDocker(cp)
 	case "mount":
 		// mount -t ext4 -o <opts> <image> <target>
 		if len(cp) >= 6 {
@@ -189,6 +242,70 @@ func (f *fakeSystemOps) RunCommand(ctx context.Context, name string, args ...str
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("unexpected command %q %v", name, cp)
+	}
+}
+
+func (f *fakeSystemOps) findUnitOnDisk(unitName string) (parsedMountUnit, bool) {
+	for _, dir := range f.unitsDirs {
+		if parsed, err := readAndParseMountUnit(filepath.Join(dir, unitName)); err == nil {
+			return parsed, true
+		}
+	}
+	return parsedMountUnit{}, false
+}
+
+func (f *fakeSystemOps) handleFakeDocker(args []string) ([]byte, error) {
+	if len(args) < 3 || args[0] != "volume" {
+		return nil, fmt.Errorf("unexpected docker args: %v", args)
+	}
+	switch args[1] {
+	case "inspect":
+		name := args[len(args)-1]
+		vol, ok := f.dockerVolumes[name]
+		if !ok {
+			return nil, fmt.Errorf("Error: No such volume: %s", name)
+		}
+		raw, err := json.Marshal([]dockerVolumeInspectEntry{vol})
+		return raw, err
+	case "create":
+		name := args[len(args)-1]
+		entry := dockerVolumeInspectEntry{
+			Name:    name,
+			Driver:  "local",
+			Options: make(map[string]string),
+			Labels:  make(map[string]string),
+		}
+		for i := 2; i < len(args)-1; i++ {
+			switch args[i] {
+			case "--driver":
+				if i+1 < len(args)-1 {
+					entry.Driver = args[i+1]
+					i++
+				}
+			case "--opt":
+				if i+1 < len(args)-1 {
+					if k, v, ok := strings.Cut(args[i+1], "="); ok {
+						entry.Options[k] = v
+					}
+					i++
+				}
+			case "--label":
+				if i+1 < len(args)-1 {
+					if k, v, ok := strings.Cut(args[i+1], "="); ok {
+						entry.Labels[k] = v
+					}
+					i++
+				}
+			}
+		}
+		f.dockerVolumes[name] = entry
+		return []byte(name + "\n"), nil
+	case "rm":
+		name := args[len(args)-1]
+		delete(f.dockerVolumes, name)
+		return []byte(name + "\n"), nil
+	default:
+		return nil, fmt.Errorf("unexpected docker volume subcommand: %v", args)
 	}
 }
 
@@ -291,6 +408,7 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	unitsDir := filepath.Join(root, "systemd")
 
 	sys := newFakeSystemOps()
+	sys.unitsDirs = []string{unitsDir}
 	mgr := NewManager(sys)
 
 	req := VolumeRequest{
@@ -333,8 +451,9 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("unexpected DBReceipt: %+v", dbRec)
 	}
 
-	// Verify exact safe argv invocations: truncate -> mkfs.ext4 -> blkid -> dumpe2fs -> mount.
-	wantCmds := []string{"truncate", "mkfs.ext4", "blkid", "dumpe2fs", "mount"}
+	// Verify exact safe argv invocations:
+	// truncate -> mkfs.ext4 (-E root_owner=1000:1000) -> blkid -> dumpe2fs -> systemctl enable --now -> docker inspect -> docker create.
+	wantCmds := []string{"truncate", "mkfs.ext4", "blkid", "dumpe2fs", "systemctl", "docker", "docker"}
 	if got := sys.commandNames(); !slices.Equal(got, wantCmds) {
 		t.Fatalf("commands = %v, want %v", got, wantCmds)
 	}
@@ -345,13 +464,33 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	}
 
 	mkfsArgs := sys.cmds[1].Args
-	if len(mkfsArgs) != 6 || mkfsArgs[0] != "-F" || mkfsArgs[1] != "-N" || mkfsArgs[2] != "524288" || mkfsArgs[3] != "-L" || mkfsArgs[4] != "bench-alice" {
+	if len(mkfsArgs) != 8 || mkfsArgs[0] != "-F" || mkfsArgs[1] != "-E" || mkfsArgs[2] != "root_owner=1000:1000" || mkfsArgs[3] != "-N" || mkfsArgs[4] != "524288" || mkfsArgs[5] != "-L" || mkfsArgs[6] != "bench-alice" {
 		t.Fatalf("unexpected mkfs.ext4 args: %v", mkfsArgs)
 	}
 
-	mountArgs := sys.cmds[4].Args
-	if len(mountArgs) != 6 || mountArgs[0] != "-t" || mountArgs[1] != "ext4" || mountArgs[2] != "-o" || mountArgs[3] != "loop,nosuid,nodev" {
-		t.Fatalf("unexpected mount args: %v", mountArgs)
+	expectedUnit, err := MountUnitName(receipt.MountTarget)
+	if err != nil {
+		t.Fatalf("MountUnitName: %v", err)
+	}
+	systemctlArgs := sys.cmds[4].Args
+	wantSystemctlArgs := []string{"enable", "--now", "--", expectedUnit}
+	if !slices.Equal(systemctlArgs, wantSystemctlArgs) {
+		t.Fatalf("unexpected systemctl args: %v, want %v", systemctlArgs, wantSystemctlArgs)
+	}
+
+	dockerCreateArgs := sys.cmds[6].Args
+	wantDockerCreate := []string{
+		"volume", "create",
+		"--driver", "local",
+		"--opt", "type=none",
+		"--opt", "o=bind",
+		"--opt", "device=" + receipt.MountTarget,
+		"--label", "anvil-bench.managed=true",
+		"--label", "anvil-bench.sandbox_id=alice",
+		"bench-alice",
+	}
+	if !slices.Equal(dockerCreateArgs, wantDockerCreate) {
+		t.Fatalf("unexpected docker volume create args: %v, want %v", dockerCreateArgs, wantDockerCreate)
 	}
 
 	// Verify owners.json written atomically with 0600 permissions.
@@ -371,10 +510,6 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	}
 
 	// Verify .mount unit content.
-	expectedUnit, err := MountUnitName(receipt.MountTarget)
-	if err != nil {
-		t.Fatalf("MountUnitName: %v", err)
-	}
 	if receipt.UnitName != expectedUnit {
 		t.Fatalf("receipt.UnitName = %q, want %q", receipt.UnitName, expectedUnit)
 	}
@@ -399,8 +534,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("daemonReloads = %d, want 1", sys.daemonReloads)
 	}
 
-	// Second EnsureVolume call for same owner must be idempotent (no truncate/mkfs.ext4/mount/daemon-reload),
-	// while verifying image geometry and existing mount loop identity.
+	// Second EnsureVolume call for same owner must be idempotent (no truncate/mkfs.ext4/systemctl/docker create/daemon-reload),
+	// while verifying image geometry, existing mount loop identity, and Docker volume binding.
 	sys.cmds = nil
 	reconciled, err := mgr.EnsureVolume(ctx, req)
 	if err != nil {
@@ -412,14 +547,14 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	if !reconciled.Mounted || reconciled.FSUUID != testUUIDAlice {
 		t.Fatalf("unexpected reconciled receipt: %+v", reconciled)
 	}
-	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "losetup", "blkid"}) {
-		t.Fatalf("reconcile commands = %v, want [blkid dumpe2fs losetup blkid]", got)
+	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "losetup", "blkid", "docker"}) {
+		t.Fatalf("reconcile commands = %v, want [blkid dumpe2fs losetup blkid docker]", got)
 	}
 	if sys.daemonReloads != 1 {
 		t.Fatalf("reconcile triggered unexpected daemon-reload: %d", sys.daemonReloads)
 	}
 
-	// If unmounted later, reconcile remounts with nosuid,nodev without reformatting.
+	// If unmounted later, reconcile reactivates PID 1 .mount unit via systemctl enable --now without reformatting.
 	delete(sys.mounted, receipt.MountTarget)
 	sys.cmds = nil
 	remounted, err := mgr.EnsureVolume(ctx, req)
@@ -429,8 +564,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	if remounted.Created || !remounted.Mounted {
 		t.Fatalf("unexpected remount receipt: %+v", remounted)
 	}
-	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "mount"}) {
-		t.Fatalf("remount commands = %v, want [blkid dumpe2fs mount]", got)
+	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "systemctl", "docker"}) {
+		t.Fatalf("remount commands = %v, want [blkid dumpe2fs systemctl docker]", got)
 	}
 }
 
@@ -1059,10 +1194,11 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 		}
 	})
 
-	t.Run("mount failure rolls back fresh image and leaves owners.json absent", func(t *testing.T) {
+	t.Run("mount failure rolls back fresh image and releases owners.json custody", func(t *testing.T) {
 		root := t.TempDir()
 		ownersPath := filepath.Join(root, "owners.json")
 		sys := newFakeSystemOps()
+		sawPreRenameOwner := false
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
 			switch name {
 			case "truncate":
@@ -1075,6 +1211,10 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 			case "dumpe2fs":
 				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
 			case "mount":
+				// owners.json MUST already be committed BEFORE mount runs (pre-rename custody).
+				if mirror, err := db.ReadOwnersMirror(ownersPath); err == nil && mirror.Owners["alice"] == testAlicePrincipal {
+					sawPreRenameOwner = true
+				}
 				return nil, errors.New("mount failed: loop busy")
 			default:
 				return nil, fmt.Errorf("unexpected cmd %s", name)
@@ -1091,22 +1231,30 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected mount error, got nil")
 		}
+		if !sawPreRenameOwner {
+			t.Fatal("owners.json must be committed under flock BEFORE mount runs")
+		}
 		imgPath := filepath.Join(root, "data", "anvil-bench", "volumes", "alice.ext4")
 		if _, statErr := os.Lstat(imgPath); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("mount failure must remove fresh image %q, statErr=%v", imgPath, statErr)
 		}
-		if _, statErr := os.Lstat(ownersPath); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("mount failure must not write owners.json, statErr=%v", statErr)
+		mirror, readErr := db.ReadOwnersMirror(ownersPath)
+		if readErr != nil {
+			t.Fatalf("read rolled-back owners.json: %v", readErr)
+		}
+		if _, exists := mirror.Owners["alice"]; exists {
+			t.Fatalf("mount failure rollback must release alice custody from owners.json, got %+v", mirror.Owners)
 		}
 	})
 
-	t.Run("F-002: rollback preserves live mounted image when umount fails", func(t *testing.T) {
+	t.Run("F-002: rollback preserves live mounted image and custody when umount/disable fails", func(t *testing.T) {
 		root := t.TempDir()
 		ownersPath := filepath.Join(root, "owners.json")
 		unitsDir := filepath.Join(root, "systemd")
 		dataRoot := filepath.Join(root, "data")
+		mountTarget := filepath.Join(dataRoot, "anvil-bench", "mounts", "alice")
 		sys := newFakeSystemOps()
-		sys.daemonErr = errors.New("systemd unreachable")
+		sys.unitsDirs = []string{unitsDir}
 		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
 			switch name {
 			case "truncate":
@@ -1118,11 +1266,17 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 				return []byte("TYPE=ext4\nUUID=" + testUUIDAlice + "\n"), nil
 			case "dumpe2fs":
 				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
-			case "mount":
-				sys.mounted[args[5]] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
-				return nil, nil
-			case "umount":
-				return nil, errors.New("target is busy")
+			case "systemctl":
+				if len(args) >= 2 && args[0] == "enable" {
+					sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+					return nil, nil
+				}
+				if len(args) >= 2 && args[0] == "disable" {
+					return nil, errors.New("target is busy")
+				}
+				return nil, fmt.Errorf("unexpected systemctl args %v", args)
+			case "docker":
+				return nil, errors.New("docker daemon unavailable")
 			default:
 				return nil, fmt.Errorf("unexpected cmd %s", name)
 			}
@@ -1137,26 +1291,32 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 			UnitsDir:       unitsDir,
 		})
 		if err == nil || !strings.Contains(err.Error(), "target is busy") {
-			t.Fatalf("expected joined umount error, got %v", err)
+			t.Fatalf("expected joined umount/disable error, got %v", err)
 		}
-		// Backing image MUST NOT be unlinked while mount target is still mounted!
+		// Backing image AND its owners.json custody MUST NOT be removed while mount target is still mounted!
 		imgPath := filepath.Join(dataRoot, "anvil-bench", "volumes", "alice.ext4")
 		if _, statErr := os.Lstat(imgPath); statErr != nil {
 			t.Fatalf("live mounted image %q must be preserved when umount fails, statErr=%v", imgPath, statErr)
 		}
+		mirror, readErr := db.ReadOwnersMirror(ownersPath)
+		if readErr != nil || mirror.Owners["alice"] != testAlicePrincipal {
+			t.Fatalf("owners.json custody must be preserved when live image is kept: %+v err=%v", mirror, readErr)
+		}
 	})
 
-	t.Run("F-002: rollback runs umount with non-canceled context when caller cancels mid-flight", func(t *testing.T) {
+	t.Run("F-002: rollback runs disable/umount with non-canceled context when caller cancels mid-flight", func(t *testing.T) {
 		root := t.TempDir()
 		ownersPath := filepath.Join(root, "owners.json")
 		unitsDir := filepath.Join(root, "systemd")
 		dataRoot := filepath.Join(root, "data")
+		mountTarget := filepath.Join(dataRoot, "anvil-bench", "mounts", "alice")
 
 		cancelCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		sys := newFakeSystemOps()
-		umountSawActiveCtx := false
+		sys.unitsDirs = []string{unitsDir}
+		disableSawActiveCtx := false
 		sys.cmdHandler = func(c context.Context, name string, args []string) ([]byte, error) {
 			switch name {
 			case "truncate":
@@ -1168,17 +1328,21 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 				return []byte("TYPE=ext4\nUUID=" + testUUIDAlice + "\n"), nil
 			case "dumpe2fs":
 				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
-			case "mount":
-				sys.mounted[args[5]] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
-				// Cancel caller context immediately after mount so DaemonReload fails due to cancellation.
-				cancel()
-				return nil, nil
-			case "umount":
-				if c.Err() == nil {
-					umountSawActiveCtx = true
+			case "systemctl":
+				if len(args) >= 2 && args[0] == "enable" {
+					sys.mounted[mountTarget] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+					// Cancel caller context immediately after activation so docker volume inspect fails due to cancellation.
+					cancel()
+					return nil, nil
 				}
-				delete(sys.mounted, args[0])
-				return nil, nil
+				if len(args) >= 2 && args[0] == "disable" {
+					if c.Err() == nil {
+						disableSawActiveCtx = true
+					}
+					delete(sys.mounted, mountTarget)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unexpected systemctl args %v", args)
 			default:
 				return nil, fmt.Errorf("unexpected cmd %s", name)
 			}
@@ -1195,12 +1359,12 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected cancellation error, got nil")
 		}
-		if !umountSawActiveCtx {
-			t.Fatal("rollback umount must run with a non-canceled cleanup context")
+		if !disableSawActiveCtx {
+			t.Fatal("rollback systemctl disable --now must run with a non-canceled cleanup context")
 		}
 		imgPath := filepath.Join(dataRoot, "anvil-bench", "volumes", "alice.ext4")
 		if _, statErr := os.Lstat(imgPath); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("after successful rollback umount, fresh image %q should be removed, statErr=%v", imgPath, statErr)
+			t.Fatalf("after successful rollback disable/umount, fresh image %q should be removed, statErr=%v", imgPath, statErr)
 		}
 	})
 
@@ -1246,6 +1410,7 @@ func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 		dataRoot := filepath.Join(root, "data")
 
 		sys := newFakeSystemOps()
+		sys.unitsDirs = []string{unitsDir}
 		mgr := NewManager(sys)
 		req := VolumeRequest{
 			SandboxID:      "alice",
@@ -1708,5 +1873,278 @@ func TestEnsureVolumeConcurrentRaceSafety(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent EnsureVolume failed: %v", err)
 		}
+	}
+}
+
+func TestEnsureVolumeRootOwnerPreRenameFlockCustodyAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
+	ownersPath := filepath.Join(root, "provisioner", "owners.json")
+	unitsDir := filepath.Join(root, "systemd")
+
+	// Pre-populate bob in owners.json so we also verify UpdateOwnersMirror preserves concurrent owners.
+	if err := db.WriteOwnersMirror(ownersPath, map[string]string{
+		"bob": testBobPrincipal,
+	}); err != nil {
+		t.Fatalf("seed bob in owners.json: %v", err)
+	}
+
+	sys := newFakeSystemOps()
+	sys.unitsDirs = []string{unitsDir}
+	mgr := NewManager(sys)
+
+	req := VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		UnitsDir:       unitsDir,
+	}
+	norm, err := normalizeVolumeRequest(req)
+	if err != nil {
+		t.Fatalf("normalizeVolumeRequest: %v", err)
+	}
+	if err := ensureSecureDir(filepath.Dir(norm.ImagePath), 0o700); err != nil {
+		t.Fatalf("ensure volumes dir: %v", err)
+	}
+	if err := ensureSecureDir(norm.MountTarget, 0o750); err != nil {
+		t.Fatalf("ensure mounts dir: %v", err)
+	}
+
+	// Simulate crash (SIGKILL) right after createExt4Image completes and BEFORE mount/unit/docker run.
+	if _, _, _, err := mgr.createExt4Image(ctx, norm, false); err != nil {
+		t.Fatalf("createExt4Image: %v", err)
+	}
+
+	// Verify mkfs.ext4 used -E root_owner=1000:1000.
+	foundRootOwner := false
+	for _, cmd := range sys.cmds {
+		if cmd.Name == "mkfs.ext4" {
+			idx := slices.Index(cmd.Args, "-E")
+			if idx >= 0 && idx+1 < len(cmd.Args) && cmd.Args[idx+1] == "root_owner=1000:1000" {
+				foundRootOwner = true
+			}
+		}
+	}
+	if !foundRootOwner {
+		t.Fatalf("mkfs.ext4 missing -E root_owner=1000:1000: %+v", sys.cmds)
+	}
+
+	// Verify owners.json ALREADY has alice (preserving bob) BEFORE mount ever runs,
+	// and flock sidecar was created by db.UpdateOwnersMirror.
+	mirror, err := db.ReadOwnersMirror(ownersPath)
+	if err != nil {
+		t.Fatalf("ReadOwnersMirror after createExt4Image: %v", err)
+	}
+	if mirror.Owners["alice"] != testAlicePrincipal || mirror.Owners["bob"] != testBobPrincipal {
+		t.Fatalf("owners.json after pre-rename commit = %+v, want alice and bob", mirror.Owners)
+	}
+	lockPath := filepath.Join(filepath.Dir(ownersPath), "."+filepath.Base(ownersPath)+".lock")
+	if _, statErr := os.Lstat(lockPath); statErr != nil {
+		t.Fatalf("expected flock sidecar %q from db.UpdateOwnersMirror: %v", lockPath, statErr)
+	}
+
+	// Foreign principal attempting recovery after crash MUST fail closed with ErrOwnershipConflict.
+	_, err = mgr.EnsureVolume(ctx, VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testBobPrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		UnitsDir:       unitsDir,
+	})
+	if !errors.Is(err, ErrOwnershipConflict) {
+		t.Fatalf("bob crash recovery err = %v, want ErrOwnershipConflict", err)
+	}
+
+	// Rightful owner (alice) recovers cleanly without reformatting the existing ext4 image!
+	sys.cmds = nil
+	rec, err := mgr.EnsureVolume(ctx, req)
+	if err != nil {
+		t.Fatalf("alice crash recovery EnsureVolume failed: %v", err)
+	}
+	if rec.Created || !rec.Mounted || rec.FSUUID != testUUIDAlice {
+		t.Fatalf("unexpected crash-recovered receipt: %+v", rec)
+	}
+	if slices.Contains(sys.commandNames(), "mkfs.ext4") || slices.Contains(sys.commandNames(), "truncate") {
+		t.Fatalf("crash recovery must not reformat existing image: %v", sys.commandNames())
+	}
+}
+
+func TestEnsureVolumeMonotonicExpansionAndShrinkForbidden(t *testing.T) {
+	ctx := context.Background()
+	const (
+		sixteenGiB   int64 = 16 * 1024 * 1024 * 1024
+		twentyFourGi int64 = 24 * 1024 * 1024 * 1024
+		thirtyTwoGiB int64 = 32 * 1024 * 1024 * 1024
+	)
+
+	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
+	ownersPath := filepath.Join(root, "owners.json")
+	unitsDir := filepath.Join(root, "systemd")
+
+	sys := newFakeSystemOps()
+	sys.unitsDirs = []string{unitsDir}
+	mgr := NewManager(sys)
+
+	req := VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		UnitsDir:       unitsDir,
+		SizeBytes:      sixteenGiB,
+	}
+	rec, err := mgr.EnsureVolume(ctx, req)
+	if err != nil {
+		t.Fatalf("initial 16 GiB EnsureVolume: %v", err)
+	}
+
+	// 1. Online monotonic expansion while mounted (16 GiB -> 24 GiB):
+	// truncate -> losetup -c -> resize2fs.
+	sys.cmds = nil
+	expandOnlineReq := req
+	expandOnlineReq.SizeBytes = twentyFourGi
+	recOnline, err := mgr.EnsureVolume(ctx, expandOnlineReq)
+	if err != nil {
+		t.Fatalf("online monotonic expansion 16->24 GiB failed: %v", err)
+	}
+	if recOnline.Created || recOnline.SizeBytes != twentyFourGi || recOnline.FSUUID != rec.FSUUID {
+		t.Fatalf("unexpected online-expanded receipt: %+v", recOnline)
+	}
+	onlineCmds := sys.commandNames()
+	if !slices.Contains(onlineCmds, "truncate") || !slices.Contains(onlineCmds, "losetup") || !slices.Contains(onlineCmds, "resize2fs") {
+		t.Fatalf("online expansion commands missing truncate/losetup/resize2fs: %v", onlineCmds)
+	}
+	foundLosetupC := false
+	for _, c := range sys.cmds {
+		if c.Name == "losetup" && len(c.Args) == 2 && c.Args[0] == "-c" {
+			foundLosetupC = true
+		}
+	}
+	if !foundLosetupC {
+		t.Fatalf("online expansion must invoke losetup -c <loopDev>: %+v", sys.cmds)
+	}
+
+	// 2. Offline monotonic expansion while unmounted (24 GiB -> 32 GiB):
+	// truncate -> e2fsck -f -p -> resize2fs -> systemctl enable --now.
+	delete(sys.mounted, rec.MountTarget)
+	sys.cmds = nil
+	expandOfflineReq := req
+	expandOfflineReq.SizeBytes = thirtyTwoGiB
+	recOffline, err := mgr.EnsureVolume(ctx, expandOfflineReq)
+	if err != nil {
+		t.Fatalf("offline monotonic expansion 24->32 GiB failed: %v", err)
+	}
+	if recOffline.Created || recOffline.SizeBytes != thirtyTwoGiB || recOffline.FSUUID != rec.FSUUID {
+		t.Fatalf("unexpected offline-expanded receipt: %+v", recOffline)
+	}
+	offlineCmds := sys.commandNames()
+	if !slices.Contains(offlineCmds, "truncate") || !slices.Contains(offlineCmds, "e2fsck") || !slices.Contains(offlineCmds, "resize2fs") {
+		t.Fatalf("offline expansion commands missing truncate/e2fsck/resize2fs: %v", offlineCmds)
+	}
+
+	// 3. Shrinkage request (32 GiB -> 16 GiB) MUST fail closed with ErrVolumeShrinkForbidden
+	// and execute zero commands.
+	sys.cmds = nil
+	shrinkReq := req
+	shrinkReq.SizeBytes = sixteenGiB
+	if _, err := mgr.EnsureVolume(ctx, shrinkReq); !errors.Is(err, ErrVolumeShrinkForbidden) {
+		t.Fatalf("shrinkage err = %v, want ErrVolumeShrinkForbidden", err)
+	}
+	if len(sys.cmds) != 0 {
+		t.Fatalf("shrinkage request must execute zero commands, got %+v", sys.cmds)
+	}
+}
+
+func TestEnsureVolumeDockerVolumeBindingAndConflictFailClosed(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
+	ownersPath := filepath.Join(root, "owners.json")
+
+	sys := newFakeSystemOps()
+	mgr := NewManager(sys)
+	req := VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+	}
+
+	rec, err := mgr.EnsureVolume(ctx, req)
+	if err != nil {
+		t.Fatalf("seed EnsureVolume: %v", err)
+	}
+	vol, ok := sys.dockerVolumes["bench-alice"]
+	if !ok {
+		t.Fatal("expected docker volume bench-alice to be registered")
+	}
+	if vol.Driver != "local" || vol.Options["type"] != "none" || vol.Options["o"] != "bind" || vol.Options["device"] != rec.MountTarget {
+		t.Fatalf("unexpected docker volume registration: %+v", vol)
+	}
+
+	// Mismatched bind device path -> fail closed with ErrVolumeFormatMismatch.
+	sys.dockerVolumes["bench-alice"] = dockerVolumeInspectEntry{
+		Name:   "bench-alice",
+		Driver: "local",
+		Options: map[string]string{
+			"type":   "none",
+			"o":      "bind",
+			"device": filepath.Join(dataRoot, "anvil-bench", "mounts", "bob"),
+		},
+		Labels: map[string]string{"anvil-bench.sandbox_id": "alice"},
+	}
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("mismatched docker volume device err = %v, want ErrVolumeFormatMismatch", err)
+	}
+
+	// Foreign sandbox label -> fail closed with ErrOwnershipConflict.
+	sys.dockerVolumes["bench-alice"] = dockerVolumeInspectEntry{
+		Name:   "bench-alice",
+		Driver: "local",
+		Options: map[string]string{
+			"type":   "none",
+			"o":      "bind",
+			"device": rec.MountTarget,
+		},
+		Labels: map[string]string{"anvil-bench.sandbox_id": "bob"},
+	}
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrOwnershipConflict) {
+		t.Fatalf("foreign docker volume label err = %v, want ErrOwnershipConflict", err)
+	}
+}
+
+func TestOSSystemOpsMountUnitActivationMockable(t *testing.T) {
+	ctx := context.Background()
+	var calls []recordedCmd
+
+	ops := NewOSSystemOps()
+	ops.cmdRunner = func(_ context.Context, _ []string, _ io.Writer, name string, args ...string) ([]byte, error) {
+		calls = append(calls, recordedCmd{Name: name, Args: append([]string(nil), args...)})
+		return nil, nil
+	}
+
+	unitName := `data-anvil\x2dbench-mounts-alice.mount`
+	if err := ops.EnableAndStartMountUnit(ctx, unitName); err != nil {
+		t.Fatalf("EnableAndStartMountUnit: %v", err)
+	}
+	if err := ops.DisableAndStopMountUnit(ctx, unitName); err != nil {
+		t.Fatalf("DisableAndStopMountUnit: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 systemctl calls, got %+v", calls)
+	}
+	if calls[0].Name != "systemctl" || !slices.Equal(calls[0].Args, []string{"enable", "--now", "--", unitName}) {
+		t.Fatalf("call[0] = %+v, want systemctl enable --now -- %s", calls[0], unitName)
+	}
+	if calls[1].Name != "systemctl" || !slices.Equal(calls[1].Args, []string{"disable", "--now", "--", unitName}) {
+		t.Fatalf("call[1] = %+v, want systemctl disable --now -- %s", calls[1], unitName)
+	}
+
+	// Reject malformed unit names fail-closed.
+	if err := ops.EnableAndStartMountUnit(ctx, "-evil.mount"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("malformed unit err = %v, want ErrInvalidInput", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,10 @@ const (
 
 	// RequiredMountOptions are the baseline ext4 loop mount options enforcing nosuid and nodev.
 	RequiredMountOptions = "loop,nosuid,nodev"
+
+	// DefaultVolumeRootOwner sets the ext4 root directory UID:GID at format time so
+	// unprivileged guest UID/GID 1000 can write /sandbox/data immediately on first boot.
+	DefaultVolumeRootOwner = "1000:1000"
 
 	// MinVolumeSizeBytes matches contracts/bench-manifest.schema.json (4 GiB minimum).
 	MinVolumeSizeBytes int64 = 4294967296
@@ -76,6 +81,9 @@ var (
 
 	// ErrVolumeFormatMismatch indicates an existing volume image or mount fails ext4/geometry/identity checks.
 	ErrVolumeFormatMismatch = errors.New("volume filesystem format mismatch")
+
+	// ErrVolumeShrinkForbidden indicates a caller requested shrinking an existing ext4 volume.
+	ErrVolumeShrinkForbidden = errors.New("volume shrinkage is forbidden")
 )
 
 // MountInfo describes an exact active mountpoint inspected from /proc/self/mountinfo.
@@ -110,9 +118,18 @@ type SystemOps interface {
 	DaemonReload(ctx context.Context) error
 }
 
+// MountUnitActivator is an optional extension to SystemOps that activates and
+// deactivates systemd .mount units in PID 1's mount namespace so mounts survive
+// provisioner restarts and stay visible to Docker/OpenShell and backups.
+type MountUnitActivator interface {
+	EnableAndStartMountUnit(ctx context.Context, unitName string) error
+	DisableAndStopMountUnit(ctx context.Context, unitName string) error
+}
+
 // OSSystemOps implements SystemOps against the live Linux host.
 type OSSystemOps struct {
 	mountinfoPath string
+	cmdRunner     func(ctx context.Context, env []string, stdout io.Writer, name string, args ...string) ([]byte, error)
 }
 
 // NewOSSystemOps constructs the default Linux SystemOps implementation.
@@ -162,6 +179,10 @@ func (o *OSSystemOps) RunCommand(ctx context.Context, name string, args ...strin
 		if strings.ContainsRune(arg, '\x00') {
 			return nil, fmt.Errorf("%w: command argument %d contains NUL byte", ErrInvalidInput, i)
 		}
+	}
+
+	if o.cmdRunner != nil {
+		return o.cmdRunner(ctx, nil, nil, name, args...)
 	}
 
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -258,6 +279,30 @@ func (o *OSSystemOps) DaemonReload(ctx context.Context) error {
 		return err
 	}
 	_, err := o.RunCommand(ctx, "systemctl", "daemon-reload")
+	return err
+}
+
+// EnableAndStartMountUnit activates a systemd .mount unit in PID 1's mount namespace.
+func (o *OSSystemOps) EnableAndStartMountUnit(ctx context.Context, unitName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateUnitName(unitName); err != nil {
+		return err
+	}
+	_, err := o.RunCommand(ctx, "systemctl", "enable", "--now", "--", unitName)
+	return err
+}
+
+// DisableAndStopMountUnit deactivates a systemd .mount unit in PID 1's mount namespace.
+func (o *OSSystemOps) DisableAndStopMountUnit(ctx context.Context, unitName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateUnitName(unitName); err != nil {
+		return err
+	}
+	_, err := o.RunCommand(ctx, "systemctl", "disable", "--now", "--", unitName)
 	return err
 }
 
@@ -376,7 +421,7 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 	}
 
 	// Step 1: Enforce owners.json custody BEFORE checking space or mutating any image/file.
-	owners, alreadyOwned, err := checkOwnersCustody(norm.OwnersPath, norm.SandboxID, norm.OwnerPrincipal)
+	alreadyOwned, err := checkOwnersCustody(norm.OwnersPath, norm.SandboxID, norm.OwnerPrincipal)
 	if err != nil {
 		return VolumeReceipt{}, err
 	}
@@ -421,35 +466,56 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		return VolumeReceipt{}, err
 	}
 
-	// Step 4: Idempotently create/format ext4 image or verify existing ext4 size, inodes, and UUID.
+	// Step 4: Idempotently create/format ext4 image (committing owners.json under flock
+	// BEFORE atomic rename), verify existing ext4 geometry, or monotonically expand it.
 	var (
-		fsUUID        string
-		verifiedSize  int64
-		verifiedInode int64
-		created       bool
+		fsUUID           string
+		verifiedSize     int64
+		verifiedInode    int64
+		created          bool
+		committedCustody bool
 	)
 	if !imageExists {
-		fsUUID, verifiedSize, verifiedInode, err = m.createExt4Image(ctx, norm)
+		fsUUID, verifiedSize, verifiedInode, err = m.createExt4Image(ctx, norm, alreadyOwned)
 		if err != nil {
 			return VolumeReceipt{}, err
 		}
 		created = true
+		committedCustody = !alreadyOwned
 	} else {
-		fsUUID, verifiedSize, verifiedInode, err = m.verifyExt4Image(ctx, norm.ImagePath, norm.SizeBytes, norm.InodeLimit)
+		fsUUID, verifiedSize, verifiedInode, err = m.reconcileOrExpandExt4Image(ctx, norm)
 		if err != nil {
 			return VolumeReceipt{}, err
 		}
 	}
 
-	weMounted := false
-	rollbackFresh := func(cause error, newUnitPath string) error {
+	var (
+		weMounted        bool
+		weActivatedUnit  bool
+		unitName         string
+		newUnitPath      string
+		createdDockerVol bool
+	)
+	rollbackFresh := func(cause error) error {
 		var rollbackErrs []error
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 		defer cancel()
 
+		if createdDockerVol {
+			if _, rmVolErr := m.sys.RunCommand(rollbackCtx, "docker", "volume", "rm", norm.VolumeName); rmVolErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback docker volume %q: %w", norm.VolumeName, rmVolErr))
+			}
+		}
+
 		safeToRemoveImage := !weMounted
 		if weMounted {
-			if _, umountErr := m.sys.RunCommand(rollbackCtx, "umount", norm.MountTarget); umountErr != nil {
+			var umountErr error
+			if weActivatedUnit && unitName != "" {
+				umountErr = m.disableAndStopMountUnit(rollbackCtx, unitName)
+			} else {
+				_, umountErr = m.sys.RunCommand(rollbackCtx, "umount", norm.MountTarget)
+			}
+			if umountErr != nil {
 				// Confirm whether MountTarget is already unmounted before touching the backing file.
 				if info, checkErr := m.sys.IsMounted(rollbackCtx, norm.MountTarget); checkErr == nil && !info.Mounted {
 					safeToRemoveImage = true
@@ -469,7 +535,7 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 			}
 		}
 
-		if newUnitPath != "" {
+		if newUnitPath != "" && safeToRemoveImage {
 			if rmUnitErr := os.Remove(newUnitPath); rmUnitErr != nil && !errors.Is(rmUnitErr, os.ErrNotExist) {
 				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback remove unit %q: %w", newUnitPath, rmUnitErr))
 			} else if rmUnitErr == nil {
@@ -485,6 +551,10 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		if created && safeToRemoveImage {
 			if rmImgErr := os.Remove(norm.ImagePath); rmImgErr != nil && !errors.Is(rmImgErr, os.ErrNotExist) {
 				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback remove image %q: %w", norm.ImagePath, rmImgErr))
+			} else if committedCustody {
+				if relErr := releaseOwnerCustody(norm.OwnersPath, norm.SandboxID, norm.OwnerPrincipal); relErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback owners.json custody for %q: %w", norm.SandboxID, relErr))
+				}
 			}
 		}
 
@@ -494,22 +564,56 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		return errors.Join(append([]error{cause}, rollbackErrs...)...)
 	}
 
-	// Step 5: Verify existing mount fstype/source/options or mount loop-backed ext4 with nosuid,nodev.
+	// Step 5: When UnitsDir is configured, ensure the canonical systemd .mount unit exists
+	// BEFORE mounting so PID 1 activates and owns the loop mount in the host mount namespace.
+	if norm.UnitsDir != "" {
+		var wroteNewUnit bool
+		unitName, wroteNewUnit, err = m.ensureMountUnit(ctx, norm)
+		if err != nil {
+			if created {
+				return VolumeReceipt{}, rollbackFresh(err)
+			}
+			return VolumeReceipt{}, err
+		}
+		if wroteNewUnit {
+			newUnitPath = filepath.Join(norm.UnitsDir, unitName)
+		}
+	}
+
+	// Step 6: Verify existing mount fstype/source/options (recovering any stale .freeze-<id>.lock)
+	// or activate the PID 1 .mount unit via systemctl enable --now (falling back to direct mount
+	// only when UnitsDir is omitted).
 	mountInfo, err := m.sys.IsMounted(ctx, norm.MountTarget)
 	if err != nil {
 		cause := fmt.Errorf("check mount state for %q: %w", norm.MountTarget, err)
 		if created {
-			return VolumeReceipt{}, rollbackFresh(cause, "")
+			return VolumeReceipt{}, rollbackFresh(cause)
 		}
 		return VolumeReceipt{}, cause
 	}
 	if mountInfo.Mounted {
+		if _, recErr := m.recoverStaleFreezeUnlocked(ctx, norm.MountTarget, norm.SandboxID); recErr != nil {
+			if created {
+				return VolumeReceipt{}, rollbackFresh(recErr)
+			}
+			return VolumeReceipt{}, recErr
+		}
 		if err := m.verifyExistingMount(ctx, norm, fsUUID, mountInfo); err != nil {
 			if created {
-				return VolumeReceipt{}, rollbackFresh(err, "")
+				return VolumeReceipt{}, rollbackFresh(err)
 			}
 			return VolumeReceipt{}, err
 		}
+	} else if norm.UnitsDir != "" {
+		if err := m.enableAndStartMountUnit(ctx, unitName); err != nil {
+			cause := fmt.Errorf("activate mount unit %q for %q: %w", unitName, norm.MountTarget, err)
+			if created {
+				return VolumeReceipt{}, rollbackFresh(cause)
+			}
+			return VolumeReceipt{}, cause
+		}
+		weMounted = true
+		weActivatedUnit = true
 	} else {
 		if _, err := m.sys.RunCommand(
 			ctx,
@@ -521,42 +625,20 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		); err != nil {
 			cause := fmt.Errorf("mount ext4 volume %q at %q: %w", norm.ImagePath, norm.MountTarget, err)
 			if created {
-				return VolumeReceipt{}, rollbackFresh(cause, "")
+				return VolumeReceipt{}, rollbackFresh(cause)
 			}
 			return VolumeReceipt{}, cause
 		}
 		weMounted = true
 	}
 
-	// Step 6: Optionally write canonical systemd .mount unit enforcing nosuid,nodev.
-	var (
-		unitName     string
-		newUnitPath  string
-		wroteNewUnit bool
-	)
-	if norm.UnitsDir != "" {
-		unitName, wroteNewUnit, err = m.ensureMountUnit(ctx, norm)
-		if err != nil {
-			if created {
-				return VolumeReceipt{}, rollbackFresh(err, "")
-			}
-			return VolumeReceipt{}, err
+	// Step 7: Register local bind-backed Docker named volume bench-<id> bound to MountTarget.
+	createdDockerVol, err = m.ensureDockerVolume(ctx, norm)
+	if err != nil {
+		if created {
+			return VolumeReceipt{}, rollbackFresh(err)
 		}
-		if wroteNewUnit {
-			newUnitPath = filepath.Join(norm.UnitsDir, unitName)
-		}
-	}
-
-	// Step 7: Atomically persist ownership in owners.json (0600) via internal/db.
-	if !alreadyOwned {
-		owners[norm.SandboxID] = norm.OwnerPrincipal
-		if err := db.WriteOwnersMirror(norm.OwnersPath, owners); err != nil {
-			cause := fmt.Errorf("persist owners.json custody: %w", err)
-			if created {
-				return VolumeReceipt{}, rollbackFresh(cause, newUnitPath)
-			}
-			return VolumeReceipt{}, cause
-		}
+		return VolumeReceipt{}, err
 	}
 
 	return VolumeReceipt{
@@ -891,7 +973,7 @@ WantedBy=multi-user.target
 `, sandboxID, mountUnitManagedHeader, mountUnitSandboxIDHeader, sandboxID, absImage, absTarget, mountOptions), nil
 }
 
-func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (string, int64, int64, error) {
+func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest, alreadyOwned bool) (string, int64, int64, error) {
 	imgDir := filepath.Dir(req.ImagePath)
 	tmpFile, err := os.CreateTemp(imgDir, "."+req.SandboxID+".ext4.tmp-*")
 	if err != nil {
@@ -926,6 +1008,7 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 		ctx,
 		"mkfs.ext4",
 		"-F",
+		"-E", "root_owner="+DefaultVolumeRootOwner,
 		"-N", strconv.FormatInt(req.InodeLimit, 10),
 		"-L", ext4Label(req.VolumeName),
 		tmpPath,
@@ -941,8 +1024,25 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 	if err := rejectTargetSymlinkOrDir(req.ImagePath); err != nil {
 		return "", 0, 0, err
 	}
+
+	// Commit owners.json custody under flock BEFORE renaming the formatted .ext4 image
+	// into place so a crash between rename and mount recovers cleanly for the rightful owner.
+	committedCustody := false
+	if !alreadyOwned {
+		if err := commitOwnerCustody(req.OwnersPath, req.SandboxID, req.OwnerPrincipal); err != nil {
+			return "", 0, 0, err
+		}
+		committedCustody = true
+	}
+
 	if err := os.Rename(tmpPath, req.ImagePath); err != nil {
-		return "", 0, 0, fmt.Errorf("commit formatted ext4 image %q: %w", req.ImagePath, err)
+		renameErr := fmt.Errorf("commit formatted ext4 image %q: %w", req.ImagePath, err)
+		if committedCustody {
+			if relErr := releaseOwnerCustody(req.OwnersPath, req.SandboxID, req.OwnerPrincipal); relErr != nil {
+				return "", 0, 0, errors.Join(renameErr, fmt.Errorf("rollback owners.json after rename failure: %w", relErr))
+			}
+		}
+		return "", 0, 0, renameErr
 	}
 	cleanup = false
 
@@ -950,6 +1050,295 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 		return "", 0, 0, fmt.Errorf("sync volume directory %q: %w", imgDir, err)
 	}
 	return fsUUID, verifiedSize, verifiedInode, nil
+}
+
+func (m *Manager) reconcileOrExpandExt4Image(ctx context.Context, req VolumeRequest) (string, int64, int64, error) {
+	info, err := os.Lstat(req.ImagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("lstat volume image %q: %w", req.ImagePath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", 0, 0, fmt.Errorf("%w: volume image %q is a symlink", ErrSymlinkPath, req.ImagePath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, 0, fmt.Errorf("%w: volume image %q is not a regular file", ErrInvalidInput, req.ImagePath)
+	}
+
+	currentFileSize := info.Size()
+	if req.SizeBytes < currentFileSize {
+		return "", 0, 0, fmt.Errorf(
+			"%w: cannot shrink volume %q from %d bytes to %d bytes",
+			ErrVolumeShrinkForbidden,
+			req.ImagePath,
+			currentFileSize,
+			req.SizeBytes,
+		)
+	}
+	if req.SizeBytes == currentFileSize {
+		return m.verifyExt4Image(ctx, req.ImagePath, req.SizeBytes, req.InodeLimit)
+	}
+
+	// Monotonic expansion requested (req.SizeBytes > currentFileSize).
+	// First verify the existing image is a consistent, uncorrupted ext4 filesystem
+	// matching currentFileSize so truncated/corrupt images always fail closed.
+	if currentFileSize < MinVolumeSizeBytes || currentFileSize%ext4BlockAlignBytes != 0 {
+		return "", 0, 0, fmt.Errorf(
+			"%w: existing volume image %q has invalid size %d bytes before expansion",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			currentFileSize,
+		)
+	}
+
+	fsUUID, err := m.probeExt4UUID(ctx, req.ImagePath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	dumpOut, err := m.sys.RunCommand(ctx, "dumpe2fs", "-h", req.ImagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("inspect ext4 superblock geometry for %q: %w", req.ImagePath, err)
+	}
+	priorGeom, err := parseDumpe2fsGeometry(dumpOut)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
+	}
+	if priorGeom.FSBytes != currentFileSize {
+		return "", 0, 0, fmt.Errorf(
+			"%w: ext4 image %q filesystem size is %d bytes, file size is %d bytes (refusing to expand inconsistent image)",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			priorGeom.FSBytes,
+			currentFileSize,
+		)
+	}
+	if priorGeom.InodeCount < MinVolumeInodeLimit {
+		return "", 0, 0, fmt.Errorf(
+			"%w: ext4 image %q inode count %d is below minimum %d",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			priorGeom.InodeCount,
+			MinVolumeInodeLimit,
+		)
+	}
+
+	mountInfo, err := m.sys.IsMounted(ctx, req.MountTarget)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("check mount state before expanding %q: %w", req.ImagePath, err)
+	}
+
+	if mountInfo.Mounted {
+		if _, recErr := m.recoverStaleFreezeUnlocked(ctx, req.MountTarget, req.SandboxID); recErr != nil {
+			return "", 0, 0, recErr
+		}
+		if err := m.verifyExistingMount(ctx, req, fsUUID, mountInfo); err != nil {
+			return "", 0, 0, err
+		}
+		loopDev := filepath.Clean(strings.TrimSpace(mountInfo.Source))
+		if !strings.HasPrefix(loopDev, "/dev/loop") {
+			return "", 0, 0, fmt.Errorf(
+				"%w: cannot online-expand mount %q with non-loop source %q",
+				ErrVolumeFormatMismatch,
+				req.MountTarget,
+				loopDev,
+			)
+		}
+		if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
+			return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+		}
+		if _, err := m.sys.RunCommand(ctx, "losetup", "-c", loopDev); err != nil {
+			return "", 0, 0, fmt.Errorf("refresh loop device %q capacity after image expansion: %w", loopDev, err)
+		}
+		if _, err := m.sys.RunCommand(ctx, "resize2fs", loopDev); err != nil {
+			return "", 0, 0, fmt.Errorf("online resize2fs on %q (%q): %w", loopDev, req.ImagePath, err)
+		}
+	} else {
+		if _, err := m.sys.RunCommand(ctx, "truncate", "-s", strconv.FormatInt(req.SizeBytes, 10), req.ImagePath); err != nil {
+			return "", 0, 0, fmt.Errorf("expand sparse ext4 image %q to %d bytes: %w", req.ImagePath, req.SizeBytes, err)
+		}
+		if _, err := m.sys.RunCommand(ctx, "e2fsck", "-f", "-p", req.ImagePath); err != nil && !isE2fsckCorrectedErr(err) {
+			return "", 0, 0, fmt.Errorf("check ext4 image %q before offline expansion: %w", req.ImagePath, err)
+		}
+		if _, err := m.sys.RunCommand(ctx, "resize2fs", req.ImagePath); err != nil {
+			return "", 0, 0, fmt.Errorf("offline resize2fs on %q: %w", req.ImagePath, err)
+		}
+	}
+
+	// Re-verify expanded image size, unchanged UUID, and monotonic inode growth.
+	postInfo, err := os.Lstat(req.ImagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("lstat expanded volume image %q: %w", req.ImagePath, err)
+	}
+	if postInfo.Size() != req.SizeBytes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: expanded volume image %q size is %d bytes, expected %d bytes",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			postInfo.Size(),
+			req.SizeBytes,
+		)
+	}
+	postUUID, err := m.probeExt4UUID(ctx, req.ImagePath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if postUUID != fsUUID {
+		return "", 0, 0, fmt.Errorf(
+			"%w: expanded volume image %q UUID changed from %q to %q",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			fsUUID,
+			postUUID,
+		)
+	}
+	postDump, err := m.sys.RunCommand(ctx, "dumpe2fs", "-h", req.ImagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("inspect expanded ext4 superblock geometry for %q: %w", req.ImagePath, err)
+	}
+	postGeom, err := parseDumpe2fsGeometry(postDump)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
+	}
+	if postGeom.FSBytes != req.SizeBytes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: expanded ext4 image %q filesystem size is %d bytes, expected %d bytes",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			postGeom.FSBytes,
+			req.SizeBytes,
+		)
+	}
+	minExpectedInodes := max(priorGeom.InodeCount, req.InodeLimit)
+	if postGeom.InodeCount < minExpectedInodes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: expanded ext4 image %q inode count %d is below expected floor %d",
+			ErrVolumeFormatMismatch,
+			req.ImagePath,
+			postGeom.InodeCount,
+			minExpectedInodes,
+		)
+	}
+	return postUUID, postInfo.Size(), postGeom.InodeCount, nil
+}
+
+func isE2fsckCorrectedErr(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
+func (m *Manager) enableAndStartMountUnit(ctx context.Context, unitName string) error {
+	if act, ok := m.sys.(MountUnitActivator); ok {
+		return act.EnableAndStartMountUnit(ctx, unitName)
+	}
+	if err := validateUnitName(unitName); err != nil {
+		return err
+	}
+	_, err := m.sys.RunCommand(ctx, "systemctl", "enable", "--now", "--", unitName)
+	return err
+}
+
+func (m *Manager) disableAndStopMountUnit(ctx context.Context, unitName string) error {
+	if act, ok := m.sys.(MountUnitActivator); ok {
+		return act.DisableAndStopMountUnit(ctx, unitName)
+	}
+	if err := validateUnitName(unitName); err != nil {
+		return err
+	}
+	_, err := m.sys.RunCommand(ctx, "systemctl", "disable", "--now", "--", unitName)
+	return err
+}
+
+type dockerVolumeInspectEntry struct {
+	Name    string            `json:"Name"`
+	Driver  string            `json:"Driver"`
+	Options map[string]string `json:"Options"`
+	Labels  map[string]string `json:"Labels"`
+}
+
+func (m *Manager) ensureDockerVolume(ctx context.Context, req VolumeRequest) (bool, error) {
+	out, err := m.sys.RunCommand(ctx, "docker", "volume", "inspect", req.VolumeName)
+	if err == nil {
+		var entries []dockerVolumeInspectEntry
+		if jsonErr := json.Unmarshal(bytes.TrimSpace(out), &entries); jsonErr != nil || len(entries) != 1 {
+			return false, fmt.Errorf(
+				"%w: docker volume inspect %q returned malformed metadata",
+				ErrVolumeFormatMismatch,
+				req.VolumeName,
+			)
+		}
+		vol := entries[0]
+		if ownerID := strings.TrimSpace(vol.Labels["anvil-bench.sandbox_id"]); ownerID != "" && ownerID != req.SandboxID {
+			return false, fmt.Errorf(
+				"%w: docker volume %q belongs to sandbox %q, expected %q",
+				ErrOwnershipConflict,
+				req.VolumeName,
+				ownerID,
+				req.SandboxID,
+			)
+		}
+		if vol.Driver != "local" {
+			return false, fmt.Errorf(
+				"%w: docker volume %q driver is %q, expected \"local\"",
+				ErrVolumeFormatMismatch,
+				req.VolumeName,
+				vol.Driver,
+			)
+		}
+		if vol.Options["type"] != "none" || !dockerBindOptContainsBind(vol.Options["o"]) {
+			return false, fmt.Errorf(
+				"%w: docker volume %q is not a local bind-backed volume (options=%v)",
+				ErrVolumeFormatMismatch,
+				req.VolumeName,
+				vol.Options,
+			)
+		}
+		device := strings.TrimSpace(vol.Options["device"])
+		if device == "" || filepath.Clean(device) != req.MountTarget {
+			return false, fmt.Errorf(
+				"%w: docker volume %q binds device %q, expected %q",
+				ErrVolumeFormatMismatch,
+				req.VolumeName,
+				device,
+				req.MountTarget,
+			)
+		}
+		return false, nil
+	}
+
+	if !isDockerVolumeNotFoundErr(err) {
+		return false, fmt.Errorf("inspect docker volume %q: %w", req.VolumeName, err)
+	}
+
+	if _, createErr := m.sys.RunCommand(
+		ctx,
+		"docker", "volume", "create",
+		"--driver", "local",
+		"--opt", "type=none",
+		"--opt", "o=bind",
+		"--opt", "device="+req.MountTarget,
+		"--label", "anvil-bench.managed=true",
+		"--label", "anvil-bench.sandbox_id="+req.SandboxID,
+		req.VolumeName,
+	); createErr != nil {
+		return false, fmt.Errorf("create local bind-backed docker volume %q: %w", req.VolumeName, createErr)
+	}
+	return true, nil
+}
+
+func dockerBindOptContainsBind(opt string) bool {
+	for _, tok := range strings.Split(opt, ",") {
+		if strings.TrimSpace(tok) == "bind" {
+			return true
+		}
+	}
+	return false
+}
+
+func isDockerVolumeNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no such volume") || strings.Contains(lower, "not found")
 }
 
 func (m *Manager) probeExt4UUID(ctx context.Context, target string) (string, error) {
@@ -1313,26 +1702,21 @@ func isStrictSubpath(path, root string) bool {
 	return strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator))
 }
 
-func checkOwnersCustody(ownersPath, sandboxID, ownerPrincipal string) (map[string]string, bool, error) {
+func checkOwnersCustody(ownersPath, sandboxID, ownerPrincipal string) (bool, error) {
 	mirror, err := db.ReadOwnersMirror(ownersPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return make(map[string]string), false, nil
+			return false, nil
 		}
 		if errors.Is(err, db.ErrSymlinkPath) {
-			return nil, false, fmt.Errorf("%w: %v", ErrSymlinkPath, err)
+			return false, fmt.Errorf("%w: %v", ErrSymlinkPath, err)
 		}
-		return nil, false, fmt.Errorf("read owners.json custody mirror: %w", err)
+		return false, fmt.Errorf("read owners.json custody mirror: %w", err)
 	}
 
-	owners := make(map[string]string, len(mirror.Owners)+1)
-	for k, v := range mirror.Owners {
-		owners[k] = v
-	}
-
-	if existingOwner, ok := owners[sandboxID]; ok {
+	if existingOwner, ok := mirror.Owners[sandboxID]; ok {
 		if existingOwner != ownerPrincipal {
-			return nil, false, fmt.Errorf(
+			return false, fmt.Errorf(
 				"%w: sandbox %q is owned by %s, refusing reassignment to %s",
 				ErrOwnershipConflict,
 				sandboxID,
@@ -1340,9 +1724,48 @@ func checkOwnersCustody(ownersPath, sandboxID, ownerPrincipal string) (map[strin
 				ownerPrincipal,
 			)
 		}
-		return owners, true, nil
+		return true, nil
 	}
-	return owners, false, nil
+	return false, nil
+}
+
+func commitOwnerCustody(ownersPath, sandboxID, ownerPrincipal string) error {
+	err := db.UpdateOwnersMirror(ownersPath, func(owners map[string]string) error {
+		if existingOwner, ok := owners[sandboxID]; ok && existingOwner != ownerPrincipal {
+			return fmt.Errorf(
+				"%w: sandbox %q is owned by %s, refusing reassignment to %s",
+				ErrOwnershipConflict,
+				sandboxID,
+				existingOwner,
+				ownerPrincipal,
+			)
+		}
+		owners[sandboxID] = ownerPrincipal
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrSymlinkPath) {
+			return fmt.Errorf("%w: %v", ErrSymlinkPath, err)
+		}
+		return fmt.Errorf("commit owners.json custody: %w", err)
+	}
+	return nil
+}
+
+func releaseOwnerCustody(ownersPath, sandboxID, ownerPrincipal string) error {
+	err := db.UpdateOwnersMirror(ownersPath, func(owners map[string]string) error {
+		if existingOwner, ok := owners[sandboxID]; ok && existingOwner == ownerPrincipal {
+			delete(owners, sandboxID)
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrSymlinkPath) {
+			return fmt.Errorf("%w: %v", ErrSymlinkPath, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func parseBlkidExport(raw []byte) (fsType, fsUUID string, err error) {
@@ -1754,7 +2177,10 @@ func isValidVolumeName(name string) bool {
 	if len(name) == 0 || len(name) > 128 || strings.TrimSpace(name) != name {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	if !isAlphaNum(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
 		c := name[i]
 		if !isAlphaNum(c) && c != '-' && c != '_' && c != '.' {
 			return false
