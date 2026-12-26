@@ -26,7 +26,23 @@ const (
 
 	ServerNameEdge        = "edge"
 	ServerNameOriginProxy = "anvil_connect_origin_proxy"
+
+	// Single-origin (Owner Decision A3) loopback defaults behind Anvil
+	// Connect's origin_proxy on https://bench.example.test.
+	DefaultOriginProxyListen  = "127.0.0.1:18471"
+	DefaultBenchAPIUpstream   = "127.0.0.1:18468"
+	DefaultBenchProxyUpstream = "127.0.0.1:18470"
+
+	// cfConnectingIPHeader carries the original client IP set by cloudflared.
+	cfConnectingIPHeader = "Cf-Connecting-Ip"
+	// cfConnectingIPPattern only accepts literal IPv4/IPv6 characters so the
+	// forwarded value can never inject list separators or arbitrary text.
+	cfConnectingIPPattern = `^[0-9A-Fa-f.:]{2,45}$`
 )
+
+// loopbackRanges are the only peer ranges trusted to supply Cf-Connecting-Ip
+// (the local cloudflared connector) in cloudflare mode.
+var loopbackRanges = []string{"127.0.0.1/8", "::1/128"}
 
 // antiSpoofScrubHeaders is the exact 23-header anti-spoof scrub list deleted
 // from every inbound request at the Caddy edge before forwarding upstream.
@@ -123,6 +139,47 @@ type OriginProxyConfig struct {
 	Routes []OriginProxyRoute `json:"routes"`
 }
 
+// DefaultSingleOriginProxyConfig returns the single-origin (Owner Decision A3)
+// origin_proxy path mux served on https://bench.example.test behind Anvil
+// Connect. Routes are returned in declared order:
+//
+//  1. /api/v1*              -> bench-api   (preserve_identity: true)
+//  2. /assets/anvil-bench-* -> bench-api   (preserve_identity: false)
+//  3. /_anvil*              -> bench-proxy (preserve_identity: true)
+//  4. /_pi-roam*            -> bench-proxy (preserve_identity: true)
+//  5. /chord*               -> bench-proxy (preserve_identity: true)
+//  6. /_runtime*            -> bench-proxy (preserve_identity: true)
+//  7. /*                    -> bench-api   (preserve_identity: true)
+//
+// Empty arguments fall back to DefaultOriginProxyListen,
+// DefaultBenchAPIUpstream, and DefaultBenchProxyUpstream. Every upstream must
+// still pass loopback-only dial validation when rendered. The six non-root
+// prefixes are mutually disjoint, so the renderer's deterministic specificity
+// ordering keeps the same routing semantics with the "/*" catch-all last.
+func DefaultSingleOriginProxyConfig(listen, apiUpstream, proxyUpstream string) OriginProxyConfig {
+	if strings.TrimSpace(listen) == "" {
+		listen = DefaultOriginProxyListen
+	}
+	if strings.TrimSpace(apiUpstream) == "" {
+		apiUpstream = DefaultBenchAPIUpstream
+	}
+	if strings.TrimSpace(proxyUpstream) == "" {
+		proxyUpstream = DefaultBenchProxyUpstream
+	}
+	return OriginProxyConfig{
+		Listen: listen,
+		Routes: []OriginProxyRoute{
+			{PathPrefix: "/api/v1*", Upstream: apiUpstream, PreserveIdentity: true},
+			{PathPrefix: "/assets/anvil-bench-*", Upstream: apiUpstream, PreserveIdentity: false},
+			{PathPrefix: "/_anvil*", Upstream: proxyUpstream, PreserveIdentity: true},
+			{PathPrefix: "/_pi-roam*", Upstream: proxyUpstream, PreserveIdentity: true},
+			{PathPrefix: "/chord*", Upstream: proxyUpstream, PreserveIdentity: true},
+			{PathPrefix: "/_runtime*", Upstream: proxyUpstream, PreserveIdentity: true},
+			{PathPrefix: "/*", Upstream: apiUpstream, PreserveIdentity: true},
+		},
+	}
+}
+
 // CaddyConfig defines the inputs for deterministic hardened Caddy JSON rendering.
 type CaddyConfig struct {
 	// Mode must match internal/config ("cloudflare" or "direct-acme").
@@ -142,7 +199,11 @@ type CaddyConfig struct {
 	// AuthHost and AuthUpstream optionally route the Authelia OIDC host directly.
 	AuthHost     string `json:"auth_host,omitempty"`
 	AuthUpstream string `json:"auth_upstream,omitempty"`
-	// TrustCFConnectingIPOnLoopback must be false in direct-acme mode (true fails closed).
+	// TrustCFConnectingIPOnLoopback must be false in direct-acme mode (true
+	// fails closed). In cloudflare mode, true forwards a non-empty
+	// Cf-Connecting-Ip from a loopback peer (cloudflared) as X-Forwarded-For so
+	// Authelia and Anvil Connect rate-limit the real client instead of
+	// 127.0.0.1; false deletes Cf-Connecting-Ip.
 	TrustCFConnectingIPOnLoopback bool `json:"trust_cf_connecting_ip_on_loopback,omitempty"`
 	// TLS holds mode-specific TLS settings.
 	TLS TLSConfig `json:"tls"`
@@ -232,6 +293,8 @@ type normalizedCaddyConfig struct {
 	tls                  TLSConfig
 	originProxy          *OriginProxyConfig
 	logOutput            string
+
+	trustCFConnectingIPOnLoopback bool
 }
 
 func normalizeAndValidate(cfg CaddyConfig) (normalizedCaddyConfig, error) {
@@ -248,6 +311,7 @@ func normalizeAndValidate(cfg CaddyConfig) (normalizedCaddyConfig, error) {
 	if out.mode == config.EdgeModeDirectACME && cfg.TrustCFConnectingIPOnLoopback {
 		return out, errors.New("edge: trust_cf_connecting_ip_on_loopback must be false when mode is \"direct-acme\"")
 	}
+	out.trustCFConnectingIPOnLoopback = out.mode == config.EdgeModeCloudflare && cfg.TrustCFConnectingIPOnLoopback
 
 	// Listen address validation per mode.
 	listen := strings.TrimSpace(cfg.Listen)
@@ -609,6 +673,11 @@ func originRouteSpecificity(prefix string) int {
 	return len(trimmed)
 }
 
+// validateUpstreamDial restricts origin_proxy and auth_upstream dials to a
+// literal loopback IP with a valid port ("127.0.0.1:18468", "[::1]:9091") or
+// a safe absolute Unix socket ("unix/<abs-path>"). Hostnames (including
+// "localhost"), non-loopback IPs, and IPv6 zones fail closed so no DNS
+// resolution or off-host dial can ever carry verified identity headers.
 func validateUpstreamDial(field, dial string) error {
 	if dial == "" {
 		return fmt.Errorf("edge: %s must not be empty", field)
@@ -618,11 +687,15 @@ func validateUpstreamDial(field, dial string) error {
 	}
 	host, portStr, err := net.SplitHostPort(dial)
 	if err != nil || host == "" {
-		return fmt.Errorf("edge: %s %q must be host:port or unix/<abs-path>", field, dial)
+		return fmt.Errorf("edge: %s %q must be <loopback-ip>:port or unix/<abs-path>", field, dial)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
 		return fmt.Errorf("edge: %s %q has invalid port", field, dial)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("edge: %s %q must dial a literal loopback IP (e.g. 127.0.0.1) or unix/<abs-path>", field, dial)
 	}
 	return nil
 }
@@ -693,8 +766,19 @@ type caddyHTTPServer struct {
 	Listen                []string                 `json:"listen"`
 	AutomaticHTTPS        *caddyAutomaticHTTPS     `json:"automatic_https,omitempty"`
 	TLSConnectionPolicies []map[string]interface{} `json:"tls_connection_policies,omitempty"`
+	TrustedProxies        *caddyTrustedProxies     `json:"trusted_proxies,omitempty"`
+	ClientIPHeaders       []string                 `json:"client_ip_headers,omitempty"`
 	Logs                  *caddyServerLogs         `json:"logs,omitempty"`
 	Routes                []caddyRoute             `json:"routes"`
+}
+
+type caddyTrustedProxies struct {
+	Source string   `json:"source"`
+	Ranges []string `json:"ranges"`
+}
+
+type caddyRemoteIP struct {
+	Ranges []string `json:"ranges"`
 }
 
 type caddyAutomaticHTTPS struct {
@@ -715,6 +799,7 @@ type caddyRoute struct {
 type caddyMatcher struct {
 	Host         []string                     `json:"host,omitempty"`
 	Path         []string                     `json:"path,omitempty"`
+	RemoteIP     *caddyRemoteIP               `json:"remote_ip,omitempty"`
 	HeaderRegexp map[string]caddyRegexpFilter `json:"header_regexp,omitempty"`
 }
 
@@ -798,7 +883,7 @@ func buildCaddyDocument(cfg normalizedCaddyConfig) caddyDocument {
 }
 
 func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
-	routes := make([]caddyRoute, 0, 6)
+	routes := make([]caddyRoute, 0, 8)
 
 	// 1. Exact 23-header anti-spoof scrub before any upstream forwarding.
 	routes = append(routes, caddyRoute{
@@ -815,20 +900,46 @@ func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
 		},
 	})
 
-	// 2. In direct-acme mode, strip Cf-Connecting-Ip so direct internet clients
-	// cannot poison anonymous rate-limit buckets.
-	if cfg.mode == config.EdgeModeDirectACME {
+	// 2. Cf-Connecting-Ip handling. In cloudflare mode with trust enabled,
+	// only a loopback peer (cloudflared) presenting a non-empty IP-shaped
+	// Cf-Connecting-Ip may replace the {http.request.remote.host}
+	// X-Forwarded-For fallback, so Authelia and Anvil Connect see the real
+	// client instead of locking out 127.0.0.1 globally. Afterwards (and always
+	// in direct-acme mode or when trust is false) Cf-Connecting-Ip is deleted
+	// unconditionally so malformed or untrusted values never reach upstreams
+	// and clients cannot poison anonymous rate-limit buckets.
+	if cfg.trustCFConnectingIPOnLoopback {
 		routes = append(routes, caddyRoute{
+			Match: []caddyMatcher{
+				{
+					RemoteIP: &caddyRemoteIP{Ranges: append([]string(nil), loopbackRanges...)},
+					HeaderRegexp: map[string]caddyRegexpFilter{
+						cfConnectingIPHeader: {Pattern: cfConnectingIPPattern},
+					},
+				},
+			},
 			Handle: []map[string]interface{}{
 				{
 					"handler": "headers",
 					"request": map[string]interface{}{
-						"delete": []string{"Cf-Connecting-Ip"},
+						"set": map[string][]string{
+							"X-Forwarded-For": {"{http.request.header." + cfConnectingIPHeader + "}"},
+						},
 					},
 				},
 			},
 		})
 	}
+	routes = append(routes, caddyRoute{
+		Handle: []map[string]interface{}{
+			{
+				"handler": "headers",
+				"request": map[string]interface{}{
+					"delete": []string{cfConnectingIPHeader},
+				},
+			},
+		},
+	})
 
 	// 3. Optional Authelia OIDC host route.
 	if cfg.authHost != "" {
@@ -914,13 +1025,26 @@ func buildEdgeServer(cfg normalizedCaddyConfig) caddyHTTPServer {
 		DisableRedirects: cfg.mode == config.EdgeModeCloudflare,
 	}
 
-	return caddyHTTPServer{
+	srv := caddyHTTPServer{
 		Listen:                []string{cfg.listen},
 		AutomaticHTTPS:        autoHTTPS,
 		TLSConnectionPolicies: []map[string]interface{}{{}},
 		Logs:                  &caddyServerLogs{DefaultLoggerName: "default"},
 		Routes:                routes,
 	}
+	if cfg.trustCFConnectingIPOnLoopback {
+		// Caddy's reverse_proxy overwrites X-Forwarded-For with the direct peer
+		// unless that peer is a trusted proxy. Trust only loopback (the local
+		// cloudflared connector) so the X-Forwarded-For set above (always
+		// rewritten after the anti-spoof scrub) is retained for upstreams, and
+		// resolve the logged client IP from Cf-Connecting-Ip.
+		srv.TrustedProxies = &caddyTrustedProxies{
+			Source: "static",
+			Ranges: append([]string(nil), loopbackRanges...),
+		}
+		srv.ClientIPHeaders = []string{cfConnectingIPHeader}
+	}
+	return srv
 }
 
 func buildOriginProxyServer(cfg *OriginProxyConfig) caddyHTTPServer {

@@ -22,8 +22,8 @@ const (
 var ErrDirectACMETrustCFConnectingIP = errors.New(`edge: direct-acme mode forces trust_cf_connecting_ip_on_loopback to false`)
 
 // ColocatedConnectConfig represents the emitted colocated Anvil Connect edge
-// configuration enabling local_tunnel by default to eliminate the four-hop
-// Cloudflare boomerang.
+// configuration. local_tunnel (driven by edge.local_tunnel_enabled) eliminates
+// the four-hop Cloudflare boomerang for colocated deployments.
 type ColocatedConnectConfig struct {
 	Schema                        string `json:"schema"`
 	EdgeMode                      string `json:"edge_mode"`
@@ -44,7 +44,8 @@ type LocalTunnelOptions struct {
 	ConnectIngressSocket string
 	// OriginProxyListen optionally records the loopback origin_proxy bind address.
 	OriginProxyListen string
-	// LocalTunnel explicitly overrides the colocated default (true when nil).
+	// LocalTunnel explicitly overrides the manifest's edge.local_tunnel_enabled
+	// value when non-nil.
 	LocalTunnel *bool
 }
 
@@ -54,9 +55,10 @@ func BoolPtr(v bool) *bool {
 }
 
 // BuildColocatedConnectConfig derives a validated colocated Anvil Connect
-// configuration from a unified manifest. By default local_tunnel is true, and
-// direct-acme mode strictly forces trust_cf_connecting_ip_on_loopback to false
-// (failing closed if true).
+// configuration from a unified manifest. local_tunnel follows the manifest's
+// edge.local_tunnel_enabled (overridden only by an explicit
+// opts.LocalTunnel), and direct-acme mode strictly forces
+// trust_cf_connecting_ip_on_loopback to false (failing closed if true).
 func BuildColocatedConnectConfig(m *config.Manifest, opts LocalTunnelOptions) (*ColocatedConnectConfig, error) {
 	if m == nil {
 		return nil, errors.New("edge: manifest must not be nil")
@@ -73,7 +75,7 @@ func BuildColocatedConnectConfig(m *config.Manifest, opts LocalTunnelOptions) (*
 		ingressSocket = DefaultConnectIngressSocket
 	}
 
-	localTunnel := true
+	localTunnel := m.Edge.LocalTunnelEnabled
 	if opts.LocalTunnel != nil {
 		localTunnel = *opts.LocalTunnel
 	}

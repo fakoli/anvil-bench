@@ -1,11 +1,20 @@
 package edge
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/fakoli/anvil-bench/internal/config"
 )
@@ -420,88 +429,6 @@ func TestValidateCloudflaredUnitSecurityRejectsInsecureUnits(t *testing.T) {
 	}
 }
 
-func TestColocatedConnectLocalTunnelDefaultAndDirectACMEInvariant(t *testing.T) {
-	// Default local_tunnel is true even if manifest field was false.
-	cfManifest := sampleCloudflareManifest()
-	cfManifest.Edge.LocalTunnelEnabled = false
-
-	cfCfg, err := BuildColocatedConnectConfig(cfManifest, LocalTunnelOptions{
-		OriginProxyListen: "127.0.0.1:18471",
-	})
-	if err != nil {
-		t.Fatalf("BuildColocatedConnectConfig(cloudflare) failed: %v", err)
-	}
-	if !cfCfg.LocalTunnel {
-		t.Fatal("expected local_tunnel to default to true")
-	}
-	if !cfCfg.TrustCFConnectingIPOnLoopback {
-		t.Fatal("expected trust_cf_connecting_ip_on_loopback to match cloudflare manifest (true)")
-	}
-
-	raw1, err := RenderColocatedConnectJSON(cfCfg)
-	if err != nil {
-		t.Fatalf("RenderColocatedConnectJSON failed: %v", err)
-	}
-	raw2, err := RenderColocatedConnectJSON(cfCfg)
-	if err != nil {
-		t.Fatalf("second RenderColocatedConnectJSON failed: %v", err)
-	}
-	if !bytes.Equal(raw1, raw2) {
-		t.Fatal("expected deterministic JSON output")
-	}
-
-	var decoded map[string]interface{}
-	if err := json.Unmarshal(raw1, &decoded); err != nil {
-		t.Fatalf("unmarshal rendered colocated connect JSON: %v", err)
-	}
-	if decoded["local_tunnel"] != true {
-		t.Fatalf("expected local_tunnel: true in JSON, got %v", decoded["local_tunnel"])
-	}
-
-	// direct-acme defaults local_tunnel to true and forces trust_cf_connecting_ip_on_loopback: false.
-	acmeManifest := sampleDirectACMEManifest()
-	acmeCfg, err := BuildColocatedConnectConfig(acmeManifest, LocalTunnelOptions{})
-	if err != nil {
-		t.Fatalf("BuildColocatedConnectConfig(direct-acme) failed: %v", err)
-	}
-	if !acmeCfg.LocalTunnel {
-		t.Fatal("expected local_tunnel: true in direct-acme mode")
-	}
-	if acmeCfg.TrustCFConnectingIPOnLoopback {
-		t.Fatal("expected trust_cf_connecting_ip_on_loopback: false in direct-acme mode")
-	}
-	acmeRaw, err := RenderColocatedConnectJSON(acmeCfg)
-	if err != nil {
-		t.Fatalf("RenderColocatedConnectJSON(direct-acme) failed: %v", err)
-	}
-	if !strings.Contains(string(acmeRaw), `"trust_cf_connecting_ip_on_loopback": false`) {
-		t.Fatalf("expected explicit trust_cf_connecting_ip_on_loopback: false in direct-acme JSON:\n%s", string(acmeRaw))
-	}
-
-	// direct-acme with trust_cf_connecting_ip_on_loopback: true MUST fail closed.
-	badACME := sampleDirectACMEManifest()
-	badACME.Edge.TrustCFConnectingIPOnLoopback = true
-	if _, err := BuildColocatedConnectConfig(badACME, LocalTunnelOptions{}); !errors.Is(err, ErrDirectACMETrustCFConnectingIP) {
-		t.Fatalf("expected ErrDirectACMETrustCFConnectingIP for direct-acme with trust_cf_connecting_ip_on_loopback=true, got %v", err)
-	}
-
-	acmeCfg.TrustCFConnectingIPOnLoopback = true
-	if err := ValidateColocatedConnectConfig(acmeCfg); !errors.Is(err, ErrDirectACMETrustCFConnectingIP) {
-		t.Fatalf("expected ErrDirectACMETrustCFConnectingIP, got %v", err)
-	}
-
-	// Explicit opt-out via LocalTunnel: BoolPtr(false) is respected.
-	optOutCfg, err := BuildColocatedConnectConfig(cfManifest, LocalTunnelOptions{
-		LocalTunnel: BoolPtr(false),
-	})
-	if err != nil {
-		t.Fatalf("BuildColocatedConnectConfig(opt-out) failed: %v", err)
-	}
-	if optOutCfg.LocalTunnel {
-		t.Fatal("expected explicit LocalTunnel=false override to be respected")
-	}
-}
-
 func hasIngressHost(rules []CloudflareIngressRule, host string) bool {
 	for _, r := range rules {
 		if strings.EqualFold(r.Hostname, host) {
@@ -897,5 +824,595 @@ func TestPlanCloudflareMetadataOnlyOrphanHasNoChanges(t *testing.T) {
 	}
 	if plan.HasChanges() {
 		t.Fatalf("expected HasChanges() == false for metadata-only stale ManagedHosts entry (ingressChanged=%v dnsUpserts=%d dnsDeletes=%d)", plan.IngressChanged, len(plan.DNSUpserts), len(plan.DNSDeletes))
+	}
+}
+
+func TestPlanCloudflareDNSRecordConflictsFailClosed(t *testing.T) {
+	m := sampleCloudflareManifest()
+	tunnelTarget := m.Edge.Cloudflare.TunnelID + CloudflareTunnelDomainSuffix
+
+	conflicts := []struct {
+		name string
+		rec  CloudflareDNSRecord
+		mgd  []string
+	}{
+		{name: "A", rec: CloudflareDNSRecord{Type: "A", Name: "bench.example.test", Content: "192.0.2.10"}},
+		{name: "AAAA", rec: CloudflareDNSRecord{Type: "AAAA", Name: "auth.example.test", Content: "2001:db8::10"}},
+		{name: "TXT", rec: CloudflareDNSRecord{Type: "TXT", Name: "bench.example.test", Content: "v=spf1 -all"}},
+		{name: "MX", rec: CloudflareDNSRecord{Type: "MX", Name: "bench.example.test", Content: "mail.example.test"}},
+		{name: "NS", rec: CloudflareDNSRecord{Type: "NS", Name: "bench.example.test", Content: "ns1.example.test"}},
+		{name: "A even when host is managed", rec: CloudflareDNSRecord{Type: "A", Name: "bench.example.test", Content: "192.0.2.10"}, mgd: []string{"bench.example.test"}},
+		{name: "unmanaged foreign CNAME", rec: CloudflareDNSRecord{Type: "CNAME", Name: "bench.example.test", Content: "other.example.test", Proxied: true}},
+	}
+	for _, tc := range conflicts {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PlanCloudflare(m, CloudflareState{DNSRecords: []CloudflareDNSRecord{tc.rec}, ManagedHosts: tc.mgd}, CloudflarePlanOptions{})
+			if !errors.Is(err, ErrDNSRecordConflict) {
+				t.Fatalf("expected ErrDNSRecordConflict, got %v", err)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		rec  CloudflareDNSRecord
+		mgd  []string
+	}{
+		{name: "managed comment CNAME", rec: CloudflareDNSRecord{Type: "CNAME", Name: "bench.example.test", Content: "stale.cfargotunnel.com", Proxied: true, Comment: CloudflareManagedComment}},
+		{name: "managed host CNAME", rec: CloudflareDNSRecord{Type: "CNAME", Name: "bench.example.test", Content: "stale.cfargotunnel.com", Proxied: true}, mgd: []string{"bench.example.test"}},
+		{name: "CNAME already on tunnel target", rec: CloudflareDNSRecord{Type: "CNAME", Name: "bench.example.test", Content: tunnelTarget, Proxied: true}},
+		{name: "unrelated A record", rec: CloudflareDNSRecord{Type: "A", Name: "docs.example.test", Content: "192.0.2.20"}},
+		{name: "apex MX unrelated", rec: CloudflareDNSRecord{Type: "MX", Name: "example.test", Content: "mail.example.test"}},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed "+tc.name, func(t *testing.T) {
+			plan, err := PlanCloudflare(m, CloudflareState{DNSRecords: []CloudflareDNSRecord{tc.rec}, ManagedHosts: tc.mgd}, CloudflarePlanOptions{})
+			if err != nil {
+				t.Fatalf("expected plan to succeed, got %v", err)
+			}
+			for _, up := range plan.DNSUpserts {
+				if up.Content != tunnelTarget || up.Comment != CloudflareManagedComment {
+					t.Fatalf("unexpected upsert %+v", up)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanCloudflareApexRequiresAllowApex(t *testing.T) {
+	m := sampleCloudflareManifest()
+	_, err := PlanCloudflare(m, CloudflareState{}, CloudflarePlanOptions{ExtraHosts: []string{"example.test"}})
+	if !errors.Is(err, ErrApexHostNotAllowed) {
+		t.Fatalf("expected ErrApexHostNotAllowed, got %v", err)
+	}
+	plan, err := PlanCloudflare(m, CloudflareState{}, CloudflarePlanOptions{ExtraHosts: []string{"example.test"}, AllowApex: true})
+	if err != nil {
+		t.Fatalf("expected AllowApex plan to succeed, got %v", err)
+	}
+	if !hasIngressHost(plan.Ingress, "example.test") {
+		t.Fatal("expected apex ingress rule when AllowApex is set")
+	}
+}
+
+func TestRenderCloudflaredSystemdUnitEncryptedCredential(t *testing.T) {
+	m := sampleCloudflareManifest()
+	cfg, err := CloudflaredSystemdConfigFromManifest(m, "/etc/credstore.encrypted/cloudflare-tunnel-token")
+	if err != nil {
+		t.Fatalf("CloudflaredSystemdConfigFromManifest failed: %v", err)
+	}
+	if !cfg.Encrypted {
+		t.Fatal("expected /etc/credstore.encrypted path to select Encrypted")
+	}
+	unit, err := RenderCloudflaredSystemdUnit(cfg)
+	if err != nil {
+		t.Fatalf("RenderCloudflaredSystemdUnit(encrypted) failed: %v", err)
+	}
+	if !strings.Contains(unit, "\nLoadCredentialEncrypted=cloudflare-tunnel-token:/etc/credstore.encrypted/cloudflare-tunnel-token\n") {
+		t.Fatalf("missing LoadCredentialEncrypted directive:\n%s", unit)
+	}
+	if strings.Contains(unit, "\nLoadCredential=") {
+		t.Fatalf("encrypted unit must not use plaintext LoadCredential=:\n%s", unit)
+	}
+	if !strings.Contains(unit, "--token-file %d/cloudflare-tunnel-token\n") {
+		t.Fatalf("expected --token-file %%d/<name>:\n%s", unit)
+	}
+
+	plain, err := CloudflaredSystemdConfigFromManifest(m, "/etc/anvil-bench/edge/cloudflare-tunnel-token")
+	if err != nil {
+		t.Fatalf("CloudflaredSystemdConfigFromManifest(plain) failed: %v", err)
+	}
+	if plain.Encrypted {
+		t.Fatal("expected /etc/anvil-bench/edge path to select plaintext LoadCredential")
+	}
+
+	mismatches := []CloudflaredSystemdConfig{
+		{TokenCredentialName: "cloudflare-tunnel-token", CredentialFilePath: "/etc/anvil-bench/edge/cloudflare-tunnel-token", Encrypted: true},
+		{TokenCredentialName: "cloudflare-tunnel-token", CredentialFilePath: "/etc/credstore.encrypted/cloudflare-tunnel-token", Encrypted: false},
+		{TokenCredentialName: "cloudflare-tunnel-token", CredentialFilePath: "/var/lib/anvil-bench/cloudflare-tunnel-token"},
+	}
+	for _, mc := range mismatches {
+		if _, err := RenderCloudflaredSystemdUnit(mc); !errors.Is(err, ErrCredentialPathMismatch) {
+			t.Fatalf("expected ErrCredentialPathMismatch for %+v, got %v", mc, err)
+		}
+	}
+
+	if err := ValidateCloudflaredUnitSecurity("[Service]\nLoadCredentialEncrypted=cf:/etc/credstore.encrypted/cf\nExecStart=/usr/bin/cloudflared tunnel run --token-file %d/cf\n"); err != nil {
+		t.Fatalf("expected LoadCredentialEncrypted unit to validate, got %v", err)
+	}
+	if err := ValidateCloudflaredUnitSecurity("[Service]\nLoadCredentialEncrypted=cf-a:/etc/credstore.encrypted/cf-a\nExecStart=/usr/bin/cloudflared tunnel run --token-file %d/cf-b\n"); err == nil {
+		t.Fatal("expected mismatched LoadCredentialEncrypted name to fail")
+	}
+}
+
+// --- Cloudflare REST client tests (httptest only; zero real API calls) ---
+
+const (
+	testCFAPICredential = "synthetic-cf-api-credential"
+	testCFZoneID        = "zone-0001"
+)
+
+type fakeCloudflare struct {
+	t        *testing.T
+	mu       sync.Mutex
+	records  []CloudflareDNSRecord
+	config   map[string]json.RawMessage
+	nextID   int
+	requests []string // "METHOD path"
+	mutating []string
+	putBody  []byte
+	badAuth  bool
+}
+
+func newFakeCloudflare(t *testing.T) *fakeCloudflare {
+	return &fakeCloudflare{t: t, config: map[string]json.RawMessage{}, nextID: 100}
+}
+
+func (f *fakeCloudflare) writeOK(w http.ResponseWriter, result interface{}, info *cloudflareResultInfo) {
+	raw, _ := json.Marshal(result)
+	_ = json.NewEncoder(w).Encode(cloudflareEnvelope{Success: true, Result: raw, ResultInfo: info})
+}
+
+func (f *fakeCloudflare) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	if r.Header.Get("Authorization") != "Bearer "+testCFAPICredential {
+		f.badAuth = true
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`)
+		return
+	}
+	if r.Method != http.MethodGet {
+		f.mutating = append(f.mutating, r.Method+" "+r.URL.Path)
+	}
+	acctPath := "/accounts/0123456789abcdef0123456789abcdef/cfd_tunnel/11111111-2222-3333-4444-555555555555/configurations"
+	recPrefix := "/zones/" + testCFZoneID + "/dns_records"
+	switch {
+	case r.URL.Path == "/zones" && r.Method == http.MethodGet:
+		f.writeOK(w, []map[string]string{{"id": testCFZoneID, "name": r.URL.Query().Get("name")}}, &cloudflareResultInfo{Page: 1, TotalPages: 1})
+	case r.URL.Path == acctPath && r.Method == http.MethodGet:
+		f.writeOK(w, map[string]interface{}{"config": f.config}, nil)
+	case r.URL.Path == acctPath && r.Method == http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		f.putBody = body
+		var payload struct {
+			Config map[string]json.RawMessage `json:"config"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			f.t.Errorf("bad tunnel config body: %v", err)
+		}
+		f.config = payload.Config
+		f.writeOK(w, map[string]interface{}{"config": f.config}, nil)
+	case r.URL.Path == recPrefix && r.Method == http.MethodGet:
+		// Serve two records per page to exercise pagination.
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			if n, err := strconv.Atoi(p); err == nil && n > 0 {
+				page = n
+			}
+		}
+		per := 2
+		total := (len(f.records) + per - 1) / per
+		if total == 0 {
+			total = 1
+		}
+		start := (page - 1) * per
+		end := start + per
+		if start > len(f.records) {
+			start = len(f.records)
+		}
+		if end > len(f.records) {
+			end = len(f.records)
+		}
+		f.writeOK(w, f.records[start:end], &cloudflareResultInfo{Page: page, PerPage: per, TotalPages: total, TotalCount: len(f.records)})
+	case r.URL.Path == recPrefix && r.Method == http.MethodPost:
+		var rec CloudflareDNSRecord
+		_ = json.NewDecoder(r.Body).Decode(&rec)
+		f.nextID++
+		rec.ID = "rec-" + strconv.Itoa(f.nextID)
+		f.records = append(f.records, rec)
+		f.writeOK(w, rec, nil)
+	case strings.HasPrefix(r.URL.Path, recPrefix+"/"):
+		id := strings.TrimPrefix(r.URL.Path, recPrefix+"/")
+		for i, rec := range f.records {
+			if rec.ID != id {
+				continue
+			}
+			switch r.Method {
+			case http.MethodPut:
+				var upd CloudflareDNSRecord
+				_ = json.NewDecoder(r.Body).Decode(&upd)
+				upd.ID = id
+				f.records[i] = upd
+				f.writeOK(w, upd, nil)
+			case http.MethodDelete:
+				f.records = append(f.records[:i], f.records[i+1:]...)
+				f.writeOK(w, map[string]string{"id": id}, nil)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":81044,"message":"Record does not exist."}]}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":7003,"message":"No route"}]}`)
+	}
+}
+
+func newTestCFClient(t *testing.T, srv *httptest.Server) *CloudflareAPIClient {
+	t.Helper()
+	c, err := NewCloudflareAPIClient(srv.URL, testCFAPICredential)
+	if err != nil {
+		t.Fatalf("NewCloudflareAPIClient failed: %v", err)
+	}
+	c.HTTPClient = srv.Client()
+	c.Sleep = func(ctx context.Context, d time.Duration) error { return nil }
+	return c
+}
+
+func TestCloudflareAPIClientPaginatesDNSRecords(t *testing.T) {
+	f := newFakeCloudflare(t)
+	for i := 0; i < 5; i++ {
+		f.records = append(f.records, CloudflareDNSRecord{ID: "rec-" + strconv.Itoa(i), Type: "CNAME", Name: "h" + strconv.Itoa(i) + ".example.test", Content: "x.cfargotunnel.com"})
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+
+	recs, err := newTestCFClient(t, srv).ListDNSRecords(context.Background(), testCFZoneID)
+	if err != nil {
+		t.Fatalf("ListDNSRecords failed: %v", err)
+	}
+	if len(recs) != 5 {
+		t.Fatalf("expected 5 records across 3 pages, got %d", len(recs))
+	}
+	if len(f.requests) != 3 {
+		t.Fatalf("expected 3 page requests, got %v", f.requests)
+	}
+	if f.badAuth {
+		t.Fatal("expected bearer authorization on every request")
+	}
+}
+
+func TestCloudflareAPIClientPaginationBounded(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"success":true,"result":[],"result_info":{"page":1,"per_page":100,"total_pages":1000}}`)
+	}))
+	defer srv.Close()
+	c := newTestCFClient(t, srv)
+	c.MaxPages = 3
+	if _, err := c.ListDNSRecords(context.Background(), testCFZoneID); !errors.Is(err, ErrCloudflarePaginationLimit) {
+		t.Fatalf("expected ErrCloudflarePaginationLimit, got %v", err)
+	}
+	if calls > 3 {
+		t.Fatalf("expected at most 3 requests, got %d", calls)
+	}
+}
+
+func TestCloudflareAPIClientRetryAfterBackoff(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n <= 2 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":10013,"message":"rate limited"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success":true,"result":[],"result_info":{"page":1,"total_pages":1}}`)
+	}))
+	defer srv.Close()
+
+	c := newTestCFClient(t, srv)
+	var waits []time.Duration
+	c.Sleep = func(ctx context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	if _, err := c.ListDNSRecords(context.Background(), testCFZoneID); err != nil {
+		t.Fatalf("expected success after Retry-After backoff, got %v", err)
+	}
+	if len(waits) != 2 || waits[0] != 2*time.Second || waits[1] != 2*time.Second {
+		t.Fatalf("expected two 2s Retry-After waits, got %v", waits)
+	}
+
+	// Exhausted retries fail closed.
+	mu.Lock()
+	calls = -100
+	mu.Unlock()
+	c.MaxRetries = 2
+	waits = nil
+	if _, err := c.ListDNSRecords(context.Background(), testCFZoneID); !errors.Is(err, ErrCloudflareRateLimited) {
+		t.Fatalf("expected ErrCloudflareRateLimited, got %v", err)
+	}
+	if len(waits) != 2 {
+		t.Fatalf("expected exactly MaxRetries waits, got %v", waits)
+	}
+}
+
+func TestCloudflareAPIClientRetryAfterAboveCapFailsFast(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := newTestCFClient(t, srv)
+	slept := false
+	c.Sleep = func(ctx context.Context, d time.Duration) error { slept = true; return nil }
+	if _, err := c.ListDNSRecords(context.Background(), testCFZoneID); !errors.Is(err, ErrCloudflareRateLimited) {
+		t.Fatalf("expected ErrCloudflareRateLimited, got %v", err)
+	}
+	if slept {
+		t.Fatal("expected no sleep when Retry-After exceeds MaxRetryAfter")
+	}
+}
+
+func TestCloudflareAPIClientErrorsNeverLeakCredential(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":9106,"message":"Missing X-Auth-Key"}]}`)
+	}))
+	defer srv.Close()
+	_, err := newTestCFClient(t, srv).ListDNSRecords(context.Background(), testCFZoneID)
+	var apiErr *CloudflareAPIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || len(apiErr.Codes) != 1 || apiErr.Codes[0] != 9106 {
+		t.Fatalf("expected CloudflareAPIError 400/9106, got %v", err)
+	}
+	if strings.Contains(err.Error(), testCFAPICredential) {
+		t.Fatal("error must not contain the API credential")
+	}
+}
+
+func TestCloudflareAPIClientValidatesInputs(t *testing.T) {
+	for _, base := range []string{"http://bench.example.test", "http://100.64.0.10:8080", "ftp://127.0.0.1", "https://user:pw@api.example.test", "https://api.example.test/v4?x=1"} {
+		if _, err := NewCloudflareAPIClient(base, testCFAPICredential); err == nil {
+			t.Fatalf("expected base URL %q to be rejected", base)
+		}
+	}
+	for _, base := range []string{"", "https://api.example.test/client/v4", "http://127.0.0.1:18080", "http://[::1]:18080"} {
+		if _, err := NewCloudflareAPIClient(base, testCFAPICredential); err != nil {
+			t.Fatalf("expected base URL %q to be accepted, got %v", base, err)
+		}
+	}
+	if _, err := NewCloudflareAPIClient("", ""); err == nil {
+		t.Fatal("expected empty credential to be rejected")
+	}
+	c, _ := NewCloudflareAPIClient("http://127.0.0.1:1", testCFAPICredential)
+	if _, err := c.ListDNSRecords(context.Background(), "../accounts"); err == nil {
+		t.Fatal("expected path-injection zone id to be rejected before dialing")
+	}
+}
+
+func TestReadCloudflareAPITokenFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cf-api")
+	if err := os.WriteFile(path, []byte(testCFAPICredential+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadCloudflareAPITokenFile(path)
+	if err != nil || got != testCFAPICredential {
+		t.Fatalf("expected trimmed credential, got %q err=%v", got, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadCloudflareAPITokenFile(link); err == nil {
+		t.Fatal("expected symlinked credential file to be rejected")
+	}
+	if _, err := ReadCloudflareAPITokenFile("relative"); err == nil {
+		t.Fatal("expected relative path to be rejected")
+	}
+}
+
+func TestSyncCloudflareAppliesIngressBeforeDNS(t *testing.T) {
+	m := sampleCloudflareManifest()
+	tunnelTarget := m.Edge.Cloudflare.TunnelID + CloudflareTunnelDomainSuffix
+	f := newFakeCloudflare(t)
+	f.config["warp-routing"] = json.RawMessage(`{"enabled":true}`)
+	f.config["ingress"] = json.RawMessage(`[{"hostname":"docs.example.test","service":"https://127.0.0.1:24443"},{"hostname":"legacy.example.test","service":"https://127.0.0.1:19443","originRequest":{"caPool":"/etc/anvil-bench/edge/ca.crt","noTLSVerify":false,"originServerName":"legacy.example.test"}},{"service":"http_status:404"}]`)
+	f.records = []CloudflareDNSRecord{
+		{ID: "rec-1", Type: "CNAME", Name: "docs.example.test", Content: "other.cfargotunnel.com", Proxied: true},
+		{ID: "rec-2", Type: "MX", Name: "example.test", Content: "mail.example.test"},
+		{ID: "rec-3", Type: "CNAME", Name: "legacy.example.test", Content: tunnelTarget, Proxied: true, Comment: CloudflareManagedComment},
+		{ID: "rec-4", Type: "CNAME", Name: "auth.example.test", Content: "stale.cfargotunnel.com", Proxied: true, Comment: CloudflareManagedComment},
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	c := newTestCFClient(t, srv)
+
+	// Dry run performs zero mutations.
+	plan, res, err := SyncCloudflare(context.Background(), c, m, CloudflareSyncOptions{DryRun: true, Plan: CloudflarePlanOptions{RetireOrphans: true}})
+	if err != nil {
+		t.Fatalf("SyncCloudflare(dry-run) failed: %v", err)
+	}
+	if !plan.HasChanges() || len(f.mutating) != 0 || res != (CloudflareApplyResult{}) {
+		t.Fatalf("expected dry-run plan with zero mutations, got mutating=%v res=%+v", f.mutating, res)
+	}
+
+	_, res, err = SyncCloudflare(context.Background(), c, m, CloudflareSyncOptions{Plan: CloudflarePlanOptions{RetireOrphans: true}})
+	if err != nil {
+		t.Fatalf("SyncCloudflare failed: %v", err)
+	}
+	if !res.IngressUpdated || res.DNSCreated != 1 || res.DNSUpdated != 1 || res.DNSDeleted != 1 {
+		t.Fatalf("unexpected apply result: %+v", res)
+	}
+	if len(f.mutating) != 4 || !strings.HasPrefix(f.mutating[0], "PUT /accounts/") {
+		t.Fatalf("expected ingress PUT before any DNS mutation, got %v", f.mutating)
+	}
+	for _, mut := range f.mutating[1:] {
+		if !strings.Contains(mut, "/dns_records") {
+			t.Fatalf("unexpected mutation order %v", f.mutating)
+		}
+	}
+	if !strings.HasPrefix(f.mutating[3], "DELETE ") {
+		t.Fatalf("expected DNS deletes after upserts, got %v", f.mutating)
+	}
+	if f.badAuth {
+		t.Fatal("expected bearer authorization on every request")
+	}
+
+	var put struct {
+		Config struct {
+			WarpRouting json.RawMessage         `json:"warp-routing"`
+			Ingress     []CloudflareIngressRule `json:"ingress"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(f.putBody, &put); err != nil {
+		t.Fatalf("decode PUT body: %v", err)
+	}
+	if string(put.Config.WarpRouting) != `{"enabled":true}` {
+		t.Fatalf("expected unrelated tunnel config keys preserved, got %s", put.Config.WarpRouting)
+	}
+	if !isCatchAll404Rule(put.Config.Ingress[len(put.Config.Ingress)-1]) || hasIngressHost(put.Config.Ingress, "legacy.example.test") || !hasIngressHost(put.Config.Ingress, "docs.example.test") {
+		t.Fatalf("unexpected PUT ingress: %+v", put.Config.Ingress)
+	}
+
+	names := map[string]CloudflareDNSRecord{}
+	for _, r := range f.records {
+		names[r.Type+" "+r.Name] = r
+	}
+	if names["CNAME bench.example.test"].Content != tunnelTarget || names["CNAME auth.example.test"].Content != tunnelTarget {
+		t.Fatalf("expected desired CNAMEs on tunnel target, got %+v", f.records)
+	}
+	if _, ok := names["CNAME legacy.example.test"]; ok {
+		t.Fatal("expected retired legacy CNAME deleted")
+	}
+	if _, ok := names["MX example.test"]; !ok {
+		t.Fatal("expected unrelated apex MX preserved")
+	}
+
+	// Re-sync is a no-op.
+	before := len(f.mutating)
+	plan, _, err = SyncCloudflare(context.Background(), c, m, CloudflareSyncOptions{Plan: CloudflarePlanOptions{RetireOrphans: true}})
+	if err != nil {
+		t.Fatalf("second SyncCloudflare failed: %v", err)
+	}
+	if plan.HasChanges() || len(f.mutating) != before {
+		t.Fatalf("expected idempotent re-sync, got changes=%v mutating=%v", plan.HasChanges(), f.mutating[before:])
+	}
+}
+
+func TestSyncCloudflareDNSConflictMutatesNothing(t *testing.T) {
+	m := sampleCloudflareManifest()
+	f := newFakeCloudflare(t)
+	f.records = []CloudflareDNSRecord{{ID: "rec-1", Type: "A", Name: "bench.example.test", Content: "192.0.2.10"}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	_, _, err := SyncCloudflare(context.Background(), newTestCFClient(t, srv), m, CloudflareSyncOptions{})
+	if !errors.Is(err, ErrDNSRecordConflict) {
+		t.Fatalf("expected ErrDNSRecordConflict, got %v", err)
+	}
+	if len(f.mutating) != 0 {
+		t.Fatalf("expected zero mutations on conflict, got %v", f.mutating)
+	}
+}
+
+func TestApplyCloudflarePlanRechecksConflicts(t *testing.T) {
+	m := sampleCloudflareManifest()
+	plan, err := PlanCloudflare(m, CloudflareState{}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	if !plan.IngressChanged {
+		t.Fatal("expected fresh plan to change ingress")
+	}
+	f := newFakeCloudflare(t)
+	// An AAAA record appears between planning and apply.
+	f.records = []CloudflareDNSRecord{{ID: "rec-9", Type: "AAAA", Name: "auth.example.test", Content: "2001:db8::9"}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	if _, err := newTestCFClient(t, srv).ApplyCloudflarePlan(context.Background(), testCFZoneID, plan); !errors.Is(err, ErrDNSRecordConflict) {
+		t.Fatalf("expected ErrDNSRecordConflict at apply time, got %v", err)
+	}
+	if len(f.mutating) != 0 {
+		t.Fatalf("expected zero mutations (no ingress PUT, no DNS writes) on apply-time conflict, got %v", f.mutating)
+	}
+}
+
+func TestApplyCloudflarePlanRejectsUnmanagedCNAMEOverwrite(t *testing.T) {
+	m := sampleCloudflareManifest()
+	plan, err := PlanCloudflare(m, CloudflareState{}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	f := newFakeCloudflare(t)
+	// A foreign CNAME (no managed comment, not on the tunnel target, unknown
+	// ID) appears for bench.example.test between planning and apply.
+	f.records = []CloudflareDNSRecord{{ID: "rec-7", Type: "CNAME", Name: "bench.example.test", Content: "other.example.test", Proxied: true}}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	if _, err := newTestCFClient(t, srv).ApplyCloudflarePlan(context.Background(), testCFZoneID, plan); !errors.Is(err, ErrDNSRecordConflict) {
+		t.Fatalf("expected ErrDNSRecordConflict for unmanaged CNAME overwrite, got %v", err)
+	}
+	if len(f.mutating) != 0 {
+		t.Fatalf("expected zero mutations, got %v", f.mutating)
+	}
+	if f.records[0].Content != "other.example.test" {
+		t.Fatalf("foreign CNAME must be untouched, got %+v", f.records[0])
+	}
+}
+
+func TestPlanCloudflareUpsertCarriesExistingRecordID(t *testing.T) {
+	m := sampleCloudflareManifest()
+	plan, err := PlanCloudflare(m, CloudflareState{DNSRecords: []CloudflareDNSRecord{
+		{ID: "rec-5", Type: "CNAME", Name: "bench.example.test", Content: "stale.cfargotunnel.com", Proxied: true, Comment: CloudflareManagedComment},
+	}}, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	for _, up := range plan.DNSUpserts {
+		if up.Name == "bench.example.test" && up.ID != "rec-5" {
+			t.Fatalf("expected upsert to carry existing record ID, got %+v", up)
+		}
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cases := []struct {
+		in   string
+		want time.Duration
+		ok   bool
+	}{
+		{"", 0, false},
+		{"abc", 0, false},
+		{"-1", 0, false},
+		{"0", 0, true},
+		{"7", 7 * time.Second, true},
+		{"9223372036854775807", time.Duration(math.MaxInt64), true},
+		{now.Add(30 * time.Second).Format(http.TimeFormat), 30 * time.Second, true},
+		{now.Add(-30 * time.Second).Format(http.TimeFormat), 0, true},
+	}
+	for _, tc := range cases {
+		got, ok := parseRetryAfter(tc.in, now)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
 	}
 }

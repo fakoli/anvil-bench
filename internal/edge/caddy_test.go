@@ -707,3 +707,287 @@ func TestCaddyConfigFromManifest(t *testing.T) {
 		t.Fatalf("rendered JSON missing expected hosts")
 	}
 }
+
+func edgeRoutes(t *testing.T, raw []byte) ([]interface{}, map[string]interface{}) {
+	t.Helper()
+	doc := decodeJSONMap(t, raw)
+	servers := asMap(t, asMap(t, asMap(t, doc["apps"], "apps")["http"], "apps.http")["servers"], "servers")
+	edgeSrv := asMap(t, servers[ServerNameEdge], "servers.edge")
+	return asSlice(t, edgeSrv["routes"], "servers.edge.routes"), edgeSrv
+}
+
+func TestDefaultSingleOriginProxyConfig(t *testing.T) {
+	cfg := DefaultSingleOriginProxyConfig("", "", "")
+	if cfg.Listen != DefaultOriginProxyListen {
+		t.Fatalf("expected default listen %q, got %q", DefaultOriginProxyListen, cfg.Listen)
+	}
+	api, proxy := DefaultBenchAPIUpstream, DefaultBenchProxyUpstream
+	want := []OriginProxyRoute{
+		{PathPrefix: "/api/v1*", Upstream: api, PreserveIdentity: true},
+		{PathPrefix: "/assets/anvil-bench-*", Upstream: api, PreserveIdentity: false},
+		{PathPrefix: "/_anvil*", Upstream: proxy, PreserveIdentity: true},
+		{PathPrefix: "/_pi-roam*", Upstream: proxy, PreserveIdentity: true},
+		{PathPrefix: "/chord*", Upstream: proxy, PreserveIdentity: true},
+		{PathPrefix: "/_runtime*", Upstream: proxy, PreserveIdentity: true},
+		{PathPrefix: "/*", Upstream: api, PreserveIdentity: true},
+	}
+	if len(cfg.Routes) != len(want) {
+		t.Fatalf("expected %d routes, got %d", len(want), len(cfg.Routes))
+	}
+	for i := range want {
+		if cfg.Routes[i] != want[i] {
+			t.Fatalf("route %d: expected %+v, got %+v", i, want[i], cfg.Routes[i])
+		}
+	}
+
+	custom := DefaultSingleOriginProxyConfig("127.0.0.1:28471", "unix//run/anvil-bench/api.sock", "[::1]:28470")
+	if custom.Listen != "127.0.0.1:28471" || custom.Routes[0].Upstream != "unix//run/anvil-bench/api.sock" || custom.Routes[2].Upstream != "[::1]:28470" {
+		t.Fatalf("expected explicit arguments to be honored, got %+v", custom)
+	}
+
+	// Render on bench.example.test and verify all 7 routes + 404 catch-all.
+	caddyCfg := sampleCloudflareConfig()
+	caddyCfg.OriginProxy = &cfg
+	raw, err := RenderCaddyJSON(caddyCfg)
+	if err != nil {
+		t.Fatalf("RenderCaddyJSON(single-origin) failed: %v", err)
+	}
+	doc := decodeJSONMap(t, raw)
+	servers := asMap(t, asMap(t, asMap(t, doc["apps"], "apps")["http"], "apps.http")["servers"], "servers")
+	originSrv := asMap(t, servers[ServerNameOriginProxy], "origin_proxy")
+	routes := asSlice(t, originSrv["routes"], "origin_proxy.routes")
+	if len(routes) != 8 {
+		t.Fatalf("expected 7 single-origin routes + 404 catch-all, got %d", len(routes))
+	}
+	wantByPath := make(map[string]OriginProxyRoute, len(want))
+	for _, r := range want {
+		wantByPath[r.PathPrefix] = r
+	}
+	var order []string
+	for i, rawRoute := range routes[:7] {
+		rt := asMap(t, rawRoute, "origin route")
+		path := asSlice(t, asMap(t, asSlice(t, rt["match"], "match")[0], "match[0]")["path"], "path")[0].(string)
+		order = append(order, path)
+		exp, ok := wantByPath[path]
+		if !ok {
+			t.Fatalf("unexpected rendered origin route %d path %q", i, path)
+		}
+		delete(wantByPath, path)
+		handles := asSlice(t, rt["handle"], "handle")
+		proxyHandle := asMap(t, handles[len(handles)-1], "reverse_proxy")
+		dial := asMap(t, asSlice(t, proxyHandle["upstreams"], "upstreams")[0], "upstream")["dial"]
+		if dial != exp.Upstream {
+			t.Fatalf("route %q: expected upstream %q, got %v", path, exp.Upstream, dial)
+		}
+		if exp.PreserveIdentity && len(handles) != 1 {
+			t.Fatalf("route %q preserves identity and must have 1 handler, got %d", path, len(handles))
+		}
+		if !exp.PreserveIdentity {
+			if len(handles) != 2 {
+				t.Fatalf("route %q must strip identity before proxying, got %d handlers", path, len(handles))
+			}
+			del := asSlice(t, asMap(t, asMap(t, handles[0], "strip")["request"], "req")["delete"], "delete")
+			if len(del) != 1 || del[0] != "X-Anvil-Connect-Identity" {
+				t.Fatalf("route %q must delete X-Anvil-Connect-Identity, got %v", path, del)
+			}
+		}
+	}
+	if len(wantByPath) != 0 {
+		t.Fatalf("missing rendered single-origin routes: %v", wantByPath)
+	}
+	if order[len(order)-1] != "/*" {
+		t.Fatalf("expected catch-all /* last, got %v", order)
+	}
+	last := asMap(t, asSlice(t, asMap(t, routes[7], "404")["handle"], "handle")[0], "404 handle")
+	if last["handler"] != "static_response" || last["status_code"] != float64(404) {
+		t.Fatalf("expected final 404 catch-all, got %v", last)
+	}
+}
+
+func TestValidateUpstreamDialLoopbackOnly(t *testing.T) {
+	accepted := []string{
+		"127.0.0.1:18468",
+		"127.9.9.9:80",
+		"[::1]:9091",
+		"unix//run/anvil-bench/api.sock",
+	}
+	for _, dial := range accepted {
+		if err := validateUpstreamDial("upstream", dial); err != nil {
+			t.Fatalf("expected %q to be accepted, got %v", dial, err)
+		}
+	}
+	rejected := []string{
+		"",
+		"localhost:9091",
+		"LOCALHOST:9091",
+		"bench.example.test:443",
+		"router.example.ts.net:8080",
+		"10.0.0.5:80",
+		"100.64.0.10:80",
+		"0.0.0.0:80",
+		"[::]:80",
+		"[fe80::1%eth0]:80",
+		"127.0.0.1",
+		"127.0.0.1:0",
+		"127.0.0.1:65536",
+		"127.0.0.1:080",
+		"unix/relative.sock",
+		"unix/run/anvil-bench/api.sock",
+		"unix//run/../etc/shadow",
+	}
+	for _, dial := range rejected {
+		if err := validateUpstreamDial("upstream", dial); err == nil {
+			t.Fatalf("expected %q to fail closed", dial)
+		}
+	}
+
+	// auth_upstream and every origin_proxy route upstream go through the
+	// same check when rendering.
+	cfg := sampleCloudflareConfig()
+	cfg.AuthUpstream = "localhost:9091"
+	if _, err := RenderCaddyJSON(cfg); err == nil || !strings.Contains(err.Error(), "auth_upstream") {
+		t.Fatalf("expected auth_upstream localhost to fail closed, got %v", err)
+	}
+	cfg = sampleCloudflareConfig()
+	single := DefaultSingleOriginProxyConfig("", "", "192.0.2.10:18470")
+	cfg.OriginProxy = &single
+	if _, err := RenderCaddyJSON(cfg); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("expected non-loopback origin_proxy upstream to fail closed, got %v", err)
+	}
+}
+
+func TestRenderCaddyJSON_CFConnectingIPTrustOnLoopback(t *testing.T) {
+	// cloudflare + trust=true: loopback Cf-Connecting-Ip -> X-Forwarded-For.
+	raw, err := RenderCaddyJSON(sampleCloudflareConfig())
+	if err != nil {
+		t.Fatalf("RenderCaddyJSON failed: %v", err)
+	}
+	routes, edgeSrv := edgeRoutes(t, raw)
+
+	// Fallback XFF from the anti-spoof scrub is kept.
+	scrubSet := asMap(t, asMap(t, asMap(t, asSlice(t, asMap(t, routes[0], "r0")["handle"], "h")[0], "h0")["request"], "req")["set"], "set")
+	if xff := asSlice(t, scrubSet["X-Forwarded-For"], "xff"); xff[0] != "{http.request.remote.host}" {
+		t.Fatalf("expected {http.request.remote.host} fallback, got %v", xff)
+	}
+
+	r1 := asMap(t, routes[1], "routes[1]")
+	m0 := asMap(t, asSlice(t, r1["match"], "routes[1].match")[0], "routes[1].match[0]")
+	ranges := asSlice(t, asMap(t, m0["remote_ip"], "remote_ip")["ranges"], "ranges")
+	if len(ranges) != 2 || ranges[0] != "127.0.0.1/8" || ranges[1] != "::1/128" {
+		t.Fatalf("expected loopback remote_ip ranges, got %v", ranges)
+	}
+	hr := asMap(t, asMap(t, m0["header_regexp"], "header_regexp")["Cf-Connecting-Ip"], "Cf-Connecting-Ip")
+	if hr["pattern"] != cfConnectingIPPattern {
+		t.Fatalf("expected non-empty IP-shaped Cf-Connecting-Ip matcher, got %v", hr)
+	}
+	if r1["terminal"] == true {
+		t.Fatal("Cf-Connecting-Ip propagation route must not be terminal")
+	}
+	set := asMap(t, asMap(t, asMap(t, asSlice(t, r1["handle"], "h")[0], "h0")["request"], "req")["set"], "set")
+	xff := asSlice(t, set["X-Forwarded-For"], "xff")
+	if len(xff) != 1 || xff[0] != "{http.request.header.Cf-Connecting-Ip}" {
+		t.Fatalf("expected X-Forwarded-For={http.request.header.Cf-Connecting-Ip}, got %v", xff)
+	}
+
+	// After propagation, Cf-Connecting-Ip is deleted unconditionally so
+	// malformed or untrusted values never reach Authelia or Connect.
+	r2 := asMap(t, routes[2], "routes[2]")
+	if r2["match"] != nil {
+		t.Fatalf("Cf-Connecting-Ip delete must be unconditional, got match %v", r2["match"])
+	}
+	del2 := asSlice(t, asMap(t, asMap(t, asSlice(t, r2["handle"], "h")[0], "h0")["request"], "req")["delete"], "delete")
+	if len(del2) != 1 || del2[0] != "Cf-Connecting-Ip" {
+		t.Fatalf("expected unconditional Cf-Connecting-Ip delete after propagation, got %v", del2)
+	}
+
+	// Propagation and scrub precede the Authelia host route and Connect dispatch.
+	r3 := asMap(t, routes[3], "routes[3]")
+	if hosts := asSlice(t, asMap(t, asSlice(t, r3["match"], "m")[0], "m0")["host"], "host"); hosts[0] != "auth.example.test" {
+		t.Fatalf("expected Authelia host route after Cf-Connecting-Ip handling, got %v", hosts)
+	}
+
+	tp := asMap(t, edgeSrv["trusted_proxies"], "trusted_proxies")
+	if tp["source"] != "static" {
+		t.Fatalf("expected static trusted_proxies, got %v", tp)
+	}
+	tpr := asSlice(t, tp["ranges"], "trusted_proxies.ranges")
+	if len(tpr) != 2 || tpr[0] != "127.0.0.1/8" || tpr[1] != "::1/128" {
+		t.Fatalf("expected loopback-only trusted proxies, got %v", tpr)
+	}
+	cih := asSlice(t, edgeSrv["client_ip_headers"], "client_ip_headers")
+	if len(cih) != 1 || cih[0] != "Cf-Connecting-Ip" {
+		t.Fatalf("expected client_ip_headers [Cf-Connecting-Ip], got %v", cih)
+	}
+
+	// cloudflare + trust=false and direct-acme: delete Cf-Connecting-Ip, no trust.
+	untrusted := sampleCloudflareConfig()
+	untrusted.TrustCFConnectingIPOnLoopback = false
+	for name, cfg := range map[string]CaddyConfig{
+		"cloudflare-untrusted": untrusted,
+		"direct-acme":          sampleDirectACMEConfig(),
+	} {
+		raw, err := RenderCaddyJSON(cfg)
+		if err != nil {
+			t.Fatalf("%s: RenderCaddyJSON failed: %v", name, err)
+		}
+		routes, edgeSrv := edgeRoutes(t, raw)
+		r1 := asMap(t, routes[1], "routes[1]")
+		if r1["match"] != nil {
+			t.Fatalf("%s: Cf-Connecting-Ip strip must apply unconditionally, got match %v", name, r1["match"])
+		}
+		del := asSlice(t, asMap(t, asMap(t, asSlice(t, r1["handle"], "h")[0], "h0")["request"], "req")["delete"], "delete")
+		if len(del) != 1 || del[0] != "Cf-Connecting-Ip" {
+			t.Fatalf("%s: expected Cf-Connecting-Ip delete, got %v", name, del)
+		}
+		if edgeSrv["trusted_proxies"] != nil || edgeSrv["client_ip_headers"] != nil {
+			t.Fatalf("%s: expected no trusted proxies or client_ip_headers", name)
+		}
+		if strings.Contains(string(raw), "{http.request.header.Cf-Connecting-Ip}") || strings.Contains(string(raw), `"remote_ip"`) {
+			t.Fatalf("%s: unexpected Cf-Connecting-Ip propagation", name)
+		}
+	}
+}
+
+func TestCaddyConfigFromManifestPropagatesCFTrust(t *testing.T) {
+	m := sampleCloudflareManifest()
+	m.Edge.TrustCFConnectingIPOnLoopback = false
+	single := DefaultSingleOriginProxyConfig("", "", "")
+	cfg, err := CaddyConfigFromManifest(m, ManifestRenderOptions{
+		ConnectIngressSocket: "/run/anvil-connect/ingress.sock",
+		AuthUpstream:         "127.0.0.1:9091",
+		OriginProxy:          &single,
+		TLS: TLSConfig{
+			CertFile: "/etc/anvil-bench/edge/leaf.crt",
+			KeyFile:  "/etc/anvil-bench/edge/leaf.key",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CaddyConfigFromManifest failed: %v", err)
+	}
+	raw, err := RenderCaddyJSON(cfg)
+	if err != nil {
+		t.Fatalf("RenderCaddyJSON failed: %v", err)
+	}
+	if strings.Contains(string(raw), "{http.request.header.Cf-Connecting-Ip}") {
+		t.Fatal("trust=false manifest must not propagate Cf-Connecting-Ip")
+	}
+
+	m.Edge.TrustCFConnectingIPOnLoopback = true
+	cfg, err = CaddyConfigFromManifest(m, ManifestRenderOptions{
+		ConnectIngressSocket: "/run/anvil-connect/ingress.sock",
+		TLS: TLSConfig{
+			CertFile: "/etc/anvil-bench/edge/leaf.crt",
+			KeyFile:  "/etc/anvil-bench/edge/leaf.key",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CaddyConfigFromManifest(trust) failed: %v", err)
+	}
+	raw, err = RenderCaddyJSON(cfg)
+	if err != nil {
+		t.Fatalf("RenderCaddyJSON(trust) failed: %v", err)
+	}
+	if !strings.Contains(string(raw), "{http.request.header.Cf-Connecting-Ip}") {
+		t.Fatal("trust=true manifest must propagate loopback Cf-Connecting-Ip")
+	}
+}
