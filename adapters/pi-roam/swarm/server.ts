@@ -89,7 +89,7 @@ export interface SwarmStoreOptions {
   policy?: PolicyConfig;
   roles?: readonly RoleSpec[];
   now?: () => number;
-  onListenerError?: (error: unknown, event: SwarmStoreEvent) => void | Promise<void>;
+  onListenerError?: (error: unknown, event: SwarmStoreEvent) => unknown;
 }
 
 export interface CreateBoardInput {
@@ -197,7 +197,7 @@ export type SwarmStoreEvent =
       alertPost: BoardPost;
     };
 
-export type SwarmStoreListener = (event: SwarmStoreEvent) => void | Promise<void>;
+export type SwarmStoreListener = (event: SwarmStoreEvent) => unknown;
 
 type StagedBudgetResult =
   | {
@@ -382,7 +382,7 @@ export class SwarmStore {
   #boards = new Map<string, StoredBoard>();
   #listeners = new Set<SwarmStoreListener>();
   #now: () => number;
-  #onListenerError?: (error: unknown, event: SwarmStoreEvent) => void | Promise<void>;
+  #onListenerError?: (error: unknown, event: SwarmStoreEvent) => unknown;
 
   constructor(options: SwarmStoreOptions = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -1074,23 +1074,21 @@ export class SwarmStore {
       );
     }
 
+    const nextFallbackActive =
+      overFallbackLimit && input.model === this.#policy.defaultModel;
+
     let meteredOptInGranted = false;
     if (input.model !== null) {
-      const isFallbackLocal =
-        overFallbackLimit && input.model === this.#policy.defaultModel;
       const optedIn =
         input.meteredOptIn === true ||
         (member.model === input.model &&
           entry.meteredOptInMembers.has(member.name));
       const access = assertModelAllowed(input.model, this.#policy, {
-        budget: isFallbackLocal ? undefined : member.budget,
+        budget: nextFallbackActive ? undefined : member.budget,
         meteredOptIn: optedIn,
       });
       meteredOptInGranted = access.metered && optedIn;
     }
-
-    const nextFallbackActive =
-      overFallbackLimit && input.model === this.#policy.defaultModel;
 
     const nextCandidate: SwarmMember = {
       ...cloneMember(member),
