@@ -11,11 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/fakoli/anvil-bench/internal/db"
 )
@@ -39,11 +39,14 @@ const (
 	// MinVolumeInodeLimit matches contracts/bench-manifest.schema.json (65,536 minimum).
 	MinVolumeInodeLimit int64 = 65536
 
-	// maxMountUnitFileBytes bounds systemd .mount unit reads during pruning.
+	// maxMountUnitFileBytes bounds systemd .mount unit reads during inspection and pruning.
 	maxMountUnitFileBytes int64 = 64 * 1024
 
 	// maxExt4LabelBytes is the Linux ext4 superblock volume label limit.
 	maxExt4LabelBytes = 16
+
+	// rollbackTimeout bounds cleanup unmount/reload operations when the caller context is canceled.
+	rollbackTimeout = 10 * time.Second
 
 	mountUnitManagedHeader   = "X-Anvil-Bench-Managed"
 	mountUnitSandboxIDHeader = "X-Anvil-Bench-Sandbox-ID"
@@ -58,8 +61,8 @@ var (
 	// ErrSymlinkPath indicates a symlink was encountered in a target path or ancestor directory.
 	ErrSymlinkPath = errors.New("symlink path is forbidden")
 
-	// ErrOwnershipConflict indicates a sandbox_id or volume image is owned by a different principal
-	// or lacks valid ownership custody in owners.json.
+	// ErrOwnershipConflict indicates a sandbox_id, volume image, mount target, or unit is
+	// owned by another principal, unbound to the requested sandbox, or lacks custody proof.
 	ErrOwnershipConflict = errors.New("volume ownership conflict")
 
 	// ErrInsufficientSpace indicates host free space on the data root is below the configured floor.
@@ -68,9 +71,17 @@ var (
 	// ErrMountOptionsInvalid indicates mount options violate required loop/nosuid/nodev hardening.
 	ErrMountOptionsInvalid = errors.New("invalid mount options: nosuid and nodev are required")
 
-	// ErrVolumeFormatMismatch indicates an existing volume image is not a valid ext4 filesystem.
+	// ErrVolumeFormatMismatch indicates an existing volume image or mount fails ext4/geometry/identity checks.
 	ErrVolumeFormatMismatch = errors.New("volume filesystem format mismatch")
 )
+
+// MountInfo describes an exact active mountpoint inspected from /proc/self/mountinfo.
+type MountInfo struct {
+	Mounted bool
+	FSType  string
+	Source  string
+	Options string
+}
 
 // SystemOps abstracts host filesystem, block-tool, mount-state, and systemd operations
 // so volume management can be unit-tested offline without root privileges or real loop mounts.
@@ -82,9 +93,9 @@ type SystemOps interface {
 	// and returns its standard output.
 	RunCommand(ctx context.Context, name string, args ...string) ([]byte, error)
 
-	// IsMounted reports whether mountTarget is an exact active mountpoint and returns its
-	// active kernel mount options (for example "rw,nosuid,nodev,relatime").
-	IsMounted(ctx context.Context, mountTarget string) (mounted bool, options string, err error)
+	// IsMounted inspects whether mountTarget is an exact active mountpoint and returns its
+	// filesystem type, backing source device, and active kernel mount options.
+	IsMounted(ctx context.Context, mountTarget string) (MountInfo, error)
 
 	// UnitActiveState returns a systemd unit's ActiveState (for example "inactive" or "active").
 	UnitActiveState(ctx context.Context, unitName string) (string, error)
@@ -165,13 +176,13 @@ func (o *OSSystemOps) RunCommand(ctx context.Context, name string, args ...strin
 }
 
 // IsMounted checks /proc/self/mountinfo for an exact mountpoint match on mountTarget.
-func (o *OSSystemOps) IsMounted(ctx context.Context, mountTarget string) (bool, string, error) {
+func (o *OSSystemOps) IsMounted(ctx context.Context, mountTarget string) (MountInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return false, "", err
+		return MountInfo{}, err
 	}
 	absTarget, err := validatePathSyntax(mountTarget)
 	if err != nil {
-		return false, "", err
+		return MountInfo{}, err
 	}
 	mountinfo := o.mountinfoPath
 	if mountinfo == "" {
@@ -179,7 +190,7 @@ func (o *OSSystemOps) IsMounted(ctx context.Context, mountTarget string) (bool, 
 	}
 	f, err := os.Open(mountinfo)
 	if err != nil {
-		return false, "", fmt.Errorf("open %q: %w", mountinfo, err)
+		return MountInfo{}, fmt.Errorf("open %q: %w", mountinfo, err)
 	}
 	defer func() { _ = f.Close() }()
 	return parseMountinfoExact(f, absTarget)
@@ -355,6 +366,12 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		}
 	}
 
+	// Bind explicit ImagePath and MountTarget to DataRoot and SandboxID so custody cannot be bypassed
+	// by supplying another sandbox's image or mount path under an already-owned sandbox_id.
+	if err := verifySandboxPathBinding(norm); err != nil {
+		return VolumeReceipt{}, err
+	}
+
 	// Step 1: Enforce owners.json custody BEFORE checking space or mutating any image/file.
 	owners, alreadyOwned, err := checkOwnersCustody(norm.OwnersPath, norm.SandboxID, norm.OwnerPrincipal)
 	if err != nil {
@@ -401,39 +418,94 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		return VolumeReceipt{}, err
 	}
 
-	// Step 4: Idempotently create/format ext4 image or verify existing ext4 superblock.
+	// Step 4: Idempotently create/format ext4 image or verify existing ext4 size, inodes, and UUID.
 	var (
-		fsUUID  string
-		created bool
+		fsUUID        string
+		verifiedSize  int64
+		verifiedInode int64
+		created       bool
 	)
 	if !imageExists {
-		fsUUID, err = m.createExt4Image(ctx, norm)
+		fsUUID, verifiedSize, verifiedInode, err = m.createExt4Image(ctx, norm)
 		if err != nil {
 			return VolumeReceipt{}, err
 		}
 		created = true
 	} else {
-		fsUUID, err = m.verifyExt4Image(ctx, norm.ImagePath)
+		fsUUID, verifiedSize, verifiedInode, err = m.verifyExt4Image(ctx, norm.ImagePath, norm.SizeBytes, norm.InodeLimit)
 		if err != nil {
 			return VolumeReceipt{}, err
 		}
 	}
 
-	// Step 5: Verify existing mount options or mount loop-backed ext4 with nosuid,nodev.
-	mounted, activeOpts, err := m.sys.IsMounted(ctx, norm.MountTarget)
-	if err != nil {
-		if created {
-			_ = os.Remove(norm.ImagePath)
-		}
-		return VolumeReceipt{}, fmt.Errorf("check mount state for %q: %w", norm.MountTarget, err)
-	}
 	weMounted := false
-	if mounted {
-		if err := ValidateActiveMountOptions(activeOpts); err != nil {
-			if created {
-				_ = os.Remove(norm.ImagePath)
+	rollbackFresh := func(cause error, newUnitPath string) error {
+		var rollbackErrs []error
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
+
+		safeToRemoveImage := !weMounted
+		if weMounted {
+			if _, umountErr := m.sys.RunCommand(rollbackCtx, "umount", norm.MountTarget); umountErr != nil {
+				// Confirm whether MountTarget is already unmounted before touching the backing file.
+				if info, checkErr := m.sys.IsMounted(rollbackCtx, norm.MountTarget); checkErr == nil && !info.Mounted {
+					safeToRemoveImage = true
+				} else {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf(
+						"rollback umount %q failed (preserving image %q): %w",
+						norm.MountTarget,
+						norm.ImagePath,
+						umountErr,
+					))
+					if checkErr != nil {
+						rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback mount verification for %q failed: %w", norm.MountTarget, checkErr))
+					}
+				}
+			} else {
+				safeToRemoveImage = true
 			}
-			return VolumeReceipt{}, fmt.Errorf("existing mount %q: %w", norm.MountTarget, err)
+		}
+
+		if newUnitPath != "" {
+			if rmUnitErr := os.Remove(newUnitPath); rmUnitErr != nil && !errors.Is(rmUnitErr, os.ErrNotExist) {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback remove unit %q: %w", newUnitPath, rmUnitErr))
+			} else if rmUnitErr == nil {
+				if syncErr := syncDir(filepath.Dir(newUnitPath)); syncErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback sync units dir: %w", syncErr))
+				}
+				if reloadErr := m.sys.DaemonReload(rollbackCtx); reloadErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback daemon-reload after removing %q: %w", newUnitPath, reloadErr))
+				}
+			}
+		}
+
+		if created && safeToRemoveImage {
+			if rmImgErr := os.Remove(norm.ImagePath); rmImgErr != nil && !errors.Is(rmImgErr, os.ErrNotExist) {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("rollback remove image %q: %w", norm.ImagePath, rmImgErr))
+			}
+		}
+
+		if len(rollbackErrs) == 0 {
+			return cause
+		}
+		return errors.Join(append([]error{cause}, rollbackErrs...)...)
+	}
+
+	// Step 5: Verify existing mount fstype/source/options or mount loop-backed ext4 with nosuid,nodev.
+	mountInfo, err := m.sys.IsMounted(ctx, norm.MountTarget)
+	if err != nil {
+		cause := fmt.Errorf("check mount state for %q: %w", norm.MountTarget, err)
+		if created {
+			return VolumeReceipt{}, rollbackFresh(cause, "")
+		}
+		return VolumeReceipt{}, cause
+	}
+	if mountInfo.Mounted {
+		if err := m.verifyExistingMount(ctx, norm, fsUUID, mountInfo); err != nil {
+			if created {
+				return VolumeReceipt{}, rollbackFresh(err, "")
+			}
+			return VolumeReceipt{}, err
 		}
 	} else {
 		if _, err := m.sys.RunCommand(
@@ -444,46 +516,31 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 			norm.ImagePath,
 			norm.MountTarget,
 		); err != nil {
+			cause := fmt.Errorf("mount ext4 volume %q at %q: %w", norm.ImagePath, norm.MountTarget, err)
 			if created {
-				_ = os.Remove(norm.ImagePath)
+				return VolumeReceipt{}, rollbackFresh(cause, "")
 			}
-			return VolumeReceipt{}, fmt.Errorf("mount ext4 volume %q at %q: %w", norm.ImagePath, norm.MountTarget, err)
+			return VolumeReceipt{}, cause
 		}
 		weMounted = true
 	}
 
-	rollbackFresh := func(unitPath string) {
-		if weMounted {
-			_, _ = m.sys.RunCommand(ctx, "umount", norm.MountTarget)
-		}
-		if unitPath != "" {
-			_ = os.Remove(unitPath)
-		}
-		if created {
-			_ = os.Remove(norm.ImagePath)
-		}
-	}
-
 	// Step 6: Optionally write canonical systemd .mount unit enforcing nosuid,nodev.
 	var (
-		unitName    string
-		writtenUnit string
+		unitName     string
+		newUnitPath  string
+		wroteNewUnit bool
 	)
 	if norm.UnitsDir != "" {
-		var wrote bool
-		unitName, wrote, err = m.ensureMountUnit(ctx, norm)
+		unitName, wroteNewUnit, err = m.ensureMountUnit(ctx, norm)
 		if err != nil {
 			if created {
-				var unitPath string
-				if wrote && unitName != "" {
-					unitPath = filepath.Join(norm.UnitsDir, unitName)
-				}
-				rollbackFresh(unitPath)
+				return VolumeReceipt{}, rollbackFresh(err, "")
 			}
 			return VolumeReceipt{}, err
 		}
-		if wrote {
-			writtenUnit = filepath.Join(norm.UnitsDir, unitName)
+		if wroteNewUnit {
+			newUnitPath = filepath.Join(norm.UnitsDir, unitName)
 		}
 	}
 
@@ -491,10 +548,11 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 	if !alreadyOwned {
 		owners[norm.SandboxID] = norm.OwnerPrincipal
 		if err := db.WriteOwnersMirror(norm.OwnersPath, owners); err != nil {
+			cause := fmt.Errorf("persist owners.json custody: %w", err)
 			if created {
-				rollbackFresh(writtenUnit)
+				return VolumeReceipt{}, rollbackFresh(cause, newUnitPath)
 			}
-			return VolumeReceipt{}, fmt.Errorf("persist owners.json custody: %w", err)
+			return VolumeReceipt{}, cause
 		}
 	}
 
@@ -505,8 +563,8 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 		ImagePath:      norm.ImagePath,
 		MountTarget:    norm.MountTarget,
 		MountOptions:   norm.MountOptions,
-		SizeBytes:      norm.SizeBytes,
-		InodeLimit:     norm.InodeLimit,
+		SizeBytes:      verifiedSize,
+		InodeLimit:     verifiedInode,
 		OwnerPrincipal: norm.OwnerPrincipal,
 		UnitName:       unitName,
 		Created:        created,
@@ -516,6 +574,7 @@ func (m *Manager) EnsureVolume(ctx context.Context, req VolumeRequest) (VolumeRe
 
 // PruneRetiredMounts removes ONLY systemd .mount units in unitsDir that are positively
 // verified as retired: regular non-symlink files matching Anvil Bench mount naming with
+// affirmative X-Anvil-Bench-Managed=true and matching X-Anvil-Bench-Sandbox-ID headers,
 // consistent [Mount] metadata, not owned by any active sandbox, systemd ActiveState == "inactive",
 // and not currently mounted. Any active, mounted, symlinked, unmanaged, or ambiguous unit is
 // preserved fail-closed.
@@ -550,6 +609,7 @@ func (m *Manager) PruneRetiredMounts(ctx context.Context, unitsDir string, activ
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// os.ReadDir returns directory entries already sorted lexicographically by filename.
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
 		return PruneResult{}, fmt.Errorf("read units dir %q: %w", absDir, err)
@@ -672,7 +732,7 @@ func (m *Manager) PruneRetiredMounts(ctx context.Context, unitsDir string, activ
 		}
 
 		// Verify mount target is not mounted on the host.
-		mounted, _, err := m.sys.IsMounted(ctx, parsed.Where)
+		mountInfo, err := m.sys.IsMounted(ctx, parsed.Where)
 		if err != nil {
 			res.Skipped = append(res.Skipped, SkippedMountUnit{
 				UnitName: unitName,
@@ -682,7 +742,7 @@ func (m *Manager) PruneRetiredMounts(ctx context.Context, unitsDir string, activ
 			checkErrs = append(checkErrs, fmt.Errorf("check mount status for %q (%q): %w", unitName, parsed.Where, err))
 			continue
 		}
-		if mounted {
+		if mountInfo.Mounted {
 			res.Skipped = append(res.Skipped, SkippedMountUnit{
 				UnitName: unitName,
 				Path:     unitPath,
@@ -703,8 +763,6 @@ func (m *Manager) PruneRetiredMounts(ctx context.Context, unitsDir string, activ
 		}
 		res.Pruned = append(res.Pruned, unitName)
 	}
-
-	sort.Strings(res.Pruned)
 
 	if len(res.Pruned) > 0 {
 		if err := m.sys.DaemonReload(ctx); err != nil {
@@ -740,6 +798,16 @@ func IsValidSandboxID(id string) bool {
 // ValidateMountOptions strictly validates loop mount options passed to mount(8) or systemd
 // .mount units, enforcing loop, nosuid, and nodev while forbidding suid and dev.
 func ValidateMountOptions(opts string) error {
+	return validateMountOptions(opts, true)
+}
+
+// ValidateActiveMountOptions validates live kernel mount options from /proc/self/mountinfo,
+// enforcing nosuid and nodev while forbidding suid and dev.
+func ValidateActiveMountOptions(opts string) error {
+	return validateMountOptions(opts, false)
+}
+
+func validateMountOptions(opts string, requireLoop bool) error {
 	tokens, err := parseMountOptionTokens(opts)
 	if err != nil {
 		return err
@@ -757,31 +825,10 @@ func ValidateMountOptions(opts string) error {
 			return fmt.Errorf("%w: forbidden mount option %q", ErrMountOptionsInvalid, tok)
 		}
 	}
-	if !hasLoop || !hasNoSUID || !hasNoDev {
+	if requireLoop && (!hasLoop || !hasNoSUID || !hasNoDev) {
 		return fmt.Errorf("%w: mount options %q must include loop, nosuid, and nodev", ErrMountOptionsInvalid, opts)
 	}
-	return nil
-}
-
-// ValidateActiveMountOptions validates live kernel mount options from /proc/self/mountinfo,
-// enforcing nosuid and nodev while forbidding suid and dev.
-func ValidateActiveMountOptions(opts string) error {
-	tokens, err := parseMountOptionTokens(opts)
-	if err != nil {
-		return err
-	}
-	var hasNoSUID, hasNoDev bool
-	for _, tok := range tokens {
-		switch tok {
-		case "nosuid":
-			hasNoSUID = true
-		case "nodev":
-			hasNoDev = true
-		case "suid", "dev":
-			return fmt.Errorf("%w: forbidden active mount option %q", ErrMountOptionsInvalid, tok)
-		}
-	}
-	if !hasNoSUID || !hasNoDev {
+	if !requireLoop && (!hasNoSUID || !hasNoDev) {
 		return fmt.Errorf("%w: active mount options %q must include nosuid and nodev", ErrMountOptionsInvalid, opts)
 	}
 	return nil
@@ -841,11 +888,11 @@ WantedBy=multi-user.target
 `, sandboxID, mountUnitManagedHeader, mountUnitSandboxIDHeader, sandboxID, absImage, absTarget, mountOptions), nil
 }
 
-func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (string, error) {
+func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (string, int64, int64, error) {
 	imgDir := filepath.Dir(req.ImagePath)
 	tmpFile, err := os.CreateTemp(imgDir, "."+req.SandboxID+".ext4.tmp-*")
 	if err != nil {
-		return "", fmt.Errorf("create staging volume file in %q: %w", imgDir, err)
+		return "", 0, 0, fmt.Errorf("create staging volume file in %q: %w", imgDir, err)
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -857,10 +904,10 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
-		return "", fmt.Errorf("chmod staging volume file %q: %w", tmpPath, err)
+		return "", 0, 0, fmt.Errorf("chmod staging volume file %q: %w", tmpPath, err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		return "", fmt.Errorf("close staging volume file %q: %w", tmpPath, err)
+		return "", 0, 0, fmt.Errorf("close staging volume file %q: %w", tmpPath, err)
 	}
 
 	if _, err := m.sys.RunCommand(
@@ -869,7 +916,7 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 		"-s", strconv.FormatInt(req.SizeBytes, 10),
 		tmpPath,
 	); err != nil {
-		return "", fmt.Errorf("allocate sparse ext4 image %q (%d bytes): %w", req.ImagePath, req.SizeBytes, err)
+		return "", 0, 0, fmt.Errorf("allocate sparse ext4 image %q (%d bytes): %w", req.ImagePath, req.SizeBytes, err)
 	}
 
 	if _, err := m.sys.RunCommand(
@@ -880,44 +927,163 @@ func (m *Manager) createExt4Image(ctx context.Context, req VolumeRequest) (strin
 		"-L", ext4Label(req.VolumeName),
 		tmpPath,
 	); err != nil {
-		return "", fmt.Errorf("format ext4 image %q (%d inodes): %w", req.ImagePath, req.InodeLimit, err)
+		return "", 0, 0, fmt.Errorf("format ext4 image %q (%d inodes): %w", req.ImagePath, req.InodeLimit, err)
 	}
 
-	fsUUID, err := m.verifyExt4Image(ctx, tmpPath)
+	fsUUID, verifiedSize, verifiedInode, err := m.verifyExt4Image(ctx, tmpPath, req.SizeBytes, req.InodeLimit)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 
 	if err := rejectTargetSymlinkOrDir(req.ImagePath); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	if err := os.Rename(tmpPath, req.ImagePath); err != nil {
-		return "", fmt.Errorf("commit formatted ext4 image %q: %w", req.ImagePath, err)
+		return "", 0, 0, fmt.Errorf("commit formatted ext4 image %q: %w", req.ImagePath, err)
 	}
 	cleanup = false
 
 	if err := syncDir(imgDir); err != nil {
-		return "", fmt.Errorf("sync volume directory %q: %w", imgDir, err)
+		return "", 0, 0, fmt.Errorf("sync volume directory %q: %w", imgDir, err)
 	}
-	return fsUUID, nil
+	return fsUUID, verifiedSize, verifiedInode, nil
 }
 
-func (m *Manager) verifyExt4Image(ctx context.Context, imagePath string) (string, error) {
-	out, err := m.sys.RunCommand(ctx, "blkid", "-p", "-o", "export", imagePath)
+func (m *Manager) probeExt4UUID(ctx context.Context, target string) (string, error) {
+	out, err := m.sys.RunCommand(ctx, "blkid", "-p", "-o", "export", target)
 	if err != nil {
-		return "", fmt.Errorf("probe volume superblock %q: %w", imagePath, err)
+		return "", fmt.Errorf("probe volume superblock %q: %w", target, err)
 	}
 	fsType, fsUUID, err := parseBlkidExport(out)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
 	}
 	if fsType != "ext4" {
-		return "", fmt.Errorf("%w: image %q has filesystem type %q, expected \"ext4\"", ErrVolumeFormatMismatch, imagePath, fsType)
+		return "", fmt.Errorf("%w: target %q has filesystem type %q, expected \"ext4\"", ErrVolumeFormatMismatch, target, fsType)
 	}
 	if !isSafeFSUUID(fsUUID) {
-		return "", fmt.Errorf("%w: image %q reported invalid fs_uuid %q", ErrVolumeFormatMismatch, imagePath, fsUUID)
+		return "", fmt.Errorf("%w: target %q reported invalid fs_uuid %q", ErrVolumeFormatMismatch, target, fsUUID)
 	}
 	return fsUUID, nil
+}
+
+func (m *Manager) verifyExt4Image(ctx context.Context, imagePath string, expectedSizeBytes, expectedInodeLimit int64) (string, int64, int64, error) {
+	info, err := os.Lstat(imagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("lstat volume image %q: %w", imagePath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", 0, 0, fmt.Errorf("%w: volume image %q is a symlink", ErrSymlinkPath, imagePath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, 0, fmt.Errorf("%w: volume image %q is not a regular file", ErrInvalidInput, imagePath)
+	}
+	if info.Size() != expectedSizeBytes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: volume image %q size is %d bytes, expected %d bytes",
+			ErrVolumeFormatMismatch,
+			imagePath,
+			info.Size(),
+			expectedSizeBytes,
+		)
+	}
+
+	fsUUID, err := m.probeExt4UUID(ctx, imagePath)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	dumpOut, err := m.sys.RunCommand(ctx, "dumpe2fs", "-h", imagePath)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("inspect ext4 superblock geometry for %q: %w", imagePath, err)
+	}
+	inodeCount, fsBytes, err := parseDumpe2fsGeometry(dumpOut)
+	if err != nil {
+		return "", 0, 0, fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
+	}
+	if inodeCount != expectedInodeLimit {
+		return "", 0, 0, fmt.Errorf(
+			"%w: ext4 image %q inode count is %d, expected %d",
+			ErrVolumeFormatMismatch,
+			imagePath,
+			inodeCount,
+			expectedInodeLimit,
+		)
+	}
+	if fsBytes != expectedSizeBytes {
+		return "", 0, 0, fmt.Errorf(
+			"%w: ext4 image %q filesystem size is %d bytes, expected %d bytes",
+			ErrVolumeFormatMismatch,
+			imagePath,
+			fsBytes,
+			expectedSizeBytes,
+		)
+	}
+
+	return fsUUID, info.Size(), inodeCount, nil
+}
+
+func (m *Manager) verifyExistingMount(ctx context.Context, req VolumeRequest, expectedUUID string, info MountInfo) error {
+	if err := ValidateActiveMountOptions(info.Options); err != nil {
+		return fmt.Errorf("existing mount %q: %w", req.MountTarget, err)
+	}
+	if info.FSType != "ext4" {
+		return fmt.Errorf(
+			"%w: existing mount %q has fstype %q, expected \"ext4\"",
+			ErrVolumeFormatMismatch,
+			req.MountTarget,
+			info.FSType,
+		)
+	}
+	src := strings.TrimSpace(info.Source)
+	if src == "" {
+		return fmt.Errorf("%w: existing mount %q reported empty mount source", ErrVolumeFormatMismatch, req.MountTarget)
+	}
+	cleanSrc := filepath.Clean(src)
+	if cleanSrc == req.ImagePath {
+		return nil
+	}
+	if !strings.HasPrefix(cleanSrc, "/dev/loop") {
+		return fmt.Errorf(
+			"%w: existing mount %q source %q is not a loop device backing %q",
+			ErrVolumeFormatMismatch,
+			req.MountTarget,
+			cleanSrc,
+			req.ImagePath,
+		)
+	}
+
+	backOut, err := m.sys.RunCommand(ctx, "losetup", "-n", "-O", "BACK-FILE", cleanSrc)
+	if err != nil {
+		return fmt.Errorf("inspect loop backing file for %q: %w", cleanSrc, err)
+	}
+	backFile := strings.TrimSpace(string(backOut))
+	if backFile == "" || filepath.Clean(backFile) != req.ImagePath {
+		return fmt.Errorf(
+			"%w: existing mount %q loop device %q backs %q, expected %q",
+			ErrVolumeFormatMismatch,
+			req.MountTarget,
+			cleanSrc,
+			backFile,
+			req.ImagePath,
+		)
+	}
+
+	mountedUUID, err := m.probeExt4UUID(ctx, cleanSrc)
+	if err != nil {
+		return fmt.Errorf("verify mounted loop device %q UUID: %w", cleanSrc, err)
+	}
+	if mountedUUID != expectedUUID {
+		return fmt.Errorf(
+			"%w: existing mount %q loop device %q has UUID %q, expected %q",
+			ErrVolumeFormatMismatch,
+			req.MountTarget,
+			cleanSrc,
+			mountedUUID,
+			expectedUUID,
+		)
+	}
+	return nil
 }
 
 func (m *Manager) ensureMountUnit(ctx context.Context, req VolumeRequest) (string, bool, error) {
@@ -937,10 +1103,29 @@ func (m *Manager) ensureMountUnit(ctx context.Context, req VolumeRequest) (strin
 		return "", false, err
 	}
 
-	// Avoid unnecessary writes and daemon-reload when unit content is already identical.
-	if existing, err := readRegularBounded(unitPath, maxMountUnitFileBytes); err == nil && string(existing) == rendered {
-		return unitName, false, nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	var (
+		hadExisting bool
+		prevBytes   []byte
+	)
+	existing, err := readRegularBounded(unitPath, maxMountUnitFileBytes)
+	switch {
+	case err == nil:
+		hadExisting = true
+		prevBytes = existing
+		prevParsed, parseErr := parseMountUnitBytes(existing)
+		if parseErr != nil || prevParsed.Managed != "true" || prevParsed.SandboxID != req.SandboxID {
+			return "", false, fmt.Errorf(
+				"%w: refusing to overwrite unmanaged or foreign mount unit %q",
+				ErrOwnershipConflict,
+				unitPath,
+			)
+		}
+		if string(existing) == rendered {
+			return unitName, false, nil
+		}
+	case errors.Is(err, os.ErrNotExist):
+		hadExisting = false
+	default:
 		return "", false, fmt.Errorf("inspect existing mount unit %q: %w", unitPath, err)
 	}
 
@@ -948,9 +1133,22 @@ func (m *Manager) ensureMountUnit(ctx context.Context, req VolumeRequest) (strin
 		return "", false, fmt.Errorf("write mount unit %q: %w", unitPath, err)
 	}
 	if err := m.sys.DaemonReload(ctx); err != nil {
-		return unitName, true, fmt.Errorf("reload systemd after writing %q: %w", unitName, err)
+		reloadErr := fmt.Errorf("reload systemd after writing %q: %w", unitName, err)
+		// Restore prior unit or remove newly created unit so a subsequent retry does not
+		// hit byte-equality and silently skip daemon-reload.
+		if hadExisting {
+			if restoreErr := writeAtomicFile(unitPath, prevBytes, 0o644); restoreErr != nil {
+				return unitName, false, errors.Join(reloadErr, fmt.Errorf("restore prior mount unit %q: %w", unitPath, restoreErr))
+			}
+		} else {
+			if rmErr := os.Remove(unitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return unitName, false, errors.Join(reloadErr, fmt.Errorf("remove failed new mount unit %q: %w", unitPath, rmErr))
+			}
+			_ = syncDir(req.UnitsDir)
+		}
+		return unitName, false, reloadErr
 	}
-	return unitName, true, nil
+	return unitName, !hadExisting, nil
 }
 
 func normalizeVolumeRequest(req VolumeRequest) (VolumeRequest, error) {
@@ -1055,6 +1253,53 @@ func normalizeVolumeRequest(req VolumeRequest) (VolumeRequest, error) {
 	return req, nil
 }
 
+func verifySandboxPathBinding(req VolumeRequest) error {
+	if !isStrictSubpath(req.ImagePath, req.DataRoot) {
+		return fmt.Errorf(
+			"%w: image_path %q must reside strictly under data_root %q",
+			ErrOwnershipConflict,
+			req.ImagePath,
+			req.DataRoot,
+		)
+	}
+	wantImageBase := req.SandboxID + ".ext4"
+	if filepath.Base(req.ImagePath) != wantImageBase {
+		return fmt.Errorf(
+			"%w: image_path %q does not match sandbox %q (expected filename %q)",
+			ErrOwnershipConflict,
+			req.ImagePath,
+			req.SandboxID,
+			wantImageBase,
+		)
+	}
+	if !isStrictSubpath(req.MountTarget, req.DataRoot) {
+		return fmt.Errorf(
+			"%w: mount_target %q must reside strictly under data_root %q",
+			ErrOwnershipConflict,
+			req.MountTarget,
+			req.DataRoot,
+		)
+	}
+	if filepath.Base(req.MountTarget) != req.SandboxID {
+		return fmt.Errorf(
+			"%w: mount_target %q does not match sandbox %q",
+			ErrOwnershipConflict,
+			req.MountTarget,
+			req.SandboxID,
+		)
+	}
+	return nil
+}
+
+func isStrictSubpath(path, root string) bool {
+	cleanPath := filepath.Clean(path)
+	cleanRoot := filepath.Clean(root)
+	if cleanPath == cleanRoot {
+		return false
+	}
+	return strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator))
+}
+
 func checkOwnersCustody(ownersPath, sandboxID, ownerPrincipal string) (map[string]string, bool, error) {
 	mirror, err := db.ReadOwnersMirror(ownersPath)
 	if err != nil {
@@ -1117,15 +1362,66 @@ func parseBlkidExport(raw []byte) (fsType, fsUUID string, err error) {
 	return fsType, fsUUID, nil
 }
 
-func parseMountinfoExact(r io.Reader, targetPath string) (bool, string, error) {
+func parseDumpe2fsGeometry(raw []byte) (inodeCount int64, fsBytes int64, err error) {
+	var (
+		hasInodes    bool
+		hasBlocks    bool
+		hasBlockSize bool
+		blockCount   int64
+		blockSize    int64
+	)
+
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "Inode count":
+			n, convErr := strconv.ParseInt(val, 10, 64)
+			if convErr != nil || n <= 0 {
+				return 0, 0, fmt.Errorf("invalid dumpe2fs Inode count %q", val)
+			}
+			inodeCount = n
+			hasInodes = true
+		case "Block count":
+			n, convErr := strconv.ParseInt(val, 10, 64)
+			if convErr != nil || n <= 0 {
+				return 0, 0, fmt.Errorf("invalid dumpe2fs Block count %q", val)
+			}
+			blockCount = n
+			hasBlocks = true
+		case "Block size":
+			n, convErr := strconv.ParseInt(val, 10, 64)
+			if convErr != nil || n <= 0 {
+				return 0, 0, fmt.Errorf("invalid dumpe2fs Block size %q", val)
+			}
+			blockSize = n
+			hasBlockSize = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, 0, fmt.Errorf("scan dumpe2fs output: %w", err)
+	}
+	if !hasInodes || !hasBlocks || !hasBlockSize {
+		return 0, 0, errors.New("dumpe2fs output missing Inode count, Block count, or Block size")
+	}
+	if blockCount > math.MaxInt64/blockSize {
+		return 0, 0, errors.New("dumpe2fs filesystem size overflow")
+	}
+	return inodeCount, blockCount * blockSize, nil
+}
+
+func parseMountinfoExact(r io.Reader, targetPath string) (MountInfo, error) {
 	cleanTarget := filepath.Clean(targetPath)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
-	var (
-		found   bool
-		options string
-	)
+	var out MountInfo
 	for scanner.Scan() {
 		line := scanner.Text()
 		sepIdx := strings.Index(line, " - ")
@@ -1133,7 +1429,8 @@ func parseMountinfoExact(r io.Reader, targetPath string) (bool, string, error) {
 			continue
 		}
 		leftFields := strings.Fields(line[:sepIdx])
-		if len(leftFields) < 6 {
+		rightFields := strings.Fields(line[sepIdx+3:])
+		if len(leftFields) < 6 || len(rightFields) < 2 {
 			continue
 		}
 		mountPoint := filepath.Clean(unescapeMountinfoPath(leftFields[4]))
@@ -1141,13 +1438,17 @@ func parseMountinfoExact(r io.Reader, targetPath string) (bool, string, error) {
 			continue
 		}
 		// Keep the topmost (latest) entry in case of stacked mounts on the same mountpoint.
-		found = true
-		options = leftFields[5]
+		out = MountInfo{
+			Mounted: true,
+			FSType:  rightFields[0],
+			Source:  unescapeMountinfoPath(rightFields[1]),
+			Options: leftFields[5],
+		}
 	}
 	if err := scanner.Err(); err != nil {
-		return false, "", fmt.Errorf("scan mountinfo: %w", err)
+		return MountInfo{}, fmt.Errorf("scan mountinfo: %w", err)
 	}
-	return found, options, nil
+	return out, nil
 }
 
 func unescapeMountinfoPath(raw string) string {
@@ -1175,7 +1476,6 @@ type parsedMountUnit struct {
 	What      string
 	Where     string
 	Type      string
-	Options   string
 }
 
 func readAndParseMountUnit(unitPath string) (parsedMountUnit, error) {
@@ -1183,7 +1483,10 @@ func readAndParseMountUnit(unitPath string) (parsedMountUnit, error) {
 	if err != nil {
 		return parsedMountUnit{}, err
 	}
+	return parseMountUnitBytes(raw)
+}
 
+func parseMountUnitBytes(raw []byte) (parsedMountUnit, error) {
 	var (
 		u             parsedMountUnit
 		section       string
@@ -1247,8 +1550,6 @@ func readAndParseMountUnit(unitPath string) (parsedMountUnit, error) {
 				}
 				seenType = true
 				u.Type = val
-			case "Options":
-				u.Options = val
 			}
 		}
 	}
@@ -1273,10 +1574,11 @@ func verifyManagedMountUnitConsistency(unitName, sandboxID string, isPathEscaped
 	if cleanWhere != u.Where || cleanWhat != u.What {
 		return "ambiguous_unit"
 	}
-	if u.Managed != "" && u.Managed != "true" {
-		return "ambiguous_unit"
+	// Require affirmative management and sandbox ownership headers; fail closed when absent.
+	if u.Managed != "true" {
+		return "unmanaged_missing_header"
 	}
-	if u.SandboxID != "" && u.SandboxID != sandboxID {
+	if u.SandboxID != sandboxID {
 		return "ambiguous_sandbox_id"
 	}
 	if filepath.Base(cleanWhere) != sandboxID || filepath.Base(cleanWhat) != sandboxID+".ext4" {

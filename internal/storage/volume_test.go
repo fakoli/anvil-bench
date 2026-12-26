@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,9 @@ const (
 )
 
 type recordedCmd struct {
-	Name string
-	Args []string
+	Name        string
+	Args        []string
+	CtxCanceled bool
 }
 
 type fakeSystemOps struct {
@@ -33,13 +35,18 @@ type fakeSystemOps struct {
 	freeErr     error
 	freeChecked []string
 
-	cmds        []recordedCmd
-	cmdHandler  func(name string, args []string) ([]byte, error)
-	blkidType   string
-	blkidUUID   string
-	blkidByPath map[string]string // optional raw blkid output override
+	cmds           []recordedCmd
+	cmdHandler     func(ctx context.Context, name string, args []string) ([]byte, error)
+	blkidType      string
+	blkidUUID      string
+	blkidByPath    map[string]string // target path or /dev/loopN -> raw blkid output override
+	dumpe2fsInodes int64
+	dumpe2fsBytes  int64
+	dumpe2fsByPath map[string]string // target path -> raw dumpe2fs -h output override
+	loopBackFile   map[string]string // /dev/loopN -> backing image path
+	nextLoopIndex  int
 
-	mounted       map[string]string // mountTarget -> active kernel options
+	mounted       map[string]MountInfo // mountTarget -> MountInfo
 	isMountedErr  map[string]error
 	unitStates    map[string]string // unitName -> ActiveState
 	unitStateErr  map[string]error
@@ -51,19 +58,32 @@ type fakeSystemOps struct {
 
 func newFakeSystemOps() *fakeSystemOps {
 	return &fakeSystemOps{
-		freeBytes:    DefaultMinHostFreeBytes + (10 << 30), // 34 GiB free
-		blkidType:    "ext4",
-		blkidUUID:    testUUIDAlice,
-		blkidByPath:  make(map[string]string),
-		mounted:      make(map[string]string),
-		isMountedErr: make(map[string]error),
-		unitStates:   make(map[string]string),
-		unitStateErr: make(map[string]error),
-		removeErr:    make(map[string]error),
+		freeBytes:      DefaultMinHostFreeBytes + (10 << 30), // 34 GiB free
+		blkidType:      "ext4",
+		blkidUUID:      testUUIDAlice,
+		blkidByPath:    make(map[string]string),
+		dumpe2fsInodes: DefaultVolumeInodeLimit,
+		dumpe2fsBytes:  DefaultVolumeSizeBytes,
+		dumpe2fsByPath: make(map[string]string),
+		loopBackFile:   make(map[string]string),
+		mounted:        make(map[string]MountInfo),
+		isMountedErr:   make(map[string]error),
+		unitStates:     make(map[string]string),
+		unitStateErr:   make(map[string]error),
+		removeErr:      make(map[string]error),
 	}
 }
 
-func (f *fakeSystemOps) FreeBytes(_ context.Context, path string) (int64, error) {
+func formatFakeDumpe2fs(inodes, totalBytes int64) string {
+	const blockSize int64 = 4096
+	blocks := totalBytes / blockSize
+	return fmt.Sprintf("Inode count:              %d\nBlock count:              %d\nBlock size:               %d\n", inodes, blocks, blockSize)
+}
+
+func (f *fakeSystemOps) FreeBytes(ctx context.Context, path string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.freeChecked = append(f.freeChecked, path)
@@ -73,18 +93,32 @@ func (f *fakeSystemOps) FreeBytes(_ context.Context, path string) (int64, error)
 	return f.freeBytes, nil
 }
 
-func (f *fakeSystemOps) RunCommand(_ context.Context, name string, args ...string) ([]byte, error) {
+func (f *fakeSystemOps) RunCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cp := append([]string(nil), args...)
-	f.cmds = append(f.cmds, recordedCmd{Name: name, Args: cp})
+	f.cmds = append(f.cmds, recordedCmd{Name: name, Args: cp, CtxCanceled: ctx.Err() != nil})
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if f.cmdHandler != nil {
-		return f.cmdHandler(name, cp)
+		return f.cmdHandler(ctx, name, cp)
 	}
 
 	switch name {
 	case "truncate":
+		// truncate -s <size> <path>
+		if len(cp) == 3 && cp[0] == "-s" {
+			size, err := strconv.ParseInt(cp[1], 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.Truncate(cp[2], size); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	case "mkfs.ext4":
 		return nil, nil
@@ -94,11 +128,32 @@ func (f *fakeSystemOps) RunCommand(_ context.Context, name string, args ...strin
 			return []byte(raw), nil
 		}
 		return []byte(fmt.Sprintf("TYPE=%s\nUUID=%s\n", f.blkidType, f.blkidUUID)), nil
+	case "dumpe2fs":
+		target := cp[len(cp)-1]
+		if raw, ok := f.dumpe2fsByPath[target]; ok {
+			return []byte(raw), nil
+		}
+		return []byte(formatFakeDumpe2fs(f.dumpe2fsInodes, f.dumpe2fsBytes)), nil
+	case "losetup":
+		// losetup -n -O BACK-FILE <loopDev>
+		dev := cp[len(cp)-1]
+		back, ok := f.loopBackFile[dev]
+		if !ok {
+			return nil, fmt.Errorf("losetup: %s not found", dev)
+		}
+		return []byte(back + "\n"), nil
 	case "mount":
 		// mount -t ext4 -o <opts> <image> <target>
 		if len(cp) >= 6 {
+			fsType := cp[1]
 			opts := cp[3]
+			image := cp[4]
 			target := cp[5]
+			loopDev := fmt.Sprintf("/dev/loop%d", f.nextLoopIndex)
+			f.nextLoopIndex++
+			f.loopBackFile[loopDev] = image
+			f.blkidByPath[loopDev] = fmt.Sprintf("TYPE=%s\nUUID=%s\n", f.blkidType, f.blkidUUID)
+
 			// Strip userspace "loop" flag to mirror /proc/self/mountinfo kernel options.
 			var active []string
 			active = append(active, "rw")
@@ -108,7 +163,12 @@ func (f *fakeSystemOps) RunCommand(_ context.Context, name string, args ...strin
 				}
 			}
 			active = append(active, "relatime")
-			f.mounted[target] = strings.Join(active, ",")
+			f.mounted[target] = MountInfo{
+				Mounted: true,
+				FSType:  fsType,
+				Source:  loopDev,
+				Options: strings.Join(active, ","),
+			}
 		}
 		return nil, nil
 	case "umount":
@@ -121,17 +181,26 @@ func (f *fakeSystemOps) RunCommand(_ context.Context, name string, args ...strin
 	}
 }
 
-func (f *fakeSystemOps) IsMounted(_ context.Context, mountTarget string) (bool, string, error) {
+func (f *fakeSystemOps) IsMounted(ctx context.Context, mountTarget string) (MountInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return MountInfo{}, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err, ok := f.isMountedErr[mountTarget]; ok {
-		return false, "", err
+		return MountInfo{}, err
 	}
-	opts, ok := f.mounted[mountTarget]
-	return ok, opts, nil
+	info, ok := f.mounted[mountTarget]
+	if !ok {
+		return MountInfo{}, nil
+	}
+	return info, nil
 }
 
-func (f *fakeSystemOps) UnitActiveState(_ context.Context, unitName string) (string, error) {
+func (f *fakeSystemOps) UnitActiveState(ctx context.Context, unitName string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err, ok := f.unitStateErr[unitName]; ok {
@@ -143,7 +212,10 @@ func (f *fakeSystemOps) UnitActiveState(_ context.Context, unitName string) (str
 	return "inactive", nil
 }
 
-func (f *fakeSystemOps) RemoveUnitFile(_ context.Context, path string) error {
+func (f *fakeSystemOps) RemoveUnitFile(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err, ok := f.removeErr[filepath.Base(path)]; ok {
@@ -156,7 +228,10 @@ func (f *fakeSystemOps) RemoveUnitFile(_ context.Context, path string) error {
 	return nil
 }
 
-func (f *fakeSystemOps) DaemonReload(_ context.Context) error {
+func (f *fakeSystemOps) DaemonReload(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.daemonErr != nil {
@@ -247,8 +322,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("unexpected DBReceipt: %+v", dbRec)
 	}
 
-	// Verify exact safe argv invocations: truncate -> mkfs.ext4 -> blkid -> mount.
-	wantCmds := []string{"truncate", "mkfs.ext4", "blkid", "mount"}
+	// Verify exact safe argv invocations: truncate -> mkfs.ext4 -> blkid -> dumpe2fs -> mount.
+	wantCmds := []string{"truncate", "mkfs.ext4", "blkid", "dumpe2fs", "mount"}
 	if got := sys.commandNames(); !slices.Equal(got, wantCmds) {
 		t.Fatalf("commands = %v, want %v", got, wantCmds)
 	}
@@ -263,7 +338,7 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("unexpected mkfs.ext4 args: %v", mkfsArgs)
 	}
 
-	mountArgs := sys.cmds[3].Args
+	mountArgs := sys.cmds[4].Args
 	if len(mountArgs) != 6 || mountArgs[0] != "-t" || mountArgs[1] != "ext4" || mountArgs[2] != "-o" || mountArgs[3] != "loop,nosuid,nodev" {
 		t.Fatalf("unexpected mount args: %v", mountArgs)
 	}
@@ -284,7 +359,7 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("owners.json alice = %q, want %q", mirror.Owners["alice"], testAlicePrincipal)
 	}
 
-	// Verify .mount unit content and permissions.
+	// Verify .mount unit content.
 	expectedUnit, err := MountUnitName(receipt.MountTarget)
 	if err != nil {
 		t.Fatalf("MountUnitName: %v", err)
@@ -313,7 +388,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 		t.Fatalf("daemonReloads = %d, want 1", sys.daemonReloads)
 	}
 
-	// Second EnsureVolume call for same owner must be idempotent (no truncate/mkfs.ext4/mount/daemon-reload).
+	// Second EnsureVolume call for same owner must be idempotent (no truncate/mkfs.ext4/mount/daemon-reload),
+	// while verifying image geometry and existing mount loop identity.
 	sys.cmds = nil
 	reconciled, err := mgr.EnsureVolume(ctx, req)
 	if err != nil {
@@ -325,8 +401,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	if !reconciled.Mounted || reconciled.FSUUID != testUUIDAlice {
 		t.Fatalf("unexpected reconciled receipt: %+v", reconciled)
 	}
-	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid"}) {
-		t.Fatalf("reconcile commands = %v, want [blkid]", got)
+	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "losetup", "blkid"}) {
+		t.Fatalf("reconcile commands = %v, want [blkid dumpe2fs losetup blkid]", got)
 	}
 	if sys.daemonReloads != 1 {
 		t.Fatalf("reconcile triggered unexpected daemon-reload: %d", sys.daemonReloads)
@@ -342,8 +418,8 @@ func TestEnsureVolumeCreateAndIdempotentReconcile(t *testing.T) {
 	if remounted.Created || !remounted.Mounted {
 		t.Fatalf("unexpected remount receipt: %+v", remounted)
 	}
-	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "mount"}) {
-		t.Fatalf("remount commands = %v, want [blkid mount]", got)
+	if got := sys.commandNames(); !slices.Equal(got, []string{"blkid", "dumpe2fs", "mount"}) {
+		t.Fatalf("remount commands = %v, want [blkid dumpe2fs mount]", got)
 	}
 }
 
@@ -384,7 +460,7 @@ func TestEnsureVolumePreservesOtherOwnersInMirror(t *testing.T) {
 	}
 }
 
-func TestEnsureVolumeOwnershipConflictFailsClosed(t *testing.T) {
+func TestEnsureVolumeOwnershipConflictAndPathBindingFailClosed(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	dataRoot := filepath.Join(root, "data")
@@ -429,6 +505,59 @@ func TestEnsureVolumeOwnershipConflictFailsClosed(t *testing.T) {
 	mirror, err := db.ReadOwnersMirror(ownersPath)
 	if err != nil || mirror.Owners["alice"] != testAlicePrincipal {
 		t.Fatalf("owners.json mutated on conflict: %+v err=%v", mirror, err)
+	}
+
+	// F-005 regression: Alice (valid owner of "alice") cannot pass Bob's ImagePath or MountTarget,
+	// nor paths escaping DataRoot.
+	outsideRoot := t.TempDir()
+	bindingCases := []struct {
+		name   string
+		mutate func(*VolumeRequest)
+	}{
+		{
+			name: "foreign sandbox image path",
+			mutate: func(r *VolumeRequest) {
+				r.ImagePath = filepath.Join(dataRoot, "anvil-bench", "volumes", "bob.ext4")
+			},
+		},
+		{
+			name: "image path outside data_root",
+			mutate: func(r *VolumeRequest) {
+				r.ImagePath = filepath.Join(outsideRoot, "alice.ext4")
+			},
+		},
+		{
+			name: "foreign sandbox mount target",
+			mutate: func(r *VolumeRequest) {
+				r.MountTarget = filepath.Join(dataRoot, "anvil-bench", "mounts", "bob")
+			},
+		},
+		{
+			name: "mount target outside data_root",
+			mutate: func(r *VolumeRequest) {
+				r.MountTarget = filepath.Join(outsideRoot, "alice")
+			},
+		},
+	}
+
+	for _, tc := range bindingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sys.cmds = nil
+			req := VolumeRequest{
+				SandboxID:      "alice",
+				OwnerPrincipal: testAlicePrincipal,
+				DataRoot:       dataRoot,
+				OwnersPath:     ownersPath,
+			}
+			tc.mutate(&req)
+			_, err := mgr.EnsureVolume(ctx, req)
+			if !errors.Is(err, ErrOwnershipConflict) {
+				t.Fatalf("%s: err = %v, want ErrOwnershipConflict", tc.name, err)
+			}
+			if len(sys.cmds) != 0 {
+				t.Fatalf("%s executed commands: %v", tc.name, sys.cmds)
+			}
+		})
 	}
 }
 
@@ -549,7 +678,7 @@ func TestEnsureVolumeFreeSpaceFloor(t *testing.T) {
 	}
 }
 
-func TestEnsureVolumeMountOptionsHardening(t *testing.T) {
+func TestEnsureVolumeMountOptionsAndExistingMountIdentityHardening(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	dataRoot := filepath.Join(root, "data")
@@ -584,19 +713,22 @@ func TestEnsureVolumeMountOptionsHardening(t *testing.T) {
 		}
 	}
 
-	// Existing mount missing nosuid or nodev must fail closed.
+	// Seed valid volume and mount for alice.
 	sys := newFakeSystemOps()
 	mgr := NewManager(sys)
-	rec, err := mgr.EnsureVolume(ctx, VolumeRequest{
+	req := VolumeRequest{
 		SandboxID:      "alice",
 		OwnerPrincipal: testAlicePrincipal,
 		DataRoot:       dataRoot,
 		OwnersPath:     ownersPath,
-	})
+	}
+	rec, err := mgr.EnsureVolume(ctx, req)
 	if err != nil {
 		t.Fatalf("seed EnsureVolume: %v", err)
 	}
+	goodMount := sys.mounted[rec.MountTarget]
 
+	// Existing mount missing nosuid or nodev must fail closed.
 	for _, insecureActive := range []string{
 		"rw,relatime",
 		"rw,nosuid,relatime",
@@ -604,16 +736,109 @@ func TestEnsureVolumeMountOptionsHardening(t *testing.T) {
 		"rw,nosuid,nodev,suid",
 		"rw,nosuid,nodev,dev",
 	} {
-		sys.mounted[rec.MountTarget] = insecureActive
-		_, err := mgr.EnsureVolume(ctx, VolumeRequest{
-			SandboxID:      "alice",
-			OwnerPrincipal: testAlicePrincipal,
-			DataRoot:       dataRoot,
-			OwnersPath:     ownersPath,
-		})
+		bad := goodMount
+		bad.Options = insecureActive
+		sys.mounted[rec.MountTarget] = bad
+		_, err := mgr.EnsureVolume(ctx, req)
 		if !errors.Is(err, ErrMountOptionsInvalid) {
 			t.Fatalf("active mount %q: err = %v, want ErrMountOptionsInvalid", insecureActive, err)
 		}
+	}
+
+	// F-001 regressions: existing mount with valid nosuid,nodev MUST still verify fstype == ext4
+	// and backing loop device identity (BACK-FILE == ImagePath and UUID == fsUUID).
+	t.Run("reject non-ext4 fstype (tmpfs) at mount target", func(t *testing.T) {
+		sys.mounted[rec.MountTarget] = MountInfo{
+			Mounted: true,
+			FSType:  "tmpfs",
+			Source:  "tmpfs",
+			Options: "rw,nosuid,nodev,relatime",
+		}
+		if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+			t.Fatalf("tmpfs mount err = %v, want ErrVolumeFormatMismatch", err)
+		}
+	})
+
+	t.Run("reject non-loop block device at mount target", func(t *testing.T) {
+		sys.mounted[rec.MountTarget] = MountInfo{
+			Mounted: true,
+			FSType:  "ext4",
+			Source:  "/dev/sda1",
+			Options: "rw,nosuid,nodev,relatime",
+		}
+		if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+			t.Fatalf("non-loop mount err = %v, want ErrVolumeFormatMismatch", err)
+		}
+	})
+
+	t.Run("reject loop device backing a different sandbox image", func(t *testing.T) {
+		sys.loopBackFile["/dev/loop9"] = filepath.Join(dataRoot, "anvil-bench", "volumes", "bob.ext4")
+		sys.blkidByPath["/dev/loop9"] = "TYPE=ext4\nUUID=" + testUUIDAlice + "\n"
+		sys.mounted[rec.MountTarget] = MountInfo{
+			Mounted: true,
+			FSType:  "ext4",
+			Source:  "/dev/loop9",
+			Options: "rw,nosuid,nodev,relatime",
+		}
+		if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+			t.Fatalf("foreign loop BACK-FILE err = %v, want ErrVolumeFormatMismatch", err)
+		}
+	})
+
+	t.Run("reject loop device whose probed UUID disagrees with image UUID", func(t *testing.T) {
+		sys.loopBackFile["/dev/loop10"] = rec.ImagePath
+		sys.blkidByPath["/dev/loop10"] = "TYPE=ext4\nUUID=" + testUUIDBob + "\n"
+		sys.mounted[rec.MountTarget] = MountInfo{
+			Mounted: true,
+			FSType:  "ext4",
+			Source:  "/dev/loop10",
+			Options: "rw,nosuid,nodev,relatime",
+		}
+		if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+			t.Fatalf("mismatched loop UUID err = %v, want ErrVolumeFormatMismatch", err)
+		}
+	})
+}
+
+func TestEnsureVolumeReconcileVerifiesSizeAndInodeGeometry(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
+	ownersPath := filepath.Join(root, "owners.json")
+
+	sys := newFakeSystemOps()
+	mgr := NewManager(sys)
+	req := VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+	}
+
+	rec, err := mgr.EnsureVolume(ctx, req)
+	if err != nil {
+		t.Fatalf("seed EnsureVolume: %v", err)
+	}
+
+	// F-004: mismatched ext4 inode count fails closed.
+	sys.dumpe2fsByPath[rec.ImagePath] = formatFakeDumpe2fs(65536, DefaultVolumeSizeBytes)
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("inode mismatch err = %v, want ErrVolumeFormatMismatch", err)
+	}
+
+	// F-004: mismatched ext4 superblock block geometry fails closed.
+	sys.dumpe2fsByPath[rec.ImagePath] = formatFakeDumpe2fs(DefaultVolumeInodeLimit, MinVolumeSizeBytes)
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("geometry size mismatch err = %v, want ErrVolumeFormatMismatch", err)
+	}
+	delete(sys.dumpe2fsByPath, rec.ImagePath)
+
+	// F-004: truncated actual backing file size fails closed.
+	if err := os.Truncate(rec.ImagePath, MinVolumeSizeBytes); err != nil {
+		t.Fatalf("truncate image: %v", err)
+	}
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("file size mismatch err = %v, want ErrVolumeFormatMismatch", err)
 	}
 }
 
@@ -714,7 +939,7 @@ func TestEnsureVolumeRejectsSymlinksAndInvalidInputs(t *testing.T) {
 	}
 }
 
-func TestEnsureVolumeFormatMismatchAndRollback(t *testing.T) {
+func TestEnsureVolumeRollbackAndUnitOwnershipSafety(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("non-ext4 filesystem rejected", func(t *testing.T) {
@@ -742,12 +967,17 @@ func TestEnsureVolumeFormatMismatchAndRollback(t *testing.T) {
 		root := t.TempDir()
 		ownersPath := filepath.Join(root, "owners.json")
 		sys := newFakeSystemOps()
-		sys.cmdHandler = func(name string, args []string) ([]byte, error) {
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
 			switch name {
-			case "truncate", "mkfs.ext4":
+			case "truncate":
+				size, _ := strconv.ParseInt(args[1], 10, 64)
+				return nil, os.Truncate(args[2], size)
+			case "mkfs.ext4":
 				return nil, nil
 			case "blkid":
 				return []byte("TYPE=ext4\nUUID=" + testUUIDAlice + "\n"), nil
+			case "dumpe2fs":
+				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
 			case "mount":
 				return nil, errors.New("mount failed: loop busy")
 			default:
@@ -774,13 +1004,33 @@ func TestEnsureVolumeFormatMismatchAndRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("daemon-reload failure rolls back fresh mount, unit, and image", func(t *testing.T) {
+	t.Run("F-002: rollback preserves live mounted image when umount fails", func(t *testing.T) {
 		root := t.TempDir()
 		ownersPath := filepath.Join(root, "owners.json")
 		unitsDir := filepath.Join(root, "systemd")
 		dataRoot := filepath.Join(root, "data")
 		sys := newFakeSystemOps()
 		sys.daemonErr = errors.New("systemd unreachable")
+		sys.cmdHandler = func(_ context.Context, name string, args []string) ([]byte, error) {
+			switch name {
+			case "truncate":
+				size, _ := strconv.ParseInt(args[1], 10, 64)
+				return nil, os.Truncate(args[2], size)
+			case "mkfs.ext4":
+				return nil, nil
+			case "blkid":
+				return []byte("TYPE=ext4\nUUID=" + testUUIDAlice + "\n"), nil
+			case "dumpe2fs":
+				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
+			case "mount":
+				sys.mounted[args[5]] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+				return nil, nil
+			case "umount":
+				return nil, errors.New("target is busy")
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s", name)
+			}
+		}
 		mgr := NewManager(sys)
 
 		_, err := mgr.EnsureVolume(ctx, VolumeRequest{
@@ -790,23 +1040,158 @@ func TestEnsureVolumeFormatMismatchAndRollback(t *testing.T) {
 			OwnersPath:     ownersPath,
 			UnitsDir:       unitsDir,
 		})
-		if err == nil {
-			t.Fatal("expected daemon-reload error, got nil")
+		if err == nil || !strings.Contains(err.Error(), "target is busy") {
+			t.Fatalf("expected joined umount error, got %v", err)
 		}
-		if !slices.Contains(sys.commandNames(), "umount") {
-			t.Fatalf("expected rollback umount command, got %v", sys.commandNames())
+		// Backing image MUST NOT be unlinked while mount target is still mounted!
+		imgPath := filepath.Join(dataRoot, "anvil-bench", "volumes", "alice.ext4")
+		if _, statErr := os.Lstat(imgPath); statErr != nil {
+			t.Fatalf("live mounted image %q must be preserved when umount fails, statErr=%v", imgPath, statErr)
+		}
+	})
+
+	t.Run("F-002: rollback runs umount with non-canceled context when caller cancels mid-flight", func(t *testing.T) {
+		root := t.TempDir()
+		ownersPath := filepath.Join(root, "owners.json")
+		unitsDir := filepath.Join(root, "systemd")
+		dataRoot := filepath.Join(root, "data")
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		sys := newFakeSystemOps()
+		umountSawActiveCtx := false
+		sys.cmdHandler = func(c context.Context, name string, args []string) ([]byte, error) {
+			switch name {
+			case "truncate":
+				size, _ := strconv.ParseInt(args[1], 10, 64)
+				return nil, os.Truncate(args[2], size)
+			case "mkfs.ext4":
+				return nil, nil
+			case "blkid":
+				return []byte("TYPE=ext4\nUUID=" + testUUIDAlice + "\n"), nil
+			case "dumpe2fs":
+				return []byte(formatFakeDumpe2fs(DefaultVolumeInodeLimit, DefaultVolumeSizeBytes)), nil
+			case "mount":
+				sys.mounted[args[5]] = MountInfo{Mounted: true, FSType: "ext4", Source: "/dev/loop0", Options: "rw,nosuid,nodev"}
+				// Cancel caller context immediately after mount so DaemonReload fails due to cancellation.
+				cancel()
+				return nil, nil
+			case "umount":
+				if c.Err() == nil {
+					umountSawActiveCtx = true
+				}
+				delete(sys.mounted, args[0])
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s", name)
+			}
+		}
+		mgr := NewManager(sys)
+
+		_, err := mgr.EnsureVolume(cancelCtx, VolumeRequest{
+			SandboxID:      "alice",
+			OwnerPrincipal: testAlicePrincipal,
+			DataRoot:       dataRoot,
+			OwnersPath:     ownersPath,
+			UnitsDir:       unitsDir,
+		})
+		if err == nil {
+			t.Fatal("expected cancellation error, got nil")
+		}
+		if !umountSawActiveCtx {
+			t.Fatal("rollback umount must run with a non-canceled cleanup context")
 		}
 		imgPath := filepath.Join(dataRoot, "anvil-bench", "volumes", "alice.ext4")
 		if _, statErr := os.Lstat(imgPath); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("daemon-reload failure must remove fresh image %q, statErr=%v", imgPath, statErr)
+			t.Fatalf("after successful rollback umount, fresh image %q should be removed, statErr=%v", imgPath, statErr)
 		}
+	})
+
+	t.Run("F-006: ensureMountUnit refuses to overwrite unmanaged unit file", func(t *testing.T) {
+		root := t.TempDir()
+		ownersPath := filepath.Join(root, "owners.json")
+		unitsDir := filepath.Join(root, "systemd")
+		dataRoot := filepath.Join(root, "data")
+		if err := os.MkdirAll(unitsDir, 0o755); err != nil {
+			t.Fatalf("mkdir unitsDir: %v", err)
+		}
+
 		mountTarget := filepath.Join(dataRoot, "anvil-bench", "mounts", "alice")
-		expectedUnit, _ := MountUnitName(mountTarget)
-		if _, statErr := os.Lstat(filepath.Join(unitsDir, expectedUnit)); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("daemon-reload failure must remove fresh mount unit %q, statErr=%v", expectedUnit, statErr)
+		unitName, _ := MountUnitName(mountTarget)
+		unitPath := filepath.Join(unitsDir, unitName)
+		operatorUnit := "[Unit]\nDescription=Operator custom mount\n[Mount]\nWhat=/dev/sdb1\nWhere=" + mountTarget + "\nType=ext4\n"
+		if err := os.WriteFile(unitPath, []byte(operatorUnit), 0o644); err != nil {
+			t.Fatalf("write unmanaged unit: %v", err)
 		}
-		if _, statErr := os.Lstat(ownersPath); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("daemon-reload failure must not write owners.json, statErr=%v", statErr)
+
+		sys := newFakeSystemOps()
+		mgr := NewManager(sys)
+		_, err := mgr.EnsureVolume(ctx, VolumeRequest{
+			SandboxID:      "alice",
+			OwnerPrincipal: testAlicePrincipal,
+			DataRoot:       dataRoot,
+			OwnersPath:     ownersPath,
+			UnitsDir:       unitsDir,
+		})
+		if !errors.Is(err, ErrOwnershipConflict) {
+			t.Fatalf("overwrite unmanaged unit err = %v, want ErrOwnershipConflict", err)
+		}
+		got, readErr := os.ReadFile(unitPath)
+		if readErr != nil || string(got) != operatorUnit {
+			t.Fatalf("unmanaged unit must remain untouched: got=%q err=%v", string(got), readErr)
+		}
+	})
+
+	t.Run("F-006: reconcile restores prior unit on DaemonReload failure so retry still reloads", func(t *testing.T) {
+		root := t.TempDir()
+		ownersPath := filepath.Join(root, "owners.json")
+		unitsDir := filepath.Join(root, "systemd")
+		dataRoot := filepath.Join(root, "data")
+
+		sys := newFakeSystemOps()
+		mgr := NewManager(sys)
+		req := VolumeRequest{
+			SandboxID:      "alice",
+			OwnerPrincipal: testAlicePrincipal,
+			DataRoot:       dataRoot,
+			OwnersPath:     ownersPath,
+			UnitsDir:       unitsDir,
+		}
+		rec, err := mgr.EnsureVolume(ctx, req)
+		if err != nil {
+			t.Fatalf("seed EnsureVolume: %v", err)
+		}
+		unitPath := filepath.Join(unitsDir, rec.UnitName)
+		priorUnit, err := os.ReadFile(unitPath)
+		if err != nil {
+			t.Fatalf("read initial unit: %v", err)
+		}
+
+		// Reconcile with updated MountOptions while DaemonReload fails -> prior unit must be restored.
+		updatedReq := req
+		updatedReq.MountOptions = "loop,nosuid,nodev,noatime"
+		sys.daemonErr = errors.New("systemd busy")
+		if _, err := mgr.EnsureVolume(ctx, updatedReq); err == nil {
+			t.Fatal("expected daemon-reload error on unit update, got nil")
+		}
+		afterFail, err := os.ReadFile(unitPath)
+		if err != nil || string(afterFail) != string(priorUnit) {
+			t.Fatalf("unit must be restored to prior content after DaemonReload failure")
+		}
+
+		// Retry once systemd recovers -> must write new unit AND invoke DaemonReload!
+		sys.daemonErr = nil
+		reloadsBefore := sys.daemonReloads
+		if _, err := mgr.EnsureVolume(ctx, updatedReq); err != nil {
+			t.Fatalf("retry EnsureVolume after DaemonReload recovery failed: %v", err)
+		}
+		if sys.daemonReloads != reloadsBefore+1 {
+			t.Fatalf("daemonReloads = %d, want %d after retry", sys.daemonReloads, reloadsBefore+1)
+		}
+		finalUnit, err := os.ReadFile(unitPath)
+		if err != nil || !strings.Contains(string(finalUnit), "Options=loop,nosuid,nodev,noatime") {
+			t.Fatalf("updated unit missing new options: %q err=%v", string(finalUnit), err)
 		}
 	})
 }
@@ -892,15 +1277,15 @@ func TestPruneRetiredMountsMatrix(t *testing.T) {
 
 	// 10. Ambiguous unit with mismatched X-Anvil-Bench-Sandbox-ID -> KEEP fail-closed.
 	ambiguousMismatch := "anvil-bench-mismatch.mount"
-	writeUnit(ambiguousMismatch, `[Unit]
+	writeUnit(ambiguousMismatch, fmt.Sprintf(`[Unit]
 X-Anvil-Bench-Managed=true
 X-Anvil-Bench-Sandbox-ID=someone-else
 [Mount]
-What=/data/anvil-bench/volumes/mismatch.ext4
-Where=/data/anvil-bench/mounts/mismatch
+What=%s
+Where=%s
 Type=ext4
 Options=loop,nosuid,nodev
-`)
+`, filepath.Join(root, "data", "anvil-bench", "volumes", "mismatch.ext4"), filepath.Join(root, "data", "anvil-bench", "mounts", "mismatch")))
 
 	// 11. Ambiguous path-escaped unit whose Where= disagrees with filename -> KEEP fail-closed.
 	ambiguousWhere := `data-anvil\x2dbench-mounts-wrongwhere.mount`
@@ -930,10 +1315,37 @@ Type=ext4
 Options=loop,nosuid,nodev
 `, filepath.Join(root, "data", "anvil-bench", "volumes", "symwhere.ext4"), filepath.Join(symMountTarget, "symwhere")))
 
+	// 13. F-003 regression: unit matching naming convention WITHOUT X-Anvil-Bench-Managed header -> KEEP fail-closed.
+	missingManagedHeader := "anvil-bench-noheader.mount"
+	writeUnit(missingManagedHeader, fmt.Sprintf(`[Unit]
+Description=Handcrafted mount lacking managed header
+[Mount]
+What=%s
+Where=%s
+Type=ext4
+Options=loop,nosuid,nodev
+`, filepath.Join(root, "data", "anvil-bench", "volumes", "noheader.ext4"), filepath.Join(root, "data", "anvil-bench", "mounts", "noheader")))
+
+	// 14. F-003 regression: unit with X-Anvil-Bench-Managed=true but MISSING X-Anvil-Bench-Sandbox-ID -> KEEP fail-closed.
+	missingSandboxHeader := "anvil-bench-nosandboxid.mount"
+	writeUnit(missingSandboxHeader, fmt.Sprintf(`[Unit]
+X-Anvil-Bench-Managed=true
+[Mount]
+What=%s
+Where=%s
+Type=ext4
+Options=loop,nosuid,nodev
+`, filepath.Join(root, "data", "anvil-bench", "volumes", "nosandboxid.ext4"), filepath.Join(root, "data", "anvil-bench", "mounts", "nosandboxid")))
+
 	sys := newFakeSystemOps()
 	sys.unitStates[systemdActiveUnit] = "active"
 	sys.unitStates[systemdFailedUnit] = "failed"
-	sys.mounted[stillMountedWhere] = "rw,nosuid,nodev,relatime"
+	sys.mounted[stillMountedWhere] = MountInfo{
+		Mounted: true,
+		FSType:  "ext4",
+		Source:  "/dev/loop5",
+		Options: "rw,nosuid,nodev,relatime",
+	}
 
 	mgr := NewManager(sys)
 	res, err := mgr.PruneRetiredMounts(ctx, unitsDir, []string{"alice"})
@@ -957,7 +1369,7 @@ Options=loop,nosuid,nodev
 		}
 	}
 
-	// Verify every non-retired, unmanaged, symlinked, or ambiguous file survived intact.
+	// Verify every non-retired, unmanaged, symlinked, header-lacking, or ambiguous file survived intact.
 	mustSurvive := []string{
 		activeUnit,
 		systemdActiveUnit,
@@ -969,6 +1381,8 @@ Options=loop,nosuid,nodev
 		ambiguousMismatch,
 		ambiguousWhere,
 		ambiguousSymWhere,
+		missingManagedHeader,
+		missingSandboxHeader,
 	}
 	for _, keep := range mustSurvive {
 		if _, statErr := os.Lstat(filepath.Join(unitsDir, keep)); statErr != nil {
@@ -1007,6 +1421,12 @@ Options=loop,nosuid,nodev
 	}
 	if skipReasons[ambiguousSymWhere] != "ambiguous_symlink_where" {
 		t.Fatalf("ambiguousSymWhere skip reason = %q, want ambiguous_symlink_where", skipReasons[ambiguousSymWhere])
+	}
+	if skipReasons[missingManagedHeader] != "unmanaged_missing_header" {
+		t.Fatalf("missingManagedHeader skip reason = %q, want unmanaged_missing_header", skipReasons[missingManagedHeader])
+	}
+	if skipReasons[missingSandboxHeader] != "ambiguous_sandbox_id" {
+		t.Fatalf("missingSandboxHeader skip reason = %q, want ambiguous_sandbox_id", skipReasons[missingSandboxHeader])
 	}
 	if skipReasons[unmanagedUnit] != "unmanaged" {
 		t.Fatalf("unmanagedUnit skip reason = %q, want unmanaged", skipReasons[unmanagedUnit])
@@ -1103,39 +1523,39 @@ func TestParseMountinfoExact(t *testing.T) {
 	sample := strings.Join([]string{
 		`22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw`,
 		`35 22 8:2 / /data rw,relatime shared:2 - xfs /dev/sdb1 rw`,
-		`41 35 7:0 / /data/anvil-bench/mounts/alice rw,relatime shared:3 - ext4 /dev/loop0 rw`,
+		`41 35 7:0 / /data/anvil-bench/mounts/alice rw,relatime shared:3 - tmpfs tmpfs rw`,
 		`42 35 7:1 / /data/anvil-bench/mounts/alice rw,nosuid,nodev,relatime shared:4 - ext4 /dev/loop1 rw`,
 		`43 35 7:2 / /data/with\040space/mounts/bob rw,nosuid,nodev shared:5 - ext4 /dev/loop2 rw`,
 	}, "\n") + "\n"
 
 	// Parent /data must NOT match unmounted child /data/anvil-bench/mounts/charlie.
-	mounted, opts, err := parseMountinfoExact(strings.NewReader(sample), "/data/anvil-bench/mounts/charlie")
+	info, err := parseMountinfoExact(strings.NewReader(sample), "/data/anvil-bench/mounts/charlie")
 	if err != nil {
 		t.Fatalf("parseMountinfoExact charlie: %v", err)
 	}
-	if mounted || opts != "" {
-		t.Fatalf("charlie mounted=%v opts=%q, want false/empty", mounted, opts)
+	if info.Mounted || info.Options != "" || info.FSType != "" || info.Source != "" {
+		t.Fatalf("charlie info=%+v, want empty unmounted", info)
 	}
 
-	// Stacked overmount on alice returns topmost (latest) entry with nosuid,nodev.
-	mounted, opts, err = parseMountinfoExact(strings.NewReader(sample), "/data/anvil-bench/mounts/alice")
+	// Stacked overmount on alice returns topmost (latest) entry with fstype, source, and nosuid,nodev.
+	info, err = parseMountinfoExact(strings.NewReader(sample), "/data/anvil-bench/mounts/alice")
 	if err != nil {
 		t.Fatalf("parseMountinfoExact alice: %v", err)
 	}
-	if !mounted || opts != "rw,nosuid,nodev,relatime" {
-		t.Fatalf("alice mounted=%v opts=%q, want true / rw,nosuid,nodev,relatime", mounted, opts)
+	if !info.Mounted || info.FSType != "ext4" || info.Source != "/dev/loop1" || info.Options != "rw,nosuid,nodev,relatime" {
+		t.Fatalf("alice info = %+v, want Mounted=true FSType=ext4 Source=/dev/loop1 Options=rw,nosuid,nodev,relatime", info)
 	}
-	if err := ValidateActiveMountOptions(opts); err != nil {
-		t.Fatalf("ValidateActiveMountOptions(%q): %v", opts, err)
+	if err := ValidateActiveMountOptions(info.Options); err != nil {
+		t.Fatalf("ValidateActiveMountOptions(%q): %v", info.Options, err)
 	}
 
 	// Escaped space path matches cleanly.
-	mounted, opts, err = parseMountinfoExact(strings.NewReader(sample), "/data/with space/mounts/bob")
+	info, err = parseMountinfoExact(strings.NewReader(sample), "/data/with space/mounts/bob")
 	if err != nil {
 		t.Fatalf("parseMountinfoExact bob: %v", err)
 	}
-	if !mounted || opts != "rw,nosuid,nodev" {
-		t.Fatalf("bob mounted=%v opts=%q, want true / rw,nosuid,nodev", mounted, opts)
+	if !info.Mounted || info.FSType != "ext4" || info.Source != "/dev/loop2" || info.Options != "rw,nosuid,nodev" {
+		t.Fatalf("bob info = %+v, want Mounted=true FSType=ext4 Source=/dev/loop2 Options=rw,nosuid,nodev", info)
 	}
 }
 
