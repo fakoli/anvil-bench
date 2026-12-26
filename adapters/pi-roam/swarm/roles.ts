@@ -751,7 +751,14 @@ export function buildPrdBoardId(projectId: string, prdId: string): string {
   const suffix = `~${digest}`;
   const prefixLen = MAX_BOARD_ID_LEN - suffix.length;
   const hashedBody = `prd-h:${encodedProject}:${encodedPrd}`;
-  return `${hashedBody.slice(0, prefixLen)}${suffix}`;
+  let prefix = hashedBody.slice(0, prefixLen);
+  if (prefix.length > 0) {
+    const lastCodeUnit = prefix.charCodeAt(prefix.length - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      prefix = prefix.slice(0, -1);
+    }
+  }
+  return `${prefix}${suffix}`;
 }
 
 /**
@@ -1083,17 +1090,6 @@ export class RoleInheritanceRegistry {
         meteredOptIn: input.meteredOptIn,
       },
     );
-
-    const modelToValidate =
-      input.model !== undefined
-        ? input.model
-        : resolved.role.model ?? policy.defaultModel;
-    if (modelToValidate !== null) {
-      assertModelAllowed(modelToValidate, policy, {
-        budget: effectiveBudget,
-        meteredOptIn: effectiveMeteredOptIn,
-      });
-    }
 
     const hireInput: HireMemberInput = {
       ...input,

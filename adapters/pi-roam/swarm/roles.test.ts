@@ -712,6 +712,16 @@ describe("roles.ts — R2 review regressions (F001, F002)", () => {
     assert.ok(literalId.startsWith("prd:"));
     assert.ok(literalId.includes("%7E"));
     assert.notEqual(shortened, literalId);
+
+    // R3-F002: truncation landing mid-surrogate pair must trim trailing high surrogate
+    // prefixLen = 103; "prd-h:" (6) + 64 ("p") + ":" (1) = 71; 31 ASCII + 1 astral emoji (2 code units)
+    // places high surrogate at index 102 (last code unit of slice(0, 103)) and low surrogate at 103.
+    const unicodePrd = `${"q".repeat(31)}🚀${"z".repeat(30)}`;
+    const unicodeBoardId = buildPrdBoardId("p".repeat(64), unicodePrd);
+    assert.ok(unicodeBoardId.startsWith("prd-h:"));
+    assert.ok(unicodeBoardId.length <= 128);
+    assert.equal(unicodeBoardId.isWellFormed(), true);
+    assert.doesNotThrow(() => encodeURIComponent(unicodeBoardId));
   });
 
   it("R2-F002: hireInheritedMember falls back to policy.defaultModel and validates budget when resolved role.model is null", () => {
