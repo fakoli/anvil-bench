@@ -528,9 +528,11 @@ func TestPlanCloudflareManagedHostsOutsideZoneFailsClosed(t *testing.T) {
 	}
 }
 
-// Regression test for F2: orphan retirement must preserve unrelated path-scoped rules.
+// Regression test for F2 (r1 & r2): orphan retirement preserves path-scoped rules
+// AND keeps the host's CNAME record when a path-scoped ingress rule survives.
 func TestPlanCloudflareRetireOrphansPreservesPathScopedRules(t *testing.T) {
 	m := sampleCloudflareManifest()
+	tunnelTarget := m.Edge.Cloudflare.TunnelID + CloudflareTunnelDomainSuffix
 	current := CloudflareState{
 		ManagedHosts: []string{"legacy.example.test"},
 		Ingress: []CloudflareIngressRule{
@@ -549,6 +551,9 @@ func TestPlanCloudflareRetireOrphansPreservesPathScopedRules(t *testing.T) {
 				},
 			},
 			{Service: DefaultCloudflareCatchAllService},
+		},
+		DNSRecords: []CloudflareDNSRecord{
+			{Type: "CNAME", Name: "legacy.example.test", Content: tunnelTarget, Proxied: true},
 		},
 	}
 
@@ -573,6 +578,18 @@ func TestPlanCloudflareRetireOrphansPreservesPathScopedRules(t *testing.T) {
 	}
 	if foundHostWide {
 		t.Fatal("expected host-wide managed orphan rule on legacy.example.test to be retired")
+	}
+	if len(plan.DNSDeletes) != 0 {
+		t.Fatalf("expected CNAME for legacy.example.test NOT to be deleted while path-scoped rule survives, got %+v", plan.DNSDeletes)
+	}
+	var foundLegacyDNS bool
+	for _, rec := range plan.DNSRecords {
+		if strings.EqualFold(rec.Name, "legacy.example.test") {
+			foundLegacyDNS = true
+		}
+	}
+	if !foundLegacyDNS {
+		t.Fatal("expected CNAME for legacy.example.test to remain in DNSRecords while path-scoped rule survives")
 	}
 }
 
@@ -748,5 +765,137 @@ func TestValidateCloudflaredUnitSecurityRejectsMismatchedOrEmptyCreds(t *testing
 				t.Fatalf("expected nil error for %s, got %v", tc.name, err)
 			}
 		})
+	}
+}
+
+// Regression test for r2 F1: preserved path-scoped rules on a desired host stay
+// strictly before its host-wide desired rule even when preceded by a wildcard.
+func TestPlanCloudflarePathScopedRuleStaysBeforeHostWideRuleWithWildcard(t *testing.T) {
+	m := sampleCloudflareManifest()
+	current := CloudflareState{
+		Ingress: []CloudflareIngressRule{
+			{
+				Hostname: "*.other.example.test",
+				Service:  "https://127.0.0.1:24443",
+			},
+			{
+				Hostname: "bench.example.test",
+				Path:     "/status/*",
+				Service:  "http://127.0.0.1:9099",
+			},
+			{
+				Hostname: "bench.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      false,
+					OriginServerName: "bench.example.test",
+				},
+			},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+	}
+
+	plan, err := PlanCloudflare(m, current, CloudflarePlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+
+	pathIdx, hostIdx, wildcardIdx := -1, -1, -1
+	for i, r := range plan.Ingress {
+		switch {
+		case r.Hostname == "bench.example.test" && r.Path == "/status/*":
+			pathIdx = i
+		case r.Hostname == "bench.example.test" && r.Path == "":
+			hostIdx = i
+		case r.Hostname == "*.other.example.test":
+			wildcardIdx = i
+		}
+	}
+	if pathIdx < 0 || hostIdx < 0 || wildcardIdx < 0 {
+		t.Fatalf("expected path, host-wide, and wildcard rules in ingress, got %+v", plan.Ingress)
+	}
+	if !(pathIdx < hostIdx && hostIdx < wildcardIdx) {
+		t.Fatalf("expected path-scoped (%d) < host-wide (%d) < wildcard (%d), got %+v", pathIdx, hostIdx, wildcardIdx, plan.Ingress)
+	}
+}
+
+// Regression test for r2 F3: retained managed orphan rules must use HTTPS loopback services.
+func TestPlanCloudflareRetainedOrphanInsecureServiceFailsClosed(t *testing.T) {
+	cases := []struct {
+		name    string
+		service string
+	}{
+		{name: "cleartext http loopback", service: "http://127.0.0.1:19443"},
+		{name: "non-loopback https", service: "https://10.0.0.5:19443"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sampleCloudflareManifest()
+			current := CloudflareState{
+				ManagedHosts: []string{"legacy.example.test"},
+				Ingress: []CloudflareIngressRule{
+					{
+						Hostname: "legacy.example.test",
+						Service:  tc.service,
+						OriginRequest: &CloudflareOriginRequest{
+							CAPool:           "/etc/anvil-bench/edge/ca.crt",
+							NoTLSVerify:      false,
+							OriginServerName: "legacy.example.test",
+						},
+					},
+					{Service: DefaultCloudflareCatchAllService},
+				},
+			}
+
+			if _, err := PlanCloudflare(m, current, CloudflarePlanOptions{RetireOrphans: false}); err == nil {
+				t.Fatalf("expected error for retained orphan with service %q, got nil", tc.service)
+			}
+		})
+	}
+}
+
+// Regression test for r2 F4: metadata-only stale ManagedHosts entry without ingress/DNS mutation
+// must not report false-positive HasChanges() == true.
+func TestPlanCloudflareMetadataOnlyOrphanHasNoChanges(t *testing.T) {
+	m := sampleCloudflareManifest()
+	tunnelTarget := m.Edge.Cloudflare.TunnelID + CloudflareTunnelDomainSuffix
+
+	current := CloudflareState{
+		ManagedHosts: []string{"auth.example.test", "bench.example.test", "ghost.example.test"},
+		Ingress: []CloudflareIngressRule{
+			{
+				Hostname: "auth.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      false,
+					OriginServerName: "auth.example.test",
+				},
+			},
+			{
+				Hostname: "bench.example.test",
+				Service:  "https://127.0.0.1:19443",
+				OriginRequest: &CloudflareOriginRequest{
+					CAPool:           "/etc/anvil-bench/edge/ca.crt",
+					NoTLSVerify:      false,
+					OriginServerName: "bench.example.test",
+				},
+			},
+			{Service: DefaultCloudflareCatchAllService},
+		},
+		DNSRecords: []CloudflareDNSRecord{
+			{Type: "CNAME", Name: "auth.example.test", Content: tunnelTarget, Proxied: true},
+			{Type: "CNAME", Name: "bench.example.test", Content: tunnelTarget, Proxied: true},
+		},
+	}
+
+	plan, err := PlanCloudflare(m, current, CloudflarePlanOptions{RetireOrphans: true})
+	if err != nil {
+		t.Fatalf("PlanCloudflare failed: %v", err)
+	}
+	if plan.HasChanges() {
+		t.Fatalf("expected HasChanges() == false for metadata-only stale ManagedHosts entry (ingressChanged=%v dnsUpserts=%d dnsDeletes=%d)", plan.IngressChanged, len(plan.DNSUpserts), len(plan.DNSDeletes))
 	}
 }

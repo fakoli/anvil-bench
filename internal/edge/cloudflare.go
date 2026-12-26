@@ -125,9 +125,6 @@ func (p *CloudflarePlan) HasChanges() bool {
 		return false
 	}
 	return p.IngressChanged ||
-		len(p.AddedHosts) > 0 ||
-		len(p.UpdatedHosts) > 0 ||
-		len(p.RetiredHosts) > 0 ||
 		len(p.DNSUpserts) > 0 ||
 		len(p.DNSDeletes) > 0
 }
@@ -357,8 +354,14 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		}
 		if _, isDesired := desiredSet[host]; isDesired {
 			if rule.Path != "" {
-				// Preserve unrelated path-scoped rule on the same host.
-				appendPreserved(cloneIngressRule(rule))
+				// Keep preserved path-scoped rules strictly ahead of their
+				// corresponding host-wide desired rule (never shadowed behind it
+				// in wildcardTail).
+				if !emittedDesired[host] {
+					headRules = append(headRules, cloneIngressRule(rule))
+				} else {
+					appendPreserved(cloneIngressRule(rule))
+				}
 				continue
 			}
 			if _, seen := existingHostRules[host]; !seen {
@@ -379,6 +382,9 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 			}
 			// Host-wide previously managed orphan rule.
 			if !opts.RetireOrphans {
+				if _, err := resolveOriginService("", rule.Service); err != nil {
+					return nil, err
+				}
 				if err := ValidateCloudflareOriginRequest(rule.OriginRequest); err != nil {
 					return nil, err
 				}
@@ -419,6 +425,16 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 	})
 	plan.IngressChanged = !ingressSlicesEqual(current.Ingress, plan.Ingress)
 
+	// Track hostnames that still have at least one surviving ingress rule
+	// (e.g., preserved path-scoped rules) so DNS reconciliation never deletes
+	// CNAME records required by surviving routes.
+	survivingIngressHosts := make(map[string]struct{}, len(plan.Ingress))
+	for _, r := range plan.Ingress {
+		if h := strings.ToLower(strings.TrimSpace(r.Hostname)); h != "" {
+			survivingIngressHosts[h] = struct{}{}
+		}
+	}
+
 	// Plan DNS CNAME records while preserving unrelated records untouched.
 	existingDNSByName := make(map[string]CloudflareDNSRecord)
 	for _, rec := range current.DNSRecords {
@@ -429,7 +445,11 @@ func PlanCloudflare(m *config.Manifest, current CloudflareState, opts Cloudflare
 		}
 		if _, isManaged := managedSet[name]; isManaged && strings.EqualFold(rec.Type, DefaultCloudflareDNSType) {
 			if opts.RetireOrphans {
-				plan.DNSDeletes = append(plan.DNSDeletes, rec)
+				if _, hasSurvivingIngress := survivingIngressHosts[name]; hasSurvivingIngress {
+					plan.DNSRecords = append(plan.DNSRecords, rec)
+				} else {
+					plan.DNSDeletes = append(plan.DNSDeletes, rec)
+				}
 			} else {
 				plan.DNSRetainedOrphans = append(plan.DNSRetainedOrphans, rec)
 				plan.DNSRecords = append(plan.DNSRecords, rec)
