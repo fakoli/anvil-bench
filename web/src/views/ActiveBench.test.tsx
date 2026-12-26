@@ -119,6 +119,18 @@ describe("validateEmbedUrl strict HTTPS origin validation", () => {
       expect(result.valid, `expected ${url} to be rejected`).toBe(false);
     }
   });
+
+  it("fails closed when caller passes empty or all-invalid allowlist (F1)", () => {
+    expect(validateEmbedUrl("https://runtime.bench.example.test/", []).valid).toBe(
+      false
+    );
+    expect(
+      validateEmbedUrl("https://runtime.bench.example.test/", [
+        "http://runtime.bench.example.test",
+        "https://*.bench.example.test",
+      ]).valid
+    ).toBe(false);
+  });
 });
 
 describe("ActiveBench live 6-step SSE provisioning", () => {
@@ -325,6 +337,204 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     expect(errors).toHaveLength(1);
     sub.close();
   });
+
+  it("preserves SSE event: header when JSON payload omits event field (F2)", async () => {
+    const ssePayload = [
+      "id: evt-err-1",
+      "event: provisioning_error",
+      'data: {"sandbox_id":"alice","stage":"starting_sandbox","step":5,"total_steps":6,"message":"Container exited"}',
+      "",
+      "",
+    ].join("\n");
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload));
+        controller.close();
+      },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    );
+
+    const events: BenchEvent[] = [];
+    const controller = new AbortController();
+    const factory = createFetchBenchEventStream(fetchMock as unknown as typeof fetch);
+    const sub = factory({
+      url: "/api/v1/me/bench/events",
+      lastEventId: null,
+      signal: controller.signal,
+      handlers: {
+        onEvent: (evt) => events.push(evt),
+        onError: () => {},
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(events).toHaveLength(1);
+    });
+    expect(events[0].event).toBe("provisioning_error");
+    expect(events[0].message).toBe("Container exited");
+    sub.close();
+  });
+
+  it("keeps exponential backoff across HTTP-200 early EOF when onOpen fires without events (F5)", () => {
+    vi.useFakeTimers();
+
+    const calls: Array<{ handlers: BenchEventStreamHandlers }> = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ handlers }) => {
+      calls.push({ handlers });
+      return { close: vi.fn() };
+    });
+
+    const context = makeContext({
+      bench: makeBench({ status: "cold" }),
+    });
+
+    render(
+      <ActiveBench
+        context={context}
+        sseFactory={factory}
+        reconnectBaseMs={1000}
+        reconnectMaxMs={4000}
+      />
+    );
+
+    expect(calls).toHaveLength(1);
+
+    // Attempt 0: onOpen then immediate EOF -> 1000ms backoff
+    act(() => {
+      calls[0].handlers.onOpen?.();
+      calls[0].handlers.onError(new Error("Early EOF"));
+    });
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(calls).toHaveLength(1);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(calls).toHaveLength(2);
+
+    // Attempt 1: onOpen then immediate EOF -> 2000ms backoff (not reset to 1000ms)
+    act(() => {
+      calls[1].handlers.onOpen?.();
+      calls[1].handlers.onError(new Error("Early EOF"));
+    });
+    act(() => {
+      vi.advanceTimersByTime(1999);
+    });
+    expect(calls).toHaveLength(2);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(calls).toHaveLength(3);
+
+    // Attempt 2: onOpen then immediate EOF -> 4000ms backoff (capped)
+    act(() => {
+      calls[2].handlers.onOpen?.();
+      calls[2].handlers.onError(new Error("Early EOF"));
+    });
+    act(() => {
+      vi.advanceTimersByTime(3999);
+    });
+    expect(calls).toHaveLength(3);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(calls).toHaveLength(4);
+  });
+
+  it("ignores mismatched sandbox_id and malformed total_steps <= 0 SSE events, and preserves SSE state across same-sandbox prop refresh (F3, F6)", () => {
+    vi.useFakeTimers();
+    const calls: Array<{ lastEventId: string | null; handlers: BenchEventStreamHandlers }> = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ lastEventId, handlers }) => {
+      calls.push({ lastEventId, handlers });
+      return { close: vi.fn() };
+    });
+
+    const context = makeContext({
+      bench: makeBench({ status: "provisioning", provisioning_stage: "allocating_sandbox" }),
+    });
+
+    const { rerender } = render(
+      <ActiveBench context={context} sseFactory={factory} reconnectBaseMs={1000} />
+    );
+
+    // Receive valid step 2 for alice
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "alice",
+          stage: "creating_volume",
+          step: 2,
+          total_steps: 6,
+          message: "Volume ready for alice",
+        },
+        "evt-2"
+      );
+    });
+    expect(screen.getByText("Volume ready for alice")).toBeTruthy();
+
+    // Mismatched sandbox_id "bob" with stage "ready" must be ignored
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "bob",
+          stage: "ready",
+          step: 6,
+          total_steps: 6,
+          message: "Bob ready",
+        },
+        "evt-bob"
+      );
+    });
+    expect(screen.queryByTitle(/runtime viewport/i)).toBeNull();
+
+    // Malformed total_steps: 0 must NOT falsely complete provisioning
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "alice",
+          stage: "allocating_sandbox",
+          step: 1,
+          total_steps: 0,
+          message: "Malformed total_steps",
+        },
+        "evt-bad"
+      );
+    });
+    expect(screen.queryByTitle(/runtime viewport/i)).toBeNull();
+
+    // Same-sandbox prop refresh updating provisioning_stage must NOT wipe stageMessages or lastEventId
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          bench: makeBench({
+            status: "provisioning",
+            provisioning_stage: "mounting_toolchains",
+          }),
+        })}
+        sseFactory={factory}
+        reconnectBaseMs={1000}
+      />
+    );
+    expect(screen.getByText("Volume ready for alice")).toBeTruthy();
+
+    act(() => {
+      calls[0].handlers.onError(new Error("Drop"));
+      vi.advanceTimersByTime(1000);
+    });
+    expect(calls[calls.length - 1].lastEventId).toBe("evt-2");
+  });
 });
 
 describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge", () => {
@@ -403,7 +613,26 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
       "Reconnecting"
     );
 
-    // Swap bench runtime dynamically to another adapter
+    // Emit runtime:ready on first adapter, then swap adapter on same sandboxId (F3)
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: mockContentWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "custom-agent",
+              version: "3.4.1",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+    expect(screen.getByTestId("tb-runtime-adapter").textContent).toContain("3.4.1");
+
+    // Swap bench runtime dynamically to another adapter on the SAME sandbox_id
     const swappedContext = makeContext({
       bench: makeBench({
         runtime: {
@@ -432,6 +661,82 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
     expect(screen.getByTestId("tb-runtime-adapter").textContent).toContain(
       "Hermes Next"
     );
+    expect(screen.getByTestId("tb-runtime-adapter").textContent).toContain(
+      "4.1.0"
+    );
+    expect(screen.getByTestId("tb-runtime-adapter").textContent).not.toContain(
+      "custom-agent"
+    );
+  });
+
+  it("queues pendingConversationKey and pendingWorktree until runtime:ready and only calls onOpenConversation when posted (F4)", () => {
+    const context = makeContext({ theme: "light" });
+    const onOpenConversation = vi.fn();
+
+    render(
+      <ActiveBench
+        context={context}
+        onOpenConversation={onOpenConversation}
+        pendingConversationKey="conv-early"
+        pendingWorktree={{ path: "web/src/views", branch: "agent/t503" }}
+      />
+    );
+
+    const iframe = screen.getByTitle("Hermes Runtime runtime viewport") as HTMLIFrameElement;
+    const postMessageSpy = vi.fn();
+    const mockContentWindow = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(iframe, "contentWindow", {
+      value: mockContentWindow,
+      configurable: true,
+    });
+
+    // Neither open-conversation nor focus-worktree should fire before runtime:ready
+    expect(onOpenConversation).not.toHaveBeenCalled();
+    expect(postMessageSpy).not.toHaveBeenCalledWith(
+      { type: "anvil:open-conversation", payload: { conversationKey: "conv-early" } },
+      expect.anything()
+    );
+
+    // Once runtime:ready arrives, queued requests replay with exact targetOrigin
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: mockContentWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "hermes",
+              version: "2.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      { type: "anvil:open-conversation", payload: { conversationKey: "conv-early" } },
+      DEFAULT_RUNTIME_ORIGIN
+    );
+    expect(postMessageSpy).toHaveBeenCalledWith(
+      {
+        type: "anvil:focus-worktree",
+        payload: { path: "web/src/views", branch: "agent/t503" },
+      },
+      DEFAULT_RUNTIME_ORIGIN
+    );
+    expect(onOpenConversation).toHaveBeenCalledWith("conv-early");
+  });
+
+  it("handles partial runtime.ui payload without capabilities without crashing (F7)", () => {
+    const partialBench = makeBench();
+    // Simulate partial backend payload omitting capabilities
+    delete (partialBench.runtime.ui as { capabilities?: unknown }).capabilities;
+
+    render(<ActiveBench context={makeContext({ bench: partialBench })} />);
+    expect(screen.getByTitle("Hermes Runtime runtime viewport")).toBeTruthy();
+    expect(screen.getByTestId("tb-linked-prd").textContent).toContain("None");
   });
 
   it("silently drops foreign origins and mismatched source, and syncs anvil:theme with exact targetOrigin", () => {

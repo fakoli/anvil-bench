@@ -136,7 +136,7 @@ function normalizeAllowedOrigin(raw: string): string | null {
  */
 export function validateEmbedUrl(
   rawUrl: string | undefined | null,
-  allowedOrigins: string[] = [DEFAULT_RUNTIME_ORIGIN]
+  allowedOrigins?: string[]
 ): EmbedUrlValidationResult {
   if (!rawUrl || typeof rawUrl !== "string") {
     return { valid: false, reason: "Runtime embed URL is missing." };
@@ -175,13 +175,18 @@ export function validateEmbedUrl(
     return { valid: false, reason: "Runtime embed URL has an invalid host." };
   }
 
+  const effectiveAllowed =
+    allowedOrigins === undefined ? [DEFAULT_RUNTIME_ORIGIN] : allowedOrigins;
   const normalizedAllowed = new Set(
-    allowedOrigins
+    effectiveAllowed
       .map(normalizeAllowedOrigin)
       .filter((origin): origin is string => origin !== null)
   );
   if (normalizedAllowed.size === 0) {
-    normalizedAllowed.add(DEFAULT_RUNTIME_ORIGIN);
+    return {
+      valid: false,
+      reason: "No valid HTTPS runtime origins are configured.",
+    };
   }
 
   if (!normalizedAllowed.has(parsed.origin)) {
@@ -300,7 +305,10 @@ export function postBridgeMessageToRuntime(
   return true;
 }
 
-export function parseBenchEventPayload(rawData: string): BenchEvent | null {
+export function parseBenchEventPayload(
+  rawData: string,
+  fallbackEvent = "provisioning_progress"
+): BenchEvent | null {
   try {
     const parsed = JSON.parse(rawData) as unknown;
     if (!isPlainObject(parsed)) return null;
@@ -309,20 +317,22 @@ export function parseBenchEventPayload(rawData: string): BenchEvent | null {
       typeof parsed.step !== "number" ||
       !Number.isFinite(parsed.step) ||
       typeof parsed.total_steps !== "number" ||
-      !Number.isFinite(parsed.total_steps)
+      !Number.isFinite(parsed.total_steps) ||
+      parsed.total_steps <= 0
     ) {
       return null;
     }
+    const resolvedEvent =
+      typeof parsed.event === "string" && parsed.event.trim()
+        ? parsed.event.trim()
+        : fallbackEvent.trim() || "provisioning_progress";
     return {
-      event:
-        typeof parsed.event === "string" && parsed.event.trim()
-          ? parsed.event.trim()
-          : "provisioning_progress",
+      event: resolvedEvent,
       sandbox_id:
         typeof parsed.sandbox_id === "string" ? parsed.sandbox_id : "",
       stage: parsed.stage.trim(),
       step: Math.max(0, Math.floor(parsed.step)),
-      total_steps: Math.max(1, Math.floor(parsed.total_steps)),
+      total_steps: Math.floor(parsed.total_steps),
       message: typeof parsed.message === "string" ? parsed.message : "",
     };
   } catch {
@@ -386,11 +396,8 @@ export function createFetchBenchEventStream(
           }
           const rawData = dataLines.join("\n");
           dataLines = [];
-          const evt = parseBenchEventPayload(rawData);
+          const evt = parseBenchEventPayload(rawData, currentEvent);
           if (evt) {
-            if (!evt.event) {
-              evt.event = currentEvent;
-            }
             handlers.onEvent(evt, currentId);
           }
           currentEvent = "provisioning_progress";
@@ -494,7 +501,7 @@ export function ActiveBench({
   onOpenConversation,
   linkedPrd,
   initialDrawerOpen = false,
-  allowedRuntimeOrigins = [DEFAULT_RUNTIME_ORIGIN],
+  allowedRuntimeOrigins,
   sseFactory,
   reconnectBaseMs = DEFAULT_RECONNECT_BASE_MS,
   reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
@@ -543,7 +550,18 @@ export function ActiveBench({
   const benchStatusReady = isReadyStatus(bench?.status);
   const effectiveReady = benchStatusReady || localReady;
 
-  // Reset per-bench transient state when switching active bench
+  // Strict HTTPS origin validation for embedded viewport
+  const embedValidation = useMemo(
+    () => validateEmbedUrl(bench?.runtime?.ui?.embed_url, allowedRuntimeOrigins),
+    [bench?.runtime?.ui?.embed_url, allowedRuntimeOrigins]
+  );
+
+  const expectedRuntimeOrigin = embedValidation.valid
+    ? embedValidation.origin
+    : null;
+  const validatedEmbedUrl = embedValidation.valid ? embedValidation.url : null;
+
+  // Reset provisioning state only when switching to a different sandboxId
   useEffect(() => {
     lastEventIdRef.current = null;
     reconnectAttemptRef.current = 0;
@@ -554,20 +572,24 @@ export function ActiveBench({
     setStreamError(null);
     setNextRetrySeconds(null);
     setElapsedSeconds(0);
+    // Intentionally keyed only on sandboxId so prop refreshes do not wipe SSE state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sandboxId]);
+
+  // Monotonically advance step if prop refreshes report a later provisioning_stage
+  useEffect(() => {
+    const stageStep = resolveStageStep(bench?.provisioning_stage);
+    if (stageStep > 0) {
+      setCurrentStep((prev) => Math.max(prev, stageStep));
+    }
+  }, [bench?.provisioning_stage]);
+
+  // Reset runtime bridge state whenever sandbox, adapter, or embed URL changes
+  useEffect(() => {
     setRuntimeReadyInfo(null);
     setActiveContext(null);
     setConnectionState("connecting");
-  }, [sandboxId, bench?.provisioning_stage]);
-
-  // Strict HTTPS origin validation for embedded viewport
-  const embedValidation = useMemo(
-    () => validateEmbedUrl(bench?.runtime?.ui?.embed_url, allowedRuntimeOrigins),
-    [bench?.runtime?.ui?.embed_url, allowedRuntimeOrigins]
-  );
-
-  const expectedRuntimeOrigin = embedValidation.valid
-    ? embedValidation.origin
-    : null;
+  }, [sandboxId, bench?.runtime?.adapter, validatedEmbedUrl]);
 
   // Resolve active owner label dynamically (supports guest sessions)
   const activeBenchOwner = useMemo(() => {
@@ -628,27 +650,36 @@ export function ActiveBench({
   );
 
   const sendOpenConversation = useCallback(
-    (conversationKey: string) => {
+    (conversationKey: string): boolean => {
       const trimmed = conversationKey.trim();
-      if (!trimmed) return;
-      if (expectedRuntimeOrigin) {
-        postBridgeMessageToRuntime(iframeRef.current, expectedRuntimeOrigin, {
+      if (!trimmed || !expectedRuntimeOrigin) return false;
+      const posted = postBridgeMessageToRuntime(
+        iframeRef.current,
+        expectedRuntimeOrigin,
+        {
           type: "anvil:open-conversation",
           payload: { conversationKey: trimmed },
-        });
+        }
+      );
+      if (posted) {
+        onOpenConversation?.(trimmed);
       }
-      onOpenConversation?.(trimmed);
+      return posted;
     },
     [expectedRuntimeOrigin, onOpenConversation]
   );
 
   const sendFocusWorktree = useCallback(
-    (path: string, branch: string) => {
-      if (!expectedRuntimeOrigin) return;
-      postBridgeMessageToRuntime(iframeRef.current, expectedRuntimeOrigin, {
-        type: "anvil:focus-worktree",
-        payload: { path, branch },
-      });
+    (path: string, branch: string): boolean => {
+      if (!expectedRuntimeOrigin) return false;
+      return postBridgeMessageToRuntime(
+        iframeRef.current,
+        expectedRuntimeOrigin,
+        {
+          type: "anvil:focus-worktree",
+          payload: { path, branch },
+        }
+      );
     },
     [expectedRuntimeOrigin]
   );
@@ -659,27 +690,39 @@ export function ActiveBench({
     sendThemeToRuntime(theme);
   }, [effectiveReady, embedValidation.valid, theme, sendThemeToRuntime]);
 
-  // Forward optional external conversation / worktree deep-link requests
+  // Queue & replay pending conversation / worktree deep-link requests once runtime:ready arrives
   useEffect(() => {
-    if (!effectiveReady || !embedValidation.valid || !pendingConversationKey) {
+    if (
+      !effectiveReady ||
+      !embedValidation.valid ||
+      !runtimeReadyInfo ||
+      !pendingConversationKey
+    ) {
       return;
     }
     sendOpenConversation(pendingConversationKey);
   }, [
     effectiveReady,
     embedValidation.valid,
+    runtimeReadyInfo,
     pendingConversationKey,
     sendOpenConversation,
   ]);
 
   useEffect(() => {
-    if (!effectiveReady || !embedValidation.valid || !pendingWorktree) {
+    if (
+      !effectiveReady ||
+      !embedValidation.valid ||
+      !runtimeReadyInfo ||
+      !pendingWorktree
+    ) {
       return;
     }
     sendFocusWorktree(pendingWorktree.path, pendingWorktree.branch);
   }, [
     effectiveReady,
     embedValidation.valid,
+    runtimeReadyInfo,
     pendingWorktree,
     sendFocusWorktree,
   ]);
@@ -765,12 +808,28 @@ export function ActiveBench({
         handlers: {
           onOpen: () => {
             if (disposed) return;
-            reconnectAttemptRef.current = 0;
             setStreamError(null);
             setNextRetrySeconds(null);
           },
           onEvent: (evt, eventId) => {
             if (disposed) return;
+            if (evt.sandbox_id && evt.sandbox_id !== bench.sandbox_id) {
+              return;
+            }
+
+            const stageLower = evt.stage.toLowerCase();
+            const eventLower = evt.event.toLowerCase();
+            const isErrorEvent =
+              stageLower === "error" || eventLower === "provisioning_error";
+            const isExplicitReady =
+              stageLower === "ready" || eventLower === "bench_ready";
+            const hasValidTotal =
+              Number.isFinite(evt.total_steps) && evt.total_steps > 0;
+
+            if (!isErrorEvent && !isExplicitReady && !hasValidTotal) {
+              return;
+            }
+
             if (eventId) {
               lastEventIdRef.current = eventId;
             }
@@ -780,11 +839,8 @@ export function ActiveBench({
 
             const resolvedStep =
               evt.step > 0 ? evt.step : resolveStageStep(evt.stage);
-            const total = evt.total_steps > 0 ? evt.total_steps : 6;
-            const stageLower = evt.stage.toLowerCase();
-            const eventLower = evt.event.toLowerCase();
 
-            if (stageLower === "error" || eventLower === "provisioning_error") {
+            if (isErrorEvent) {
               setStreamError(
                 evt.message ||
                   "Provisioning reported an error. Retry connection or return to Benches."
@@ -803,9 +859,10 @@ export function ActiveBench({
             }
 
             const isTerminalReady =
-              stageLower === "ready" ||
-              eventLower === "bench_ready" ||
-              resolvedStep >= total;
+              isExplicitReady ||
+              (hasValidTotal &&
+                evt.total_steps >= PROVISIONING_STAGES.length &&
+                resolvedStep >= evt.total_steps);
 
             if (isTerminalReady) {
               setCurrentStep(PROVISIONING_STAGES.length);
@@ -880,7 +937,7 @@ export function ActiveBench({
         : "Provisioning";
     }
     if (!embedValidation.valid) return "Blocked";
-    if (bench.runtime.ui.capabilities.embedded_viewport === false) {
+    if (bench.runtime?.ui?.capabilities?.embedded_viewport === false) {
       return "Headless";
     }
     switch (connectionState) {
@@ -976,7 +1033,7 @@ export function ActiveBench({
         <div className="tb-cell">
           <span className="tb-k">Linked PRD</span>
           <span className="tb-v" data-testid="tb-linked-prd">
-            <span className="tb-v-mono">{linkedPrd ?? "PRD-bench-web-mvp"}</span>
+            <span className="tb-v-mono">{linkedPrd ?? "None"}</span>
             <button
               type="button"
               className="ab-link-btn"
@@ -1142,7 +1199,7 @@ export function ActiveBench({
 
                 <ol className="ab-steps" data-testid="provisioning-steps">
                   {PROVISIONING_STAGES.map((stage) => {
-                    const isDone = currentStep > stage.step || effectiveReady;
+                    const isDone = currentStep > stage.step;
                     const isActive =
                       !isDone &&
                       (currentStep === stage.step ||
@@ -1262,7 +1319,7 @@ export function ActiveBench({
                 </div>
               </div>
             </section>
-          ) : bench.runtime.ui.capabilities.embedded_viewport === false ? (
+          ) : bench.runtime?.ui?.capabilities?.embedded_viewport === false ? (
             <section className="ab-blocked-wrap">
               <div className="ab-blocked-card">
                 <div className="ab-prov-head">
