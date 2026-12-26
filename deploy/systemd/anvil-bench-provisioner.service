@@ -1,0 +1,41 @@
+[Unit]
+Description=Anvil Bench Lifecycle Provisioner and Volume Controller (bench-provisioner)
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# Root-owned only for ext4 loop volume mounts, crash-consistent backups, and
+# 0600 secret custody; drops privileges to runtime UID 1000 for openshell,
+# systemctl --user, and router-key CLI invocations.
+ExecStart=/usr/local/bin/anvil-bench provisioner --config /etc/anvil-bench/manifest.json --socket /run/anvil-bench/provisioner/provision.sock
+Restart=on-failure
+RestartSec=2s
+
+# Control socket directory (provision.sock created 0660 root:bench-proxy).
+RuntimeDirectory=anvil-bench/provisioner
+RuntimeDirectoryMode=0750
+StateDirectory=anvil-bench
+StateDirectoryMode=0750
+
+# Minimal hardening compatible with root ext4 volume mounts and UID 1000
+# privilege drops via setuid/setgid (NoNewPrivileges=true still permits
+# dropping privileges from root without invoking setuid helper binaries).
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

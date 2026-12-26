@@ -1,0 +1,55 @@
+[Unit]
+Description=Anvil Bench HTTP/WebSocket SSO Proxy (bench-proxy)
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bench-proxy
+Group=bench-proxy
+
+# Single compiled binary running under dedicated bench-proxy UID.
+# Reads only 0640 root:bench-proxy proxy secrets under /etc/anvil-bench/proxy/.
+ExecStart=/usr/local/bin/anvil-bench proxy --config /etc/anvil-bench/manifest.json --listen 127.0.0.1:18470
+Restart=on-failure
+RestartSec=2s
+
+# Runtime directory for control.sock (/run/anvil-bench/proxy/control.sock).
+RuntimeDirectory=anvil-bench/proxy
+RuntimeDirectoryMode=0750
+
+# Loopback-only network isolation (fail closed for all non-loopback peers).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Strict privilege and filesystem hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Explicit filesystem allow/deny boundaries.
+ReadOnlyPaths=/etc/anvil-bench/manifest.json /etc/anvil-bench/proxy
+ReadWritePaths=/run/anvil-bench/proxy /run/anvil-bench/provisioner
+InaccessiblePaths=/etc/anvil-bench/api /etc/anvil-bench/provisioner /var/lib/anvil-bench/volumes
+
+[Install]
+WantedBy=multi-user.target
