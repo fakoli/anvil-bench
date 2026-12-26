@@ -24,7 +24,6 @@ import (
 // syntheticCertBundle holds a generated self-signed certificate for bench.example.test.
 type syntheticCertBundle struct {
 	certPEM []byte
-	keyPEM  []byte
 	tlsCert tls.Certificate
 	pool    *x509.CertPool
 }
@@ -81,7 +80,6 @@ func generateSyntheticCert(t *testing.T, cn string, notBefore, notAfter time.Tim
 
 	return syntheticCertBundle{
 		certPEM: certPEM,
-		keyPEM:  keyPEM,
 		tlsCert: tlsCert,
 		pool:    pool,
 	}
@@ -128,6 +126,7 @@ func newLoopbackHTTPServer(t *testing.T, handler http.Handler) *httptest.Server 
 		t.Fatalf("listen 127.0.0.1: %v", err)
 	}
 	srv := httptest.NewUnstartedServer(handler)
+	_ = srv.Listener.Close()
 	srv.Listener = ln
 	srv.Start()
 	return srv
@@ -259,6 +258,42 @@ func TestCloudflareTunnelProbe(t *testing.T) {
 		res := p.Check(context.Background())
 		if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeInvalidConfig {
 			t.Fatalf("got status=%q code=%q, want unhealthy/invalid_config", res.Status, res.ErrorCode)
+		}
+	})
+
+	t.Run("unknown non-empty tunnel status rejected (F002)", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"status":"failed","active_connectors":2}`,
+			`{"status":"maintenance","active_connectors":2}`,
+		} {
+			fixture := filepath.Join(t.TempDir(), "tunnel-unknown.json")
+			if err := os.WriteFile(fixture, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write fixture: %v", err)
+			}
+			p := &CloudflareTunnelProbe{FixturePath: fixture}
+			res := p.Check(context.Background())
+			if res.Status != StatusUnhealthy {
+				t.Fatalf("payload %s: got status=%q (code=%q), want unhealthy", raw, res.Status, res.ErrorCode)
+			}
+		}
+	})
+
+	t.Run("malformed connector array entries rejected (F003)", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"connections":[null]}`,
+			`{"result":{"connections":[null]}}`,
+			`{"connectors":[123]}`,
+			`{"result":{"connectors":[{}]}}`,
+		} {
+			fixture := filepath.Join(t.TempDir(), "tunnel-bad-conns.json")
+			if err := os.WriteFile(fixture, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write fixture: %v", err)
+			}
+			p := &CloudflareTunnelProbe{FixturePath: fixture}
+			res := p.Check(context.Background())
+			if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeMalformedResponse {
+				t.Fatalf("payload %s: got status=%q code=%q, want unhealthy/malformed_response", raw, res.Status, res.ErrorCode)
+			}
 		}
 	})
 }
@@ -401,6 +436,56 @@ func TestCaddyLeafCertProbe(t *testing.T) {
 			t.Fatalf("got status=%q code=%q, want unhealthy/cert_invalid", res.Status, res.ErrorCode)
 		}
 	})
+
+	t.Run("live TLS expired cert reports StatusExpired and exact seconds (F006)", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		bundle := generateSyntheticCert(t, "bench.example.test", now.Add(-48*time.Hour), now.Add(-120*time.Second))
+		addr, cleanup := startSyntheticTLSServer(t, bundle.tlsCert)
+		defer cleanup()
+
+		p := &CaddyLeafCertProbe{
+			Address:    addr,
+			ServerName: "bench.example.test",
+			RootCAs:    bundle.pool,
+			Now:        func() time.Time { return now },
+		}
+		res := p.Check(context.Background())
+		if res.Status != StatusExpired || res.ErrorCode != ErrCodeCertExpired {
+			t.Fatalf("got status=%q code=%q err=%q, want expired/cert_expired", res.Status, res.ErrorCode, res.Error)
+		}
+		if res.SecondsToExpiry == nil || *res.SecondsToExpiry != -120 {
+			t.Fatalf("got seconds_to_expiry %v, want -120", res.SecondsToExpiry)
+		}
+
+		// Without RootCAs, an untrusted expired cert must still fail closed with tls_failed.
+		untrusted := &CaddyLeafCertProbe{
+			Address:    addr,
+			ServerName: "bench.example.test",
+			Now:        func() time.Time { return now },
+		}
+		uRes := untrusted.Check(context.Background())
+		if uRes.Status != StatusUnhealthy || uRes.ErrorCode != ErrCodeTLSFailed {
+			t.Fatalf("untrusted expired cert: got status=%q code=%q, want unhealthy/tls_failed", uRes.Status, uRes.ErrorCode)
+		}
+	})
+
+	t.Run("live TLS future cert reports cert_not_yet_valid (F006)", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		bundle := generateSyntheticCert(t, "bench.example.test", now.Add(2*time.Hour), now.Add(48*time.Hour))
+		addr, cleanup := startSyntheticTLSServer(t, bundle.tlsCert)
+		defer cleanup()
+
+		p := &CaddyLeafCertProbe{
+			Address:    addr,
+			ServerName: "bench.example.test",
+			RootCAs:    bundle.pool,
+			Now:        func() time.Time { return now },
+		}
+		res := p.Check(context.Background())
+		if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeCertNotYetValid {
+			t.Fatalf("got status=%q code=%q err=%q, want unhealthy/cert_not_yet_valid", res.Status, res.ErrorCode, res.Error)
+		}
+	})
 }
 
 func TestConnectGatewayCertProbe(t *testing.T) {
@@ -478,6 +563,31 @@ func TestConnectGatewayCertProbe(t *testing.T) {
 			t.Fatalf("got restart_window %v, want true", res.RestartWindow)
 		}
 	})
+
+	t.Run("live TLS expired 24h cert preserves restart_window and expiry (F006)", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Second)
+		bundle := generateSyntheticCert(t, "connect.example.test", now.Add(-25*time.Hour), now.Add(-300*time.Second))
+		addr, cleanup := startSyntheticTLSServer(t, bundle.tlsCert)
+		defer cleanup()
+
+		p := &ConnectGatewayCertProbe{
+			Address:                addr,
+			ServerName:             "connect.example.test",
+			RootCAs:                bundle.pool,
+			RestartWindowThreshold: 4 * time.Hour,
+			Now:                    func() time.Time { return now },
+		}
+		res := p.Check(context.Background())
+		if res.Status != StatusExpired || res.ErrorCode != ErrCodeCertExpired {
+			t.Fatalf("got status=%q code=%q err=%q, want expired/cert_expired", res.Status, res.ErrorCode, res.Error)
+		}
+		if res.SecondsToExpiry == nil || *res.SecondsToExpiry != -300 {
+			t.Fatalf("got seconds_to_expiry %v, want -300", res.SecondsToExpiry)
+		}
+		if res.RestartWindow == nil || !*res.RestartWindow {
+			t.Fatalf("got restart_window %v, want true", res.RestartWindow)
+		}
+	})
 }
 
 func TestAutheliaProbe(t *testing.T) {
@@ -543,6 +653,47 @@ func TestAutheliaProbe(t *testing.T) {
 		res := p.Check(context.Background())
 		if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeMalformedResponse {
 			t.Fatalf("got status=%q code=%q, want unhealthy/malformed_response", res.Status, res.ErrorCode)
+		}
+	})
+
+	t.Run("empty or null JSON status fails closed (F004)", func(t *testing.T) {
+		for _, body := range []string{`{}`, `null`, `{"status":""}`} {
+			srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			p := &AutheliaProbe{Endpoint: srv.URL + "/api/health"}
+			res := p.Check(context.Background())
+			srv.Close()
+			if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeMalformedResponse {
+				t.Fatalf("body %s: got status=%q code=%q, want unhealthy/malformed_response", body, res.Status, res.ErrorCode)
+			}
+		}
+	})
+
+	t.Run("caller-supplied HTTPClient enforces no-redirect without mutation (F005)", func(t *testing.T) {
+		okSrv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
+		}))
+		defer okSrv.Close()
+
+		redirectSrv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, okSrv.URL+"/api/health", http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		callerClient := &http.Client{}
+		p := &AutheliaProbe{
+			Endpoint:   redirectSrv.URL + "/api/health",
+			HTTPClient: callerClient,
+		}
+		res := p.Check(context.Background())
+		if res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeBadStatus {
+			t.Fatalf("got status=%q code=%q, want unhealthy/bad_status", res.Status, res.ErrorCode)
+		}
+		if callerClient.CheckRedirect != nil {
+			t.Fatalf("caller HTTPClient.CheckRedirect was mutated")
 		}
 	})
 }
@@ -632,6 +783,59 @@ func (p panickingProbe) Name() string           { return p.name }
 func (p panickingProbe) Timeout() time.Duration { return time.Second }
 func (p panickingProbe) Check(context.Context) ProbeResult {
 	panic("synthetic probe panic with SECRET_INTERNAL_STATE")
+}
+
+type panickingNameProbe struct{}
+
+func (panickingNameProbe) Name() string                      { panic("name panic") }
+func (panickingNameProbe) Timeout() time.Duration            { return time.Second }
+func (panickingNameProbe) Check(context.Context) ProbeResult { return ProbeResult{Status: StatusHealthy} }
+
+type panickingTimeoutProbe struct{}
+
+func (panickingTimeoutProbe) Name() string                      { return "timeout-panic-probe" }
+func (panickingTimeoutProbe) Timeout() time.Duration            { panic("timeout panic") }
+func (panickingTimeoutProbe) Check(context.Context) ProbeResult { return ProbeResult{Status: StatusHealthy} }
+
+func TestRunAllMetadataPanicsAndTypedNilIsolation(t *testing.T) {
+	var typedNil *CloudflareTunnelProbe
+	okSrv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"OK"}`))
+	}))
+	defer okSrv.Close()
+
+	report := RunAll(
+		context.Background(),
+		typedNil,
+		panickingNameProbe{},
+		panickingTimeoutProbe{},
+		&AutheliaProbe{Endpoint: okSrv.URL},
+	)
+
+	if report.Status != StatusUnhealthy {
+		t.Fatalf("got aggregate status %q, want unhealthy", report.Status)
+	}
+	if len(report.Probes) != 4 {
+		t.Fatalf("got %d probes, want 4", len(report.Probes))
+	}
+
+	byName := make(map[string]ProbeResult, len(report.Probes))
+	for _, r := range report.Probes {
+		byName[r.Name] = r
+	}
+	if byName["authelia"].Status != StatusHealthy {
+		t.Fatalf("authelia sibling = %+v, want healthy", byName["authelia"])
+	}
+	if byName["probe_0"].Status != StatusUnhealthy || byName["probe_0"].ErrorCode != ErrCodeInvalidConfig {
+		t.Fatalf("typed-nil probe_0 = %+v, want unhealthy/invalid_config", byName["probe_0"])
+	}
+	if byName["probe_1"].Status != StatusUnhealthy || byName["probe_1"].ErrorCode != ErrCodePanic {
+		t.Fatalf("panicking Name() probe_1 = %+v, want unhealthy/panic", byName["probe_1"])
+	}
+	if byName["timeout-panic-probe"].Status != StatusUnhealthy || byName["timeout-panic-probe"].ErrorCode != ErrCodePanic {
+		t.Fatalf("panicking Timeout() = %+v, want unhealthy/panic", byName["timeout-panic-probe"])
+	}
 }
 
 func TestRunAllConcurrencyIsolationAndDeterminism(t *testing.T) {

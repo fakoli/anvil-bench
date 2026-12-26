@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -145,9 +146,10 @@ func (r *Runner) RunAll(ctx context.Context, probes ...Probe) Report {
 	var wg sync.WaitGroup
 
 	for i, p := range probes {
-		if p == nil {
+		fallbackName := fmt.Sprintf("probe_%d", i)
+		if isNilProbe(p) {
 			results[i] = ProbeResult{
-				Name:      fmt.Sprintf("probe_%d", i),
+				Name:      fallbackName,
 				Status:    StatusUnhealthy,
 				CheckedAt: nowFn().UTC(),
 				ErrorCode: ErrCodeInvalidConfig,
@@ -157,10 +159,10 @@ func (r *Runner) RunAll(ctx context.Context, probes ...Probe) Report {
 		}
 
 		wg.Add(1)
-		go func(idx int, probe Probe) {
+		go func(idx int, probe Probe, fbName string) {
 			defer wg.Done()
-			results[idx] = executeProbe(ctx, probe, defaultTimeout, nowFn)
-		}(i, p)
+			results[idx] = executeProbe(ctx, probe, fbName, defaultTimeout, nowFn)
+		}(i, p, fallbackName)
 	}
 
 	wg.Wait()
@@ -189,10 +191,41 @@ func (r *Runner) nowFunc() func() time.Time {
 	return time.Now
 }
 
-func executeProbe(parentCtx context.Context, probe Probe, defaultTimeout time.Duration, nowFn func() time.Time) ProbeResult {
-	name := strings.TrimSpace(probe.Name())
-	if name == "" {
+func isNilProbe(p Probe) bool {
+	if p == nil {
+		return true
+	}
+	v := reflect.ValueOf(p)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func executeProbe(parentCtx context.Context, probe Probe, fallbackName string, defaultTimeout time.Duration, nowFn func() time.Time) (result ProbeResult) {
+	start := nowFn()
+	name := fallbackName
+	if strings.TrimSpace(name) == "" {
 		name = "unnamed"
+	}
+
+	defer func() {
+		if recover() != nil {
+			result = ProbeResult{
+				Name:      name,
+				Status:    StatusUnhealthy,
+				CheckedAt: nowFn().UTC(),
+				LatencyMS: elapsedMillis(start, nowFn()),
+				ErrorCode: ErrCodePanic,
+				Error:     "probe panicked during execution",
+			}
+		}
+	}()
+
+	if rawName := strings.TrimSpace(probe.Name()); rawName != "" {
+		name = rawName
 	}
 
 	timeout := probe.Timeout()
@@ -200,7 +233,6 @@ func executeProbe(parentCtx context.Context, probe Probe, defaultTimeout time.Du
 		timeout = defaultTimeout
 	}
 
-	start := nowFn()
 	probeCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
@@ -245,7 +277,7 @@ func executeProbe(parentCtx context.Context, probe Probe, defaultTimeout time.Du
 	case res := <-done:
 		return res
 	case <-probeCtx.Done():
-		code, msg := classifyContextErr(parentCtx, probeCtx)
+		code, msg := classifyContextErr(probeCtx)
 		return ProbeResult{
 			Name:      name,
 			Status:    StatusUnhealthy,
@@ -410,10 +442,28 @@ func (p *CloudflareTunnelProbe) Check(ctx context.Context) ProbeResult {
 	}
 
 	switch declaredStatus {
-	case "down", "inactive", "unhealthy", "error":
+	case "", "healthy", "ok", "active", "up", "connected", "ready":
+		// Allowed healthy or count-only status; proceed to connector checks.
+	case "degraded":
+		if count == 0 {
+			res.Status = StatusUnhealthy
+			res.ErrorCode = ErrCodeNoConnectors
+			res.Error = "no active tunnel connectors"
+			return res
+		}
+		res.Status = StatusDegraded
+		res.ErrorCode = ErrCodeDegradedTunnel
+		res.Error = "tunnel reported degraded status"
+		return res
+	case "down", "inactive", "unhealthy", "error", "failed", "disconnected":
 		res.Status = StatusUnhealthy
 		res.ErrorCode = ErrCodeNoConnectors
 		res.Error = "tunnel reported unhealthy status"
+		return res
+	default:
+		res.Status = StatusUnhealthy
+		res.ErrorCode = ErrCodeMalformedResponse
+		res.Error = "unrecognized tunnel status"
 		return res
 	}
 
@@ -421,13 +471,6 @@ func (p *CloudflareTunnelProbe) Check(ctx context.Context) ProbeResult {
 		res.Status = StatusUnhealthy
 		res.ErrorCode = ErrCodeNoConnectors
 		res.Error = "no active tunnel connectors"
-		return res
-	}
-
-	if declaredStatus == "degraded" {
-		res.Status = StatusDegraded
-		res.ErrorCode = ErrCodeDegradedTunnel
-		res.Error = "tunnel reported degraded status"
 		return res
 	}
 
@@ -447,23 +490,33 @@ func extractConnectorCount(p *tunnelPayload) (int, bool) {
 		return *p.ActiveConnectors, true
 	}
 	if p.Connections != nil {
-		return len(p.Connections), true
+		return countValidConnectors(p.Connections)
 	}
 	if p.Connectors != nil {
-		return len(p.Connectors), true
+		return countValidConnectors(p.Connectors)
 	}
 	if p.Result != nil {
 		if p.Result.ActiveConnectors != nil {
 			return *p.Result.ActiveConnectors, true
 		}
 		if p.Result.Connections != nil {
-			return len(p.Result.Connections), true
+			return countValidConnectors(p.Result.Connections)
 		}
 		if p.Result.Connectors != nil {
-			return len(p.Result.Connectors), true
+			return countValidConnectors(p.Result.Connectors)
 		}
 	}
 	return 0, false
+}
+
+func countValidConnectors(entries []json.RawMessage) (int, bool) {
+	for _, entry := range entries {
+		var obj map[string]json.RawMessage
+		if err := decodeStrictJSON(entry, &obj); err != nil || obj == nil || len(obj) == 0 {
+			return 0, false
+		}
+	}
+	return len(entries), true
 }
 
 // -----------------------------------------------------------------------------
@@ -619,7 +672,7 @@ func checkCert(ctx context.Context, spec certCheckSpec) ProbeResult {
 		}
 		cert, code, msg = loadLeafCertFromFile(spec.certPath, maxBytes)
 	} else {
-		cert, code, msg = fetchLeafCertFromTLS(ctx, spec.address, spec.serverName, spec.rootCAs, spec.insecureSkipVerify)
+		cert, code, msg = fetchLeafCertFromTLS(ctx, spec.address, spec.serverName, spec.rootCAs, spec.insecureSkipVerify, spec.nowFn)
 	}
 
 	now := spec.nowFn()
@@ -699,7 +752,7 @@ func loadLeafCertFromFile(path string, maxBytes int64) (*x509.Certificate, strin
 	}
 }
 
-func fetchLeafCertFromTLS(ctx context.Context, addr, serverName string, rootCAs *x509.CertPool, insecureSkipVerify bool) (*x509.Certificate, string, string) {
+func fetchLeafCertFromTLS(ctx context.Context, addr, serverName string, rootCAs *x509.CertPool, insecureSkipVerify bool, nowFn func() time.Time) (*x509.Certificate, string, string) {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil || host == "" || port == "" {
 		return nil, ErrCodeInvalidConfig, "invalid TLS endpoint address"
@@ -710,13 +763,30 @@ func fetchLeafCertFromTLS(ctx context.Context, addr, serverName string, rootCAs 
 		sni = host
 	}
 
+	var verifyErr error
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{},
 		Config: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			ServerName:         sni,
-			RootCAs:            rootCAs,
-			InsecureSkipVerify: insecureSkipVerify, //nolint:gosec // Explicit opt-in for loopback/fixture leaf inspection.
+			MinVersion: tls.VersionTLS12,
+			ServerName: sni,
+			// Verification is performed explicitly in VerifyConnection so trusted
+			// expired or not-yet-valid leaves still report exact expiry diagnostics
+			// while untrusted chains or mismatched hostnames fail closed.
+			InsecureSkipVerify: true, //nolint:gosec // Verified in VerifyConnection below unless insecureSkipVerify is true.
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					verifyErr = errors.New("no peer certificate")
+					return verifyErr
+				}
+				if insecureSkipVerify {
+					return nil
+				}
+				err := verifyPeerChainAllowingLeafTimeError(cs.PeerCertificates, sni, rootCAs, nowFn())
+				if err != nil {
+					verifyErr = err
+				}
+				return err
+			},
 		},
 	}
 
@@ -727,6 +797,9 @@ func fetchLeafCertFromTLS(ctx context.Context, addr, serverName string, rootCAs 
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, ErrCodeCanceled, "TLS probe canceled"
+		}
+		if verifyErr != nil {
+			return nil, ErrCodeTLSFailed, "TLS verification failed"
 		}
 		var opErr *net.OpError
 		if errors.As(err, &opErr) && opErr.Op == "dial" {
@@ -745,6 +818,51 @@ func fetchLeafCertFromTLS(ctx context.Context, addr, serverName string, rootCAs 
 		return nil, ErrCodeNoPeerCert, "no peer certificate presented"
 	}
 	return state.PeerCertificates[0], ErrCodeNone, ""
+}
+
+// verifyPeerChainAllowingLeafTimeError verifies the peer certificate chain and
+// hostname against rootCAs. If verification fails solely because the leaf
+// certificate is expired or not yet valid, it re-verifies the chain and
+// hostname at a timestamp inside the leaf's validity window so checkCert can
+// still emit exact seconds_to_expiry, StatusExpired, and restart_window flags
+// without trusting unverified chains or mismatched hostnames.
+func verifyPeerChainAllowingLeafTimeError(certs []*x509.Certificate, sni string, rootCAs *x509.CertPool, now time.Time) error {
+	leaf := certs[0]
+	intermediates := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		intermediates.AddCert(c)
+	}
+
+	opts := x509.VerifyOptions{
+		DNSName:       sni,
+		Roots:         rootCAs,
+		Intermediates: intermediates,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+
+	_, err := leaf.Verify(opts)
+	if err == nil {
+		return nil
+	}
+
+	var invalidErr x509.CertificateInvalidError
+	if !errors.As(err, &invalidErr) || invalidErr.Reason != x509.Expired {
+		return err
+	}
+
+	// Only allow the handshake to proceed if the leaf itself is outside its
+	// validity window AND the chain + hostname verify cleanly inside that window.
+	leafOutOfWindow := !now.Before(leaf.NotAfter) || now.Before(leaf.NotBefore)
+	if !leafOutOfWindow || leaf.NotAfter.Before(leaf.NotBefore) {
+		return err
+	}
+
+	opts.CurrentTime = leaf.NotBefore.Add(leaf.NotAfter.Sub(leaf.NotBefore) / 2)
+	if _, reErr := leaf.Verify(opts); reErr != nil {
+		return reErr
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -817,25 +935,29 @@ func (p *AutheliaProbe) Check(ctx context.Context) ProbeResult {
 
 	trimmed := bytes.TrimSpace(body)
 	isJSON := strings.Contains(strings.ToLower(contentType), "application/json") ||
-		(len(trimmed) > 0 && trimmed[0] == '{')
+		(len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || bytes.Equal(trimmed, []byte("null"))))
 	if isJSON {
-		var payload autheliaHealthPayload
+		var payload *autheliaHealthPayload
 		if err := decodeStrictJSON(trimmed, &payload); err != nil {
 			res.Status = StatusUnhealthy
 			res.ErrorCode = ErrCodeMalformedResponse
 			res.Error = "malformed Authelia health JSON"
 			return res
 		}
-		if payload.Status != "" {
-			switch strings.ToLower(strings.TrimSpace(payload.Status)) {
-			case "ok", "healthy", "up", "ready":
-				// healthy
-			default:
-				res.Status = StatusUnhealthy
-				res.ErrorCode = ErrCodeBadStatus
-				res.Error = "Authelia reported non-OK status"
-				return res
-			}
+		if payload == nil || strings.TrimSpace(payload.Status) == "" {
+			res.Status = StatusUnhealthy
+			res.ErrorCode = ErrCodeMalformedResponse
+			res.Error = "Authelia health JSON missing status"
+			return res
+		}
+		switch strings.ToLower(strings.TrimSpace(payload.Status)) {
+		case "ok", "healthy", "up", "ready":
+			// healthy
+		default:
+			res.Status = StatusUnhealthy
+			res.ErrorCode = ErrCodeBadStatus
+			res.Error = "Authelia reported non-OK status"
+			return res
 		}
 	}
 
@@ -1008,9 +1130,11 @@ func fetchBoundedHTTP(ctx context.Context, customClient *http.Client, endpoint s
 		return nil, "", ErrCodeInvalidConfig, "failed to construct HTTP request"
 	}
 
-	client := customClient
-	var ownedTransport *http.Transport
-	if client == nil {
+	var (
+		client         *http.Client
+		ownedTransport *http.Transport
+	)
+	if customClient == nil {
 		ownedTransport = &http.Transport{
 			DisableKeepAlives: true,
 		}
@@ -1020,6 +1144,12 @@ func fetchBoundedHTTP(ctx context.Context, customClient *http.Client, endpoint s
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		copied := *customClient
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &copied
 	}
 	if ownedTransport != nil {
 		defer ownedTransport.CloseIdleConnections()
@@ -1089,12 +1219,9 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return nil
 }
 
-func classifyContextErr(parentCtx, probeCtx context.Context) (string, string) {
+func classifyContextErr(probeCtx context.Context) (string, string) {
 	if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 		return ErrCodeTimeout, "probe timed out"
-	}
-	if parentCtx != nil && errors.Is(parentCtx.Err(), context.Canceled) {
-		return ErrCodeCanceled, "probe canceled"
 	}
 	if errors.Is(probeCtx.Err(), context.Canceled) {
 		return ErrCodeCanceled, "probe canceled"
