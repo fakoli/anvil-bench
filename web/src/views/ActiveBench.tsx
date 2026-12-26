@@ -548,8 +548,9 @@ export function ActiveBench({
   const effectiveSseFactory = sseFactory ?? defaultSseFactory;
 
   const sandboxId = bench?.sandbox_id ?? null;
+  const normalizedBenchStatus = (bench?.status ?? "").trim().toLowerCase();
   const benchStatusReady = isReadyStatus(bench?.status);
-  const prevBenchStatusReadyRef = useRef<boolean>(benchStatusReady);
+  const prevBenchStatusRef = useRef<string>(normalizedBenchStatus);
   const effectiveReady = benchStatusReady || localReady;
 
   // Strict HTTPS origin validation for embedded viewport
@@ -563,6 +564,13 @@ export function ActiveBench({
     : null;
   const validatedEmbedUrl = embedValidation.valid ? embedValidation.url : null;
 
+  const viewportMounted = Boolean(
+    bench &&
+      effectiveReady &&
+      embedValidation.valid &&
+      bench.runtime?.ui?.capabilities?.embedded_viewport !== false
+  );
+
   const currentRuntimeKey = useMemo(
     () =>
       [sandboxId ?? "", bench?.runtime?.adapter ?? "", validatedEmbedUrl ?? ""].join(
@@ -572,7 +580,9 @@ export function ActiveBench({
   );
 
   const activeRuntimeReady =
-    runtimeReadyInfo?.runtimeKey === currentRuntimeKey ? runtimeReadyInfo : null;
+    viewportMounted && runtimeReadyInfo?.runtimeKey === currentRuntimeKey
+      ? runtimeReadyInfo
+      : null;
 
   const resetProvisioningState = useCallback((initialStage?: string) => {
     lastEventIdRef.current = null;
@@ -588,17 +598,18 @@ export function ActiveBench({
 
   // Reset provisioning state when switching to a different sandboxId
   useEffect(() => {
-    prevBenchStatusReadyRef.current = benchStatusReady;
+    prevBenchStatusRef.current = normalizedBenchStatus;
     resetProvisioningState(bench?.provisioning_stage);
     // Intentionally keyed only on sandboxId so prop refreshes do not wipe SSE state
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sandboxId, resetProvisioningState]);
 
   // Clear localReady once backend status catches up to ready; reset provisioning
-  // state on same-sandbox ready -> non-ready transitions (e.g. upgrade cycles).
+  // state on same-sandbox status transitions to non-ready (including direct
+  // provisioning+localReady -> upgrading/error without an intervening ready snapshot).
   useEffect(() => {
-    const wasReady = prevBenchStatusReadyRef.current;
-    prevBenchStatusReadyRef.current = benchStatusReady;
+    const prevStatus = prevBenchStatusRef.current;
+    prevBenchStatusRef.current = normalizedBenchStatus;
 
     if (benchStatusReady) {
       if (localReady) {
@@ -607,10 +618,19 @@ export function ActiveBench({
       return;
     }
 
-    if (wasReady && !benchStatusReady) {
+    if (
+      normalizedBenchStatus !== prevStatus &&
+      (prevStatus === "ready" || localReady)
+    ) {
       resetProvisioningState(bench?.provisioning_stage);
     }
-  }, [benchStatusReady, localReady, bench?.provisioning_stage, resetProvisioningState]);
+  }, [
+    normalizedBenchStatus,
+    benchStatusReady,
+    localReady,
+    bench?.provisioning_stage,
+    resetProvisioningState,
+  ]);
 
   // Monotonically advance step if prop refreshes report a later provisioning_stage
   useEffect(() => {
@@ -620,12 +640,12 @@ export function ActiveBench({
     }
   }, [bench?.provisioning_stage]);
 
-  // Reset runtime bridge state whenever sandbox, adapter, or embed URL changes
+  // Reset runtime bridge state whenever sandbox/adapter/URL changes or viewport unmounts
   useEffect(() => {
     setRuntimeReadyInfo(null);
     setActiveContext(null);
     setConnectionState("connecting");
-  }, [currentRuntimeKey]);
+  }, [currentRuntimeKey, viewportMounted]);
 
   // Resolve active owner label dynamically (supports guest sessions)
   const activeBenchOwner = useMemo(() => {

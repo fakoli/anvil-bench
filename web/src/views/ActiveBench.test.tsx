@@ -634,6 +634,64 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     expect(screen.getByText("Upgrading your bench runtime")).toBeTruthy();
     expect(calls).toHaveLength(2);
   });
+
+  it("clears localReady and reconnects SSE when status jumps directly to upgrading/error without an intervening ready snapshot (r3 F1)", () => {
+    const calls: Array<{ handlers: BenchEventStreamHandlers }> = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ handlers }) => {
+      calls.push({ handlers });
+      return { close: vi.fn() };
+    });
+
+    const sharedApi = new AnvilApiClient();
+    const sharedRefresh = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "provisioning" }),
+        })}
+        sseFactory={factory}
+      />
+    );
+    expect(calls).toHaveLength(1);
+
+    // SSE marks localReady = true while bench.status is still "provisioning"
+    act(() => {
+      calls[0].handlers.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "alice",
+          stage: "ready",
+          step: 6,
+          total_steps: 6,
+          message: "Bench ready",
+        },
+        "evt-6"
+      );
+    });
+    expect(screen.getByTitle("Hermes Runtime runtime viewport")).toBeTruthy();
+
+    // Backend status jumps directly to "upgrading" (no intervening "ready" snapshot)
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({
+            status: "upgrading",
+            provisioning_stage: "allocating_sandbox",
+          }),
+        })}
+        sseFactory={factory}
+      />
+    );
+
+    expect(screen.queryByTitle("Hermes Runtime runtime viewport")).toBeNull();
+    expect(screen.getByText("Upgrading your bench runtime")).toBeTruthy();
+    expect(calls).toHaveLength(2);
+  });
 });
 
 describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge", () => {
@@ -951,6 +1009,118 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
       DEFAULT_RUNTIME_ORIGIN
     );
     expect(onOpenConversation).toHaveBeenCalledWith("conv-b");
+  });
+
+  it("clears runtimeReadyInfo across same-sandbox ready -> upgrading -> ready cycle so pending deep-links wait for fresh handshake (r3 F2)", () => {
+    const onOpenConversation = vi.fn();
+    const sharedApi = new AnvilApiClient();
+    const sharedRefresh = vi.fn().mockResolvedValue(undefined);
+    const noopSse: BenchEventsStreamFactory = vi.fn(() => ({ close: vi.fn() }));
+
+    const { rerender } = render(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "ready" }),
+        })}
+        sseFactory={noopSse}
+        onOpenConversation={onOpenConversation}
+      />
+    );
+
+    const firstIframe = screen.getByTitle("Hermes Runtime runtime viewport") as HTMLIFrameElement;
+    const firstWindow = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(firstIframe, "contentWindow", {
+      value: firstWindow,
+      configurable: true,
+    });
+
+    // Initial handshake completes
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: firstWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "hermes",
+              version: "2.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+
+    // Unmount viewport during upgrading (same sandbox, same adapter & embed_url)
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "upgrading" }),
+        })}
+        sseFactory={noopSse}
+        onOpenConversation={onOpenConversation}
+        pendingConversationKey="conv-after-upgrade"
+      />
+    );
+    expect(screen.queryByTitle("Hermes Runtime runtime viewport")).toBeNull();
+    expect(onOpenConversation).not.toHaveBeenCalled();
+
+    // Return to ready with unchanged adapter/URL: must NOT prematurely fire conv-after-upgrade
+    rerender(
+      <ActiveBench
+        context={makeContext({
+          api: sharedApi,
+          refreshBench: sharedRefresh,
+          bench: makeBench({ status: "ready" }),
+        })}
+        sseFactory={noopSse}
+        onOpenConversation={onOpenConversation}
+        pendingConversationKey="conv-after-upgrade"
+      />
+    );
+
+    const remountedIframe = screen.getByTitle("Hermes Runtime runtime viewport") as HTMLIFrameElement;
+    const secondPostMessage = vi.fn();
+    const secondWindow = { postMessage: secondPostMessage } as unknown as Window;
+    Object.defineProperty(remountedIframe, "contentWindow", {
+      value: secondWindow,
+      configurable: true,
+    });
+
+    expect(onOpenConversation).not.toHaveBeenCalled();
+
+    // Once remounted iframe emits runtime:ready, deep link fires exactly once
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: secondWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "hermes",
+              version: "2.0.0",
+              capabilities: { theme_sync: true },
+            },
+          },
+        })
+      );
+    });
+
+    expect(secondPostMessage).toHaveBeenCalledWith(
+      {
+        type: "anvil:open-conversation",
+        payload: { conversationKey: "conv-after-upgrade" },
+      },
+      DEFAULT_RUNTIME_ORIGIN
+    );
+    expect(onOpenConversation).toHaveBeenCalledTimes(1);
+    expect(onOpenConversation).toHaveBeenCalledWith("conv-after-upgrade");
   });
 
   it("handles partial runtime.ui payload without capabilities without crashing (F7)", () => {
