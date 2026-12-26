@@ -1,8 +1,11 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
+  useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import {
@@ -11,6 +14,7 @@ import {
   api as defaultApi,
   type BenchResponse,
   type BenchesResponse,
+  type RuntimeBridgeMessage,
   type SessionResponse,
   type StorageMetrics,
   type UserRole,
@@ -24,6 +28,15 @@ import {
   type ToastKind,
   type WorkspaceId,
 } from "./components/Shell";
+import { ActiveBench } from "./views/ActiveBench";
+import { AdminApprovals } from "./views/AdminApprovals";
+import { AdminFleet } from "./views/AdminFleet";
+import { AdminHealth } from "./views/AdminHealth";
+import { AdminUsers } from "./views/AdminUsers";
+import { Benches } from "./views/Benches";
+import { Capabilities } from "./views/Capabilities";
+import { StatePanel } from "./views/StatePanel";
+import { SwarmBoard } from "./views/SwarmBoard";
 
 export type { WorkspaceId, ThemeMode, ToastKind };
 
@@ -120,6 +133,152 @@ function formatStorageSummary(
     usedInodes: `${(storage.used_inodes / 1000).toFixed(1)}k`,
     limitInodes: `${Math.round(storage.limit_inodes / 1000)}k`,
   };
+}
+
+export type OperatorConsoleTabId = "users" | "approvals" | "fleet" | "health";
+
+const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string }> = [
+  { id: "users", label: "Users & Grants" },
+  { id: "approvals", label: "Router Approvals" },
+  { id: "fleet", label: "Fleet & Storage" },
+  { id: "health", label: "Edge & Health" },
+];
+
+export interface OperatorConsoleProps {
+  context: WorkspaceSlotContext;
+  initialTab?: OperatorConsoleTabId;
+}
+
+export function OperatorConsole({
+  context,
+  initialTab = "users",
+}: OperatorConsoleProps) {
+  const [activeTab, setActiveTab] = useState<OperatorConsoleTabId>(initialTab);
+  const [pendingApprovals, setPendingApprovals] = useState<number | null>(null);
+  const tabRefs = useRef<Record<OperatorConsoleTabId, HTMLButtonElement | null>>({
+    users: null,
+    approvals: null,
+    fleet: null,
+    health: null,
+  });
+  const idPrefix = useId();
+  const effectiveRole = context.session?.role ?? context.bench?.role ?? null;
+
+  const getTabId = (tabId: OperatorConsoleTabId) => `${idPrefix}-admin-tab-${tabId}`;
+  const getPanelId = (tabId: OperatorConsoleTabId) =>
+    `${idPrefix}-admin-panel-${tabId}`;
+
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % OPERATOR_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + OPERATOR_TABS.length) % OPERATOR_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = OPERATOR_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = OPERATOR_TABS[nextIndex].id;
+    setActiveTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  };
+
+  if (effectiveRole !== "admin") {
+    return (
+      <div className="operator-console" data-testid="operator-console-denied">
+        <div className="ws-head">
+          <div>
+            <h1>Operator Console</h1>
+            <p>
+              User administration, router approvals, fleet storage, and edge
+              certificate health.
+            </p>
+          </div>
+        </div>
+        <div className="ws-body">
+          <section className="card" role="alert">
+            <div className="card-head">
+              <h2>Access Denied</h2>
+              <span className="stamp stamp-red">403 Forbidden</span>
+            </div>
+            <p className="muted">
+              Administrator privileges are required to view or modify the
+              Operator Console.
+            </p>
+            <div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => context.navigate("active")}
+              >
+                Return to Active Bench
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="operator-console" data-testid="operator-console">
+      <div
+        className="subtabs"
+        role="tablist"
+        aria-label="Operator Console sections"
+      >
+        {OPERATOR_TABS.map((tab, index) => {
+          const isSelected = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el;
+              }}
+              type="button"
+              role="tab"
+              id={getTabId(tab.id)}
+              aria-selected={isSelected}
+              aria-controls={getPanelId(tab.id)}
+              tabIndex={isSelected ? 0 : -1}
+              className={`subtab${isSelected ? " active" : ""}`}
+              onClick={() => setActiveTab(tab.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+            >
+              <span>{tab.label}</span>
+              {tab.id === "approvals" &&
+                pendingApprovals !== null &&
+                pendingApprovals > 0 && (
+                  <span className="tab-count tabular">{pendingApprovals}</span>
+                )}
+            </button>
+          );
+        })}
+      </div>
+
+      <div
+        role="tabpanel"
+        id={getPanelId(activeTab)}
+        aria-labelledby={getTabId(activeTab)}
+      >
+        {activeTab === "users" && <AdminUsers context={context} />}
+        {activeTab === "approvals" && (
+          <AdminApprovals
+            context={context}
+            onPendingCountChange={setPendingApprovals}
+          />
+        )}
+        {activeTab === "fleet" && <AdminFleet context={context} />}
+        {activeTab === "health" && <AdminHealth context={context} />}
+      </div>
+    </div>
+  );
 }
 
 function renderSlot(
@@ -224,6 +383,12 @@ export function App({
   const [signingIn, setSigningIn] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ShellToast[]>([]);
+  const [pendingConversationKey, setPendingConversationKey] = useState<
+    string | undefined
+  >(undefined);
+  const [pendingWorktree, setPendingWorktree] = useState<
+    { path: string; branch: string } | undefined
+  >(undefined);
 
   const clearSessionState = useCallback(() => {
     apiClient.clearCsrfToken();
@@ -516,6 +681,30 @@ export function App({
       });
   }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
+  const handleOpenConversation = useCallback(
+    (conversationKey: string) => {
+      setPendingConversationKey(conversationKey);
+      navigate("active");
+    },
+    [navigate]
+  );
+
+  const handleSwarmBridgeMessage = useCallback(
+    (message: RuntimeBridgeMessage) => {
+      if (message.type === "anvil:open-conversation") {
+        setPendingConversationKey(message.payload.conversationKey);
+        navigate("active");
+      } else if (message.type === "anvil:focus-worktree") {
+        setPendingWorktree({
+          path: message.payload.path,
+          branch: message.payload.branch,
+        });
+        navigate("active");
+      }
+    },
+    [navigate]
+  );
+
   const slotContext: WorkspaceSlotContext = {
     api: apiClient,
     session,
@@ -533,7 +722,22 @@ export function App({
   switch (workspace) {
     case "active":
       content = renderSlot(
-        slots.active,
+        slots.active ??
+          ((ctx) => (
+            <ActiveBench
+              context={ctx}
+              drawerContent={
+                <StatePanel
+                  api={ctx.api}
+                  onFocusWorktree={(path, branch) =>
+                    setPendingWorktree({ path, branch })
+                  }
+                />
+              }
+              pendingConversationKey={pendingConversationKey}
+              pendingWorktree={pendingWorktree}
+            />
+          )),
         slotContext,
         "Active Bench",
         "Origin-isolated runtime viewport, Architectural Title-Block Strip, and live SSE provisioning.",
@@ -543,7 +747,7 @@ export function App({
       break;
     case "benches":
       content = renderSlot(
-        slots.benches,
+        slots.benches ?? ((ctx) => <Benches context={ctx} />),
         slotContext,
         "Benches & Invites",
         "Manage your persistent 16 GiB workspace volume, collaborator benches, and single-origin invite links.",
@@ -553,7 +757,7 @@ export function App({
       break;
     case "capabilities":
       content = renderSlot(
-        slots.capabilities,
+        slots.capabilities ?? ((ctx) => <Capabilities context={ctx} />),
         slotContext,
         "Capabilities",
         "Scoped Router API keys, personal memory review, CLI device login, and account security.",
@@ -563,7 +767,14 @@ export function App({
       break;
     case "swarm":
       content = renderSlot(
-        slots.swarm,
+        slots.swarm ??
+          ((ctx) => (
+            <SwarmBoard
+              context={ctx}
+              onOpenConversation={handleOpenConversation}
+              onBridgeMessage={handleSwarmBridgeMessage}
+            />
+          )),
         slotContext,
         "State & Swarm Control Room",
         "Direct anvil-rs PRDs, task waves, persistent bots, and live Agent Message Board.",
@@ -577,13 +788,15 @@ export function App({
           undefined,
           slotContext,
           "Operator Console",
-          "Verifying administrator session before opening Operator Console.",
+          role !== null
+            ? "Administrator privileges are required to access the Operator Console."
+            : "Verifying administrator session before opening Operator Console.",
           loadState,
           bootstrapError
         );
       } else {
         content = renderSlot(
-          slots.admin,
+          slots.admin ?? ((ctx) => <OperatorConsole context={ctx} />),
           slotContext,
           "Operator Console",
           "User creation, grants, router approvals, fleet storage, and edge certificate health.",
