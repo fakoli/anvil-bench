@@ -21,7 +21,7 @@ Anvil Bench delivers a complete, self-hosted, multi-user AI engineering bench be
 
 ## Positioning
 
-A single permanent Operate shell (`https://bench.example.test`) owns identity context, bench switching, visual invites, live SSE provisioning, `anvil-state-rs` PRD/task waves, the persistent-bot Agent Message Board, personal capabilities, and fleet operations, while mounting the active agent runtime inside an origin-isolated embedded viewport (`https://runtime.bench.example.test`) over a thin Runtime UI Adapter Contract (`postMessage` + theme sync + chrome-stripped plugin). No runtime fork is required and swapping Pi Roam for Hermes preserves the entire product interface intact.
+A single permanent Operate shell (`https://bench.example.test`) owns identity context, bench switching, visual invites, live SSE provisioning, `anvil-state-rs` PRD/task waves, the persistent-bot Agent Message Board, personal capabilities, and fleet operations, while mounting the active agent runtime under the consolidated single-origin path (`https://bench.example.test/_runtime/`) over a thin Runtime UI Adapter Contract (`postMessage` + theme sync + chrome-stripped plugin). No runtime fork is required and swapping Pi Roam for Hermes preserves the entire product interface intact.
 
 ## Operating Context
 
@@ -32,7 +32,7 @@ A single permanent Operate shell (`https://bench.example.test`) owns identity co
 
 ## Capabilities and Constraints
 
-- **Origin isolation:** Control shell runs on `https://bench.example.test`; embedded runtime runs on `https://runtime.bench.example.test` with `Content-Security-Policy: frame-ancestors https://bench.example.test` to isolate runtime Service Workers (`sw.js`) and `localStorage` tokens from Anvil Bench's CSRF tokens and Operator Console.
+- **Single-origin framing & Service-Worker defense:** Both Operate shell and embedded runtime run on `https://bench.example.test`. Every external request traverses Caddy → Anvil Connect (`ingress.sock`, minting `acai1`) → Connect's loopback `origin_proxy`, which routes `/_anvil*`, `/_pi-roam*`, `/chord*`, and `/_runtime*` to `bench-proxy` (`frame-ancestors 'self'`, stripping `Service-Worker-Allowed` and `Set-Cookie` on upstream responses) and `/api/v1*`, `/assets/anvil-bench-*`, and `/*` to `bench-api` (`frame-src 'self'; frame-ancestors 'none'`). Because same-origin iframes share `document`/storage scope when `allow-same-origin` is enabled, `HttpOnly; SameSite=Lax` cookies, CSRF tokens on mutating `/api/v1/*`, omitted `allow-top-navigation`, trusted root-owned runtime plugins, and server-side role checks enforce the remaining authorization boundary. Same-origin `__Host-roam-target` (`hrt1`) is natively readable by both services alongside explicit `?bench_id=` scoping.
 - **Zero external CDNs & strict CSP:** All fonts, icons, and assets self-hosted in `web/dist/`; no inline un-nonced scripts or third-party analytics; `Cache-Control: no-store` on `/api/v1/*`.
 - **Zero browser secrets:** No `acai1` keys, Ed25519 keys, router/memory keys, or tunnel credentials ever reach client code.
 - **Server-enforced authorization:** Every `/api/v1/admin/*` route enforces `role === "admin"` server-side (`HTTP 403` otherwise); CSRF enforced on all mutating routes.

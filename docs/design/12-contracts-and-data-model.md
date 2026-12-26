@@ -9,6 +9,12 @@ erDiagram
     PRINCIPAL ||--o{ PRINCIPAL_ALIAS : "maps legacy OIDC iss/sub"
     PRINCIPAL ||--o{ GRANT : "holds"
     PRINCIPAL ||--o| BENCH : "owns"
+    PRINCIPAL ||--o{ ROUTER_KEY : "owns"
+    PRINCIPAL ||--o{ ROUTER_APPROVAL : "requests"
+    PRINCIPAL ||--o| MEMORY_DRAFT : "saves"
+    BENCH ||--o{ INVITE : "issues"
+    BENCH ||--o{ BENCH_COLLABORATOR : "enrolls"
+    PRINCIPAL ||--o{ BENCH_COLLABORATOR : "joins"
     BENCH ||--|| VOLUME_RECEIPT : "mounts"
     VOLUME_RECEIPT ||--o{ BACKUP_SNAPSHOT : "snapshots"
     BENCH ||--o| SESSION_ROUTE : "routes"
@@ -22,19 +28,29 @@ erDiagram
     SWARM_BOARD ||--o{ BOARD_POST : "records"
 ```
 
-## Control-Plane Database (`SQLite WAL`)
+## Control-Plane Databases (Single-Writer `SQLite WAL` per UID)
 
-Stored under `/var/lib/anvil-bench/state/control.db` (`0600` in a `0700` owned directory). Unsafe WAL mounts (`virtiofs`, `nfs`, `cifs`, `9p`) are rejected before writable startup.
+Each privileged service owns its own single-writer SQLite WAL database (`0600` in a `0700` owned directory). Unsafe WAL mounts (`virtiofs`, `nfs`, `cifs`, `9p`, `fuse.sshfs`, `fuse.s3fs`, `fuse.gcsfuse`, `fuse.rclone`, `glusterfs`, `ceph`, `lustre`, `afs`, `ocfs2`, `gfs2`, `vboxsf`, `prl_fs`) are rejected before writable startup.
+
+- **`bench-provisioner` (`root`):** `/var/lib/anvil-bench/provisioner/control.db` (`SchemaVersion = 2`, sole writer; `bench-api` communicates over scoped `0660 root:bench-api` `/run/anvil-bench/api-bridge/admin.sock`).
+- **`bench-proxy` (`bench-proxy`):** `/var/lib/anvil-bench/proxy/revocations.db` (standalone FK-free revocation journal supporting nullable `sub` and `sandbox_id`).
+- **`anvil.swarm` (guest UID `1000`):** `/sandbox/data/d/anvil-swarm/swarm.db` (Node `node:sqlite` WAL store for persistent boards, posts, members, policy, latches, and wake dedup keys).
 
 | Table | Key fields | Invariants |
 | --- | --- | --- |
-| `principals` | `principal_id` (PK, `human:<64-hex>`), `username`, `disabled`, `created_at` | Immutable opaque principal identity; usernames are display/routing labels only. |
+| `principals` | `principal_id` (PK, `human:<64-hex>`), `username`, `email`, `role`, `protected`, `password_setup_requested`, `disabled`, `created_at` | Immutable opaque principal identity; usernames are display/routing labels only. |
 | `principal_aliases` | `issuer`, `subject` (PK composite), `principal_id` (FK), `active` | Decouples internal `principal_id` from external IdP `iss`/`sub` so future Authelia → native auth or Pocket ID migration never breaks grants, volumes, or memory banks. |
-| `benches` | `sandbox_id` (PK), `owner_principal` (UNIQUE FK), `track` (`operator`\|`guest`), `workspace_name`, `port`, `phase`, `image_digest`, `memory_attached`, `updated_at` | `sandbox_id` is permanently bound to `owner_principal` (never reassigned after revocation). `workspace_name` enforces `<= 19` chars (`g-<sha256[:12]>` when hashed). |
-| `volume_receipts` | `sandbox_id` (PK FK), `volume_name`, `fs_uuid` (UNIQUE), `image_path`, `mount_target`, `size_bytes`, `inode_limit`, `owner_principal` | Defaults to `17179869184` bytes (`16 GiB`) and `524288` inodes; `nosuid,nodev` enforced on mount. |
+| `grants` | `principal_id` (FK), `service`, `role`, `granted_at` | Tracks service/bench grants persisted alongside Connect state. |
+| `invites` | `invite_id` (PK), `sandbox_id`, `token_sha256`, `label`, `created_at`, `expires_at`, `max_uses`, `uses`, `revoked_at` | Stores SHA-256 token digests only (never raw invite tokens). |
+| `bench_collaborators` | `sandbox_id`, `principal_id`, `role`, `redeemed_at` | Authoritative redeemed collaborator list synced to `routes.json`. |
+| `router_keys` | `key_id` (PK), `owner_principal`, `prefix`, `key_sha256`, `allowed_models_json`, `revoked_at` | Stores SHA-256 digests only; plaintext returned once on creation. |
+| `router_approvals` | `approval_id` (PK), `principal_id`, `requested_models_json`, `status`, `decided_by`, `decided_at` | Operator Console approval queue separated from personal Router API Keys. |
+| `memory_drafts` | `owner_principal` (PK), `content`, `updated_at` | Server-backed personal memory review drafts. |
+| `benches` | `sandbox_id` (PK, `1..48`, `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$`), `owner_principal` (UNIQUE FK), `track` (`operator`\|`guest`), `workspace_name`, `port`, `phase`, `image_digest`, `memory_attached`, `memory_bank_id`, `updated_at` | `sandbox_id` is permanently bound to `owner_principal` (never reassigned after revocation); leading alphanumeric rejects `"."` and `".."`. `workspace_name` enforces `<= 19` chars (`g-<sha256[:12]>` when hashed). |
+| `volume_receipts` | `sandbox_id` (PK FK), `volume_name`, `fs_uuid` (UNIQUE), `image_path`, `mount_target`, `size_bytes`, `inode_limit`, `owner_principal` | Defaults to `17179869184` bytes (`16 GiB`) and `524288` inodes; `root_owner=1000:1000`, `nosuid,nodev` enforced on mount. |
 | `backup_snapshots` | `snapshot_id` (PK), `sandbox_id` (FK), `method` (`xfs-reflink`\|`restic`\|`borg`), `created_at`, `verified_at`, `size_bytes`, `checksum`, `status` | Records only crash-consistent snapshots (`fsfreeze` + reflink or mounted-tree backup; raw mounted `.ext4` copies forbidden). |
-| `revocations` | `id` (PK), `sub`, `sandbox_id`, `expires_at`, `reason` | Persisted so restarts of `bench-proxy` do not silently drop active revocation TTLs. |
-| `audit_events` | `seq` (PK autoincrement), `at` (UTC RFC3339 `Z`), `actor`, `action`, `sandbox_id`, `outcome`, `detail_json` | Secret-scrubbed append-only audit stream powering the Operator Console. |
+| `revocations` | `id` (PK), `sub` (nullable), `sandbox_id` (nullable), `expires_at`, `reason` | Stored in `bench-proxy`'s standalone FK-free `revocations.db` (`CHECK (sub IS NOT NULL OR sandbox_id IS NOT NULL)`). |
+| `audit_events` | `seq` (PK autoincrement), `at` (UTC RFC3339 `Z`), `actor`, `action`, `sandbox_id` (no FK), `outcome`, `detail_json` | Secret-scrubbed append-only audit stream (redacting `acai1`, `ari1`, `hrt1`, `csrf1`, `__Host-anvil-csrf`, `passphrase`, join tokens, URL userinfo). |
 
 ### Durable Ownership Mirror (`owners.json`)
 

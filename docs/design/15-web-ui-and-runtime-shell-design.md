@@ -1,6 +1,6 @@
 # 15 — Unified Web UI and Runtime-Agnostic Shell
 
-Anvil Bench separates the **permanent Operate-mode product shell** (`https://bench.example.test`) from the **origin-isolated agent runtime viewport** (`https://runtime.bench.example.test`). This split gives customers one cohesive product interface from login through multi-agent coordination while letting operators swap the underlying runtime—**Pi Roam `1.11.0`** today, **Hermes** or another persistent-agent runtime tomorrow—without rebuilding navigation, bench switching, invites, `anvil-state-rs` PRDs, the Agent Message Board, or fleet administration.
+Anvil Bench consolidates the **permanent Operate-mode product shell** and the **embedded agent runtime viewport** onto a single public origin (`https://bench.example.test`). Every request traverses Caddy → Anvil Connect (`ingress.sock`, minting `acai1`) → Connect's loopback `origin_proxy`, which routes `/api/v1*`, `/assets/anvil-bench-*`, and `/*` to `bench-api` (`127.0.0.1:18468`) and `/_anvil*`, `/_pi-roam*`, `/chord*`, and `/_runtime*` to `bench-proxy` (`127.0.0.1:18470`). This gives customers one cohesive interface with native same-host `__Host-roam-target` cookie scoping while letting operators swap the underlying runtime—**Pi Roam `1.11.0`** today, **Hermes** or another persistent-agent runtime tomorrow—without rebuilding navigation, bench switching, invites, `anvil-state-rs` PRDs, the Agent Message Board, or fleet administration.
 
 The canonical visual language (**Vellum Drafting** daylight + paired **Blueprint Night**) is defined in [`DESIGN.md`](../../DESIGN.md) and [`PRODUCT.md`](../../PRODUCT.md).
 
@@ -16,14 +16,14 @@ flowchart TB
         Rail --- Main
     end
 
-    subgraph Runtime["Origin-Isolated Viewport (https://runtime.bench.example.test)"]
+    subgraph Runtime["Embedded Runtime Viewport (https://bench.example.test/_runtime/)"]
         Adapter["Swappable Runtime Adapter\n(v1: PiRoamRuntime + anvil.bench-shell)\n(v2+: HermesRuntime + hermes-bench-bridge)"]
     end
 
     subgraph Control["Anvil Bench Control Plane (127.0.0.1:18468 & :18470)"]
-        API["anvil-bench api\n(acai1 + CSRF + SSE + embed.FS)"]
-        Bridge["internal/swarmbridge\n(anvil-rs API v2 + board SSE)"]
-        Proxy["anvil-bench proxy\n(acai1 -> ari1, frame-ancestors https://bench.example.test)"]
+        API["anvil-bench api\n(acai1 + CSRF + SSE + embed.FS, frame-src 'self')"]
+        Bridge["internal/swarmbridge\n(per-sandbox UDS state.sock + swarm.sock)"]
+        Proxy["anvil-bench proxy\n(acai1 -> ari1, /_runtime strip, frame-ancestors 'self')"]
     end
 
     Main -->|"HTTPS / SSE /api/v1/*"| API
@@ -32,13 +32,13 @@ flowchart TB
     Proxy --> Adapter
 ```
 
-## Why Origin Isolation Is Mandatory
+## Single-Origin Path Routing & Framing Defense
 
-Embedding the active runtime on a separate origin (`https://runtime.bench.example.test`) framed strictly via `Content-Security-Policy: frame-ancestors https://bench.example.test` prevents three classes of coupling and security risk:
+Consolidating shell and runtime onto `https://bench.example.test` eliminates cross-origin `__Host-roam-target` cookie gaps and DNS/TLS overhead while enforcing three explicit defense boundaries:
 
-- **Service Worker scoping:** Pi Roam registers a root Service Worker (`public/sw.js`) for offline shell caching. Serving it from a dedicated runtime origin prevents it from intercepting Anvil Bench's `/api/v1/*` routes or static `web/dist/` bundle.
-- **Storage and CSRF separation:** Pi Roam stores its session token in `localStorage['pi.sign-in']`. Separate origins isolate runtime scripts and storage from Anvil Bench CSRF tokens, Operator Console sessions, and user-management forms.
-- **Drop-in runtime swaps:** `anvil-bench proxy` routes `runtime.bench.example.test` to whichever adapter backs the active bench (`PiRoamRuntime` or a future `HermesRuntime`). The outer shell never forks or bundles runtime internals.
+- **Ordered `origin_proxy` path routes (behind Caddy → Anvil Connect `ingress.sock`):** `/api/v1*`, `/assets/anvil-bench-*`, and `/*` route to `bench-api` (`127.0.0.1:18468`); `/_anvil*`, `/_pi-roam*`, `/chord*`, and `/_runtime*` route to `bench-proxy` (`127.0.0.1:18470`). Every hop preserves verified `acai1` identity from Anvil Connect (`preserve_identity: false` on `/assets/anvil-bench-*`). `bench-proxy` verifies `acai1` over the unmodified inbound target first, then strips `/_runtime` before forwarding HTTP upstream (keeping `/chord*` and `/_pi-roam*` intact).
+- **Service Worker & cookie containment:** `bench-proxy` unconditionally deletes `Service-Worker-Allowed` and `Set-Cookie` on upstream responses so embedded runtimes cannot register root-scoped Service Workers over `/` or `/api/v1/*`.
+- **Framing & CSRF defense (documented same-origin trade-off):** `bench-api` sends `frame-src 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self'` (zero unused DOM `<meta name="csp-nonce">`); `bench-proxy` sends `frame-ancestors 'self'` on runtime responses and HTML interstitials, while the iframe `sandbox` omits `allow-top-navigation`. Because same-origin iframes with `allow-same-origin` share DOM/storage scope with the shell (required for `localStorage['pi.sign-in']` and origin-pinned `postMessage`), security relies on trusted root-owned runtime plugins (`/etc/pi/plugins/`), `HttpOnly; SameSite=Lax` cookies, CSRF tokens on mutating `/api/v1/*`, CSP script restrictions, and server-side `role === "admin"` enforcement. *(Note: deployments hosting untrusted third-party scripts inside the runtime viewport should run an isolated origin in a future configuration mode.)*
 
 ## Runtime UI Adapter Contract (`RuntimeUIAdapter`)
 
@@ -51,7 +51,7 @@ The outer shell reads runtime display names and feature flags from `GET /api/v1/
   "adapter": "pi-roam",
   "display_name": "Pi Roam",
   "version": "1.11.0",
-  "embed_url": "https://runtime.bench.example.test/",
+  "embed_url": "https://bench.example.test/_runtime/",
   "capabilities": {
     "embedded_viewport": true,
     "deep_link_conversation": true,
@@ -64,7 +64,7 @@ The outer shell reads runtime display names and feature flags from `GET /api/v1/
 
 ### 2. Origin-Pinned `window.postMessage` Bridge
 
-Both sides validate `event.origin` strictly before processing any message (`https://bench.example.test` on the runtime side; `https://runtime.bench.example.test` on the shell side). Unknown message types and mismatched origins are dropped silently.
+Both sides validate `event.origin` strictly against the configured deployment origin (`window.location.origin`, e.g. `https://bench.example.test`) before processing any message. Unknown message types and mismatched origins are dropped silently.
 
 | Direction | `type` | Payload | Purpose |
 | --- | --- | --- | --- |
@@ -90,7 +90,7 @@ Pi Roam `1.11.0` natively exposes host-embedding extension points designed for o
 
 Any future persistent-agent runtime (such as Hermes) plugs straight into the unchanged Anvil Bench shell by satisfying four small requirements:
 
-1. Serve its web UI under `frame-ancestors https://bench.example.test` accepting `X-Anvil-Roam-Identity`.
+1. Serve its web UI under `frame-ancestors 'self'` accepting `X-Anvil-Roam-Identity`.
 2. Hide global navigation and sign-out controls when embedded (`hostOwnsAuth: true` / `?embed=1`).
 3. Map its CSS variables onto the Anvil Bench Vellum Drafting / Blueprint Night palette.
 4. Implement the six-message `RuntimeBridgeMessage` protocol (`anvil:*` / `runtime:*`) and advertise capabilities via `runtime.ui`.
