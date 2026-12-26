@@ -4,7 +4,8 @@
 # Build contract:
 # - Base image and every downloaded upstream archive MUST be pinned by verified
 #   64-hex SHA-256 digests supplied via `--build-arg`. No synthetic placeholder
-#   digests are shipped; missing, malformed, or repeated-digit digests fail closed.
+#   digests are shipped; missing, malformed, multiline, or repeated-digit digests
+#   fail closed.
 # - Example invocation:
 #     docker build -f adapters/pi-roam/guest/Dockerfile.toolchain \
 #       --build-arg UBUNTU_BASE_DIGEST=sha256:<64-hex-ubuntu-26.04-digest> \
@@ -95,18 +96,17 @@ RUN apt-get update \
 # Rust 1.101.0 (rustc, cargo, rustfmt, clippy) -> /opt/rust
 RUN set -eux; \
     : "${RUST_SHA256:?Must supply verified 64-hex RUST_SHA256 via --build-arg}"; \
-    if ! printf '%s\n' "${RUST_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
-        echo "RUST_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
-        exit 1; \
-    fi; \
-    if printf '%s\n' "${RUST_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+    val="${RUST_SHA256}"; \
+    [ "${#val}" -eq 64 ]; \
+    case "${val}" in *[!0-9a-f]*) echo "RUST_SHA256 must be a single-line lowercase 64-hex SHA-256 digest" >&2; exit 1 ;; esac; \
+    if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
         echo "RUST_SHA256 must not be a repeated-digit placeholder" >&2; \
         exit 1; \
     fi; \
     mkdir -p /opt/rust /tmp/rust-stage; \
     curl -fsSL "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" \
         -o /tmp/rust-stage/rust.tar.xz; \
-    echo "${RUST_SHA256}  /tmp/rust-stage/rust.tar.xz" | sha256sum -c -; \
+    echo "${RUST_SHA256}  /tmp/rust-stage/rust.tar.xz" | sha256sum --strict -c -; \
     tar -xJf /tmp/rust-stage/rust.tar.xz -C /tmp/rust-stage --strip-components=1; \
     /tmp/rust-stage/install.sh --prefix=/opt/rust --without=rust-docs; \
     rm -rf /tmp/rust-stage
@@ -114,36 +114,34 @@ RUN set -eux; \
 # Zig 0.17.1 -> /opt/zig
 RUN set -eux; \
     : "${ZIG_SHA256:?Must supply verified 64-hex ZIG_SHA256 via --build-arg}"; \
-    if ! printf '%s\n' "${ZIG_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
-        echo "ZIG_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
-        exit 1; \
-    fi; \
-    if printf '%s\n' "${ZIG_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+    val="${ZIG_SHA256}"; \
+    [ "${#val}" -eq 64 ]; \
+    case "${val}" in *[!0-9a-f]*) echo "ZIG_SHA256 must be a single-line lowercase 64-hex SHA-256 digest" >&2; exit 1 ;; esac; \
+    if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
         echo "ZIG_SHA256 must not be a repeated-digit placeholder" >&2; \
         exit 1; \
     fi; \
     mkdir -p /opt/zig /tmp/zig-stage; \
     curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" \
         -o /tmp/zig-stage/zig.tar.xz; \
-    echo "${ZIG_SHA256}  /tmp/zig-stage/zig.tar.xz" | sha256sum -c -; \
+    echo "${ZIG_SHA256}  /tmp/zig-stage/zig.tar.xz" | sha256sum --strict -c -; \
     tar -xJf /tmp/zig-stage/zig.tar.xz -C /opt/zig --strip-components=1; \
     rm -rf /tmp/zig-stage
 
 # Pixi v0.87.0 -> /opt/pixi/bin/pixi
 RUN set -eux; \
     : "${PIXI_SHA256:?Must supply verified 64-hex PIXI_SHA256 via --build-arg}"; \
-    if ! printf '%s\n' "${PIXI_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
-        echo "PIXI_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
-        exit 1; \
-    fi; \
-    if printf '%s\n' "${PIXI_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+    val="${PIXI_SHA256}"; \
+    [ "${#val}" -eq 64 ]; \
+    case "${val}" in *[!0-9a-f]*) echo "PIXI_SHA256 must be a single-line lowercase 64-hex SHA-256 digest" >&2; exit 1 ;; esac; \
+    if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
         echo "PIXI_SHA256 must not be a repeated-digit placeholder" >&2; \
         exit 1; \
     fi; \
     mkdir -p /opt/pixi/bin /tmp/pixi-stage; \
     curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/${PIXI_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz" \
         -o /tmp/pixi-stage/pixi.tar.gz; \
-    echo "${PIXI_SHA256}  /tmp/pixi-stage/pixi.tar.gz" | sha256sum -c -; \
+    echo "${PIXI_SHA256}  /tmp/pixi-stage/pixi.tar.gz" | sha256sum --strict -c -; \
     tar -xzf /tmp/pixi-stage/pixi.tar.gz -C /opt/pixi/bin; \
     chmod 0755 /opt/pixi/bin/pixi; \
     rm -rf /tmp/pixi-stage
@@ -151,18 +149,17 @@ RUN set -eux; \
 # Headless Chrome 159.0.8154.112 -> /opt/chrome with fail-closed ldd check and OpenShell wrapper
 RUN set -eux; \
     : "${CHROME_SHA256:?Must supply verified 64-hex CHROME_SHA256 via --build-arg}"; \
-    if ! printf '%s\n' "${CHROME_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
-        echo "CHROME_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
-        exit 1; \
-    fi; \
-    if printf '%s\n' "${CHROME_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+    val="${CHROME_SHA256}"; \
+    [ "${#val}" -eq 64 ]; \
+    case "${val}" in *[!0-9a-f]*) echo "CHROME_SHA256 must be a single-line lowercase 64-hex SHA-256 digest" >&2; exit 1 ;; esac; \
+    if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
         echo "CHROME_SHA256 must not be a repeated-digit placeholder" >&2; \
         exit 1; \
     fi; \
     mkdir -p /opt/chrome/bin /tmp/chrome-stage; \
     curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
         -o /tmp/chrome-stage/chrome-linux64.zip; \
-    echo "${CHROME_SHA256}  /tmp/chrome-stage/chrome-linux64.zip" | sha256sum -c -; \
+    echo "${CHROME_SHA256}  /tmp/chrome-stage/chrome-linux64.zip" | sha256sum --strict -c -; \
     unzip -q /tmp/chrome-stage/chrome-linux64.zip -d /opt/chrome; \
     ldd_out="$(ldd /opt/chrome/chrome-linux64/chrome)"; \
     if printf '%s\n' "${ldd_out}" | grep -q "not found"; then \

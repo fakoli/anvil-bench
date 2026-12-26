@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import subprocess
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -135,6 +136,34 @@ class TestGuestImagesContract(unittest.TestCase):
                 f"{dockerfile.name} must not contain synthetic repeated-hex placeholder digests",
             )
 
+    def test_sha256_validator_rejects_multiline_and_placeholder_inputs(self) -> None:
+        """Execute the exact POSIX sh SHA-256 guard logic against valid and adversarial inputs."""
+        guard_script = (
+            'set -eu; '
+            'val="$1"; '
+            '[ "${#val}" -eq 64 ]; '
+            'case "${val}" in *[!0-9a-f]*) exit 1 ;; esac; '
+            'if printf \'%s\\n\' "${val}" | grep -Eq \'^(.)\\1{63}$\'; then exit 1; fi'
+        )
+        valid_hex = "a1b2c3d4" * 8
+        cases = (
+            (valid_hex, 0, "valid lowercase 64-hex digest must pass"),
+            (f"{valid_hex}\n{valid_hex}  /tmp/evil", 1, "multiline bypass payload must be rejected"),
+            (f"{valid_hex}\n", 1, "trailing newline payload must be rejected"),
+            ("0" * 64, 1, "repeated-digit placeholder must be rejected"),
+            ("A1B2C3D4" * 8, 1, "uppercase hex must be rejected"),
+            ("a1b2c3d4", 1, "short digest must be rejected"),
+            ("", 1, "empty digest must be rejected"),
+        )
+        for payload, expected_rc, msg in cases:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", guard_script, "_", payload],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, expected_rc, msg)
+
     def test_layer1_toolchain_digest_and_versions(self) -> None:
         text = DOCKERFILE_TOOLCHAIN.read_text(encoding="utf-8")
         non_comment = _strip_comments(text)
@@ -173,20 +202,21 @@ class TestGuestImagesContract(unittest.TestCase):
                 f"{key} must default to empty string (supplied via --build-arg)",
             )
             self.assertIn(f': "${{{key}:?', non_comment, f"{key} must fail closed when unset")
-            self.assertIn(f'echo "${{{key}}}', non_comment, f"{key} must be verified with sha256sum -c -")
+            self.assertIn(f'echo "${{{key}}}', non_comment, f"{key} must be verified with sha256sum --strict -c -")
 
-        # Format + non-placeholder guards
-        self.assertIn("^[0-9a-f]{64}$", non_comment)
+        # Exact-length, single-line hex, and non-placeholder guards
+        self.assertEqual(non_comment.count('[ "${#val}" -eq 64 ]'), 4)
+        self.assertEqual(non_comment.count("case \"${val}\" in *[!0-9a-f]*)"), 4)
         self.assertIn(r"^(.)\1{63}$", non_comment)
 
-        # Every curl download must have a corresponding sha256sum -c - check
+        # Every curl download must have a corresponding sha256sum --strict -c - check
         curl_count = len(re.findall(r"\bcurl\s+-fsSL\b", non_comment))
-        sha_check_count = len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment))
+        sha_check_count = len(re.findall(r"\bsha256sum\s+--strict\s+-c\s+-", non_comment))
         self.assertEqual(curl_count, 4, "expected 4 toolchain archive downloads")
         self.assertEqual(
             sha_check_count,
             curl_count,
-            "every downloaded archive must be verified via sha256sum -c -",
+            "every downloaded archive must be verified via sha256sum --strict -c -",
         )
 
         # Chrome ldd check must NOT use negated `! ldd` (errexit exemption) and must fail closed
@@ -260,13 +290,16 @@ class TestGuestImagesContract(unittest.TestCase):
             self.assertIn(f"validate_sha256 {key}", non_comment)
             self.assertIn(f'echo "${{{key}}}', non_comment)
 
-        self.assertIn("^[0-9a-f]{64}$", non_comment)
+        # Exact-length, single-line hex, non-placeholder, and no unreachable empty check
+        self.assertIn('[ "${#val}" -eq 64 ]', non_comment)
+        self.assertIn('case "${val}" in *[!0-9a-f]*)', non_comment)
         self.assertIn(r"^(.)\1{63}$", non_comment)
+        self.assertNotIn('[ -z "${val}" ]', non_comment)
 
         self.assertEqual(
-            len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment)),
+            len(re.findall(r"\bsha256sum\s+--strict\s+-c\s+-", non_comment)),
             5,
-            "all 5 Layer 2 staged artifacts (including libatomic.so.1) must be verified with sha256sum -c -",
+            "all 5 Layer 2 staged artifacts (including libatomic.so.1) must be verified with sha256sum --strict -c -",
         )
         self.assertIn(
             'test "$(/opt/node/bin/node --version)" = "${NODE_VERSION}"',
@@ -306,24 +339,19 @@ class TestGuestImagesContract(unittest.TestCase):
         for env_pair in required_envs:
             self.assertIn(env_pair, non_comment, f"missing persistent env {env_pair}")
 
-        # Build-time-only ARG ANVIL_EGRESS_PORT baked consistently into ENV and entrypoint.sh
-        self.assertEqual(args.get("ANVIL_EGRESS_PORT"), "18469")
-        self.assertNotRegex(
-            non_comment,
-            r"(?m)^ENV\b[^\n]*\bANVIL_EGRESS_PORT=",
-            "ANVIL_EGRESS_PORT must be build-time-only ARG (no runtime ENV drift)",
-        )
+        # Egress relay port pinned to 18469 matching policy.yaml (no divergent ARG/ENV override)
+        self.assertNotIn("ANVIL_EGRESS_PORT", non_comment)
         for proxy_setting in (
             "ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock",
-            "ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT}",
+            "ANVIL_EGRESS_LISTEN=127.0.0.1:18469",
             "ANVIL_ALLOW_DIRECT_REGISTRIES=false",
-            "HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
-            "HTTPS_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
-            "ALL_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
+            "HTTP_PROXY=http://127.0.0.1:18469",
+            "HTTPS_PROXY=http://127.0.0.1:18469",
+            "ALL_PROXY=http://127.0.0.1:18469",
             "NODE_USE_ENV_PROXY=1",
         ):
             self.assertIn(proxy_setting, non_comment, f"missing egress env {proxy_setting}")
-        self.assertIn("TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1", non_comment)
+        self.assertIn("TCP-LISTEN:18469,bind=127.0.0.1", non_comment)
         self.assertIn("UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}", non_comment)
 
         # Immutable /etc/pi/ ownership & permissions and non-root runtime user

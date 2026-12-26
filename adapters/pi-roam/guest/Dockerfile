@@ -5,7 +5,7 @@
 # - MUST be built with `docker build --network=none` using pre-staged offline
 #   artifacts in `offline-stage/` and verified 64-hex SHA-256 digests supplied
 #   via `--build-arg`. No synthetic placeholder digests are shipped; missing,
-#   malformed, or repeated-digit digests fail closed.
+#   malformed, multiline, or repeated-digit digests fail closed.
 # - Example invocation:
 #     docker build --network=none -f adapters/pi-roam/guest/Dockerfile \
 #       --build-arg TOOLCHAIN_IMAGE_DIGEST=sha256:<64-hex-layer1-digest> \
@@ -22,8 +22,8 @@
 # - `/etc/pi/` is root-owned and immutable (`0555` dirs, `0444` files) and MUST
 #   NOT contain raw router keys, memory keys, HMAC secrets, or Ed25519 private keys.
 # - Outbound internet traffic flows strictly through the in-container loopback-to-UDS
-#   egress relay (`127.0.0.1:${ANVIL_EGRESS_PORT}` -> `/run/anvil-bench/egress.sock`)
-#   with `allow_direct_registries: false`.
+#   egress relay (`127.0.0.1:18469` -> `/run/anvil-bench/egress.sock`, matching
+#   `policy.yaml`) with `allow_direct_registries: false`.
 
 ARG TOOLCHAIN_IMAGE_REPO="anvil-bench-toolchain"
 ARG TOOLCHAIN_IMAGE_DIGEST=""
@@ -43,23 +43,14 @@ ARG UV_SHA256=""
 ARG GH_VERSION=2.100.0
 ARG GH_SHA256=""
 
-# Build-time-only egress relay port baked consistently into ENV and entrypoint.sh
-ARG ANVIL_EGRESS_PORT=18469
-
-# Install pre-staged offline artifacts (all validated fail-closed + verified with sha256sum -c -)
+# Install pre-staged offline artifacts (all validated fail-closed + verified with sha256sum --strict -c -)
 RUN --mount=type=bind,source=offline-stage,target=/stage,readonly \
     set -eux; \
     validate_sha256() { \
         name="$1"; \
         val="$2"; \
-        if [ -z "${val}" ]; then \
-            echo "Must supply verified 64-hex ${name} via --build-arg" >&2; \
-            exit 1; \
-        fi; \
-        if ! printf '%s\n' "${val}" | grep -Eq '^[0-9a-f]{64}$'; then \
-            echo "${name} must be a lowercase 64-hex SHA-256 digest" >&2; \
-            exit 1; \
-        fi; \
+        [ "${#val}" -eq 64 ]; \
+        case "${val}" in *[!0-9a-f]*) echo "${name} must be a single-line lowercase 64-hex SHA-256 digest" >&2; exit 1 ;; esac; \
         if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
             echo "${name} must not be a repeated-digit placeholder" >&2; \
             exit 1; \
@@ -75,21 +66,21 @@ RUN --mount=type=bind,source=offline-stage,target=/stage,readonly \
     validate_sha256 PI_ROAM_SHA256 "${PI_ROAM_SHA256}"; \
     validate_sha256 UV_SHA256 "${UV_SHA256}"; \
     validate_sha256 GH_SHA256 "${GH_SHA256}"; \
-    echo "${LIBATOMIC_SHA256}  /stage/libatomic.so.1" | sha256sum -c -; \
+    echo "${LIBATOMIC_SHA256}  /stage/libatomic.so.1" | sha256sum --strict -c -; \
     install -m 0644 /stage/libatomic.so.1 /usr/local/lib/libatomic.so.1; \
     ldconfig; \
-    echo "${NODE_SHA256}  /stage/node-${NODE_VERSION}-linux-x64.tar.xz" | sha256sum -c -; \
+    echo "${NODE_SHA256}  /stage/node-${NODE_VERSION}-linux-x64.tar.xz" | sha256sum --strict -c -; \
     mkdir -p /opt/node; \
     tar -xJf "/stage/node-${NODE_VERSION}-linux-x64.tar.xz" -C /opt/node --strip-components=1; \
     test "$(/opt/node/bin/node --version)" = "${NODE_VERSION}"; \
-    echo "${PI_ROAM_SHA256}  /stage/pi-roam-${PI_ROAM_VERSION}-offline.tar.gz" | sha256sum -c -; \
+    echo "${PI_ROAM_SHA256}  /stage/pi-roam-${PI_ROAM_VERSION}-offline.tar.gz" | sha256sum --strict -c -; \
     mkdir -p /opt/pi-roam; \
     tar -xzf "/stage/pi-roam-${PI_ROAM_VERSION}-offline.tar.gz" -C /opt/pi-roam --strip-components=1; \
-    echo "${UV_SHA256}  /stage/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | sha256sum -c -; \
+    echo "${UV_SHA256}  /stage/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | sha256sum --strict -c -; \
     mkdir -p /opt/uv/bin; \
     tar -xzf "/stage/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C /opt/uv/bin --strip-components=1; \
     chmod 0755 /opt/uv/bin/uv /opt/uv/bin/uvx; \
-    echo "${GH_SHA256}  /stage/gh_${GH_VERSION}_linux_amd64.tar.gz" | sha256sum -c -; \
+    echo "${GH_SHA256}  /stage/gh_${GH_VERSION}_linux_amd64.tar.gz" | sha256sum --strict -c -; \
     mkdir -p /opt/gh; \
     tar -xzf "/stage/gh_${GH_VERSION}_linux_amd64.tar.gz" -C /opt/gh --strip-components=1; \
     chmod 0755 /opt/gh/bin/gh
@@ -103,8 +94,7 @@ RUN chown -R root:root /etc/pi \
     && chmod 0555 /etc/pi /etc/pi/plugins \
     && chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json
 
-# In-container loopback-to-UDS egress relay + entrypoint
-# Bakes build-time ANVIL_EGRESS_PORT into entrypoint.sh so listen port matches proxy ENV.
+# In-container loopback-to-UDS egress relay + entrypoint (pinned to 127.0.0.1:18469 matching policy.yaml)
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
@@ -120,7 +110,7 @@ RUN printf '%s\n' \
     '    /sandbox/data/workspace' \
     '' \
     'if [ -S "${ANVIL_EGRESS_SOCKET}" ]; then' \
-    "    socat \"TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1,reuseaddr,fork\" \\" \
+    '    socat "TCP-LISTEN:18469,bind=127.0.0.1,reuseaddr,fork" \' \
     '        "UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}" &' \
     'fi' \
     '' \
@@ -162,13 +152,13 @@ ENV CARGO_HOME=/sandbox/data/h/.cargo \
     ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig \
     GOPATH=/sandbox/data/d/go
 
-# In-container loopback-to-UDS egress relay (port baked from build-time ARG ANVIL_EGRESS_PORT; allow_direct_registries: false)
+# In-container loopback-to-UDS egress relay (pinned to 127.0.0.1:18469 matching policy.yaml; allow_direct_registries: false)
 ENV ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock \
-    ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT} \
+    ANVIL_EGRESS_LISTEN=127.0.0.1:18469 \
     ANVIL_ALLOW_DIRECT_REGISTRIES=false \
-    HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
-    HTTPS_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
-    ALL_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
+    HTTP_PROXY=http://127.0.0.1:18469 \
+    HTTPS_PROXY=http://127.0.0.1:18469 \
+    ALL_PROXY=http://127.0.0.1:18469 \
     NODE_USE_ENV_PROXY=1 \
     NO_PROXY=127.0.0.1,::1
 
