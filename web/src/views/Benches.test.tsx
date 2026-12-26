@@ -118,7 +118,7 @@ function makeBenches(overrides: Partial<BenchesResponse> = {}): BenchesResponse 
       {
         invite_id: "inv-existing",
         sandbox_id: "sbx-alice",
-        join_path: "/_anvil/join/tok-existing-1",
+        join_path: "/_anvil/join/sbx-alice/tok-existing-1",
         label: "Existing pairing",
         created_at: "2026-12-26T10:00:00Z",
         expires_at: "2026-12-27T10:00:00Z",
@@ -201,23 +201,37 @@ describe("Benches & Invites workspace (T504)", () => {
     expect(screen.getByText(/Runtime: Hermes Runtime 2\.0\.0/)).toBeTruthy();
   });
 
-  it("strictly validates /_anvil/join/ paths and rejects unsafe schemes or traversal", () => {
-    expect(isSafeJoinPath("/_anvil/join/tok-abc_123.XYZ")).toBe(true);
-    expect(isSafeJoinPath("//evil.example.test/_anvil/join/tok-1")).toBe(false);
+  it("strictly validates two-segment /_anvil/join/<sandbox_id>/<token> paths (F1)", () => {
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/tok-abc_123.XYZ")).toBe(true);
+    expect(isSafeJoinPath("/_anvil/join/sbx_01.a/tok~9")).toBe(true);
+
+    // Reject single-segment, three-segment, dot segments, schemes, query/fragment, whitespace
+    expect(isSafeJoinPath("/_anvil/join/tok-only")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/tok-1/extra")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/../tok-1")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/..")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/./tok-1")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/.")).toBe(false);
+    expect(
+      isSafeJoinPath("//evil.example.test/_anvil/join/sbx-alice/tok-1")
+    ).toBe(false);
     expect(isSafeJoinPath("javascript:alert(1)")).toBe(false);
-    expect(isSafeJoinPath("https://bench.example.test/_anvil/join/tok-1")).toBe(
+    expect(
+      isSafeJoinPath("https://bench.example.test/_anvil/join/sbx-alice/tok-1")
+    ).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/tok-1?next=/evil")).toBe(
       false
     );
-    expect(isSafeJoinPath("/_anvil/join/")).toBe(false);
-    expect(isSafeJoinPath("/_anvil/join/../../etc/passwd")).toBe(false);
-    expect(isSafeJoinPath("/_anvil/join/a\\b")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/tok-1#frag")).toBe(false);
+    expect(isSafeJoinPath("/_anvil/join/sbx-alice/a\\b")).toBe(false);
+    expect(isSafeJoinPath(" /_anvil/join/sbx-alice/tok-1")).toBe(false);
   });
 
   it("creates an invite via <dialog>, displays & copies /_anvil/join/ path, and revokes via <dialog>", async () => {
     const createdInvite: InviteRecord = {
       invite_id: "inv-new-42",
       sandbox_id: "sbx-alice",
-      join_path: "/_anvil/join/tok-fresh-42",
+      join_path: "/_anvil/join/sbx-alice/tok-fresh-42",
       label: "Design review",
       created_at: "2026-12-26T12:00:00Z",
       expires_at: "2026-12-27T12:00:00Z",
@@ -273,24 +287,28 @@ describe("Benches & Invites workspace (T504)", () => {
       });
     });
 
-    // Newly created copyable /_anvil/join/... path shown inside dialog and table
+    // Newly created copyable /_anvil/join/... path shown inside dialog
     expect(
-      within(createDialog).getByText("/_anvil/join/tok-fresh-42")
+      within(createDialog).getByText("/_anvil/join/sbx-alice/tok-fresh-42")
     ).toBeTruthy();
 
     fireEvent.click(
       within(createDialog).getByRole("button", { name: /copy path/i })
     );
     await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith("/_anvil/join/tok-fresh-42");
+      expect(writeText).toHaveBeenCalledWith(
+        "/_anvil/join/sbx-alice/tok-fresh-42"
+      );
     });
 
     fireEvent.click(within(createDialog).getByRole("button", { name: /done/i }));
     expect(createDialog.hasAttribute("open")).toBe(false);
 
     // Table shows both new and existing invites
-    expect(screen.getByText("/_anvil/join/tok-fresh-42")).toBeTruthy();
-    expect(screen.getByText("/_anvil/join/tok-existing-1")).toBeTruthy();
+    expect(screen.getByText("/_anvil/join/sbx-alice/tok-fresh-42")).toBeTruthy();
+    expect(
+      screen.getByText("/_anvil/join/sbx-alice/tok-existing-1")
+    ).toBeTruthy();
 
     // Revoke requires <dialog> confirmation before calling DELETE
     fireEvent.click(
@@ -305,7 +323,7 @@ describe("Benches & Invites workspace (T504)", () => {
     });
     expect(revokeDialog.hasAttribute("open")).toBe(true);
     expect(
-      within(revokeDialog).getByText("/_anvil/join/tok-fresh-42")
+      within(revokeDialog).getByText("/_anvil/join/sbx-alice/tok-fresh-42")
     ).toBeTruthy();
 
     fireEvent.click(
@@ -317,13 +335,101 @@ describe("Benches & Invites workspace (T504)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.queryByText("/_anvil/join/tok-fresh-42")).toBeNull();
+      expect(
+        screen.queryByText("/_anvil/join/sbx-alice/tok-fresh-42")
+      ).toBeNull();
     });
-    expect(screen.getByText("/_anvil/join/tok-existing-1")).toBeTruthy();
+    expect(
+      screen.getByText("/_anvil/join/sbx-alice/tok-existing-1")
+    ).toBeTruthy();
   });
 
-  it("shows safe manual-copy fallback when clipboard API is unavailable", async () => {
-    const context = makeContext();
+  it("keeps live server-side invite visible and revocable when join_path fails validation (F7)", async () => {
+    const badInvite: InviteRecord = {
+      invite_id: "inv-bad-path",
+      sandbox_id: "sbx-alice",
+      join_path: "javascript:alert(1)",
+      label: "Malformed link",
+      created_at: "2026-12-26T12:00:00Z",
+      expires_at: "2026-12-27T12:00:00Z",
+      max_uses: 1,
+      uses: 0,
+    };
+
+    const context = makeContext({
+      benches: makeBenches({ invites: [] }),
+    });
+    vi.spyOn(context.api, "createInvite").mockResolvedValue(badInvite);
+    const revokeSpy = vi
+      .spyOn(context.api, "revokeInvite")
+      .mockResolvedValue(undefined);
+
+    render(<Benches context={context} />);
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^create invite link$/i })[0]
+    );
+    const createDialog = screen.getByRole("dialog", {
+      name: /create invite link/i,
+    });
+    fireEvent.click(
+      within(createDialog).getByRole("button", { name: /create link/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        within(createDialog).getByText(/server returned an unsafe invite path/i)
+      ).toBeTruthy();
+    });
+
+    // Close dialog and verify the invite is present in the table with Copy disabled and Revoke enabled
+    fireEvent.click(within(createDialog).getByRole("button", { name: /^close$/i }));
+
+    expect(screen.getByText("Malformed link")).toBeTruthy();
+    expect(screen.getByText("Invalid invite path")).toBeTruthy();
+    const copyBtn = screen.getByRole("button", {
+      name: /copy invite link for malformed link/i,
+    }) as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(true);
+
+    const revokeBtn = screen.getByRole("button", {
+      name: /revoke invite link for malformed link/i,
+    }) as HTMLButtonElement;
+    expect(revokeBtn.disabled).toBe(false);
+
+    fireEvent.click(revokeBtn);
+    const revokeDialog = screen.getByRole("dialog", {
+      name: /revoke invite link/i,
+    });
+    fireEvent.click(
+      within(revokeDialog).getByRole("button", { name: /^revoke invite$/i })
+    );
+
+    await waitFor(() => {
+      expect(revokeSpy).toHaveBeenCalledWith("inv-bad-path");
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Malformed link")).toBeNull();
+    });
+  });
+
+  it("shows safe manual-copy fallback and isolates created feedback from invite ID 'created' (F5)", async () => {
+    const context = makeContext({
+      benches: makeBenches({
+        invites: [
+          {
+            invite_id: "created",
+            sandbox_id: "sbx-alice",
+            join_path: "/_anvil/join/sbx-alice/tok-created-id",
+            label: "Collision test",
+            created_at: "2026-12-26T10:00:00Z",
+            expires_at: "2026-12-27T10:00:00Z",
+            max_uses: 1,
+            uses: 0,
+          },
+        ],
+      }),
+    });
     Object.defineProperty(navigator, "clipboard", {
       value: undefined,
       configurable: true,
@@ -333,7 +439,7 @@ describe("Benches & Invites workspace (T504)", () => {
 
     fireEvent.click(
       screen.getByRole("button", {
-        name: /copy invite link for existing pairing/i,
+        name: /copy invite link for collision test/i,
       })
     );
 
@@ -344,9 +450,11 @@ describe("Benches & Invites workspace (T504)", () => {
     });
   });
 
-  it("renders actionable empty states when there are zero invited benches and zero active invites", () => {
+  it("renders authoritative empty owned state instead of synthesizing from context.bench (F2)", () => {
     const context = makeContext({
+      bench: makeBench({ sandbox_id: "sbx-bob", username: "bob" }),
       benches: makeBenches({
+        owned: [],
         invited: [],
         invites: [],
       }),
@@ -354,6 +462,8 @@ describe("Benches & Invites workspace (T504)", () => {
 
     render(<Benches context={context} />);
 
+    expect(screen.getByText(/no owned bench provisioned yet/i)).toBeTruthy();
+    expect(screen.queryByText(/@bob's Bench/i)).toBeNull();
     expect(
       screen.getByText(/no collaborator benches shared yet/i)
     ).toBeTruthy();
@@ -376,13 +486,62 @@ describe("Benches & Invites workspace (T504)", () => {
     ).toBe(true);
   });
 
-  it("shows scoped per-card pending state and surfaces 403 unauthorized switch errors without navigating away", async () => {
-    let rejectSwitch!: (err: unknown) => void;
-    const pendingSwitch = new Promise<boolean>((_resolve, reject) => {
-      rejectSwitch = reject;
+  it("does not overlay active context.bench storage/toolchains/runtime onto unrelated owned benches (F3)", () => {
+    const context = makeContext({
+      bench: makeBench({ sandbox_id: "sbx-alice" }),
+      benches: makeBenches({
+        owned: [
+          {
+            sandbox_id: "sbx-alice",
+            owner_principal: "human:" + "a".repeat(64),
+            owner_username: "alice",
+            track: "guest",
+            status: "ready",
+            relationship: "owner",
+            switch_path: "/_anvil/mine",
+          },
+          {
+            sandbox_id: "sbx-alice-secondary",
+            owner_principal: "human:" + "a".repeat(64),
+            owner_username: "alice",
+            track: "staging",
+            status: "stopped",
+            relationship: "owner",
+            switch_path: "/_anvil/switch/sbx-alice-secondary",
+          },
+        ],
+      }),
     });
 
-    const selectBench = vi.fn(() => pendingSwitch);
+    render(<Benches context={context} />);
+
+    const secondaryArticle = screen
+      .getByText("sbx-alice-secondary")
+      .closest("article") as HTMLElement;
+    expect(secondaryArticle).not.toBeNull();
+    expect(within(secondaryArticle).queryByText(/Hermes Runtime/i)).toBeNull();
+    expect(within(secondaryArticle).queryByText("go 1.24")).toBeNull();
+    expect(
+      within(secondaryArticle).getByText(
+        /storage telemetry unavailable for this bench/i
+      )
+    ).toBeTruthy();
+  });
+
+  it("isolates concurrent per-card pending states and surfaces 403 unauthorized switch errors without navigating away (F4)", async () => {
+    let rejectBob!: (err: unknown) => void;
+    let resolveCarol!: (ok: boolean) => void;
+
+    const selectBench = vi.fn((sandboxId: string) => {
+      if (sandboxId === "sbx-bob") {
+        return new Promise<boolean>((_resolve, reject) => {
+          rejectBob = reject;
+        });
+      }
+      return new Promise<boolean>((resolve) => {
+        resolveCarol = resolve;
+      });
+    });
     const navigate = vi.fn();
     const context = makeContext({
       selectBench,
@@ -415,20 +574,23 @@ describe("Benches & Invites workspace (T504)", () => {
 
     const bobSwitchBtn = screen.getByRole("button", {
       name: /switch to @bob's bench/i,
-    });
+    }) as HTMLButtonElement;
     const carolSwitchBtn = screen.getByRole("button", {
       name: /switch to @carol's bench/i,
-    });
+    }) as HTMLButtonElement;
 
+    // Trigger both switches concurrently
     fireEvent.click(bobSwitchBtn);
-
-    // Scoped per-card pending state: @bob button busy/disabled while @carol remains interactive
     expect(bobSwitchBtn.getAttribute("aria-busy")).toBe("true");
-    expect((bobSwitchBtn as HTMLButtonElement).disabled).toBe(true);
-    expect((carolSwitchBtn as HTMLButtonElement).disabled).toBe(false);
+    expect(bobSwitchBtn.disabled).toBe(true);
+    expect(carolSwitchBtn.disabled).toBe(false);
 
-    // Reject with 403 unauthorized error
-    rejectSwitch(
+    fireEvent.click(carolSwitchBtn);
+    expect(bobSwitchBtn.disabled).toBe(true);
+    expect(carolSwitchBtn.disabled).toBe(true);
+
+    // Reject @bob with 403 while @carol is still pending
+    rejectBob(
       new ApiError(
         403,
         "forbidden",
@@ -442,9 +604,76 @@ describe("Benches & Invites workspace (T504)", () => {
       ).toBeTruthy();
     });
 
-    // Must NOT navigate away on unauthorized switch error
+    // @bob cleared pending & did NOT navigate; @carol MUST remain pending
+    expect(bobSwitchBtn.disabled).toBe(false);
+    expect(carolSwitchBtn.disabled).toBe(true);
+    expect(carolSwitchBtn.getAttribute("aria-busy")).toBe("true");
     expect(navigate).not.toHaveBeenCalled();
-    expect((bobSwitchBtn as HTMLButtonElement).disabled).toBe(false);
+
+    // Now finish @carol cleanly
+    resolveCarol(true);
+    await waitFor(() => {
+      expect(navigate).toHaveBeenCalledWith("active");
+    });
+  });
+
+  it("ignores stale reloadBenches responses and preserves state across superseded mutations (F6)", async () => {
+    let resolveStaleReload!: (res: BenchesResponse) => void;
+    let firstAborted = false;
+
+    const context = makeContext({
+      benches: makeBenches({ invites: [] }),
+    });
+    vi.spyOn(context.api, "listMyBenches").mockImplementation(
+      (signal?: AbortSignal) =>
+        new Promise<BenchesResponse>((resolve) => {
+          resolveStaleReload = resolve;
+          signal?.addEventListener("abort", () => {
+            firstAborted = true;
+          });
+        })
+    );
+    vi.spyOn(context.api, "createInvite").mockResolvedValue({
+      invite_id: "inv-new-seq",
+      sandbox_id: "sbx-alice",
+      join_path: "/_anvil/join/sbx-alice/tok-seq-1",
+      label: "Newer mutation",
+      created_at: "2026-12-26T12:00:00Z",
+      expires_at: "2026-12-27T12:00:00Z",
+      max_uses: 1,
+      uses: 0,
+    });
+
+    render(<Benches context={context} />);
+
+    // Start an in-flight reload
+    fireEvent.click(screen.getByRole("button", { name: /^refresh$/i }));
+
+    // Perform a createInvite mutation while the reload is still in flight
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /^create invite link$/i })[0]
+    );
+    const createDialog = screen.getByRole("dialog", {
+      name: /create invite link/i,
+    });
+    fireEvent.click(
+      within(createDialog).getByRole("button", { name: /create link/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        within(createDialog).getByText("/_anvil/join/sbx-alice/tok-seq-1")
+      ).toBeTruthy();
+    });
+    expect(firstAborted).toBe(true);
+
+    // Even if the stale reload later resolves with empty invites, it must NOT overwrite newer state
+    resolveStaleReload(makeBenches({ invites: [] }));
+    fireEvent.click(within(createDialog).getByRole("button", { name: /done/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Newer mutation")).toBeTruthy();
+    });
   });
 
   it("renders a plain-language 503 recovery card when loading benches fails", async () => {

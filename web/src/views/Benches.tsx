@@ -22,7 +22,8 @@ export interface BenchesProps {
 }
 
 const BYTES_PER_GIB = 1024 * 1024 * 1024;
-const SAFE_JOIN_PATH_RE = /^\/_anvil\/join\/[a-zA-Z0-9._~-]+$/;
+const SAFE_JOIN_PATH_RE =
+  /^\/_anvil\/join\/([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._~-]+)$/;
 
 const TTL_OPTIONS: Array<{ label: string; seconds: number }> = [
   { label: "1 hour", seconds: 3600 },
@@ -31,25 +32,38 @@ const TTL_OPTIONS: Array<{ label: string; seconds: number }> = [
 ];
 
 /**
- * Strictly validates that an invite join path is a safe same-origin relative
- * path under /_anvil/join/ (rejecting protocol-relative //, backslashes,
- * path traversal, and javascript: schemes).
+ * Strictly validates that an invite join path is a safe same-origin two-segment
+ * relative path under /_anvil/join/<sandbox_id>/<token>, rejecting protocol-relative
+ * //, backslashes, dot segments (. / ..), query/fragment, control chars, whitespace,
+ * and javascript: schemes.
  */
 export function isSafeJoinPath(path: string): boolean {
   if (!path || typeof path !== "string") {
     return false;
   }
-  const trimmed = path.trim();
   if (
-    trimmed !== path ||
-    trimmed.startsWith("//") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("..") ||
-    /javascript:/i.test(trimmed)
+    path.trim() !== path ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    /[\s\u0000-\u001f\u007f?#]/.test(path) ||
+    /javascript:/i.test(path)
   ) {
     return false;
   }
-  return SAFE_JOIN_PATH_RE.test(trimmed);
+  const match = SAFE_JOIN_PATH_RE.exec(path);
+  if (!match) {
+    return false;
+  }
+  const [, sandboxSegment, tokenSegment] = match;
+  if (
+    sandboxSegment === "." ||
+    sandboxSegment === ".." ||
+    tokenSegment === "." ||
+    tokenSegment === ".."
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function formatGiB(bytes: number): string {
@@ -87,7 +101,11 @@ function meterSeverity(percent: number): "" | "warn" | "danger" {
 
 function statusStampClass(status: string): string {
   const normalized = status.trim().toLowerCase();
-  if (normalized === "ready" || normalized === "active" || normalized === "running") {
+  if (
+    normalized === "ready" ||
+    normalized === "active" ||
+    normalized === "running"
+  ) {
     return "stamp";
   }
   if (
@@ -120,7 +138,10 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-function toPlainError(err: unknown, fallback: string): {
+function toPlainError(
+  err: unknown,
+  fallback: string
+): {
   status: number | null;
   message: string;
 } {
@@ -245,9 +266,19 @@ export function Benches({ context }: BenchesProps) {
     message: string;
   } | null>(null);
 
-  // Scoped per-card bench switching state
-  const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const [switchErrors, setSwitchErrors] = useState<Record<string, string>>({});
+  // Request sequence & AbortController refs to prevent stale reload overwrites
+  const requestSeqRef = useRef<number>(0);
+  const activeReloadControllerRef = useRef<AbortController | null>(null);
+
+  // Scoped per-card bench switching state (Set + Maps to avoid prototype/scalar races)
+  const [switchingIds, setSwitchingIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const [switchErrors, setSwitchErrors] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const globalSwitchSeqRef = useRef<number>(0);
+  const cardSwitchSeqRef = useRef<Map<string, number>>(new Map());
 
   // Create invite <dialog> state
   const [createOpen, setCreateOpen] = useState(false);
@@ -257,7 +288,12 @@ export function Benches({ context }: BenchesProps) {
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [createdInvite, setCreatedInvite] = useState<InviteRecord | null>(null);
-  const [copyFeedback, setCopyFeedback] = useState<Record<string, string>>({});
+  const [createdCopyFeedback, setCreatedCopyFeedback] = useState<string | null>(
+    null
+  );
+  const [copyFeedbackByInvite, setCopyFeedbackByInvite] = useState<
+    Map<string, string>
+  >(() => new Map());
 
   // Revoke invite <dialog> state
   const [revokeTarget, setRevokeTarget] = useState<InviteRecord | null>(null);
@@ -277,41 +313,61 @@ export function Benches({ context }: BenchesProps) {
   // Keep local state synchronized when parent context delivers updated benches
   useEffect(() => {
     if (contextBenches !== null) {
+      requestSeqRef.current += 1;
+      activeReloadControllerRef.current?.abort();
+      activeReloadControllerRef.current = null;
       setBenchesData(contextBenches);
       setLoadError(null);
       setLoading(false);
     }
   }, [contextBenches]);
 
-  const reloadBenches = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      setLoadError(null);
-      try {
-        const next = await api.listMyBenches(signal);
-        setBenchesData(next);
-        setLoadError(null);
-      } catch (err) {
-        if (isAbortError(err)) return;
-        setLoadError(
-          toPlainError(
-            err,
-            "Unable to load your benches and invite links. Wait a moment and try again."
-          )
-        );
-      } finally {
-        setLoading(false);
+  const reloadBenches = useCallback(async () => {
+    activeReloadControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeReloadControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await api.listMyBenches(controller.signal);
+      if (seq !== requestSeqRef.current || controller.signal.aborted) {
+        return;
       }
-    },
-    [api]
-  );
+      setBenchesData(next);
+      setLoadError(null);
+      setLoading(false);
+    } catch (err) {
+      if (
+        isAbortError(err) ||
+        controller.signal.aborted ||
+        seq !== requestSeqRef.current
+      ) {
+        return;
+      }
+      setLoadError(
+        toPlainError(
+          err,
+          "Unable to load your benches and invite links. Wait a moment and try again."
+        )
+      );
+      setLoading(false);
+    } finally {
+      if (activeReloadControllerRef.current === controller) {
+        activeReloadControllerRef.current = null;
+      }
+    }
+  }, [api]);
 
   // If mounted without preloaded benches, fetch directly from Control API
   useEffect(() => {
     if (contextBenches !== null) return;
-    const controller = new AbortController();
-    void reloadBenches(controller.signal);
-    return () => controller.abort();
+    void reloadBenches();
+    return () => {
+      activeReloadControllerRef.current?.abort();
+      activeReloadControllerRef.current = null;
+    };
   }, [contextBenches, reloadBenches]);
 
   // Sync native <dialog> elements cleanly in browsers and jsdom
@@ -327,7 +383,7 @@ export function Benches({ context }: BenchesProps) {
   }, [revokeTarget]);
 
   const ownedBenches = useMemo<BenchSummary[]>(() => {
-    if (benchesData && benchesData.owned.length > 0) {
+    if (benchesData !== null) {
       return benchesData.owned;
     }
     if (bench) {
@@ -376,48 +432,91 @@ export function Benches({ context }: BenchesProps) {
 
   const handleSwitchBench = useCallback(
     async (summary: BenchSummary) => {
-      setSwitchingId(summary.sandbox_id);
+      const targetId = summary.sandbox_id;
+      const globalSeq = ++globalSwitchSeqRef.current;
+      const cardSeq = (cardSwitchSeqRef.current.get(targetId) ?? 0) + 1;
+      cardSwitchSeqRef.current.set(targetId, cardSeq);
+
+      setSwitchingIds((prev) => {
+        const next = new Set(prev);
+        next.add(targetId);
+        return next;
+      });
       setSwitchErrors((prev) => {
-        if (!(summary.sandbox_id in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[summary.sandbox_id];
-        return copy;
+        if (!prev.has(targetId)) return prev;
+        const next = new Map(prev);
+        next.delete(targetId);
+        return next;
       });
 
       try {
-        const ok = await selectBench(summary.sandbox_id);
-        if (!ok) {
-          setSwitchErrors((prev) => ({
-            ...prev,
-            [summary.sandbox_id]:
-              "You do not have permission to switch to this bench, or the switch link is no longer valid.",
-          }));
+        const ok = await selectBench(targetId);
+        if (cardSwitchSeqRef.current.get(targetId) !== cardSeq) {
           return;
         }
-        navigate("active");
+        if (!ok) {
+          setSwitchErrors((prev) => {
+            const next = new Map(prev);
+            next.set(
+              targetId,
+              "You do not have permission to switch to this bench, or the switch link is no longer valid."
+            );
+            return next;
+          });
+          return;
+        }
+        if (globalSwitchSeqRef.current === globalSeq) {
+          navigate("active");
+        }
       } catch (err) {
+        if (cardSwitchSeqRef.current.get(targetId) !== cardSeq) {
+          return;
+        }
         const mapped = toPlainError(
           err,
           "Unable to switch to this bench right now. Check your access and try again."
         );
-        setSwitchErrors((prev) => ({
-          ...prev,
-          [summary.sandbox_id]: mapped.message,
-        }));
+        setSwitchErrors((prev) => {
+          const next = new Map(prev);
+          next.set(targetId, mapped.message);
+          return next;
+        });
       } finally {
-        setSwitchingId((prev) => (prev === summary.sandbox_id ? null : prev));
+        if (cardSwitchSeqRef.current.get(targetId) === cardSeq) {
+          setSwitchingIds((prev) => {
+            if (!prev.has(targetId)) return prev;
+            const next = new Set(prev);
+            next.delete(targetId);
+            return next;
+          });
+        }
       }
     },
     [selectBench, navigate]
   );
 
+  const setInviteFeedback = useCallback(
+    (inviteId: string | null, message: string) => {
+      if (inviteId === null) {
+        setCreatedCopyFeedback(message);
+        return;
+      }
+      setCopyFeedbackByInvite((prev) => {
+        const next = new Map(prev);
+        next.set(inviteId, message);
+        return next;
+      });
+    },
+    []
+  );
+
   const copyJoinPath = useCallback(
-    async (key: string, joinPath: string) => {
+    async (inviteId: string | null, joinPath: string) => {
       if (!isSafeJoinPath(joinPath)) {
-        setCopyFeedback((prev) => ({
-          ...prev,
-          [key]: "Invite path failed safety validation and was not copied.",
-        }));
+        setInviteFeedback(
+          inviteId,
+          "Invite path failed safety validation and was not copied."
+        );
         notify("Invite path failed safety validation.", "error");
         return;
       }
@@ -427,10 +526,7 @@ export function Benches({ context }: BenchesProps) {
       if (clipboard && typeof clipboard.writeText === "function") {
         try {
           await clipboard.writeText(joinPath);
-          setCopyFeedback((prev) => ({
-            ...prev,
-            [key]: `Copied ${joinPath}`,
-          }));
+          setInviteFeedback(inviteId, `Copied ${joinPath}`);
           notify(`Copied invite path ${joinPath}.`, "ok");
           return;
         } catch {
@@ -438,17 +534,16 @@ export function Benches({ context }: BenchesProps) {
         }
       }
 
-      setCopyFeedback((prev) => ({
-        ...prev,
-        [key]:
-          "Clipboard access is unavailable in this browser. Select and copy the join path manually.",
-      }));
+      setInviteFeedback(
+        inviteId,
+        "Clipboard access is unavailable in this browser. Select and copy the join path manually."
+      );
       notify(
         "Clipboard unavailable. Copy the /_anvil/join/ path manually.",
         "warn"
       );
     },
-    [notify]
+    [notify, setInviteFeedback]
   );
 
   const openCreateDialog = () => {
@@ -457,12 +552,7 @@ export function Benches({ context }: BenchesProps) {
     setInviteMaxUses(1);
     setCreateError(null);
     setCreatedInvite(null);
-    setCopyFeedback((prev) => {
-      if (!("created" in prev)) return prev;
-      const copy = { ...prev };
-      delete copy.created;
-      return copy;
-    });
+    setCreatedCopyFeedback(null);
     setCreateOpen(true);
   };
 
@@ -471,6 +561,7 @@ export function Benches({ context }: BenchesProps) {
     setCreateOpen(false);
     setCreatedInvite(null);
     setCreateError(null);
+    setCreatedCopyFeedback(null);
   };
 
   const handleCreateInvite = async (event: FormEvent<HTMLFormElement>) => {
@@ -490,14 +581,15 @@ export function Benches({ context }: BenchesProps) {
         max_uses: parsedUses,
       });
 
-      if (!isSafeJoinPath(created.join_path)) {
-        setCreateError(
-          "The server returned an unsafe invite path. The link was not displayed."
-        );
-        return;
+      // Advance request sequence so any older in-flight reload cannot clobber this mutation
+      requestSeqRef.current += 1;
+      if (activeReloadControllerRef.current) {
+        activeReloadControllerRef.current.abort();
+        activeReloadControllerRef.current = null;
+        setLoading(false);
       }
 
-      setCreatedInvite(created);
+      // Always record the live server-side invite so it stays visible & revocable even if invalid
       setBenchesData((prev) => {
         if (!prev) {
           return {
@@ -515,8 +607,19 @@ export function Benches({ context }: BenchesProps) {
           invites: [created, ...existing],
         };
       });
-      notify("Invite link created.", "ok");
       void Promise.resolve(refreshBench()).catch(() => {});
+
+      if (!isSafeJoinPath(created.join_path)) {
+        setCreateError(
+          "The server returned an unsafe invite path. The invite has been listed below with Copy disabled so you can revoke it."
+        );
+        notify("Invite created with an invalid path; revoke it below.", "warn");
+        return;
+      }
+
+      setCreatedInvite(created);
+      setCreatedCopyFeedback(null);
+      notify("Invite link created.", "ok");
     } catch (err) {
       const mapped = toPlainError(
         err,
@@ -547,12 +650,25 @@ export function Benches({ context }: BenchesProps) {
 
     try {
       await api.revokeInvite(targetId);
+      requestSeqRef.current += 1;
+      if (activeReloadControllerRef.current) {
+        activeReloadControllerRef.current.abort();
+        activeReloadControllerRef.current = null;
+        setLoading(false);
+      }
+
       setBenchesData((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
           invites: prev.invites.filter((item) => item.invite_id !== targetId),
         };
+      });
+      setCopyFeedbackByInvite((prev) => {
+        if (!prev.has(targetId)) return prev;
+        const next = new Map(prev);
+        next.delete(targetId);
+        return next;
       });
       setRevokeTarget(null);
       notify("Invite link revoked.", "ok");
@@ -647,7 +763,7 @@ export function Benches({ context }: BenchesProps) {
         )}
 
         {/* My Bench (Owned) */}
-        {ownedBenches.length > 0 && (
+        {(!loading || ownedBenches.length > 0) && !loadError && (
           <section
             className="benches-section"
             aria-labelledby="benches-owned-heading"
@@ -659,121 +775,155 @@ export function Benches({ context }: BenchesProps) {
               </span>
             </div>
 
-            {ownedBenches.map((item) => {
-              const isActive = currentActiveId === item.sandbox_id;
-              const isSwitching = switchingId === item.sandbox_id;
-              const cardError = switchErrors[item.sandbox_id];
-              const storage = item.storage ?? bench?.storage;
-              const toolchains =
-                item.toolchains && item.toolchains.length > 0
-                  ? item.toolchains
-                  : (bench?.runtime?.toolchains ?? []);
-
-              return (
-                <article
-                  key={item.sandbox_id}
-                  className={`bench-card${isActive ? " is-active" : ""}`}
+            {ownedBenches.length === 0 ? (
+              <div className="bench-empty-card">
+                <h3>No owned bench provisioned yet</h3>
+                <p>
+                  You do not have an owned workspace bench assigned yet. Open
+                  Active Bench to check provisioning status or ask your operator
+                  for a bench grant.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => navigate("active")}
                 >
-                  <div className="bench-card-top">
-                    <div className="bench-card-identity">
-                      <div className="bench-card-title-row">
-                        <h3 className="bench-card-title">
-                          @{item.owner_username}&apos;s Bench
-                        </h3>
-                        <div className="bench-card-badges">
-                          <span className="stamp">Owner</span>
-                          <span className={statusStampClass(item.status)}>
-                            {item.status}
-                          </span>
-                          {isActive && (
-                            <span className="stamp stamp-cobalt">Active</span>
+                  Open Active Bench
+                </button>
+              </div>
+            ) : (
+              ownedBenches.map((item) => {
+                const isActive = currentActiveId === item.sandbox_id;
+                const isSwitching = switchingIds.has(item.sandbox_id);
+                const cardError = switchErrors.get(item.sandbox_id);
+                const matchesActiveBench =
+                  bench !== null && bench.sandbox_id === item.sandbox_id;
+                const storage =
+                  item.storage ??
+                  (matchesActiveBench ? bench.storage : undefined);
+                const toolchains =
+                  item.toolchains && item.toolchains.length > 0
+                    ? item.toolchains
+                    : matchesActiveBench
+                      ? (bench.runtime?.toolchains ?? [])
+                      : [];
+                const cardRuntimeLabel = matchesActiveBench
+                  ? runtimeLabel
+                  : null;
+
+                return (
+                  <article
+                    key={item.sandbox_id}
+                    className={`bench-card${isActive ? " is-active" : ""}`}
+                  >
+                    <div className="bench-card-top">
+                      <div className="bench-card-identity">
+                        <div className="bench-card-title-row">
+                          <h3 className="bench-card-title">
+                            @{item.owner_username}&apos;s Bench
+                          </h3>
+                          <div className="bench-card-badges">
+                            <span className="stamp">Owner</span>
+                            <span className={statusStampClass(item.status)}>
+                              {item.status}
+                            </span>
+                            {isActive && (
+                              <span className="stamp stamp-cobalt">Active</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="bench-card-meta">
+                          <span>{item.sandbox_id}</span>
+                          <span>·</span>
+                          <span>Track: {item.track}</span>
+                          {cardRuntimeLabel && (
+                            <>
+                              <span>·</span>
+                              <span>Runtime: {cardRuntimeLabel}</span>
+                            </>
                           )}
                         </div>
                       </div>
-                      <div className="bench-card-meta">
-                        <span>{item.sandbox_id}</span>
-                        <span>·</span>
-                        <span>Track: {item.track}</span>
-                        {runtimeLabel && (
-                          <>
-                            <span>·</span>
-                            <span>Runtime: {runtimeLabel}</span>
-                          </>
+                    </div>
+
+                    {storage ? (
+                      <StorageMeters
+                        storage={storage}
+                        scopeLabel={`@${item.owner_username}'s bench`}
+                      />
+                    ) : (
+                      <p className="mono-muted bench-note">
+                        Storage telemetry unavailable for this bench.
+                      </p>
+                    )}
+
+                    <div className="bench-toolchains">
+                      <span className="bench-toolchains-label">Toolchains</span>
+                      {toolchains.length > 0 ? (
+                        <ul
+                          className="chip-list bench-chip-list"
+                          aria-label="Installed toolchains"
+                        >
+                          {toolchains.map((tc) => (
+                            <li key={tc} className="chip">
+                              {tc}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="mono-muted">
+                          No toolchain inventory reported yet.
+                        </span>
+                      )}
+                    </div>
+
+                    {cardError && (
+                      <div className="inline-alert error" role="alert">
+                        {cardError}
+                      </div>
+                    )}
+
+                    <div className="bench-card-actions">
+                      <span className="mono-muted">
+                        Persistent volume preserved across restarts and
+                        upgrades.
+                      </span>
+                      <div className="bench-card-btn-group">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={openCreateDialog}
+                        >
+                          Share bench
+                        </button>
+                        {isActive ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => navigate("active")}
+                          >
+                            Open Active Bench
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={isSwitching}
+                            aria-busy={isSwitching}
+                            aria-label={`Switch to @${item.owner_username}'s bench`}
+                            onClick={() => void handleSwitchBench(item)}
+                          >
+                            {isSwitching
+                              ? "Switching…"
+                              : "Return to my bench"}
+                          </button>
                         )}
                       </div>
                     </div>
-                  </div>
-
-                  {storage && (
-                    <StorageMeters
-                      storage={storage}
-                      scopeLabel={`@${item.owner_username}'s bench`}
-                    />
-                  )}
-
-                  <div className="bench-toolchains">
-                    <span className="bench-toolchains-label">Toolchains</span>
-                    {toolchains.length > 0 ? (
-                      <ul
-                        className="chip-list bench-chip-list"
-                        aria-label="Installed toolchains"
-                      >
-                        {toolchains.map((tc) => (
-                          <li key={tc} className="chip">
-                            {tc}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <span className="mono-muted">
-                        No toolchain inventory reported yet.
-                      </span>
-                    )}
-                  </div>
-
-                  {cardError && (
-                    <div className="inline-alert error" role="alert">
-                      {cardError}
-                    </div>
-                  )}
-
-                  <div className="bench-card-actions">
-                    <span className="mono-muted">
-                      Persistent volume preserved across restarts and upgrades.
-                    </span>
-                    <div className="bench-card-btn-group">
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={openCreateDialog}
-                      >
-                        Share bench
-                      </button>
-                      {isActive ? (
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => navigate("active")}
-                        >
-                          Open Active Bench
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={isSwitching}
-                          aria-busy={isSwitching}
-                          aria-label={`Switch to @${item.owner_username}'s bench`}
-                          onClick={() => void handleSwitchBench(item)}
-                        >
-                          {isSwitching ? "Switching…" : "Return to my bench"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
+                  </article>
+                );
+              })
+            )}
           </section>
         )}
 
@@ -810,8 +960,8 @@ export function Benches({ context }: BenchesProps) {
             <div className="invited-benches-grid">
               {invitedBenches.map((item) => {
                 const isActive = currentActiveId === item.sandbox_id;
-                const isSwitching = switchingId === item.sandbox_id;
-                const cardError = switchErrors[item.sandbox_id];
+                const isSwitching = switchingIds.has(item.sandbox_id);
+                const cardError = switchErrors.get(item.sandbox_id);
 
                 return (
                   <article
@@ -950,8 +1100,9 @@ export function Benches({ context }: BenchesProps) {
                 <tbody>
                   {activeInvites.map((invite) => {
                     const safe = isSafeJoinPath(invite.join_path);
-                    const displayLabel = invite.label?.trim() || invite.invite_id;
-                    const feedback = copyFeedback[invite.invite_id];
+                    const displayLabel =
+                      invite.label?.trim() || invite.invite_id;
+                    const feedback = copyFeedbackByInvite.get(invite.invite_id);
 
                     return (
                       <tr key={invite.invite_id}>
@@ -1066,15 +1217,15 @@ export function Benches({ context }: BenchesProps) {
                       type="button"
                       className="btn btn-primary"
                       onClick={() =>
-                        void copyJoinPath("created", createdInvite.join_path)
+                        void copyJoinPath(null, createdInvite.join_path)
                       }
                     >
                       Copy path
                     </button>
                   </div>
-                  {copyFeedback.created && (
+                  {createdCopyFeedback && (
                     <span className="hint" role="status" aria-live="polite">
-                      {copyFeedback.created}
+                      {createdCopyFeedback}
                     </span>
                   )}
                 </div>
@@ -1224,10 +1375,12 @@ export function Benches({ context }: BenchesProps) {
                   ? Anyone with this path will no longer be able to join your
                   bench.
                 </p>
-                {isSafeJoinPath(revokeTarget.join_path) && (
+                {isSafeJoinPath(revokeTarget.join_path) ? (
                   <code className="invite-path-code">
                     {revokeTarget.join_path}
                   </code>
+                ) : (
+                  <span className="stamp stamp-red">Invalid invite path</span>
                 )}
               </>
             )}
