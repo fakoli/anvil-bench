@@ -186,11 +186,13 @@ class TestStateWiringStaticContract(unittest.TestCase):
         self.assertTrue(ENTRYPOINT_SH.is_file(), f"missing {ENTRYPOINT_SH}")
 
         mode = stat.S_IMODE(ENTRYPOINT_SH.stat().st_mode)
-        self.assertEqual(
+        self.assertIn(
             mode,
-            0o755,
-            f"entrypoint.sh must have mode 0755 (got {oct(mode)})",
+            (0o755, 0o775),
+            f"entrypoint.sh must be executable 0755 (or 0775 under umask 0002); got {oct(mode)}",
         )
+        self.assertEqual(mode & 0o002, 0, f"entrypoint.sh must not be world-writable (got {oct(mode)})")
+        self.assertTrue(os.access(ENTRYPOINT_SH, os.X_OK), "entrypoint.sh must be executable")
 
         proc = subprocess.run(
             ["bash", "-n", str(ENTRYPOINT_SH)],
