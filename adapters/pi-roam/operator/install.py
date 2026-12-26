@@ -56,7 +56,7 @@ SANDBOX_FILENAME = "sandbox.json"
 SERVICE_FILENAME = "anvil-bench-operator.service"
 PAIRING_FILENAME = "pairing.json"
 
-PRINCIPAL_RE = re.compile(r"^human:[0-9a-f]{64}$")
+PRINCIPAL_RE = re.compile(r"^human:[0-9a-f]{64}\Z")
 SANDBOX_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
@@ -94,7 +94,7 @@ def load_admin_host_principal_from_config(config_path: str) -> str:
             "Track A pairing denied: --config path must not contain NUL bytes"
         )
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(config_path, flags)
     except OSError as exc:
@@ -119,8 +119,6 @@ def load_admin_host_principal_from_config(config_path: str) -> str:
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             raw = handle.read(MAX_CONFIG_BYTES + 1)
-    except OperatorInstallError:
-        raise
     except OSError as exc:
         raise OperatorInstallError(
             f"Track A pairing denied: failed to read --config {config_path}: {exc}"
@@ -154,7 +152,7 @@ def load_admin_host_principal_from_config(config_path: str) -> str:
         )
 
     principal = identity.get("admin_host_principal")
-    if not isinstance(principal, str) or not PRINCIPAL_RE.match(principal):
+    if not isinstance(principal, str) or not PRINCIPAL_RE.fullmatch(principal):
         raise OperatorInstallError(
             "Track A pairing denied: identity.admin_host_principal in --config is unset or invalid "
             "(expected ^human:[0-9a-f]{64}$)"
@@ -188,7 +186,7 @@ def resolve_admin_host_principal(
         if (
             not isinstance(admin_host_principal, str)
             or not admin_host_principal
-            or not PRINCIPAL_RE.match(admin_host_principal)
+            or not PRINCIPAL_RE.fullmatch(admin_host_principal)
         ):
             raise OperatorInstallError(
                 "Track A pairing denied: --admin-host-principal is unset or invalid "
@@ -223,7 +221,7 @@ def evaluate_track_a_pairing(
     if (
         not isinstance(admin_host_principal, str)
         or not admin_host_principal
-        or not PRINCIPAL_RE.match(admin_host_principal)
+        or not PRINCIPAL_RE.fullmatch(admin_host_principal)
     ):
         raise OperatorInstallError(
             "Track A pairing denied: identity.admin_host_principal is unset or invalid "
@@ -236,7 +234,7 @@ def evaluate_track_a_pairing(
             "(Track A is opt-in and requires identity.admin_host_principal)"
         )
 
-    if not PRINCIPAL_RE.match(principal):
+    if not PRINCIPAL_RE.fullmatch(principal):
         raise OperatorInstallError(
             "Track A pairing denied: principal does not match ^human:[0-9a-f]{64}$"
         )

@@ -167,6 +167,7 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             ["--principal", "human:" + ("A" * 64)],  # uppercase rejected
             ["--principal", "bot:" + ("a" * 64)],  # wrong prefix
             ["--principal", "human:" + ("a" * 63) + "g"],  # non-hex
+            ["--principal", "human:" + ("a" * 64) + "\n"],  # trailing newline rejected
         ]
         for extra_args in cases:
             with self.subTest(args=extra_args):
@@ -633,6 +634,7 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             "human:short",
             "human:" + ("A" * 64),
             "bot:" + ("a" * 64),
+            "human:" + ("a" * 64) + "\n",
         ):
             with self.subTest(admin_host_principal=bad_admin):
                 proc_bad = _run_cli(
