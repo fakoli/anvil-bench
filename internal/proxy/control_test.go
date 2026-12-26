@@ -194,34 +194,44 @@ func TestControlSocketPermissionsLifecycleAndFallbackBind(t *testing.T) {
 		t.Fatalf("srv2.Close(): %v", err)
 	}
 
-	// 6. Long path near sun_path limit exercises the serialized umask(0077) fallback path
-	//    and still produces exact 0600 permissions.
-	subDir := filepath.Join(dir, strings.Repeat("a", 40))
+	// 6. Long parent directory near sun_path limit forces len(stageSock) > maxUnixSocketPathLen-2
+	//    while len(longSock) <= maxUnixSocketPathLen, exercising the serialized umask(0077) fallback
+	//    branch and producing exact 0600 permissions.
+	targetParentLen := 92
+	padNeed := targetParentLen - len(dir) - 1
+	if padNeed < 16 {
+		padNeed = 16
+	}
+	subDir := filepath.Join(dir, strings.Repeat("d", padNeed))
 	if err := os.MkdirAll(subDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	padLen := 96 - len(subDir) - 1
-	if padLen < 12 {
-		padLen = 12
+	longSock := filepath.Join(subDir, "c.sock")
+	sampleStageSock := filepath.Join(subDir, ".cs-0123456789ab", "s")
+	if len(sampleStageSock) <= maxUnixSocketPathLen-2 {
+		t.Fatalf("test setup error: expected stageSock len %d > %d to exercise umask fallback", len(sampleStageSock), maxUnixSocketPathLen-2)
 	}
-	longSock := filepath.Join(subDir, strings.Repeat("b", padLen-5)+".sock")
 	if len(longSock) > maxUnixSocketPathLen {
-		longSock = longSock[:maxUnixSocketPathLen]
+		t.Fatalf("test setup error: longSock len %d > %d", len(longSock), maxUnixSocketPathLen)
 	}
 	srvLong, err := StartControlServer(ControlConfig{
 		SocketPath: longSock,
 		Proxy:      p,
 	})
 	if err != nil {
-		t.Fatalf("StartControlServer(long path %d bytes): %v", len(longSock), err)
+		t.Fatalf("StartControlServer(fallback path %d bytes): %v", len(longSock), err)
 	}
 	defer func() { _ = srvLong.Close() }()
 	longFI, err := os.Lstat(longSock)
 	if err != nil {
-		t.Fatalf("Lstat long socket: %v", err)
+		t.Fatalf("Lstat fallback socket: %v", err)
 	}
 	if longFI.Mode().Perm() != 0o600 {
-		t.Fatalf("long socket perm = %04o, want 0600", longFI.Mode().Perm())
+		t.Fatalf("fallback socket perm = %04o, want 0600", longFI.Mode().Perm())
+	}
+	longResp, err := SendControlCommand(context.Background(), longSock, ControlRequest{Action: "status"})
+	if err != nil || !longResp.OK {
+		t.Fatalf("status over fallback-bound socket failed: resp=%+v err=%v", longResp, err)
 	}
 }
 
@@ -944,6 +954,8 @@ func TestControlSocketMalformedOversizedUnknownAndNDJSON(t *testing.T) {
 		{name: "trailing json", raw: `{"action":"status"}{"action":"status"}` + "\n", wantError: "invalid_request"},
 		{name: "empty line", raw: "   \n", wantError: "invalid_request"},
 		{name: "missing action", raw: "{}\n", wantError: "invalid_request"},
+		{name: "overlong action", raw: fmt.Sprintf(`{"action":%q}`, strings.Repeat("x", 80)) + "\n", wantError: "invalid_request"},
+		{name: "control char action", raw: `{"action":"bad\u0007act"}` + "\n", wantError: "invalid_request"},
 		{name: "unknown action", raw: `{"action":"reboot"}` + "\n", wantError: "unknown_action"},
 		{name: "revoke missing target", raw: `{"action":"revoke","ttl_seconds":60}` + "\n", wantError: "invalid_request"},
 		{name: "revoke invalid sub", raw: `{"action":"revoke","sub":"not-a-principal"}` + "\n", wantError: "invalid_request"},
@@ -969,6 +981,9 @@ func TestControlSocketMalformedOversizedUnknownAndNDJSON(t *testing.T) {
 			}
 			if resp.Error != tc.wantError {
 				t.Fatalf("error = %q, want %q (resp=%+v)", resp.Error, tc.wantError, resp)
+			}
+			if tc.wantError == "unknown_action" && resp.Action != "" {
+				t.Fatalf("unknown_action response must not double-echo action field, got Action=%q", resp.Action)
 			}
 		})
 	}
@@ -1152,4 +1167,331 @@ func assertHTTPStatus(t *testing.T, p *Proxy, f *testFixture, sub string, want i
 	if rr.Code != want {
 		t.Fatalf("HTTP status for %s = %d, want %d; body=%s", sub, rr.Code, want, rr.Body.String())
 	}
+}
+
+func TestControlSandboxRevocationFailClosedOnRoutesErrorAndAtomicTxRollback(t *testing.T) {
+	f := newTestFixture(t, 128)
+	aliceUp, _ := startCaptureUpstream(t, "alice")
+
+	dbPath := filepath.Join(t.TempDir(), "atomic.db")
+	store := openControlTestStore(t, dbPath, f)
+	seedPrincipalAndBench(t, store, aliceSub, "alice", "alice", 19801)
+	seedPrincipalAndBench(t, store, bobSub, "bob", "bob", 19802)
+
+	// 1. Corrupt routes.json -> sandbox_id-only revoke MUST fail closed (never swallow currentRoutes error).
+	routesPath := filepath.Join(t.TempDir(), "routes.json")
+	if err := os.WriteFile(routesPath, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatalf("write corrupt routes: %v", err)
+	}
+
+	p := f.newProxy(t, nil, func(cfg *Config) {
+		cfg.RoutesPath = routesPath
+		cfg.Store = store
+	})
+	sockPath := filepath.Join(shortControlDir(t), "atomic.sock")
+	ctrl, err := StartControlServer(ControlConfig{
+		SocketPath: sockPath,
+		Proxy:      p,
+		Store:      store,
+	})
+	if err != nil {
+		t.Fatalf("StartControlServer: %v", err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	corruptResp, err := SendControlCommand(context.Background(), sockPath, ControlRequest{
+		Action:    "revoke",
+		SandboxID: "alice",
+	})
+	if err != nil {
+		t.Fatalf("SendControlCommand(corrupt routes): %v", err)
+	}
+	if corruptResp.OK || corruptResp.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on corrupt routes.json, got %+v", corruptResp)
+	}
+	revs, err := store.ListActiveRevocations(context.Background(), f.currentNow())
+	if err != nil {
+		t.Fatalf("ListActiveRevocations: %v", err)
+	}
+	if len(revs) != 0 {
+		t.Fatalf("expected 0 persisted revocations on corrupt routes fail-closed, got %d", len(revs))
+	}
+
+	// 2. Restore valid routes with collaborator Bob, then install a SQLite trigger that aborts
+	//    inserting Bob's revocation row to prove owner + collaborator inserts roll back atomically!
+	writeRoutesJSON(t, routesPath, []Route{
+		{
+			SandboxID:      "alice",
+			OwnerPrincipal: aliceSub,
+			OwnerUsername:  "alice",
+			Upstream:       aliceUp.URL,
+			Collaborators:  []string{bobSub},
+		},
+	})
+	if err := p.ReloadRoutes(); err != nil {
+		t.Fatalf("ReloadRoutes: %v", err)
+	}
+
+	if _, err := store.DB().Exec(fmt.Sprintf(`
+		CREATE TRIGGER trg_test_abort_bob_revocation
+		BEFORE INSERT ON revocations
+		FOR EACH ROW
+		WHEN NEW.sub = '%s'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated collaborator insert failure');
+		END;
+	`, bobSub)); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	txFailResp, err := SendControlCommand(context.Background(), sockPath, ControlRequest{
+		Action:    "revoke",
+		ID:        "rev-atomic-alice",
+		SandboxID: "alice",
+	})
+	if err != nil {
+		t.Fatalf("SendControlCommand(tx abort): %v", err)
+	}
+	if txFailResp.OK || txFailResp.Error != "persistence_failed" {
+		t.Fatalf("expected persistence_failed on mid-tx abort, got %+v", txFailResp)
+	}
+
+	// Owner's row MUST have rolled back cleanly — zero partial rows committed.
+	revs, err = store.ListActiveRevocations(context.Background(), f.currentNow())
+	if err != nil {
+		t.Fatalf("ListActiveRevocations after rollback: %v", err)
+	}
+	if len(revs) != 0 {
+		t.Fatalf("partial revocation rows leaked after transaction rollback: %+v", revs)
+	}
+	if p.IsRevoked(context.Background(), aliceSub, "alice") {
+		t.Fatal("rolled-back revocation must not mutate in-memory state")
+	}
+
+	// 3. Non-ErrNotFound GetPrincipal error (canceled context) fails closed instead of skipping collaborator.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ctrl.persistRevocation(canceledCtx, "rev-canceled", "", "alice", f.currentNow().Add(time.Minute), "canceled"); err == nil {
+		t.Fatal("expected persistRevocation with canceled context to fail closed")
+	}
+}
+
+func TestControlServerBusyOffloadAndNoReset(t *testing.T) {
+	f := newTestFixture(t, 128)
+	p := f.newProxy(t, []Route{}, nil)
+
+	sockPath := filepath.Join(shortControlDir(t), "busy.sock")
+	ctrl, err := StartControlServer(ControlConfig{
+		SocketPath:         sockPath,
+		Proxy:              p,
+		MaxConcurrentConns: 1,
+		ReadTimeout:        2 * time.Second,
+		WriteTimeout:       500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartControlServer: %v", err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+
+	// Client 1 occupies the single active control slot and holds it open.
+	c1, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial client 1: %v", err)
+	}
+	defer func() { _ = c1.Close() }()
+
+	// Wait briefly until client 1 is accepted into the active slot.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.mu.Lock()
+		n := len(ctrl.activeConns)
+		ctrl.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Client 2 sends a request while slot is occupied -> MUST receive clean JSON server_busy (no ECONNRESET).
+	busyResp, err := SendControlCommand(context.Background(), sockPath, ControlRequest{Action: "status"})
+	if err != nil {
+		t.Fatalf("SendControlCommand while busy returned transport error (expected clean server_busy JSON): %v", err)
+	}
+	if busyResp.OK || busyResp.Error != "server_busy" {
+		t.Fatalf("expected server_busy response, got %+v", busyResp)
+	}
+
+	// Client 1 finishes its status command and closes cleanly.
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(c1, "{\"action\":\"status\"}\n"); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	line, err := bufio.NewReader(c1).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read c1: %v", err)
+	}
+	var c1Resp ControlResponse
+	if err := json.Unmarshal(line, &c1Resp); err != nil || !c1Resp.OK {
+		t.Fatalf("c1 status failed: resp=%+v err=%v", c1Resp, err)
+	}
+	_ = c1.Close()
+
+	// Once Client 1 releases the slot, Client 3 succeeds cleanly.
+	var c3Resp ControlResponse
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		c3Resp, err = SendControlCommand(context.Background(), sockPath, ControlRequest{Action: "status"})
+		if err == nil && c3Resp.OK {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || !c3Resp.OK {
+		t.Fatalf("client 3 after slot release failed: resp=%+v err=%v", c3Resp, err)
+	}
+}
+
+type flakyAcceptListener struct {
+	mu        sync.Mutex
+	errs      []error
+	conns     chan net.Conn
+	closed    bool
+	closeCh   chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *flakyAcceptListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		l.mu.Unlock()
+		return nil, err
+	}
+	l.mu.Unlock()
+
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closeCh:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *flakyAcceptListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.mu.Lock()
+		l.closed = true
+		l.mu.Unlock()
+		close(l.closeCh)
+	})
+	return nil
+}
+
+func (l *flakyAcceptListener) Addr() net.Addr {
+	return &net.UnixAddr{Name: "flaky-test", Net: "unix"}
+}
+
+func TestControlAcceptLoopRetriesTransientNonTimeoutErrors(t *testing.T) {
+	f := newTestFixture(t, 128)
+	p := f.newProxy(t, []Route{}, nil)
+
+	ln := &flakyAcceptListener{
+		errs:    []error{syscall.EMFILE, syscall.ENFILE},
+		conns:   make(chan net.Conn, 1),
+		closeCh: make(chan struct{}),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &ControlServer{
+		ln:                 ln,
+		proxy:              p,
+		readTimeout:        time.Second,
+		writeTimeout:       time.Second,
+		maxRequestBytes:    defaultMaxControlRequestBytes,
+		maxCommandsPerConn: defaultMaxCommandsPerConn,
+		logger:             p.logger,
+		sem:                make(chan struct{}, 4),
+		busySem:            make(chan struct{}, 4),
+		ctx:                ctx,
+		cancel:             cancel,
+		activeConns:        make(map[net.Conn]struct{}),
+	}
+	srv.wg.Add(1)
+	go srv.acceptLoop()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Enqueue a live connection to be served AFTER the two transient EMFILE/ENFILE errors.
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	ln.conns <- serverConn
+
+	_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(clientConn, "{\"action\":\"status\"}\n"); err != nil {
+		t.Fatalf("write status over pipe: %v", err)
+	}
+	reply, err := bufio.NewReader(clientConn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read status after transient Accept errors: %v", err)
+	}
+	var resp ControlResponse
+	if err := json.Unmarshal(reply, &resp); err != nil || !resp.OK || resp.Action != "status" {
+		t.Fatalf("unexpected response after transient Accept errors: resp=%+v err=%v", resp, err)
+	}
+
+	// Verify backoff helper bounds properly.
+	if got := nextAcceptBackoff(0); got != acceptBackoffInitial {
+		t.Fatalf("nextAcceptBackoff(0) = %v, want %v", got, acceptBackoffInitial)
+	}
+	if got := nextAcceptBackoff(acceptBackoffMax); got != acceptBackoffMax {
+		t.Fatalf("nextAcceptBackoff(max) = %v, want %v", got, acceptBackoffMax)
+	}
+}
+
+func TestSendControlCommandAbortsImmediatelyOnContextCancel(t *testing.T) {
+	sockPath := filepath.Join(shortControlDir(t), "hang.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen hang socket: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	accepted := make(chan struct{})
+	doneServer := make(chan struct{})
+	go func() {
+		defer close(doneServer)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		close(accepted)
+		defer func() { _ = conn.Close() }()
+		// Deliberately never respond until client closes.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	// Context has a long 10s timeout, but we cancel it after 50ms once connected.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	go func() {
+		<-accepted
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err = SendControlCommand(ctx, sockPath, ControlRequest{Action: "status"})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error when context is canceled during SendControlCommand")
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("SendControlCommand took %v after context cancel, expected immediate abort", elapsed)
+	}
+	<-doneServer
 }

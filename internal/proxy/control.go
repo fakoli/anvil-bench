@@ -50,15 +50,18 @@ const (
 	defaultMaxControlResponseBytes = 16 * 1024
 	defaultMaxControlConns         = 32
 	defaultMaxCommandsPerConn      = 64
+	maxControlActionLen            = 64
 	maxUnixSocketPathLen           = 107
+
+	acceptBackoffInitial     = 5 * time.Millisecond
+	acceptBackoffMax         = 1 * time.Second
+	busyRejectWriteTimeout   = 250 * time.Millisecond
+	canonicalSQLiteTimeFmt   = "2006-01-02T15:04:05.000000Z"
 )
 
 var (
 	// ErrControlSocketPath indicates an invalid, unsafe, or occupied control socket path.
 	ErrControlSocketPath = errors.New("proxy: invalid control socket path")
-
-	// ErrControlClosed indicates the control server has already been closed.
-	ErrControlClosed = errors.New("proxy: control server closed")
 
 	// controlBindMu serializes process-wide umask fallback during Unix socket binding.
 	controlBindMu sync.Mutex
@@ -127,7 +130,7 @@ type ReloadResult struct {
 type ControlServer struct {
 	socketPath         string
 	sockInfo           os.FileInfo
-	ln                 *net.UnixListener
+	ln                 net.Listener
 	proxy              *Proxy
 	store              *db.Store
 	readTimeout        time.Duration
@@ -136,7 +139,8 @@ type ControlServer struct {
 	maxCommandsPerConn int
 	logger             *slog.Logger
 
-	sem chan struct{}
+	sem     chan struct{}
+	busySem chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -205,6 +209,11 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 		return nil, err
 	}
 
+	busySlots := maxConns
+	if busySlots < 16 {
+		busySlots = 16
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &ControlServer{
 		socketPath:         absPath,
@@ -218,6 +227,7 @@ func StartControlServer(cfg ControlConfig) (*ControlServer, error) {
 		maxCommandsPerConn: maxCmds,
 		logger:             logger,
 		sem:                make(chan struct{}, maxConns),
+		busySem:            make(chan struct{}, busySlots),
 		ctx:                ctx,
 		cancel:             cancel,
 		activeConns:        make(map[net.Conn]struct{}),
@@ -294,30 +304,30 @@ func (s *ControlServer) InstallSIGHUPHandler(ctx context.Context, onReload func(
 
 func (s *ControlServer) acceptLoop() {
 	defer s.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if s.isClosed() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
+			backoff = nextAcceptBackoff(backoff)
+			s.logger.Warn("control.sock accept error; retrying", "error", err, "backoff", backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
-			s.logger.Warn("control.sock accept error", "error", err)
-			return
+			continue
 		}
+		backoff = 0
 
 		select {
 		case s.sem <- struct{}{}:
 		default:
-			_ = conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
-			_ = writeControlResponse(conn, ControlResponse{
-				OK:      false,
-				Error:   "server_busy",
-				Message: "too many concurrent control connections",
-			})
-			_ = conn.Close()
+			s.rejectBusyConn(conn)
 			continue
 		}
 
@@ -338,6 +348,51 @@ func (s *ControlServer) acceptLoop() {
 			s.handleConn(c)
 		}(conn)
 	}
+}
+
+func nextAcceptBackoff(current time.Duration) time.Duration {
+	if current <= 0 {
+		return acceptBackoffInitial
+	}
+	next := current * 2
+	if next > acceptBackoffMax {
+		return acceptBackoffMax
+	}
+	return next
+}
+
+func (s *ControlServer) rejectBusyConn(conn net.Conn) {
+	select {
+	case s.busySem <- struct{}{}:
+	default:
+		_ = conn.Close()
+		return
+	}
+
+	if !s.trackConn(conn) {
+		<-s.busySem
+		_ = conn.Close()
+		return
+	}
+
+	s.wg.Add(1)
+	go func(c net.Conn) {
+		defer s.wg.Done()
+		defer func() {
+			s.untrackConn(c)
+			_ = c.Close()
+			<-s.busySem
+		}()
+		timeout := s.writeTimeout
+		if timeout <= 0 || timeout > busyRejectWriteTimeout {
+			timeout = busyRejectWriteTimeout
+		}
+		writeErrorAndDrainWithTimeout(c, timeout, ControlResponse{
+			OK:      false,
+			Error:   "server_busy",
+			Message: "too many concurrent control connections",
+		})
+	}(conn)
 }
 
 func (s *ControlServer) isClosed() bool {
@@ -441,7 +496,11 @@ func (s *ControlServer) handleConn(conn net.Conn) {
 }
 
 func (s *ControlServer) writeErrorAndDrain(conn net.Conn, resp ControlResponse) {
-	_ = conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+	writeErrorAndDrainWithTimeout(conn, s.writeTimeout, resp)
+}
+
+func writeErrorAndDrainWithTimeout(conn net.Conn, writeTimeout time.Duration, resp ControlResponse) {
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_ = writeControlResponse(conn, resp)
 	if uc, ok := conn.(*net.UnixConn); ok {
 		_ = uc.CloseWrite()
@@ -472,6 +531,14 @@ func parseControlRequest(data []byte) (ControlRequest, error) {
 	if req.Action == "" {
 		return ControlRequest{}, errors.New("action is required")
 	}
+	if len(req.Action) > maxControlActionLen {
+		return ControlRequest{}, fmt.Errorf("action exceeds %d bytes", maxControlActionLen)
+	}
+	for i := 0; i < len(req.Action); i++ {
+		if req.Action[i] < 0x20 || req.Action[i] == 0x7f {
+			return ControlRequest{}, errors.New("action must not contain control characters")
+		}
+	}
 	return req, nil
 }
 
@@ -486,7 +553,6 @@ func (s *ControlServer) dispatch(ctx context.Context, req ControlRequest) Contro
 	default:
 		return ControlResponse{
 			OK:      false,
-			Action:  req.Action,
 			Error:   "unknown_action",
 			Message: fmt.Sprintf("unsupported control action %q", req.Action),
 		}
@@ -595,50 +661,78 @@ func (s *ControlServer) persistRevocation(
 
 	// Schema enforces revocations.sub NOT NULL REFERENCES principals(principal_id).
 	// For sandbox_id-only revocations, resolve the bench owner from SQLite and persist
-	// a revocation row for the owner plus any route-declared collaborators present in principals.
+	// owner + route-declared collaborator rows atomically in a single SQLite transaction.
 	bench, err := s.store.GetBench(ctx, sandboxID)
 	if err != nil {
 		return fmt.Errorf("resolve bench %q for sandbox revocation: %w", sandboxID, err)
 	}
-	if err := s.store.AddRevocation(ctx, db.Revocation{
-		ID:        revID,
-		Sub:       bench.OwnerPrincipal,
-		SandboxID: sandboxID,
-		ExpiresAt: expiresAt,
-		Reason:    reason,
-	}); err != nil {
-		return err
+
+	table, rErr := s.proxy.currentRoutes()
+	if rErr != nil {
+		return fmt.Errorf("resolve route collaborators for sandbox %q: %w", sandboxID, rErr)
 	}
 
-	// Also persist for any explicit collaborators currently listed on the route who exist in principals.
-	if table, rErr := s.proxy.currentRoutes(); rErr == nil {
-		if route, ok := table.BySandboxID(sandboxID); ok {
-			seen := map[string]struct{}{bench.OwnerPrincipal: {}}
-			for _, collab := range route.Collaborators {
-				if _, dup := seen[collab]; dup {
-					continue
-				}
-				seen[collab] = struct{}{}
-				if _, pErr := s.store.GetPrincipal(ctx, collab); pErr != nil {
-					continue
-				}
-				collabRevID, idErr := generateRevocationID()
-				if idErr != nil {
-					return idErr
-				}
-				if err := s.store.AddRevocation(ctx, db.Revocation{
-					ID:        collabRevID,
-					Sub:       collab,
-					SandboxID: sandboxID,
-					ExpiresAt: expiresAt,
-					Reason:    reason,
-				}); err != nil {
-					return err
-				}
+	rows := []db.Revocation{
+		{
+			ID:        revID,
+			Sub:       bench.OwnerPrincipal,
+			SandboxID: sandboxID,
+			ExpiresAt: expiresAt,
+			Reason:    reason,
+		},
+	}
+
+	if route, ok := table.BySandboxID(sandboxID); ok {
+		seen := map[string]struct{}{bench.OwnerPrincipal: {}}
+		for _, collab := range route.Collaborators {
+			if _, dup := seen[collab]; dup {
+				continue
 			}
+			seen[collab] = struct{}{}
+			if _, pErr := s.store.GetPrincipal(ctx, collab); pErr != nil {
+				if errors.Is(pErr, db.ErrNotFound) {
+					continue
+				}
+				return fmt.Errorf("lookup collaborator principal %q: %w", collab, pErr)
+			}
+			collabRevID, idErr := generateRevocationID()
+			if idErr != nil {
+				return idErr
+			}
+			rows = append(rows, db.Revocation{
+				ID:        collabRevID,
+				Sub:       collab,
+				SandboxID: sandboxID,
+				ExpiresAt: expiresAt,
+				Reason:    reason,
+			})
 		}
 	}
 
+	sqlDB := s.store.DB()
+	if sqlDB == nil {
+		return errors.New("revocation store database handle is nil")
+	}
+
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sandbox revocation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	expFormatted := expiresAt.UTC().Format(canonicalSQLiteTimeFmt)
+	for _, row := range rows {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO revocations (id, sub, sandbox_id, expires_at, reason)
+			VALUES (?, ?, ?, ?, ?)
+		`, row.ID, row.Sub, row.SandboxID, expFormatted, row.Reason); err != nil {
+			return fmt.Errorf("insert sandbox revocation %q: %w", row.ID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sandbox revocations: %w", err)
+	}
 	return nil
 }
 
@@ -829,6 +923,10 @@ func SendControlCommand(ctx context.Context, socketPath string, req ControlReque
 	if !deadline.IsZero() {
 		_ = conn.SetDeadline(deadline)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	payload, err := json.Marshal(req)
 	if err != nil {
