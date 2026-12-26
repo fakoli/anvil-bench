@@ -1268,8 +1268,8 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
 
         csp = doc["headers"].get("content-security-policy", "")
         self.assertIn("default-src 'self'", csp)
-        self.assertRegex(csp, r"script-src 'self' 'nonce-[A-Za-z0-9_-]+'")
-        self.assertRegex(csp, r"style-src 'self' 'nonce-[A-Za-z0-9_-]+'")
+        self.assertRegex(csp, r"script-src 'self' 'nonce-[A-Za-z0-9+/_-]+=*'")
+        self.assertRegex(csp, r"style-src 'self' 'nonce-[A-Za-z0-9+/_-]+=*'")
         self.assertNotIn("unsafe-inline", csp)
         self.assertIn(f"frame-src {RUNTIME_ORIGIN}", csp)
         self.assertIn("frame-ancestors 'none'", csp)

@@ -80,6 +80,7 @@ FORBIDDEN_DIST_PATTERNS = (
 
 GO_PASS_RE = re.compile(r"^--- PASS:\s+([^\s/]+)\b", re.MULTILINE)
 GO_SKIP_RE = re.compile(r"^--- SKIP:\s+([^\s/]+)\b", re.MULTILINE)
+CSP_SCRIPT_NONCE_RE = re.compile(r"script-src 'self' 'nonce-[A-Za-z0-9+/_-]+=*'")
 
 REQUIRED_STAGING_ENV_VARS = (
     "ANVIL_STAGING_URL",
@@ -362,6 +363,21 @@ class TestFirstCustomerMVPIntegrationQualification(unittest.TestCase):
                     f"Forbidden {desc} detected in {asset_path.relative_to(REPO_ROOT)}",
                 )
 
+        # Verify CSP_SCRIPT_NONCE_RE accepts Go base64.RawStdEncoding (+, /), padded (=),
+        # and URL-safe (-, _) nonces while rejecting empty or missing nonces.
+        for valid_csp in (
+            "default-src 'self'; script-src 'self' 'nonce-ab+cd/EF01234567890123'",
+            "default-src 'self'; script-src 'self' 'nonce-ab+cd/EF012345678901=='",
+            "default-src 'self'; script-src 'self' 'nonce-ab-cd_EF01234567890123'",
+        ):
+            self.assertRegex(valid_csp, CSP_SCRIPT_NONCE_RE)
+        for invalid_csp in (
+            "default-src 'self'; script-src 'self' 'nonce-'",
+            "default-src 'self'; script-src 'self'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'",
+        ):
+            self.assertNotRegex(invalid_csp, CSP_SCRIPT_NONCE_RE)
+
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
@@ -538,7 +554,7 @@ class TestLiveStagingMVPQualification(unittest.TestCase):
         self.assertEqual(status, 200, f"Authenticated GET / returned HTTP {status}")
         csp = headers.get("content-security-policy", "")
         self.assertIn("default-src 'self'", csp)
-        self.assertRegex(csp, r"script-src 'self' 'nonce-[A-Za-z0-9_-]+'")
+        self.assertRegex(csp, CSP_SCRIPT_NONCE_RE)
         self.assertNotIn("unsafe-inline", csp)
         self.assertIn(f"frame-src {self.runtime_url}", csp)
         self.assertIn("frame-ancestors 'none'", csp)
