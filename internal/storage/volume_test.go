@@ -75,9 +75,20 @@ func newFakeSystemOps() *fakeSystemOps {
 }
 
 func formatFakeDumpe2fs(inodes, totalBytes int64) string {
-	const blockSize int64 = 4096
+	const (
+		blockSize      int64 = 4096
+		blocksPerGroup int64 = 32768
+		inodeSize      int64 = 256
+	)
 	blocks := totalBytes / blockSize
-	return fmt.Sprintf("Inode count:              %d\nBlock count:              %d\nBlock size:               %d\n", inodes, blocks, blockSize)
+	return fmt.Sprintf(
+		"Inode count:              %d\nBlock count:              %d\nBlock size:               %d\nBlocks per group:         %d\nInode size:               %d\n",
+		inodes,
+		blocks,
+		blockSize,
+		blocksPerGroup,
+		inodeSize,
+	)
 }
 
 func (f *fakeSystemOps) FreeBytes(ctx context.Context, path string) (int64, error) {
@@ -820,10 +831,17 @@ func TestEnsureVolumeReconcileVerifiesSizeAndInodeGeometry(t *testing.T) {
 		t.Fatalf("seed EnsureVolume: %v", err)
 	}
 
-	// F-004: mismatched ext4 inode count fails closed.
+	// F-004: mismatched ext4 inode count below floor fails closed.
 	sys.dumpe2fsByPath[rec.ImagePath] = formatFakeDumpe2fs(65536, DefaultVolumeSizeBytes)
 	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
-		t.Fatalf("inode mismatch err = %v, want ErrVolumeFormatMismatch", err)
+		t.Fatalf("inode below floor err = %v, want ErrVolumeFormatMismatch", err)
+	}
+
+	// F-010: excessive upward inode overshoot beyond groupCount*(blockSize/inodeSize) fails closed.
+	// 16 GiB = 128 groups * (4096/256) = 2048 max overshoot -> 524288 + 2049 = 526337 must fail.
+	sys.dumpe2fsByPath[rec.ImagePath] = formatFakeDumpe2fs(DefaultVolumeInodeLimit+2049, DefaultVolumeSizeBytes)
+	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("inode excessive overshoot err = %v, want ErrVolumeFormatMismatch", err)
 	}
 
 	// F-004: mismatched ext4 superblock block geometry fails closed.
@@ -839,6 +857,84 @@ func TestEnsureVolumeReconcileVerifiesSizeAndInodeGeometry(t *testing.T) {
 	}
 	if _, err := mgr.EnsureVolume(ctx, req); !errors.Is(err, ErrVolumeFormatMismatch) {
 		t.Fatalf("file size mismatch err = %v, want ErrVolumeFormatMismatch", err)
+	}
+}
+
+func TestEnsureVolumeAllowsBoundedExt4InodeRoundingAndChecksBlockAlignment(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataRoot := filepath.Join(root, "data")
+	ownersPath := filepath.Join(root, "owners.json")
+
+	// F-010: non-4096-aligned SizeBytes must be rejected with ErrInvalidInput.
+	sys := newFakeSystemOps()
+	mgr := NewManager(sys)
+	_, err := mgr.EnsureVolume(ctx, VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		SizeBytes:      MinVolumeSizeBytes + 1,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unaligned SizeBytes err = %v, want ErrInvalidInput", err)
+	}
+	if len(sys.cmds) != 0 {
+		t.Fatalf("unaligned SizeBytes ran commands: %v", sys.cmds)
+	}
+
+	// F-010: 10 GiB (80 block groups) with mkfs.ext4 -N 524288 rounds upward to 524,800 inodes
+	// (within 524288 + 80*(4096/256) = 525568) and records the actual superblock count in VolumeReceipt.
+	const tenGiB int64 = 10 * 1024 * 1024 * 1024
+	const roundedInodes int64 = 524800
+	sys.dumpe2fsBytes = tenGiB
+	sys.dumpe2fsInodes = roundedInodes
+
+	rec, err := mgr.EnsureVolume(ctx, VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		SizeBytes:      tenGiB,
+		InodeLimit:     DefaultVolumeInodeLimit,
+	})
+	if err != nil {
+		t.Fatalf("10 GiB bounded upward inode rounding failed: %v", err)
+	}
+	if rec.SizeBytes != tenGiB {
+		t.Fatalf("receipt SizeBytes = %d, want %d", rec.SizeBytes, tenGiB)
+	}
+	if rec.InodeLimit != roundedInodes {
+		t.Fatalf("receipt InodeLimit = %d, want actual superblock %d", rec.InodeLimit, roundedInodes)
+	}
+
+	// Reconciling the same 10 GiB volume also succeeds and preserves actual superblock InodeLimit.
+	reconciled, err := mgr.EnsureVolume(ctx, VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		SizeBytes:      tenGiB,
+		InodeLimit:     DefaultVolumeInodeLimit,
+	})
+	if err != nil {
+		t.Fatalf("reconcile 10 GiB volume failed: %v", err)
+	}
+	if reconciled.Created || reconciled.InodeLimit != roundedInodes {
+		t.Fatalf("unexpected reconciled 10 GiB receipt: %+v", reconciled)
+	}
+
+	// Exceeding the 10 GiB overshoot bound (524288 + 80*16 + 1 = 525569) must fail closed.
+	sys.dumpe2fsInodes = DefaultVolumeInodeLimit + (80 * 16) + 1
+	if _, err := mgr.EnsureVolume(ctx, VolumeRequest{
+		SandboxID:      "alice",
+		OwnerPrincipal: testAlicePrincipal,
+		DataRoot:       dataRoot,
+		OwnersPath:     ownersPath,
+		SizeBytes:      tenGiB,
+		InodeLimit:     DefaultVolumeInodeLimit,
+	}); !errors.Is(err, ErrVolumeFormatMismatch) {
+		t.Fatalf("10 GiB excessive overshoot err = %v, want ErrVolumeFormatMismatch", err)
 	}
 }
 

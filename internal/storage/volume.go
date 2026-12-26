@@ -45,6 +45,9 @@ const (
 	// maxExt4LabelBytes is the Linux ext4 superblock volume label limit.
 	maxExt4LabelBytes = 16
 
+	// ext4BlockAlignBytes is the 4 KiB ext4 block alignment required for SizeBytes.
+	ext4BlockAlignBytes int64 = 4096
+
 	// rollbackTimeout bounds cleanup unmount/reload operations when the caller context is canceled.
 	rollbackTimeout = 10 * time.Second
 
@@ -997,30 +1000,37 @@ func (m *Manager) verifyExt4Image(ctx context.Context, imagePath string, expecte
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("inspect ext4 superblock geometry for %q: %w", imagePath, err)
 	}
-	inodeCount, fsBytes, err := parseDumpe2fsGeometry(dumpOut)
+	geom, err := parseDumpe2fsGeometry(dumpOut)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("%w: %v", ErrVolumeFormatMismatch, err)
 	}
-	if inodeCount != expectedInodeLimit {
+	maxInodes := expectedInodeLimit
+	if geom.MaxInodeOvershoot > math.MaxInt64-expectedInodeLimit {
+		maxInodes = math.MaxInt64
+	} else {
+		maxInodes = expectedInodeLimit + geom.MaxInodeOvershoot
+	}
+	if geom.InodeCount < expectedInodeLimit || geom.InodeCount > maxInodes {
 		return "", 0, 0, fmt.Errorf(
-			"%w: ext4 image %q inode count is %d, expected %d",
+			"%w: ext4 image %q inode count is %d, expected within [%d, %d]",
 			ErrVolumeFormatMismatch,
 			imagePath,
-			inodeCount,
+			geom.InodeCount,
 			expectedInodeLimit,
+			maxInodes,
 		)
 	}
-	if fsBytes != expectedSizeBytes {
+	if geom.FSBytes != expectedSizeBytes {
 		return "", 0, 0, fmt.Errorf(
 			"%w: ext4 image %q filesystem size is %d bytes, expected %d bytes",
 			ErrVolumeFormatMismatch,
 			imagePath,
-			fsBytes,
+			geom.FSBytes,
 			expectedSizeBytes,
 		)
 	}
 
-	return fsUUID, info.Size(), inodeCount, nil
+	return fsUUID, info.Size(), geom.InodeCount, nil
 }
 
 func (m *Manager) verifyExistingMount(ctx context.Context, req VolumeRequest, expectedUUID string, info MountInfo) error {
@@ -1164,6 +1174,9 @@ func normalizeVolumeRequest(req VolumeRequest) (VolumeRequest, error) {
 	}
 	if req.SizeBytes < MinVolumeSizeBytes {
 		return VolumeRequest{}, fmt.Errorf("%w: size_bytes %d must be >= %d", ErrInvalidInput, req.SizeBytes, MinVolumeSizeBytes)
+	}
+	if req.SizeBytes%ext4BlockAlignBytes != 0 {
+		return VolumeRequest{}, fmt.Errorf("%w: size_bytes %d must be a multiple of %d bytes", ErrInvalidInput, req.SizeBytes, ext4BlockAlignBytes)
 	}
 
 	if req.InodeLimit == 0 {
@@ -1362,13 +1375,24 @@ func parseBlkidExport(raw []byte) (fsType, fsUUID string, err error) {
 	return fsType, fsUUID, nil
 }
 
-func parseDumpe2fsGeometry(raw []byte) (inodeCount int64, fsBytes int64, err error) {
+type ext4Geometry struct {
+	InodeCount        int64
+	FSBytes           int64
+	MaxInodeOvershoot int64
+}
+
+func parseDumpe2fsGeometry(raw []byte) (ext4Geometry, error) {
 	var (
-		hasInodes    bool
-		hasBlocks    bool
-		hasBlockSize bool
-		blockCount   int64
-		blockSize    int64
+		hasInodes         bool
+		hasBlocks         bool
+		hasBlockSize      bool
+		hasBlocksPerGroup bool
+		hasInodeSize      bool
+		inodeCount        int64
+		blockCount        int64
+		blockSize         int64
+		blocksPerGroup    int64
+		inodeSize         int64
 	)
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
@@ -1384,36 +1408,62 @@ func parseDumpe2fsGeometry(raw []byte) (inodeCount int64, fsBytes int64, err err
 		case "Inode count":
 			n, convErr := strconv.ParseInt(val, 10, 64)
 			if convErr != nil || n <= 0 {
-				return 0, 0, fmt.Errorf("invalid dumpe2fs Inode count %q", val)
+				return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs Inode count %q", val)
 			}
 			inodeCount = n
 			hasInodes = true
 		case "Block count":
 			n, convErr := strconv.ParseInt(val, 10, 64)
 			if convErr != nil || n <= 0 {
-				return 0, 0, fmt.Errorf("invalid dumpe2fs Block count %q", val)
+				return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs Block count %q", val)
 			}
 			blockCount = n
 			hasBlocks = true
 		case "Block size":
 			n, convErr := strconv.ParseInt(val, 10, 64)
 			if convErr != nil || n <= 0 {
-				return 0, 0, fmt.Errorf("invalid dumpe2fs Block size %q", val)
+				return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs Block size %q", val)
 			}
 			blockSize = n
 			hasBlockSize = true
+		case "Blocks per group":
+			n, convErr := strconv.ParseInt(val, 10, 64)
+			if convErr != nil || n <= 0 {
+				return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs Blocks per group %q", val)
+			}
+			blocksPerGroup = n
+			hasBlocksPerGroup = true
+		case "Inode size":
+			n, convErr := strconv.ParseInt(val, 10, 64)
+			if convErr != nil || n <= 0 {
+				return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs Inode size %q", val)
+			}
+			inodeSize = n
+			hasInodeSize = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return 0, 0, fmt.Errorf("scan dumpe2fs output: %w", err)
+		return ext4Geometry{}, fmt.Errorf("scan dumpe2fs output: %w", err)
 	}
-	if !hasInodes || !hasBlocks || !hasBlockSize {
-		return 0, 0, errors.New("dumpe2fs output missing Inode count, Block count, or Block size")
+	if !hasInodes || !hasBlocks || !hasBlockSize || !hasBlocksPerGroup || !hasInodeSize {
+		return ext4Geometry{}, errors.New("dumpe2fs output missing Inode count, Block count, Block size, Blocks per group, or Inode size")
 	}
 	if blockCount > math.MaxInt64/blockSize {
-		return 0, 0, errors.New("dumpe2fs filesystem size overflow")
+		return ext4Geometry{}, errors.New("dumpe2fs filesystem size overflow")
 	}
-	return inodeCount, blockCount * blockSize, nil
+	if blockSize < inodeSize || blockSize%inodeSize != 0 {
+		return ext4Geometry{}, fmt.Errorf("invalid dumpe2fs block/inode size ratio (%d/%d)", blockSize, inodeSize)
+	}
+	groupCount := (blockCount-1)/blocksPerGroup + 1
+	inodesPerBlock := blockSize / inodeSize
+	if groupCount > math.MaxInt64/inodesPerBlock {
+		return ext4Geometry{}, errors.New("dumpe2fs inode overshoot bound overflow")
+	}
+	return ext4Geometry{
+		InodeCount:        inodeCount,
+		FSBytes:           blockCount * blockSize,
+		MaxInodeOvershoot: groupCount * inodesPerBlock,
+	}, nil
 }
 
 func parseMountinfoExact(r io.Reader, targetPath string) (MountInfo, error) {
