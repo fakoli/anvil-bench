@@ -1,0 +1,540 @@
+/* Anvil Bench — Operator Console: Users & Grants + Router Approvals
+ * Uses canonical Vellum Drafting (light) and Blueprint Night (dark) tokens from tokens.css.
+ * Strict rules: 0px radius, >= 12px font size, >= 4.5:1 contrast including :hover,
+ * 44px minimum primary & mobile targets, 3px amber focus rings, 0px horizontal overflow.
+ */
+
+.admin-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.admin-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.admin-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex: 1 1 280px;
+  min-width: 0;
+  max-width: 520px;
+}
+
+.admin-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.admin-toolbar-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.admin-count {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Access Denied Gate */
+.admin-denied-card {
+  border: 2px solid var(--mark-red);
+  background: var(--plate);
+  padding: var(--space-xl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  max-width: 640px;
+  min-width: 0;
+}
+
+.admin-denied-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.admin-denied-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.admin-denied-copy {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  line-height: 1.5;
+}
+
+.admin-denied-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+/* Users Table & Collapsed Row Drawers */
+.admin-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--hair-strong);
+  background: var(--plate);
+  min-width: 0;
+}
+
+.admin-users-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  table-layout: auto;
+}
+
+.admin-user-row {
+  background: var(--plate);
+  transition: background 120ms ease;
+}
+
+.admin-user-row:hover {
+  background: var(--plate-alt);
+}
+
+.admin-user-row.is-expanded {
+  background: var(--plate-alt);
+}
+
+.admin-user-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.admin-user-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.admin-username {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.admin-user-email {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.admin-principal-short {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+}
+
+/* Expanded Drawer Row */
+.admin-drawer-row td {
+  padding: 0;
+  background: var(--vellum);
+  border-bottom: 1px solid var(--hair-strong);
+}
+
+.admin-drawer {
+  padding: var(--space-lg);
+  border-top: 1px solid var(--hair);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+  min-width: 0;
+}
+
+.admin-drawer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-md) var(--space-xl);
+  padding-bottom: var(--space-md);
+  border-bottom: 1px solid var(--hair);
+  font-size: var(--text-xs);
+  color: var(--muted);
+  min-width: 0;
+}
+
+.admin-meta-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.admin-meta-key {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.admin-meta-val {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--ink);
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-drawer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: var(--space-lg);
+  min-width: 0;
+}
+
+.admin-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.admin-field-error {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--mark-red);
+  margin: 0;
+}
+
+.admin-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  min-height: var(--touch-min);
+  padding: 10px 12px;
+  border: 1px solid var(--hair-strong);
+  background: var(--plate);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.admin-checkbox-row:hover {
+  background: var(--plate-alt);
+  color: var(--ink);
+}
+
+.admin-checkbox-row.is-disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.admin-checkbox-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--primary-bg);
+}
+
+.admin-checkbox-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+/* Grants Selector */
+.admin-grants-fieldset {
+  border: 1px solid var(--hair-strong);
+  background: var(--plate);
+  padding: var(--space-md);
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.admin-grants-fieldset legend {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  font-family: var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  padding: 0 4px;
+}
+
+.admin-grants-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-sm);
+}
+
+.admin-grant-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: var(--touch-min);
+  padding: 8px 10px;
+  border: 1px solid var(--hair);
+  background: var(--vellum);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-grant-option:hover {
+  background: var(--plate-alt);
+  color: var(--ink);
+  border-color: var(--hair-strong);
+}
+
+.admin-grant-option input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--primary-bg);
+}
+
+.admin-custom-grant-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.admin-custom-grant-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.admin-drawer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--hair);
+}
+
+.admin-drawer-footer-left,
+.admin-drawer-footer-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+/* Router Approvals Queue */
+.approvals-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+.approval-card {
+  background: var(--plate);
+  border: 1px solid var(--hair-strong);
+  border-left: 4px solid var(--amber);
+  padding: var(--space-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+.approval-card.is-approved {
+  border-left-color: var(--teal);
+}
+
+.approval-card.is-declined {
+  border-left-color: var(--mark-red);
+}
+
+.approval-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.approval-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.approval-title-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.approval-title-line h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.approval-models-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.approval-controls {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.approval-note-wrap {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.approval-buttons {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.admin-empty-state {
+  background: var(--plate);
+  border: 1px solid var(--hair-strong);
+  padding: var(--space-2xl);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
+.admin-empty-state h2,
+.admin-empty-state h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  color: var(--ink);
+}
+
+.admin-empty-state p {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+/* Dialog Warning Callout */
+.admin-delete-summary {
+  background: var(--mark-red-bg);
+  border: 1px solid var(--mark-red);
+  padding: var(--space-md);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-delete-summary strong {
+  color: var(--mark-red);
+}
+
+/* Responsive Breakpoints (1280x800 desktop & 390x844 mobile, 0px horizontal overflow) */
+@media (max-width: 960px) {
+  .admin-drawer-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 768px) {
+  .admin-grants-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .admin-search-wrap {
+    max-width: none;
+    flex-basis: 100%;
+  }
+
+  .admin-custom-grant-row {
+    flex-direction: column;
+  }
+
+  .admin-drawer {
+    padding: var(--space-md);
+  }
+
+  .approval-card {
+    padding: var(--space-md);
+  }
+
+  .approval-buttons {
+    width: 100%;
+  }
+
+  .approval-buttons .btn {
+    flex: 1 1 120px;
+    min-height: var(--touch-min);
+  }
+
+  .admin-drawer-footer-left,
+  .admin-drawer-footer-right {
+    width: 100%;
+  }
+
+  .admin-drawer-footer .btn {
+    min-height: var(--touch-min);
+  }
+}
