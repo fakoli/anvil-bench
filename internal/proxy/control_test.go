@@ -1268,7 +1268,7 @@ func TestControlSandboxRevocationFailClosedOnRoutesErrorAndAtomicTxRollback(t *t
 		t.Fatal("rolled-back revocation must not mutate in-memory state")
 	}
 
-	// 3. Non-ErrNotFound GetPrincipal error (canceled context) fails closed instead of skipping collaborator.
+	// 3. Canceled context fails closed immediately during sandbox revocation persistence.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := ctrl.persistRevocation(canceledCtx, "rev-canceled", "", "alice", f.currentNow().Add(time.Minute), "canceled"); err == nil {
@@ -1300,16 +1300,21 @@ func TestControlServerBusyOffloadAndNoReset(t *testing.T) {
 	}
 	defer func() { _ = c1.Close() }()
 
-	// Wait briefly until client 1 is accepted into the active slot.
+	// Wait until client 1 is accepted into the active slot.
+	admitted := false
 	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
 		ctrl.mu.Lock()
 		n := len(ctrl.activeConns)
 		ctrl.mu.Unlock()
 		if n == 1 {
+			admitted = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if !admitted {
+		t.Fatal("timed out waiting for client 1 to occupy the single active control slot")
 	}
 
 	// Client 2 sends a request while slot is occupied -> MUST receive clean JSON server_busy (no ECONNRESET).
@@ -1461,6 +1466,7 @@ func TestSendControlCommandAbortsImmediatelyOnContextCancel(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 
 	accepted := make(chan struct{})
+	releaseServer := make(chan struct{})
 	doneServer := make(chan struct{})
 	go func() {
 		defer close(doneServer)
@@ -1470,8 +1476,10 @@ func TestSendControlCommandAbortsImmediatelyOnContextCancel(t *testing.T) {
 		}
 		close(accepted)
 		defer func() { _ = conn.Close() }()
-		// Deliberately never respond until client closes.
+		// Drain the client's request (client calls CloseWrite), then deliberately hold the
+		// server write side open until releaseServer so cancellation must abort blocked I/O.
 		_, _ = io.Copy(io.Discard, conn)
+		<-releaseServer
 	}()
 
 	// Context has a long 10s timeout, but we cancel it after 50ms once connected.
@@ -1487,11 +1495,16 @@ func TestSendControlCommandAbortsImmediatelyOnContextCancel(t *testing.T) {
 	start := time.Now()
 	_, err = SendControlCommand(ctx, sockPath, ControlRequest{Action: "status"})
 	elapsed := time.Since(start)
+	close(releaseServer)
+	<-doneServer
+
 	if err == nil {
 		t.Fatal("expected error when context is canceled during SendControlCommand")
 	}
-	if elapsed > 1*time.Second {
-		t.Fatalf("SendControlCommand took %v after context cancel, expected immediate abort", elapsed)
+	if !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected deadline/cancellation error after context cancel, got: %v", err)
 	}
-	<-doneServer
+	if elapsed < 40*time.Millisecond || elapsed > 1*time.Second {
+		t.Fatalf("SendControlCommand elapsed %v after 50ms cancel, expected ~50ms immediate abort", elapsed)
+	}
 }
