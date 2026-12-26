@@ -3,7 +3,18 @@
 #
 # Build contract:
 # - MUST be built with `docker build --network=none` using pre-staged offline
-#   artifacts in `offline-stage/` (verified by 64-hex SHA-256 checksums below).
+#   artifacts in `offline-stage/` and verified 64-hex SHA-256 digests supplied
+#   via `--build-arg`. No synthetic placeholder digests are shipped; missing,
+#   malformed, or repeated-digit digests fail closed.
+# - Example invocation:
+#     docker build --network=none -f adapters/pi-roam/guest/Dockerfile \
+#       --build-arg TOOLCHAIN_IMAGE_DIGEST=sha256:<64-hex-layer1-digest> \
+#       --build-arg LIBATOMIC_SHA256=<64-hex-libatomic-sha256> \
+#       --build-arg NODE_SHA256=<64-hex-node-v26.15.1-sha256> \
+#       --build-arg PI_ROAM_SHA256=<64-hex-pi-roam-1.11.0-sha256> \
+#       --build-arg UV_SHA256=<64-hex-uv-0.12.10-sha256> \
+#       --build-arg GH_SHA256=<64-hex-gh-2.100.0-sha256> \
+#       -t anvil-bench-runtime:v1 adapters/pi-roam/guest
 # - Zero network fetches (`curl`, `wget`, `apt-get`, online `npm install`) are
 #   permitted in this layer.
 # - `PI_ROAM_MODEL_CATALOG=disabled` is mandatory (never `""`, which causes
@@ -14,28 +25,56 @@
 #   egress relay (`127.0.0.1:${ANVIL_EGRESS_PORT}` -> `/run/anvil-bench/egress.sock`)
 #   with `allow_direct_registries: false`.
 
-# Placeholder digest — override via --build-arg TOOLCHAIN_IMAGE=<layer1>@sha256:<verified> in CI
-ARG TOOLCHAIN_IMAGE=anvil-bench-toolchain:v1@sha256:5555555555555555555555555555555555555555555555555555555555555555
-FROM ${TOOLCHAIN_IMAGE}
+ARG TOOLCHAIN_IMAGE_REPO="anvil-bench-toolchain"
+ARG TOOLCHAIN_IMAGE_DIGEST=""
+FROM ${TOOLCHAIN_IMAGE_REPO}@${TOOLCHAIN_IMAGE_DIGEST}
 
-# Pinned Layer 2 versions and offline-staged archive SHA-256 digests
-# Placeholder digests — override via --build-arg with verified upstream release SHA-256 in CI
+# Pinned Layer 2 versions and required offline-staged SHA-256 build arguments
 ARG NODE_VERSION=v26.15.1
-ARG NODE_SHA256=6666666666666666666666666666666666666666666666666666666666666666
-ARG LIBATOMIC_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ARG NODE_SHA256=""
+ARG LIBATOMIC_SHA256=""
 
 ARG PI_ROAM_VERSION=1.11.0
-ARG PI_ROAM_SHA256=7777777777777777777777777777777777777777777777777777777777777777
+ARG PI_ROAM_SHA256=""
 
 ARG UV_VERSION=0.12.10
-ARG UV_SHA256=8888888888888888888888888888888888888888888888888888888888888888
+ARG UV_SHA256=""
 
 ARG GH_VERSION=2.100.0
-ARG GH_SHA256=9999999999999999999999999999999999999999999999999999999999999999
+ARG GH_SHA256=""
 
-# Install pre-staged offline artifacts (all verified with sha256sum -c -)
+# Build-time-only egress relay port baked consistently into ENV and entrypoint.sh
+ARG ANVIL_EGRESS_PORT=18469
+
+# Install pre-staged offline artifacts (all validated fail-closed + verified with sha256sum -c -)
 RUN --mount=type=bind,source=offline-stage,target=/stage,readonly \
     set -eux; \
+    validate_sha256() { \
+        name="$1"; \
+        val="$2"; \
+        if [ -z "${val}" ]; then \
+            echo "Must supply verified 64-hex ${name} via --build-arg" >&2; \
+            exit 1; \
+        fi; \
+        if ! printf '%s\n' "${val}" | grep -Eq '^[0-9a-f]{64}$'; then \
+            echo "${name} must be a lowercase 64-hex SHA-256 digest" >&2; \
+            exit 1; \
+        fi; \
+        if printf '%s\n' "${val}" | grep -Eq '^(.)\1{63}$'; then \
+            echo "${name} must not be a repeated-digit placeholder" >&2; \
+            exit 1; \
+        fi; \
+    }; \
+    : "${LIBATOMIC_SHA256:?Must supply verified 64-hex LIBATOMIC_SHA256 via --build-arg}"; \
+    : "${NODE_SHA256:?Must supply verified 64-hex NODE_SHA256 via --build-arg}"; \
+    : "${PI_ROAM_SHA256:?Must supply verified 64-hex PI_ROAM_SHA256 via --build-arg}"; \
+    : "${UV_SHA256:?Must supply verified 64-hex UV_SHA256 via --build-arg}"; \
+    : "${GH_SHA256:?Must supply verified 64-hex GH_SHA256 via --build-arg}"; \
+    validate_sha256 LIBATOMIC_SHA256 "${LIBATOMIC_SHA256}"; \
+    validate_sha256 NODE_SHA256 "${NODE_SHA256}"; \
+    validate_sha256 PI_ROAM_SHA256 "${PI_ROAM_SHA256}"; \
+    validate_sha256 UV_SHA256 "${UV_SHA256}"; \
+    validate_sha256 GH_SHA256 "${GH_SHA256}"; \
     echo "${LIBATOMIC_SHA256}  /stage/libatomic.so.1" | sha256sum -c -; \
     install -m 0644 /stage/libatomic.so.1 /usr/local/lib/libatomic.so.1; \
     ldconfig; \
@@ -65,7 +104,7 @@ RUN chown -R root:root /etc/pi \
     && chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json
 
 # In-container loopback-to-UDS egress relay + entrypoint
-# Forwards 127.0.0.1:${ANVIL_EGRESS_PORT} -> ${ANVIL_EGRESS_SOCKET} (allow_direct_registries: false)
+# Bakes build-time ANVIL_EGRESS_PORT into entrypoint.sh so listen port matches proxy ENV.
 RUN printf '%s\n' \
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
@@ -81,7 +120,7 @@ RUN printf '%s\n' \
     '    /sandbox/data/workspace' \
     '' \
     'if [ -S "${ANVIL_EGRESS_SOCKET}" ]; then' \
-    '    socat "TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1,reuseaddr,fork" \' \
+    "    socat \"TCP-LISTEN:${ANVIL_EGRESS_PORT},bind=127.0.0.1,reuseaddr,fork\" \\" \
     '        "UNIX-CONNECT:${ANVIL_EGRESS_SOCKET}" &' \
     'fi' \
     '' \
@@ -123,10 +162,9 @@ ENV CARGO_HOME=/sandbox/data/h/.cargo \
     ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig \
     GOPATH=/sandbox/data/d/go
 
-# In-container loopback-to-UDS egress relay (single source of truth for port; allow_direct_registries: false)
+# In-container loopback-to-UDS egress relay (port baked from build-time ARG ANVIL_EGRESS_PORT; allow_direct_registries: false)
 ENV ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock \
-    ANVIL_EGRESS_PORT=18469
-ENV ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT} \
+    ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT} \
     ANVIL_ALLOW_DIRECT_REGISTRIES=false \
     HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \
     HTTPS_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT} \

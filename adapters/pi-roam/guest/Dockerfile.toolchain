@@ -1,12 +1,18 @@
 # syntax=docker/dockerfile:1.7
 # Layer 1 — PiRoamRuntime Digest-Pinned Polyglot Toolchain Image
 #
-# Build policy:
-# - Base image and every downloaded upstream archive are pinned by 64-hex SHA-256
-#   digests and verified with `sha256sum -c -` before extraction.
-# - Placeholder digests below use deterministic synthetic 64-hex values; CI/release
-#   pipelines override them via `--build-arg` with verified upstream release SHA-256
-#   digests and fail closed on any checksum mismatch.
+# Build contract:
+# - Base image and every downloaded upstream archive MUST be pinned by verified
+#   64-hex SHA-256 digests supplied via `--build-arg`. No synthetic placeholder
+#   digests are shipped; missing, malformed, or repeated-digit digests fail closed.
+# - Example invocation:
+#     docker build -f adapters/pi-roam/guest/Dockerfile.toolchain \
+#       --build-arg UBUNTU_BASE_DIGEST=sha256:<64-hex-ubuntu-26.04-digest> \
+#       --build-arg RUST_SHA256=<64-hex-rust-1.101.0-sha256> \
+#       --build-arg ZIG_SHA256=<64-hex-zig-0.17.1-sha256> \
+#       --build-arg PIXI_SHA256=<64-hex-pixi-v0.87.0-sha256> \
+#       --build-arg CHROME_SHA256=<64-hex-chrome-159.0.8154.112-sha256> \
+#       -t anvil-bench-toolchain:v1 adapters/pi-roam/guest
 # - Headless Chrome wrapper passes `--no-sandbox --no-zygote --disable-dev-shm-usage
 #   --disable-gpu` for OpenShell v1 shared-kernel compatibility. This is acceptable
 #   for invited/trusted collaborators in v1.0 and is explicitly slated for v2
@@ -14,25 +20,23 @@
 # - `/tmp` inside OpenShell containers is mounted `noexec` (256 MiB tmpfs); runnable
 #   user binaries and build artifacts belong under `/sandbox/data`.
 
-# Placeholder digest — override via --build-arg UBUNTU_BASE_IMAGE=ubuntu:26.04@sha256:<verified> in CI
-ARG UBUNTU_BASE_IMAGE=ubuntu:26.04@sha256:0000000000000000000000000000000000000000000000000000000000000000
-FROM ${UBUNTU_BASE_IMAGE}
+ARG UBUNTU_BASE_DIGEST=""
+FROM ubuntu:26.04@${UBUNTU_BASE_DIGEST}
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Pinned toolchain versions and SHA-256 checksums
-# Placeholder digests — override via --build-arg with verified upstream release SHA-256 in CI
+# Pinned toolchain versions and required SHA-256 build arguments (supplied via --build-arg)
 ARG RUST_VERSION=1.101.0
-ARG RUST_SHA256=1111111111111111111111111111111111111111111111111111111111111111
+ARG RUST_SHA256=""
 
 ARG ZIG_VERSION=0.17.1
-ARG ZIG_SHA256=2222222222222222222222222222222222222222222222222222222222222222
+ARG ZIG_SHA256=""
 
 ARG PIXI_VERSION=v0.87.0
-ARG PIXI_SHA256=3333333333333333333333333333333333333333333333333333333333333333
+ARG PIXI_SHA256=""
 
 ARG CHROME_VERSION=159.0.8154.112
-ARG CHROME_SHA256=4444444444444444444444444444444444444444444444444444444444444444
+ARG CHROME_SHA256=""
 
 # Base C/C++, Python, CLI utilities, socat (for Layer 2 UDS relay), and Chrome shared libs
 RUN apt-get update \
@@ -90,6 +94,15 @@ RUN apt-get update \
 
 # Rust 1.101.0 (rustc, cargo, rustfmt, clippy) -> /opt/rust
 RUN set -eux; \
+    : "${RUST_SHA256:?Must supply verified 64-hex RUST_SHA256 via --build-arg}"; \
+    if ! printf '%s\n' "${RUST_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "RUST_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
+        exit 1; \
+    fi; \
+    if printf '%s\n' "${RUST_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+        echo "RUST_SHA256 must not be a repeated-digit placeholder" >&2; \
+        exit 1; \
+    fi; \
     mkdir -p /opt/rust /tmp/rust-stage; \
     curl -fsSL "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" \
         -o /tmp/rust-stage/rust.tar.xz; \
@@ -100,6 +113,15 @@ RUN set -eux; \
 
 # Zig 0.17.1 -> /opt/zig
 RUN set -eux; \
+    : "${ZIG_SHA256:?Must supply verified 64-hex ZIG_SHA256 via --build-arg}"; \
+    if ! printf '%s\n' "${ZIG_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "ZIG_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
+        exit 1; \
+    fi; \
+    if printf '%s\n' "${ZIG_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+        echo "ZIG_SHA256 must not be a repeated-digit placeholder" >&2; \
+        exit 1; \
+    fi; \
     mkdir -p /opt/zig /tmp/zig-stage; \
     curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" \
         -o /tmp/zig-stage/zig.tar.xz; \
@@ -109,6 +131,15 @@ RUN set -eux; \
 
 # Pixi v0.87.0 -> /opt/pixi/bin/pixi
 RUN set -eux; \
+    : "${PIXI_SHA256:?Must supply verified 64-hex PIXI_SHA256 via --build-arg}"; \
+    if ! printf '%s\n' "${PIXI_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "PIXI_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
+        exit 1; \
+    fi; \
+    if printf '%s\n' "${PIXI_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+        echo "PIXI_SHA256 must not be a repeated-digit placeholder" >&2; \
+        exit 1; \
+    fi; \
     mkdir -p /opt/pixi/bin /tmp/pixi-stage; \
     curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/${PIXI_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz" \
         -o /tmp/pixi-stage/pixi.tar.gz; \
@@ -119,6 +150,15 @@ RUN set -eux; \
 
 # Headless Chrome 159.0.8154.112 -> /opt/chrome with fail-closed ldd check and OpenShell wrapper
 RUN set -eux; \
+    : "${CHROME_SHA256:?Must supply verified 64-hex CHROME_SHA256 via --build-arg}"; \
+    if ! printf '%s\n' "${CHROME_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "CHROME_SHA256 must be a lowercase 64-hex SHA-256 digest" >&2; \
+        exit 1; \
+    fi; \
+    if printf '%s\n' "${CHROME_SHA256}" | grep -Eq '^(.)\1{63}$'; then \
+        echo "CHROME_SHA256 must not be a repeated-digit placeholder" >&2; \
+        exit 1; \
+    fi; \
     mkdir -p /opt/chrome/bin /tmp/chrome-stage; \
     curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
         -o /tmp/chrome-stage/chrome-linux64.zip; \

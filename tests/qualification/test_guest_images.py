@@ -26,9 +26,8 @@ ALL_GUEST_FILES = (
     MCP_JSON,
 )
 
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]*\}$")
-BEARER_PLACEHOLDER_RE = re.compile(r"^Bearer \$\{[A-Z][A-Z0-9_]*\}$")
+REPEATED_HEX_64_RE = re.compile(r"(?<![0-9a-f])([0-9a-f])\1{63}(?![0-9a-f])")
 
 VALID_DOCKERFILE_INSTRUCTIONS = frozenset(
     {
@@ -57,9 +56,14 @@ VALID_DOCKERFILE_INSTRUCTIONS = frozenset(
 def _extract_args(text: str) -> dict[str, str]:
     args: dict[str, str] = {}
     for line in text.splitlines():
-        m = re.match(r"^\s*ARG\s+([A-Z0-9_]+)=(.+?)\s*$", line)
+        m = re.match(r"^\s*ARG\s+([A-Z0-9_]+)=(.*)\s*$", line)
         if m:
-            args[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+            raw = m.group(2).strip()
+            if (raw.startswith('"') and raw.endswith('"')) or (
+                raw.startswith("'") and raw.endswith("'")
+            ):
+                raw = raw[1:-1]
+            args[m.group(1)] = raw
     return args
 
 
@@ -123,23 +127,28 @@ class TestGuestImagesContract(unittest.TestCase):
             errors = _validate_dockerfile_syntax(dockerfile)
             self.assertEqual(errors, [], f"Dockerfile syntax errors: {errors}")
 
+    def test_no_synthetic_repeated_hex_placeholder_digests(self) -> None:
+        for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
+            text = dockerfile.read_text(encoding="utf-8")
+            self.assertIsNone(
+                REPEATED_HEX_64_RE.search(text),
+                f"{dockerfile.name} must not contain synthetic repeated-hex placeholder digests",
+            )
+
     def test_layer1_toolchain_digest_and_versions(self) -> None:
         text = DOCKERFILE_TOOLCHAIN.read_text(encoding="utf-8")
         non_comment = _strip_comments(text)
 
-        # Base image digest must be overridable via ARG UBUNTU_BASE_IMAGE before FROM
-        arg_pos = non_comment.find("ARG UBUNTU_BASE_IMAGE=")
-        from_pos = non_comment.find("FROM ${UBUNTU_BASE_IMAGE}")
-        self.assertNotEqual(arg_pos, -1, "Layer 1 must declare ARG UBUNTU_BASE_IMAGE")
-        self.assertNotEqual(from_pos, -1, "Layer 1 must use FROM ${UBUNTU_BASE_IMAGE}")
-        self.assertLess(arg_pos, from_pos, "ARG UBUNTU_BASE_IMAGE must precede FROM")
+        # Base image digest must be a required ARG before FROM (no synthetic default)
+        arg_pos = non_comment.find('ARG UBUNTU_BASE_DIGEST=""')
+        from_pos = non_comment.find("FROM ubuntu:26.04@${UBUNTU_BASE_DIGEST}")
+        self.assertNotEqual(arg_pos, -1, 'Layer 1 must declare ARG UBUNTU_BASE_DIGEST=""')
+        self.assertNotEqual(from_pos, -1, "Layer 1 must use FROM ubuntu:26.04@${UBUNTU_BASE_DIGEST}")
+        self.assertLess(arg_pos, from_pos, "ARG UBUNTU_BASE_DIGEST must precede FROM")
+        self.assertIn("--build-arg UBUNTU_BASE_DIGEST=", text)
 
         args = _extract_args(text)
-        self.assertRegex(
-            args.get("UBUNTU_BASE_IMAGE", ""),
-            r"^ubuntu:26\.04@sha256:[0-9a-f]{64}$",
-            "UBUNTU_BASE_IMAGE default must pin ubuntu:26.04 by 64-hex sha256 digest",
-        )
+        self.assertEqual(args.get("UBUNTU_BASE_DIGEST"), "")
 
         expected_versions = {
             "RUST_VERSION": "1.101.0",
@@ -157,13 +166,18 @@ class TestGuestImagesContract(unittest.TestCase):
             "CHROME_SHA256",
         )
         for key in required_checksums:
-            val = args.get(key, "")
-            self.assertRegex(val, SHA256_HEX_RE, f"{key} must be a 64-hex SHA-256")
-            self.assertIn(
-                f'echo "${{{key}}}',
-                non_comment,
-                f"{key} must be verified with sha256sum -c -",
+            self.assertIn(key, args, f"Layer 1 missing required ARG {key}")
+            self.assertEqual(
+                args[key],
+                "",
+                f"{key} must default to empty string (supplied via --build-arg)",
             )
+            self.assertIn(f': "${{{key}:?', non_comment, f"{key} must fail closed when unset")
+            self.assertIn(f'echo "${{{key}}}', non_comment, f"{key} must be verified with sha256sum -c -")
+
+        # Format + non-placeholder guards
+        self.assertIn("^[0-9a-f]{64}$", non_comment)
+        self.assertIn(r"^(.)\1{63}$", non_comment)
 
         # Every curl download must have a corresponding sha256sum -c - check
         curl_count = len(re.findall(r"\bcurl\s+-fsSL\b", non_comment))
@@ -202,6 +216,14 @@ class TestGuestImagesContract(unittest.TestCase):
         text = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
         non_comment = _strip_comments(text)
 
+        # Base image digest must be a required ARG before FROM (no synthetic default)
+        arg_pos = non_comment.find('ARG TOOLCHAIN_IMAGE_DIGEST=""')
+        from_pos = non_comment.find("FROM ${TOOLCHAIN_IMAGE_REPO}@${TOOLCHAIN_IMAGE_DIGEST}")
+        self.assertNotEqual(arg_pos, -1, 'Layer 2 must declare ARG TOOLCHAIN_IMAGE_DIGEST=""')
+        self.assertNotEqual(from_pos, -1, "Layer 2 must use FROM ${TOOLCHAIN_IMAGE_REPO}@${TOOLCHAIN_IMAGE_DIGEST}")
+        self.assertLess(arg_pos, from_pos)
+        self.assertIn("--build-arg TOOLCHAIN_IMAGE_DIGEST=", text)
+
         # Documented --network=none build layer and zero online fetch commands
         self.assertIn("--network=none", text, "Layer 2 must document --network=none build")
         for forbidden_cmd in ("curl ", "wget ", "apt-get "):
@@ -228,12 +250,18 @@ class TestGuestImagesContract(unittest.TestCase):
             "UV_SHA256",
             "GH_SHA256",
         ):
-            self.assertRegex(
-                args.get(key, ""),
-                SHA256_HEX_RE,
-                f"Layer 2 {key} must be a 64-hex SHA-256",
+            self.assertIn(key, args, f"Layer 2 missing required ARG {key}")
+            self.assertEqual(
+                args[key],
+                "",
+                f"Layer 2 {key} must default to empty string (supplied via --build-arg)",
             )
+            self.assertIn(f': "${{{key}:?', non_comment)
+            self.assertIn(f"validate_sha256 {key}", non_comment)
             self.assertIn(f'echo "${{{key}}}', non_comment)
+
+        self.assertIn("^[0-9a-f]{64}$", non_comment)
+        self.assertIn(r"^(.)\1{63}$", non_comment)
 
         self.assertEqual(
             len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment)),
@@ -278,10 +306,15 @@ class TestGuestImagesContract(unittest.TestCase):
         for env_pair in required_envs:
             self.assertIn(env_pair, non_comment, f"missing persistent env {env_pair}")
 
-        # In-container loopback-to-UDS egress relay targeting 127.0.0.1 with single port source of truth
+        # Build-time-only ARG ANVIL_EGRESS_PORT baked consistently into ENV and entrypoint.sh
+        self.assertEqual(args.get("ANVIL_EGRESS_PORT"), "18469")
+        self.assertNotRegex(
+            non_comment,
+            r"(?m)^ENV\b[^\n]*\bANVIL_EGRESS_PORT=",
+            "ANVIL_EGRESS_PORT must be build-time-only ARG (no runtime ENV drift)",
+        )
         for proxy_setting in (
             "ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock",
-            "ANVIL_EGRESS_PORT=18469",
             "ANVIL_EGRESS_LISTEN=127.0.0.1:${ANVIL_EGRESS_PORT}",
             "ANVIL_ALLOW_DIRECT_REGISTRIES=false",
             "HTTP_PROXY=http://127.0.0.1:${ANVIL_EGRESS_PORT}",
