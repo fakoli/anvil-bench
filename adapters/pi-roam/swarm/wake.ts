@@ -38,7 +38,6 @@ export const LOOP_GUARD_ALERT_PREFIX = "[loop-guard]";
 
 export type WakeCarrierErrorCode =
   | "DIRECT_DM_FORBIDDEN"
-  | "INVALID_DELIVERY_CHANNEL"
   | "INVALID_CONFIG"
   | "BOARD_NOT_FOUND";
 
@@ -461,8 +460,10 @@ export class SwarmWakeCarrier {
         reason,
         at: this.#now(),
       };
-      result.dispatched.push(wakeEvent);
-      this.#invokeWake(wakeEvent);
+      const dispatchedOk = this.#invokeWake(wakeEvent);
+      if (dispatchedOk) {
+        result.dispatched.push(wakeEvent);
+      }
     }
 
     return result;
@@ -534,13 +535,23 @@ export class SwarmWakeCarrier {
     const existing = this.#pairHistory.get(pairKey) ?? [];
     const recent = existing.filter((entry) => entry.at >= cutoff);
 
-    // Check if there has already been at least one message in the reverse
-    // direction (confirming a mutual ping-pong exchange rather than one-way updates).
-    const hasReverseExchange = recent.some(
-      (entry) => entry.from === targetMember && entry.to === post.from,
-    );
+    // Count actual back-and-forth direction alternations in the sliding window
+    // including this candidate exchange, so one-way status updates followed by
+    // a single reply do not falsely trip the ping-pong loop guard.
+    const candidateEntry: PairExchangeRecord = {
+      at: now,
+      from: post.from,
+      to: targetMember,
+    };
+    const sequence = [...recent, candidateEntry];
+    let alternations = 0;
+    for (let i = 1; i < sequence.length; i += 1) {
+      if (sequence[i].from !== sequence[i - 1].from) {
+        alternations += 1;
+      }
+    }
 
-    if (hasReverseExchange && recent.length >= this.#maxMutualExchanges) {
+    if (alternations >= this.#maxMutualExchanges) {
       this.#pairHistory.set(pairKey, recent);
       let alertPost: BoardPost | null = null;
       if (this.#postLoopAlert) {
@@ -549,7 +560,7 @@ export class SwarmWakeCarrier {
             boardId,
             from: "system",
             kind: "system",
-            body: `${LOOP_GUARD_ALERT_PREFIX} @${MENTION_COORDINATOR} @${MENTION_MONITOR} Suppressed ping-pong loop between @${post.from} and @${targetMember} (${recent.length} mutual exchanges within ${this.#loopWindowMs}ms; cap=${this.#maxMutualExchanges}).`,
+            body: `${LOOP_GUARD_ALERT_PREFIX} @${MENTION_COORDINATOR} @${MENTION_MONITOR} Suppressed ping-pong loop between @${post.from} and @${targetMember} (${alternations} mutual alternations within ${this.#loopWindowMs}ms; cap=${this.#maxMutualExchanges}).`,
             requestId: `loop-guard:${boardId}:${buildPairKey(post.from, targetMember).replace("\0", "-")}:${post.seq}`,
             at: now,
           });
@@ -563,7 +574,7 @@ export class SwarmWakeCarrier {
         from: post.from,
         target: targetMember,
         seq: post.seq,
-        exchangeCount: recent.length,
+        exchangeCount: alternations,
         maxMutualExchanges: this.#maxMutualExchanges,
         windowMs: this.#loopWindowMs,
         alertPost,
@@ -573,24 +584,28 @@ export class SwarmWakeCarrier {
       return true;
     }
 
-    recent.push({ at: now, from: post.from, to: targetMember });
+    recent.push(candidateEntry);
     this.#pairHistory.set(pairKey, recent);
     return false;
   }
 
-  #invokeWake(event: WakeEvent): void {
+  #invokeWake(event: WakeEvent): boolean {
     if (!this.#onWake) {
-      return;
+      return true;
     }
     try {
       const res: unknown = this.#onWake(event);
       if (isPromiseLike(res)) {
         void Promise.resolve(res).catch((err: unknown) => {
+          this.#deliveredKeys.delete(event.dedupeKey);
           this.#reportError(err, "wake.dispatch");
         });
       }
+      return true;
     } catch (err) {
+      this.#deliveredKeys.delete(event.dedupeKey);
       this.#reportError(err, "wake.dispatch");
+      return false;
     }
   }
 
@@ -731,7 +746,11 @@ export class SwarmStallMonitor {
   tick(): StallCheckResult[] {
     const results: StallCheckResult[] = [];
     for (const { boardId } of this.#store.listBoards()) {
-      results.push(this.checkBoard(boardId));
+      try {
+        results.push(this.checkBoard(boardId));
+      } catch (err) {
+        this.#reportError(err, "monitor.tick");
+      }
     }
     return results;
   }
@@ -802,11 +821,9 @@ export class SwarmStallMonitor {
       }
     }
 
-    // If postStallAlerts is false, notify monitor directly on interval stall.
-    // If postStallAlerts is true and monitor is subscribed, the board.post
-    // listener already emits the immediate stall_alert wakeup; when not running
-    // (manual tick), emit the interval_stall wakeup directly.
-    if (!this.#postStallAlerts || !this.#running) {
+    // If postStallAlerts is false, or posting the alert failed (alertPost === null),
+    // or monitor is not subscribed (manual tick), deliver the interval_stall wake directly.
+    if (!this.#postStallAlerts || !this.#running || alertPost === null) {
       this.#invokeMonitorWake({
         boardId,
         reason: "interval_stall",
@@ -830,7 +847,11 @@ export class SwarmStallMonitor {
 
   #scheduleTimer(): void {
     this.#timerHandle = this.#scheduler.setInterval(() => {
-      this.tick();
+      try {
+        this.tick();
+      } catch (err) {
+        this.#reportError(err, "monitor.tick");
+      }
     }, this.#activeIntervalSeconds * 1000);
   }
 

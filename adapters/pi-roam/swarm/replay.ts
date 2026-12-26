@@ -16,7 +16,7 @@
  * no TypeScript enums or parameter properties).
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { assertBoardPost, assertSwarmBoard } from "./contract.ts";
@@ -64,9 +64,11 @@ export interface WriteBoardReplayResult {
  * `defaultmaxtokens`, `deltatokens`, etc.
  */
 const CREDENTIAL_KEY_NAMES = new Set<string>([
+  "acai1",
   "apikey",
   "apitoken",
   "accesstoken",
+  "ari1",
   "authtoken",
   "authorization",
   "bearer",
@@ -111,12 +113,12 @@ const BEARER_TOKEN_PATTERN =
   /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
 const PROVIDER_SECRET_KEY_PATTERN =
-  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
+  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?:acai1|ari1)\.[A-Za-z0-9._~+/=-]{8,})\b/g;
 
 // Embedded JSON key/value credential fields inside text bodies, e.g.:
-// `"api_key": "value"`, `"authorization": "Bearer ..."`, `"password": "..."`
+// `"api_key": "value"`, `"authorization": "Bearer ..."`, `"password": "a\"b"`, `"acai1": "..."`
 const EMBEDDED_JSON_CREDENTIAL_PATTERN =
-  /("(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|credentials?|token|x-api-key)"\s*:\s*")([^"\r\n]*)(")/gi;
+  /("(?:acai1|ari1|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|credentials?|token|x-api-key)"\s*:\s*")((?:\\.|[^"\\\r\n])*)(")/gi;
 
 // Inline header or env/query assignments: `api_key=abc123`, `X-API-Key: xyz`, `password=hunter2`
 const INLINE_CREDENTIAL_ASSIGNMENT_PATTERN =
@@ -201,14 +203,21 @@ function scrubValueWithCounter(value: unknown, counter: ScrubCounter): unknown {
     const record = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(record)) {
-      if (isCredentialFieldName(k) && typeof v === "string") {
+      let nextVal: unknown;
+      if (isCredentialFieldName(k) && v !== null && v !== undefined) {
         if (v !== REDACTED_VALUE) {
           counter.count += 1;
         }
-        out[k] = REDACTED_VALUE;
+        nextVal = REDACTED_VALUE;
       } else {
-        out[k] = scrubValueWithCounter(v, counter);
+        nextVal = scrubValueWithCounter(v, counter);
       }
+      Object.defineProperty(out, k, {
+        value: nextVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -364,10 +373,12 @@ export function writeBoardReplay(
     encoding: "utf8",
     mode: 0o600,
   });
+  chmodSync(boardJsonlPath, 0o600);
   writeFileSync(membersJsonPath, bundle.membersJson, {
     encoding: "utf8",
     mode: 0o600,
   });
+  chmodSync(membersJsonPath, 0o600);
   return { boardJsonlPath, membersJsonPath };
 }
 

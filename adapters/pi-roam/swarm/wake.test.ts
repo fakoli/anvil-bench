@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -701,5 +708,213 @@ describe("replay.ts — deterministic board.jsonl, members.json, and secret scru
       scrubSecretsFromText("acai1=secretpayload123"),
       `acai1=${REDACTED_VALUE}`,
     );
+  });
+
+  it("F-001..F-003 regressions: scrubs acai1/ari1 + escaped-quote JSON values, non-string credential fields + __proto__, and tightens pre-existing file permissions to 0600", () => {
+    // F-001: acai1/ari1 in JSON and bare tokens, plus escaped quotes in JSON secret values.
+    const textWithEscapedAndSigned = [
+      '{"acai1": "signed-identity-payload", "ari1": "ed25519-payload"}',
+      '{"password": "pass\\"inner-secret\\"end", "api_key": "k\\"v"}',
+      "header acai1.v1payload_abcdef123456 and ari1.v1payload_zyxwvu987654",
+    ].join("\n");
+    const scrubbedText = scrubSecretsFromText(textWithEscapedAndSigned);
+    assert.ok(!scrubbedText.includes("signed-identity-payload"));
+    assert.ok(!scrubbedText.includes("ed25519-payload"));
+    assert.ok(!scrubbedText.includes("inner-secret"));
+    assert.ok(!scrubbedText.includes('k\\"v'));
+    assert.ok(!scrubbedText.includes("v1payload_abcdef123456"));
+    assert.ok(!scrubbedText.includes("v1payload_zyxwvu987654"));
+
+    // F-002: non-string credential fields (object/array/number) redacted + __proto__ safety.
+    const protoInput = JSON.parse(
+      '{"credentials":{"user":"alice","pass":"secret"},"apiKey":["k1","k2"],"token":12345,"acai1":{"sig":"abc"},"tokensUsed":42,"__proto__":{"polluted":true}}',
+    ) as Record<string, unknown>;
+    const scrubbedObj = scrubSecretsFromValue(protoInput);
+    assert.equal(scrubbedObj.credentials, REDACTED_VALUE);
+    assert.equal(scrubbedObj.apiKey, REDACTED_VALUE);
+    assert.equal(scrubbedObj.token, REDACTED_VALUE);
+    assert.equal(scrubbedObj.acai1, REDACTED_VALUE);
+    assert.equal(scrubbedObj.tokensUsed, 42);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(Object.getPrototypeOf(scrubbedObj), Object.prototype);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(scrubbedObj, "__proto__"),
+      true,
+    );
+
+    // F-003: writeBoardReplay tightens pre-existing 0644 files to 0600.
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    const bundle = exportBoardReplayFromStore(store, "board-main");
+    const outDir = mkdtempSync(join(tmpdir(), "anvil-swarm-replay-perms-"));
+    try {
+      const boardPath = join(outDir, "board.jsonl");
+      const membersPath = join(outDir, "members.json");
+      writeFileSync(boardPath, "old", { mode: 0o644 });
+      writeFileSync(membersPath, "old", { mode: 0o644 });
+      chmodSync(boardPath, 0o644);
+      chmodSync(membersPath, 0o644);
+
+      writeBoardReplay(outDir, bundle);
+      assert.equal(statSync(boardPath).mode & 0o777, 0o600);
+      assert.equal(statSync(membersPath).mode & 0o777, 0o600);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("wake.ts — F-004..F-007 regressions", () => {
+  it("F-004: does not falsely trip loop guard on first reply after multiple one-way messages", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    const wakes: WakeEvent[] = [];
+    const loopTrips: LoopGuardTrippedEvent[] = [];
+
+    const carrier = createSwarmWakeCarrier({
+      store,
+      now: clock.now,
+      loopGuard: { maxMutualExchanges: 4, windowMs: 60_000 },
+      onWake: (ev) => {
+        wakes.push(ev);
+      },
+      onLoopGuardTripped: (ev) => {
+        loopTrips.push(ev);
+      },
+    });
+
+    // 5 one-way status updates from impl-1 -> verifier (0 alternations).
+    for (let i = 1; i <= 5; i += 1) {
+      store.postMessage({
+        boardId: "board-main",
+        from: "impl-1",
+        body: `@verifier progress update ${i}`,
+      });
+      clock.advanceMs(1_000);
+    }
+
+    // First reply from verifier -> impl-1 (1 alternation < 4) must NOT be suppressed.
+    store.postMessage({
+      boardId: "board-main",
+      from: "verifier",
+      body: "@impl-1 thanks, starting verification",
+    });
+
+    assert.equal(loopTrips.length, 0);
+    assert.equal(
+      wakes.some(
+        (w) =>
+          w.memberName === "impl-1" &&
+          w.post.body.includes("starting verification"),
+      ),
+      true,
+    );
+
+    carrier.stop();
+  });
+
+  it("F-005: releases dedupe key when onWake throws synchronously or rejects asynchronously so replayBoard can recover", async () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    const errors: string[] = [];
+    let shouldFailSync = true;
+    let shouldFailAsync = false;
+    const delivered: WakeEvent[] = [];
+
+    const carrier = createSwarmWakeCarrier({
+      store,
+      now: clock.now,
+      onError: (_err, ctx) => {
+        errors.push(ctx);
+      },
+      onWake: (ev) => {
+        if (shouldFailSync) {
+          throw new Error("transient sync wake failure");
+        }
+        if (shouldFailAsync) {
+          return Promise.reject(new Error("transient async wake failure"));
+        }
+        delivered.push(ev);
+      },
+    });
+
+    // 1) Sync failure must not consume dedupe key.
+    const post1 = store.postMessage({
+      boardId: "board-main",
+      from: "coordinator",
+      body: "@verifier retry sync test",
+    });
+    assert.equal(errors.length, 1);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", post1.seq), false);
+
+    // Replay after recovery delivers post1.
+    shouldFailSync = false;
+    const replay1 = carrier.replayBoard("board-main");
+    assert.equal(replay1[0].dispatched.length, 1);
+    assert.equal(delivered.length, 1);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", post1.seq), true);
+
+    // 2) Async rejection must release dedupe key so replay can recover.
+    shouldFailAsync = true;
+    const post2 = store.postMessage({
+      boardId: "board-main",
+      from: "coordinator",
+      body: "@verifier retry async test",
+    });
+    // Flush microtask queue so the rejection handler runs.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(errors.length, 2);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", post2.seq), false);
+
+    shouldFailAsync = false;
+    carrier.replayBoard("board-main");
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[1].seq, post2.seq);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", post2.seq), true);
+
+    carrier.stop();
+  });
+
+  it("F-006 & F-007: still wakes monitor when stall alert post fails and isolates timer tick errors", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    const monitorWakes: MonitorWakeEvent[] = [];
+    const errors: string[] = [];
+
+    // Force postMessage to fail during stall alert posting (F-006).
+    const origPostMessage = store.postMessage.bind(store);
+    store.postMessage = () => {
+      throw new Error("simulated store write failure");
+    };
+
+    const monitor = new SwarmStallMonitor({
+      store,
+      now: clock.now,
+      scheduler: clock,
+      onMonitorWake: (ev) => {
+        monitorWakes.push(ev);
+      },
+      onError: (_err, ctx) => {
+        errors.push(ctx);
+      },
+    });
+    monitor.start();
+
+    clock.advanceMs(300_000);
+    assert.equal(errors.includes("monitor.post_stall_alert"), true);
+    assert.equal(monitorWakes.length, 1);
+    assert.equal(monitorWakes[0].reason, "interval_stall");
+    assert.equal(monitorWakes[0].alertPost, null);
+
+    // Restore postMessage, then force listBoards() to throw inside timer tick (F-007).
+    store.postMessage = origPostMessage;
+    store.listBoards = () => {
+      throw new Error("simulated store read failure");
+    };
+
+    assert.doesNotThrow(() => clock.advanceMs(300_000));
+    assert.equal(errors.includes("monitor.tick"), true);
+
+    monitor.stop();
   });
 });
