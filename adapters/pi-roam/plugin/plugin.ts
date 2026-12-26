@@ -1,11 +1,16 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   AnvilConnectRuntime,
+  DEFAULT_ACCESS_STORE_PATH,
   DEFAULT_PUBLIC_KEY_PATH,
   DEFAULT_SANDBOX_CONFIG_PATH,
+  DEFAULT_THEME_CSS_PATH,
+  FileAccessStore,
+  MAX_POST_BODY_BYTES,
   PROVIDER_ID,
   REDEEM_PATH,
   SIGN_IN_PREFIX,
+  THEME_CSS_PATH,
 } from "./server.ts";
 import type {
   AnvilConnectOptions,
@@ -15,11 +20,16 @@ import type {
 
 export const PLUGIN_ID = "anvil.connect";
 export {
+  DEFAULT_ACCESS_STORE_PATH,
   DEFAULT_PUBLIC_KEY_PATH,
   DEFAULT_SANDBOX_CONFIG_PATH,
+  DEFAULT_THEME_CSS_PATH,
+  FileAccessStore,
+  MAX_POST_BODY_BYTES,
   PROVIDER_ID,
   REDEEM_PATH,
   SIGN_IN_PREFIX,
+  THEME_CSS_PATH,
 };
 
 export interface SignInProviderRegistration {
@@ -57,6 +67,15 @@ export interface AnvilConnectPlugin {
 function resolveDefaultOptions(
   options: AnvilConnectOptions = {},
 ): AnvilConnectOptions {
+  const accessStorePath =
+    options.accessStore !== undefined
+      ? options.accessStorePath
+      : (options.accessStorePath ??
+        process.env.ANVIL_CONNECT_ACCESS_STORE_PATH ??
+        DEFAULT_ACCESS_STORE_PATH);
+  const themeCssPath =
+    options.themeCssPath ??
+    (process.env.ANVIL_BENCH_THEME_CSS_PATH || undefined);
   return {
     ...options,
     publicKeyPath:
@@ -67,6 +86,8 @@ function resolveDefaultOptions(
       options.sandboxConfigPath ??
       process.env.ANVIL_CONNECT_SANDBOX_CONFIG_PATH ??
       DEFAULT_SANDBOX_CONFIG_PATH,
+    accessStorePath,
+    themeCssPath,
   };
 }
 
