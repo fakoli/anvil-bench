@@ -15,7 +15,7 @@ ExecStart=/usr/local/bin/anvil-bench egress --config /etc/anvil-bench/manifest.j
 Restart=on-failure
 RestartSec=2s
 
-# Runtime directory for host-local egress Unix socket.
+# Runtime directory for host-local egress Unix socket (/run/anvil-bench/egress/egress.sock).
 RuntimeDirectory=anvil-bench/egress
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
@@ -45,12 +45,14 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
-# Explicit isolation from proxy, API, and provisioner keys and control sockets
-# (/etc/anvil-bench/* are created by package/init setup; /run/anvil-bench/{proxy,provisioner}
-# are guaranteed by After/Wants ordering and RuntimeDirectoryPreserve=yes).
+# Explicit isolation from proxy, API, and provisioner keys, state, volumes, mounts,
+# and control/sandbox sockets (/etc/anvil-bench/* are created by package/tmpfiles setup;
+# /run/anvil-bench/* and /var/lib/anvil-bench/* are guaranteed by After/Wants ordering).
 ReadOnlyPaths=/etc/anvil-bench/manifest.json
 ReadWritePaths=/run/anvil-bench/egress
-InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner /etc/anvil-bench/api /etc/anvil-bench/provisioner
+InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/api /etc/anvil-bench/provisioner \
+  /run/anvil-bench/proxy /run/anvil-bench/provisioner /run/anvil-bench/api-bridge /run/anvil-bench/sandboxes \
+  /var/lib/anvil-bench/proxy /var/lib/anvil-bench/provisioner /var/lib/anvil-bench/volumes /var/lib/anvil-bench/mounts
 
 [Install]
 WantedBy=multi-user.target

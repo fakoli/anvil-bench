@@ -49,12 +49,17 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
-# Explicit isolation from proxy and provisioner keys and control sockets
-# (/etc/anvil-bench/* are created by package/init setup; /run/anvil-bench/{proxy,provisioner}
-# are guaranteed by After/Wants ordering and RuntimeDirectoryPreserve=yes).
+# Grant access to /run/anvil-bench/api-bridge (admin.sock 0660 root:bench-api),
+# /run/anvil-bench/sandboxes (<id>/{state,swarm}.sock in 02770 1000:bench-api),
+# and optional Track A /run/anvil-bench/operator while strictly isolating proxy
+# and provisioner secrets, state, sockets, volumes, and mounts.
 ReadOnlyPaths=/etc/anvil-bench/manifest.json /etc/anvil-bench/api
-ReadWritePaths=/var/lib/anvil-bench/api /run/anvil-bench/api
-InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner /etc/anvil-bench/provisioner
+ReadWritePaths=/var/lib/anvil-bench/api /run/anvil-bench/api \
+  /run/anvil-bench/api-bridge /run/anvil-bench/sandboxes -/run/anvil-bench/operator
+InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/provisioner \
+  /run/anvil-bench/proxy /run/anvil-bench/provisioner /run/anvil-bench/egress \
+  /var/lib/anvil-bench/proxy /var/lib/anvil-bench/provisioner \
+  /var/lib/anvil-bench/volumes /var/lib/anvil-bench/mounts
 
 [Install]
 WantedBy=multi-user.target

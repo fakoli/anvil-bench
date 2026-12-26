@@ -1,0 +1,27 @@
+[Unit]
+Description=Anvil Bench Per-Sandbox Loopback Forwarder (%i)
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target
+
+[Service]
+Type=simple
+
+# User template unit managed via `systemctl --user enable --now
+# anvil-bench-forward@<sandbox_id>.service` as runtime UID 1000.
+# bench-provisioner writes 0600 UID-1000 per-instance env files containing
+# ANVIL_BENCH_WORKSPACE and ANVIL_BENCH_PORT into %E/anvil-bench/forward-%i.env.
+Environment=ANVIL_BENCH_GUEST_PORT=18471
+EnvironmentFile=%E/anvil-bench/forward-%i.env
+ExecStart=/usr/local/bin/openshell forward start --bind 127.0.0.1 --host-port ${ANVIL_BENCH_PORT} --guest-port ${ANVIL_BENCH_GUEST_PORT} ${ANVIL_BENCH_WORKSPACE}
+Restart=on-failure
+RestartSec=2s
+
+# Non-root hardening compatible with unprivileged systemd --user units.
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=%t
+UMask=0077
+
+[Install]
+WantedBy=default.target

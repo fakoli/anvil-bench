@@ -1,0 +1,40 @@
+[Unit]
+Description=Anvil Bench Crash-Consistent Volume and Control-Plane Backup
+Documentation=https://bench.example.test/docs/architecture
+After=network-online.target anvil-bench-provisioner.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+
+# Invoked by anvil-bench-backup.timer. Supplies the encrypted repository key
+# exclusively via systemd LoadCredential (%d/backup.key, never CLI secrets or
+# ambient env vars) and streams backup digests off /tmp (PrivateTmp=false).
+LoadCredential=backup.key:/etc/anvil-bench/provisioner/backup.key
+ExecStart=/usr/local/bin/anvil-bench backup --config /etc/anvil-bench/manifest.json --output /var/backups/anvil-bench --password-file %d/backup.key --verify
+
+# Hardening compatible with fsfreeze/reflink, mounted-tree restic/borg, and
+# SQLite VACUUM INTO without staging multi-GiB artifacts in /tmp.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=false
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectHostname=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077
+
+# Read manifest/provisioner metadata, snapshot mounted volumes and control.db
+# into /var/backups/anvil-bench, and strictly isolate peer proxy/API secrets
+# and runtime sockets.
+ReadOnlyPaths=/etc/anvil-bench/manifest.json /etc/anvil-bench/provisioner
+ReadWritePaths=/var/backups/anvil-bench /var/lib/anvil-bench/provisioner \
+  /var/lib/anvil-bench/volumes /var/lib/anvil-bench/mounts
+InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/api \
+  /run/anvil-bench/proxy /run/anvil-bench/provisioner /run/anvil-bench/api-bridge \
+  /run/anvil-bench/egress /run/anvil-bench/sandboxes /var/lib/anvil-bench/proxy

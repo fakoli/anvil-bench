@@ -20,6 +20,9 @@ RestartSec=2s
 RuntimeDirectory=anvil-bench/proxy
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
+# Dedicated private state directory (0700) for standalone FK-free revocations.db.
+StateDirectory=anvil-bench/proxy
+StateDirectoryMode=0700
 
 # Loopback-only network isolation (fail closed for all non-loopback peers).
 IPAddressDeny=any
@@ -48,12 +51,14 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
 
-# Explicit filesystem allow/deny boundaries (/etc/anvil-bench/* are created by
-# package/init setup; /run/anvil-bench/provisioner and /var/lib/anvil-bench/volumes
-# are created by anvil-bench-provisioner.service via After/Wants ordering).
+# Explicit filesystem allow/deny boundaries (/etc/anvil-bench/*, /run/anvil-bench/*,
+# and /var/lib/anvil-bench/* are pre-created by package/tmpfiles setup and
+# anvil-bench-provisioner.service via After/Wants ordering).
 ReadOnlyPaths=/etc/anvil-bench/manifest.json /etc/anvil-bench/proxy
-ReadWritePaths=/run/anvil-bench/proxy /run/anvil-bench/provisioner
-InaccessiblePaths=/etc/anvil-bench/api /etc/anvil-bench/provisioner /var/lib/anvil-bench/volumes
+ReadWritePaths=/var/lib/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner
+InaccessiblePaths=/etc/anvil-bench/api /etc/anvil-bench/provisioner \
+  /var/lib/anvil-bench/volumes /var/lib/anvil-bench/mounts /var/lib/anvil-bench/provisioner \
+  /run/anvil-bench/sandboxes /run/anvil-bench/api-bridge /run/anvil-bench/egress
 
 [Install]
 WantedBy=multi-user.target

@@ -69,6 +69,7 @@ type cmdOptions struct {
 	outputDir       string
 	outputPath      string
 	inputPath       string
+	passwordFile    string
 	listenAddr      string
 	socketPath      string
 	edgeMode        string
@@ -239,6 +240,7 @@ func allSubcommands() []subcommand {
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
 				fs.StringVar(&opts.outputPath, "output", "", "Destination path for the backup snapshot (required)")
+				fs.StringVar(&opts.passwordFile, "password-file", "", "Path to backup repository password file (e.g. systemd LoadCredential %d/backup.key)")
 				fs.BoolVar(&opts.verify, "verify", false, "Verify snapshot integrity after creation")
 			},
 			Validate: func(opts *cmdOptions, positional []string) *cliError {
