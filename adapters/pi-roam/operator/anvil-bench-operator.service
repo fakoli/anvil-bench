@@ -6,6 +6,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=anvil-operator
+Group=anvil-operator
 
 # Opt-in Track A host-native operator bench (activated via identity.admin_host_principal).
 # Runs an isolated Node v26.15.1 prefix so the host default Node v24.20.0 stays untouched.
@@ -16,8 +18,8 @@ Environment=PI_ROAM_MODEL_CATALOG=disabled
 Environment=PI_ROAM_HOST=127.0.0.1
 Environment=PI_ROAM_PORT=8799
 Environment=ANVIL_BENCH_TRACK=track-a
-Environment=ANVIL_BENCH_SANDBOX_CONFIG=/etc/anvil-bench/operator/sandbox.json
-Environment=ANVIL_BENCH_PUBLIC_KEY=/etc/pi/roam-proxy.pub
+Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH=/etc/anvil-bench/operator/sandbox.json
+Environment=ANVIL_CONNECT_PUBKEY_PATH=/etc/pi/roam-proxy.pub
 Environment=ANVIL_BENCH_PUBLIC_ORIGIN=https://bench.example.test
 
 ExecStart=/opt/anvil-bench/node-v26.15.1/bin/node /opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam server --host 127.0.0.1 --port 8799
@@ -54,4 +56,4 @@ ReadOnlyPaths=/etc/anvil-bench/operator /opt/anvil-bench/node-v26.15.1 /opt/anvi
 InaccessiblePaths=/etc/anvil-bench/proxy /etc/anvil-bench/api /etc/anvil-bench/provisioner /run/anvil-bench/proxy /run/anvil-bench/provisioner
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

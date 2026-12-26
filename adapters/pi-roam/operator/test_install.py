@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 OPERATOR_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = OPERATOR_DIR.parents[2]
@@ -107,6 +108,16 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             self.assertIn("127.0.0.1", unit)
             self.assertIn("8799", unit)
             self.assertIn("node-v26.15.1/bin/node", unit)
+            self.assertIn(
+                f"Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH={target_dir}/sandbox.json",
+                unit,
+            )
+            self.assertIn(
+                "Environment=ANVIL_CONNECT_PUBKEY_PATH=/etc/pi/roam-proxy.pub",
+                unit,
+            )
+            self.assertNotIn("ANVIL_BENCH_SANDBOX_CONFIG", unit)
+            self.assertNotIn("ANVIL_BENCH_PUBLIC_KEY", unit)
 
     def test_sandbox_json_matches_sso_contract_schema(self) -> None:
         contract = json.loads(SSO_CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -209,6 +220,7 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             "https://bench.example.test/path",
             "https://bench.example.test?foo=bar",
             "https://bench.example.test#frag",
+            "https://[::1",  # malformed IPv6 URL -> clean JSON error (F3/F7)
             "not-a-url",
         ]
         for origin in bad_origins:
@@ -222,6 +234,53 @@ class TestTrackAOperatorInstall(unittest.TestCase):
                     origin,
                 )
                 self.assertNotEqual(proc.returncode, 0)
+                err_payload = json.loads(proc.stderr)
+                self.assertFalse(err_payload["ok"])
+
+        # F3: :443 default port stripped; non-default ports and IPv6 brackets preserved
+        self.assertEqual(
+            operator_install.validate_public_origin("https://bench.example.test:443"),
+            "https://bench.example.test",
+        )
+        self.assertEqual(
+            operator_install.validate_public_origin("https://bench.example.test:8443"),
+            "https://bench.example.test:8443",
+        )
+        self.assertEqual(
+            operator_install.validate_public_origin("https://[2001:db8::1]"),
+            "https://[2001:db8::1]",
+        )
+        self.assertEqual(
+            operator_install.validate_public_origin("https://[2001:db8::1]:443"),
+            "https://[2001:db8::1]",
+        )
+        self.assertEqual(
+            operator_install.validate_public_origin("https://[2001:db8::1]:8443"),
+            "https://[2001:db8::1]:8443",
+        )
+
+    def test_rejects_relative_and_traversal_output_dirs(self) -> None:
+        bad_dirs = [
+            "relative/operator",
+            "./operator",
+            "/tmp/anvil/../operator",
+            "/",
+            "/tmp/dir with space",
+            "/tmp/dir%specifier",
+        ]
+        for bad_dir in bad_dirs:
+            with self.subTest(output_dir=bad_dir):
+                proc = _run_cli(
+                    "--dry-run",
+                    "--json",
+                    "--principal",
+                    VALID_OPERATOR_PRINCIPAL,
+                    "--output-dir",
+                    bad_dir,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                err_payload = json.loads(proc.stderr)
+                self.assertFalse(err_payload["ok"])
 
     def test_protects_host_default_node_v24_20_0(self) -> None:
         forbidden_bins = [
@@ -360,6 +419,21 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             self.assertIn("symlink", proc_nested.stderr.lower())
             self.assertEqual(list(real_dir.iterdir()), [])
 
+            # Existing leaf beneath symlinked intermediate directory refused (F5)
+            existing_child = real_dir / "existing-child"
+            existing_child.mkdir()
+            proc_existing_nested = _run_cli(
+                "--json",
+                "--force",
+                "--principal",
+                VALID_OPERATOR_PRINCIPAL,
+                "--output-dir",
+                str(link_dir / "existing-child"),
+            )
+            self.assertNotEqual(proc_existing_nested.returncode, 0)
+            self.assertIn("symlink", proc_existing_nested.stderr.lower())
+            self.assertEqual(list(existing_child.iterdir()), [])
+
             # Symlinked target file (dangling or pointing elsewhere) refused even with --force
             victim = tmp / "victim.txt"
             victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
@@ -382,6 +456,28 @@ class TestTrackAOperatorInstall(unittest.TestCase):
             self.assertFalse((target_dir / "pairing.json").exists())
             self.assertFalse((target_dir / "anvil-bench-operator.service").exists())
 
+    def test_non_force_write_failure_leaves_no_partial_or_temp_files_and_returns_json_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = pathlib.Path(tmpdir) / "operator"
+            with mock.patch.object(
+                operator_install.os, "fsync", side_effect=OSError("simulated I/O error")
+            ):
+                code, payload = operator_install.run_install(
+                    [
+                        "--json",
+                        "--principal",
+                        VALID_OPERATOR_PRINCIPAL,
+                        "--output-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertNotEqual(code, 0)
+            self.assertFalse(payload["ok"])
+            self.assertIn("simulated I/O error", payload["error"])
+            self.assertEqual(list(out_dir.iterdir()), [])
+
     def test_systemd_unit_hardening_and_zero_secrets(self) -> None:
         unit_text = SERVICE_UNIT_PATH.read_text(encoding="utf-8")
         non_comment_lines = [
@@ -392,21 +488,30 @@ class TestTrackAOperatorInstall(unittest.TestCase):
         active = "\n".join(non_comment_lines)
 
         required_directives = [
+            "User=anvil-operator",
+            "Group=anvil-operator",
             "Environment=PI_ROAM_MODEL_CATALOG=disabled",
             "Environment=PI_ROAM_HOST=127.0.0.1",
             "Environment=PI_ROAM_PORT=8799",
+            "Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH=/etc/anvil-bench/operator/sandbox.json",
+            "Environment=ANVIL_CONNECT_PUBKEY_PATH=/etc/pi/roam-proxy.pub",
             "ExecStart=/opt/anvil-bench/node-v26.15.1/bin/node /opt/anvil-bench/pi-roam-1.11.0/bin/pi-roam server --host 127.0.0.1 --port 8799",
             "NoNewPrivileges=true",
             "ProtectSystem=strict",
             "IPAddressDeny=any",
             "IPAddressAllow=localhost",
             "UMask=0077",
+            "WantedBy=multi-user.target",
         ]
         for directive in required_directives:
             self.assertIn(directive, active, f"missing directive: {directive}")
 
-        # Must never set PI_ROAM_MODEL_CATALOG to empty string
-        self.assertNotRegex(active, r"PI_ROAM_MODEL_CATALOG=\s*$")
+        # Must never set PI_ROAM_MODEL_CATALOG to empty string (multiline-aware)
+        self.assertNotRegex(active, r"(?m)^Environment=PI_ROAM_MODEL_CATALOG=\s*$")
+        self.assertNotIn("User=root", active)
+        self.assertNotIn("WantedBy=default.target", active)
+        self.assertNotIn("ANVIL_BENCH_SANDBOX_CONFIG", unit_text)
+        self.assertNotIn("ANVIL_BENCH_PUBLIC_KEY", unit_text)
 
         # Must never load gateway.env or embed literal secrets
         self.assertNotIn("gateway.env", active)

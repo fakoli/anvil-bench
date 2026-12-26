@@ -18,6 +18,7 @@ Packages the opt-in Track A isolated Node v26.15.1 operator bench setup:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import pathlib
@@ -135,11 +136,15 @@ def validate_sandbox_id(sandbox_id: str) -> str:
 
 
 def validate_public_origin(origin: str) -> str:
-    """Validate public_origin: must be https:// and must never be localhost."""
+    """Validate public_origin: must be https://, aligned with plugin/server.ts, and never localhost."""
     if not isinstance(origin, str) or not origin or origin != origin.strip():
         raise OperatorInstallError("public_origin must be a non-empty https:// URL")
 
-    parsed = urllib.parse.urlsplit(origin)
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+    except ValueError as exc:
+        raise OperatorInstallError(f"public_origin is not a valid URL: {exc}") from exc
+
     if parsed.scheme != "https":
         raise OperatorInstallError(
             f"public_origin must use https:// scheme, got {parsed.scheme!r}"
@@ -162,7 +167,11 @@ def validate_public_origin(origin: str) -> str:
     except ValueError as exc:
         raise OperatorInstallError(f"public_origin has invalid port: {exc}") from exc
 
-    netloc = hostname if port is None else f"{hostname}:{port}"
+    if port is not None and not (1 <= port <= 65535):
+        raise OperatorInstallError(f"public_origin port out of range: {port}")
+
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host_part if port is None or port == 443 else f"{host_part}:{port}"
     return f"https://{netloc}"
 
 
@@ -186,7 +195,7 @@ def validate_isolated_node_bin(node_bin: str) -> str:
             f"must use an isolated Node {ISOLATED_NODE_VERSION} prefix "
             f"to leave host Node {HOST_DEFAULT_NODE_VERSION} untouched"
         )
-    if HOST_DEFAULT_NODE_VERSION in normalized or "24.20.0" in normalized:
+    if HOST_DEFAULT_NODE_VERSION.lstrip("v") in normalized:
         raise OperatorInstallError(
             f"node_bin must not target host default Node {HOST_DEFAULT_NODE_VERSION}"
         )
@@ -304,8 +313,8 @@ def render_service_unit(
         "Environment=PATH=/opt/anvil-bench/node-v26.15.1/bin:/opt/anvil-bench/pi-roam-1.11.0/bin:/usr/bin:/bin": (
             f"Environment=PATH={node_bin_dir}:{pi_roam_bin_dir}:/usr/bin:/bin"
         ),
-        "Environment=ANVIL_BENCH_SANDBOX_CONFIG=/etc/anvil-bench/operator/sandbox.json": (
-            f"Environment=ANVIL_BENCH_SANDBOX_CONFIG={out_dir_str}/{SANDBOX_FILENAME}"
+        "Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH=/etc/anvil-bench/operator/sandbox.json": (
+            f"Environment=ANVIL_CONNECT_SANDBOX_CONFIG_PATH={out_dir_str}/{SANDBOX_FILENAME}"
         ),
         "Environment=ANVIL_BENCH_PUBLIC_ORIGIN=https://bench.example.test": (
             f"Environment=ANVIL_BENCH_PUBLIC_ORIGIN={public_origin}"
@@ -334,14 +343,23 @@ def render_service_unit(
 
 
 def validate_output_dir(output_dir: str) -> pathlib.Path:
-    """Validate output_dir path against control chars, whitespace, and systemd specifiers."""
+    """Validate output_dir is a clean absolute path with no traversal or systemd specifiers."""
     if not isinstance(output_dir, str) or not output_dir or output_dir != output_dir.strip():
-        raise OperatorInstallError("output_dir must be a non-empty path")
+        raise OperatorInstallError("output_dir must be a non-empty absolute path")
     if any(ch in output_dir for ch in ("\n", "\r", "\0", " ", "\t", "%")):
         raise OperatorInstallError(
             "output_dir must not contain whitespace, control characters, or '%' specifiers"
         )
-    return pathlib.Path(output_dir)
+    posix_path = pathlib.PurePosixPath(output_dir)
+    if not posix_path.is_absolute():
+        raise OperatorInstallError(
+            f"output_dir must be an absolute path (required for systemd ReadOnlyPaths=), got {output_dir!r}"
+        )
+    if ".." in posix_path.parts:
+        raise OperatorInstallError("output_dir must not contain '..' traversal segments")
+    if str(posix_path) == "/":
+        raise OperatorInstallError("output_dir must not be '/'")
+    return pathlib.Path(str(posix_path))
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -355,39 +373,50 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _ensure_safe_output_dir(output_dir: pathlib.Path) -> int:
-    """Create (if needed) and open output_dir without following symlinks."""
-    if output_dir.is_symlink():
-        raise OperatorInstallError(
-            f"refusing to write through symlinked output directory: {output_dir}"
-        )
+    """Walk from '/' with dir_fd + O_NOFOLLOW, creating missing dirs safely."""
+    if not output_dir.is_absolute():
+        raise OperatorInstallError(f"output_dir must be absolute: {output_dir}")
 
-    if output_dir.exists():
-        st = os.lstat(output_dir)
-        if stat.S_ISLNK(st.st_mode):
-            raise OperatorInstallError(
-                f"refusing to write through symlinked output directory: {output_dir}"
-            )
-        if not stat.S_ISDIR(st.st_mode):
-            raise OperatorInstallError(
-                f"output path exists and is not a directory: {output_dir}"
-            )
-    else:
-        for ancestor in (output_dir, *output_dir.parents):
-            if ancestor.is_symlink():
-                raise OperatorInstallError(
-                    f"refusing to create output directory through symlinked parent: {ancestor}"
-                )
-            if ancestor.exists():
-                break
-        output_dir.mkdir(parents=True, mode=0o750, exist_ok=False)
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        return os.open(output_dir, flags)
-    except OSError as exc:
-        raise OperatorInstallError(
-            f"failed to safely open output directory {output_dir}: {exc}"
-        ) from exc
+        for part in output_dir.parts[1:]:
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=cur_fd,
+                )
+            except FileNotFoundError:
+                os.mkdir(part, 0o750, dir_fd=cur_fd)
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=cur_fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        st = os.lstat(part, dir_fd=cur_fd)
+                    except OSError:
+                        st = None
+                    if exc.errno == errno.ELOOP or (
+                        st is not None and stat.S_ISLNK(st.st_mode)
+                    ):
+                        raise OperatorInstallError(
+                            f"refusing to traverse symlink component {part!r} in output_dir: {output_dir}"
+                        ) from exc
+                    raise OperatorInstallError(
+                        f"output_dir component {part!r} is not a directory: {output_dir}"
+                    ) from exc
+                raise OperatorInstallError(
+                    f"failed to safely open output directory {output_dir}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
 
 
 def _write_files_safely(
@@ -396,7 +425,7 @@ def _write_files_safely(
     *,
     force: bool,
 ) -> list[str]:
-    """Write all files symlink-safely; refuse overwrite unless force=True."""
+    """Write all files symlink-safely via staged temp files; refuse overwrite unless force=True."""
     dir_fd = _ensure_safe_output_dir(output_dir)
     written: list[str] = []
     try:
@@ -423,38 +452,39 @@ def _write_files_safely(
 
         for filename, (content, mode) in files.items():
             data = content.encode("utf-8")
+            tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                mode,
+                dir_fd=dir_fd,
+            )
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            os.close(fd)
+
             if not force:
-                fd = os.open(
-                    filename,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    mode,
-                    dir_fd=dir_fd,
-                )
                 try:
-                    _write_all(fd, data)
-                    os.fsync(fd)
+                    os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except FileExistsError as exc:
+                    raise OperatorInstallError(
+                        f"refusing to overwrite existing file without --force: "
+                        f"{output_dir / filename}"
+                    ) from exc
                 finally:
-                    os.close(fd)
-            else:
-                tmp_name = f".{filename}.tmp.{secrets.token_hex(8)}"
-                fd = os.open(
-                    tmp_name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    mode,
-                    dir_fd=dir_fd,
-                )
-                try:
-                    _write_all(fd, data)
-                    os.fsync(fd)
-                except Exception:
-                    os.close(fd)
                     try:
                         os.unlink(tmp_name, dir_fd=dir_fd)
                     except OSError:
                         pass
-                    raise
-                os.close(fd)
-
+            else:
                 try:
                     try:
                         st = os.lstat(filename, dir_fd=dir_fd)
@@ -556,11 +586,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_install(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
-    """Execute the installer CLI logic and return (exit_code, payload)."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _run_install_args(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Execute the installer logic from parsed CLI args and return (exit_code, payload)."""
     try:
         principal = evaluate_track_a_pairing(
             args.principal,
@@ -617,7 +644,7 @@ def run_install(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
             "service_unit": service_unit,
         }
         return 0, payload
-    except OperatorInstallError as exc:
+    except (OperatorInstallError, ValueError, OSError) as exc:
         return 1, {
             "ok": False,
             "dry_run": bool(getattr(args, "dry_run", False)),
@@ -625,10 +652,15 @@ def run_install(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
         }
 
 
+def run_install(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
+    """Parse CLI args once and execute the installer, returning (exit_code, payload)."""
+    args = build_parser().parse_args(argv)
+    return _run_install_args(args)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    code, payload = run_install(argv)
+    args = build_parser().parse_args(argv)
+    code, payload = _run_install_args(args)
 
     if args.json:
         stream = sys.stdout if code == 0 else sys.stderr
