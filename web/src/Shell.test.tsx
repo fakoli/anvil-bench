@@ -11,7 +11,13 @@ import {
   type BenchesResponse,
   type SessionResponse,
 } from "./api";
-import { App, isSafeSameOriginSwitchPath } from "./App";
+import {
+  App,
+  OperatorConsole,
+  isSafeSameOriginSwitchPath,
+  resolveAllowedRuntimeOrigins,
+  type WorkspaceSlotContext,
+} from "./App";
 import { Shell } from "./components/Shell";
 
 afterEach(() => {
@@ -841,5 +847,69 @@ describe("Shell and pluggable App workspace slots", () => {
     // Must stay on Swarm workspace when switch fails
     expect(screen.getByTestId("slot-swarm")).toBeTruthy();
     expect(screen.queryByTestId("slot-active")).toBeNull();
+  });
+
+  it("resolves configured non-example HTTPS runtime origins and rejects unsafe URLs (F-002)", () => {
+    expect(
+      resolveAllowedRuntimeOrigins(
+        ["https://pinned.example.test"],
+        "https://other.example.test/"
+      )
+    ).toEqual(["https://pinned.example.test"]);
+
+    expect(
+      resolveAllowedRuntimeOrigins(undefined, "https://rt.custom.example.test/session")
+    ).toEqual(["https://rt.custom.example.test"]);
+
+    expect(
+      resolveAllowedRuntimeOrigins(undefined, "http://insecure.example.test/")
+    ).toBeUndefined();
+    expect(
+      resolveAllowedRuntimeOrigins(undefined, "https://user:pass@evil.example.test/")
+    ).toBeUndefined();
+
+    const meta = document.createElement("meta");
+    meta.name = "anvil-runtime-origin";
+    meta.content = "https://meta-rt.example.test";
+    document.head.appendChild(meta);
+    try {
+      expect(
+        resolveAllowedRuntimeOrigins(undefined, "https://other.example.test/")
+      ).toEqual(["https://meta-rt.example.test"]);
+    } finally {
+      meta.remove();
+    }
+  });
+
+  it("enforces 403 guard on OperatorConsole for non-admin sessions", () => {
+    const navigate = vi.fn();
+    const ctx: WorkspaceSlotContext = {
+      api: new AnvilApiClient({
+        fetchImpl: vi.fn(async () => new Response("{}", { status: 403 })),
+      }),
+      session: {
+        principal: "human:" + "b".repeat(64),
+        username: "bob",
+        role: "member",
+        csrf_token: "csrf1.bob.sig",
+        expires_at: "2026-12-27T00:00:00Z",
+      },
+      bench: null,
+      benches: null,
+      activeBenchId: null,
+      theme: "light",
+      navigate,
+      selectBench: vi.fn(async () => false),
+      refreshBench: vi.fn(async () => {}),
+      notify: vi.fn(),
+    };
+
+    render(<OperatorConsole context={ctx} />);
+    expect(screen.getByTestId("operator-console-denied")).toBeTruthy();
+    expect(screen.getByText("403 Forbidden")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Return to Active Bench" })
+    );
+    expect(navigate).toHaveBeenCalledWith("active");
   });
 });

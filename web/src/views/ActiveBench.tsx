@@ -99,6 +99,8 @@ export interface ActiveBenchProps {
   reconnectMaxMs?: number;
   pendingConversationKey?: string;
   pendingWorktree?: { path: string; branch: string };
+  onPendingConversationConsumed?: (conversationKey: string) => void;
+  onPendingWorktreeConsumed?: (worktree: { path: string; branch: string }) => void;
 }
 
 export type EmbedUrlValidationResult =
@@ -507,6 +509,8 @@ export function ActiveBench({
   reconnectMaxMs = DEFAULT_RECONNECT_MAX_MS,
   pendingConversationKey,
   pendingWorktree,
+  onPendingConversationConsumed,
+  onPendingWorktreeConsumed,
 }: ActiveBenchProps) {
   const { bench, benches, activeBenchId, theme, api, navigate, refreshBench } =
     context;
@@ -766,13 +770,16 @@ export function ActiveBench({
     ) {
       return;
     }
-    sendOpenConversation(pendingConversationKey);
+    if (sendOpenConversation(pendingConversationKey)) {
+      onPendingConversationConsumed?.(pendingConversationKey);
+    }
   }, [
     effectiveReady,
     embedValidation.valid,
     activeRuntimeReady,
     pendingConversationKey,
     sendOpenConversation,
+    onPendingConversationConsumed,
   ]);
 
   useEffect(() => {
@@ -784,13 +791,16 @@ export function ActiveBench({
     ) {
       return;
     }
-    sendFocusWorktree(pendingWorktree.path, pendingWorktree.branch);
+    if (sendFocusWorktree(pendingWorktree.path, pendingWorktree.branch)) {
+      onPendingWorktreeConsumed?.(pendingWorktree);
+    }
   }, [
     effectiveReady,
     embedValidation.valid,
     activeRuntimeReady,
     pendingWorktree,
     sendFocusWorktree,
+    onPendingWorktreeConsumed,
   ]);
 
   // Origin-pinned inbound window.postMessage listener

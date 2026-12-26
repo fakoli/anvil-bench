@@ -68,6 +68,7 @@ export interface WorkspaceSlots {
 export interface AppProps {
   apiClient?: AnvilApiClient;
   slots?: WorkspaceSlots;
+  allowedRuntimeOrigins?: string[];
   initialWorkspace?: WorkspaceId;
   initialTheme?: ThemeMode;
   initialSession?: SessionResponse | null;
@@ -80,6 +81,55 @@ export interface AppProps {
 }
 
 const SAFE_SWITCH_PATH_RE = /^\/_anvil\/(?:mine|switch\/[a-zA-Z0-9._-]+)$/;
+
+function parseHttpsOrigin(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("*") || /^__[A-Z0-9_]+__$/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname || parsed.hostname.includes("*")) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function readConfiguredRuntimeOriginMeta(): string | null {
+  if (typeof document === "undefined") return null;
+  const meta = document.querySelector<HTMLMetaElement>(
+    'meta[name="anvil-runtime-origin"]'
+  );
+  return parseHttpsOrigin(meta?.content);
+}
+
+/**
+ * Resolves the trusted HTTPS runtime origin allowlist for ActiveBench.
+ * Priority: explicit AppProps.allowedRuntimeOrigins -> server-injected
+ * <meta name="anvil-runtime-origin"> -> authenticated GET /api/v1/me/bench
+ * runtime.ui.embed_url HTTPS origin -> ActiveBench default.
+ */
+export function resolveAllowedRuntimeOrigins(
+  explicitOrigins: string[] | undefined,
+  benchEmbedUrl: string | undefined
+): string[] | undefined {
+  if (explicitOrigins !== undefined) {
+    return explicitOrigins;
+  }
+  const metaOrigin = readConfiguredRuntimeOriginMeta();
+  if (metaOrigin) {
+    return [metaOrigin];
+  }
+  const embedOrigin = parseHttpsOrigin(benchEmbedUrl);
+  if (embedOrigin) {
+    return [embedOrigin];
+  }
+  return undefined;
+}
 
 export function isSafeSameOriginSwitchPath(path: string): boolean {
   return SAFE_SWITCH_PATH_RE.test(path);
@@ -345,6 +395,7 @@ function renderSlot(
 export function App({
   apiClient = defaultApi,
   slots = {},
+  allowedRuntimeOrigins,
   initialWorkspace,
   initialTheme = "light",
   initialSession = null,
@@ -396,6 +447,8 @@ export function App({
     setBench(null);
     setBenches(null);
     setActiveBenchId(null);
+    setPendingConversationKey(undefined);
+    setPendingWorktree(undefined);
     setAuthResolved(true);
   }, [apiClient]);
 
@@ -591,6 +644,8 @@ export function App({
       if (onSwitchBench) {
         try {
           await Promise.resolve(onSwitchBench(targetPath, sandboxId));
+          setPendingConversationKey(undefined);
+          setPendingWorktree(undefined);
           setActiveBenchId(sandboxId);
           notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
           return true;
@@ -601,6 +656,8 @@ export function App({
       }
 
       if (typeof window !== "undefined") {
+        setPendingConversationKey(undefined);
+        setPendingWorktree(undefined);
         window.location.assign(targetPath);
         return true;
       }
@@ -681,12 +738,33 @@ export function App({
       });
   }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
 
-  const handleOpenConversation = useCallback(
+  const effectiveAllowedRuntimeOrigins = useMemo(
+    () =>
+      resolveAllowedRuntimeOrigins(
+        allowedRuntimeOrigins,
+        bench?.runtime?.ui?.embed_url
+      ),
+    [allowedRuntimeOrigins, bench?.runtime?.ui?.embed_url]
+  );
+
+  const handlePendingConversationConsumed = useCallback(
     (conversationKey: string) => {
-      setPendingConversationKey(conversationKey);
-      navigate("active");
+      setPendingConversationKey((prev) =>
+        prev === conversationKey ? undefined : prev
+      );
     },
-    [navigate]
+    []
+  );
+
+  const handlePendingWorktreeConsumed = useCallback(
+    (worktree: { path: string; branch: string }) => {
+      setPendingWorktree((prev) =>
+        prev && prev.path === worktree.path && prev.branch === worktree.branch
+          ? undefined
+          : prev
+      );
+    },
+    []
   );
 
   const handleSwarmBridgeMessage = useCallback(
@@ -726,6 +804,7 @@ export function App({
           ((ctx) => (
             <ActiveBench
               context={ctx}
+              allowedRuntimeOrigins={effectiveAllowedRuntimeOrigins}
               drawerContent={
                 <StatePanel
                   api={ctx.api}
@@ -736,6 +815,8 @@ export function App({
               }
               pendingConversationKey={pendingConversationKey}
               pendingWorktree={pendingWorktree}
+              onPendingConversationConsumed={handlePendingConversationConsumed}
+              onPendingWorktreeConsumed={handlePendingWorktreeConsumed}
             />
           )),
         slotContext,
@@ -771,7 +852,6 @@ export function App({
           ((ctx) => (
             <SwarmBoard
               context={ctx}
-              onOpenConversation={handleOpenConversation}
               onBridgeMessage={handleSwarmBridgeMessage}
             />
           )),

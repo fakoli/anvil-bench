@@ -27,6 +27,7 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -41,8 +42,30 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
-CHROME_BIN = "/usr/bin/google-chrome"
+CHROME_CANDIDATES: tuple[str, ...] = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+)
 RUNTIME_ORIGIN = "https://runtime.bench.example.test"
+
+
+def _discover_chrome_binary() -> str:
+    """Resolve headless Chrome/Chromium binary via CHROME_BIN or PATH; fail loudly if absent."""
+    override = os.environ.get("CHROME_BIN", "").strip()
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        raise AssertionError(f"CHROME_BIN is set to non-executable path: {override!r}")
+    for candidate in CHROME_CANDIDATES:
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
+    raise AssertionError(
+        f"No headless Chrome/Chromium binary found on PATH (searched {CHROME_CANDIDATES}; "
+        f"set CHROME_BIN to override)."
+    )
 CSP_NONCE_PLACEHOLDER = "__ANVIL_CSP_NONCE__"
 
 VIEWPORTS: tuple[tuple[str, int, int, bool], ...] = (
@@ -748,6 +771,7 @@ class _CDPWebSocket:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
+        self._timeout = timeout
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
         self._buf = bytearray()
@@ -937,21 +961,23 @@ class _CDPWebSocket:
                 return msg.get("result", {})
 
     def drain_events(self, duration: float = 0.15) -> None:
+        """Read any pending CDP frames without shrinking the per-frame socket timeout."""
         deadline = time.monotonic() + duration
-        old_timeout = self._sock.gettimeout()
-        try:
-            while time.monotonic() < deadline:
-                remaining = max(0.01, deadline - time.monotonic())
-                self._sock.settimeout(remaining)
-                try:
-                    raw = self._recv_message()
-                except TimeoutError:
+        self._sock.settimeout(self._timeout)
+        while True:
+            if not self._buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
-                msg = json.loads(raw)
-                if "method" in msg:
-                    self._handle_event(msg)
-        finally:
-            self._sock.settimeout(old_timeout)
+                readable, _, _ = select.select([self._sock], [], [], remaining)
+                if not readable:
+                    break
+            raw = self._recv_message()
+            msg = json.loads(raw)
+            if "method" in msg:
+                self._handle_event(msg)
+            if time.monotonic() >= deadline and not self._buf:
+                break
 
     def eval_js(self, expression: str) -> Any:
         result = self.call(
@@ -1011,9 +1037,11 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if not WEB_DIST_DIR.is_dir() or not (WEB_DIST_DIR / "index.html").is_file():
-            raise unittest.SkipTest("web/dist/index.html is missing; run npm --prefix web run build first")
-        if not os.path.isfile(CHROME_BIN):
-            raise unittest.SkipTest(f"Headless Chrome binary not found at {CHROME_BIN}")
+            raise AssertionError(
+                f"Built frontend artifact missing at {WEB_DIST_DIR / 'index.html'}; "
+                "run `npm --prefix web run build` before running viewport qualification."
+            )
+        chrome_bin = _discover_chrome_binary()
 
         cls.server = _BenchTestHTTPServer(("127.0.0.1", 0), WEB_DIST_DIR)
         port = cls.server.server_address[1]
@@ -1024,7 +1052,7 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
         cls.chrome_dir = pathlib.Path(tempfile.mkdtemp(prefix="anvil-bench-cdp-"))
         cls.chrome_proc = subprocess.Popen(
             [
-                CHROME_BIN,
+                chrome_bin,
                 "--headless",
                 "--no-sandbox",
                 "--disable-gpu",
@@ -1138,8 +1166,8 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
         )
         if workspace_id == "active":
             self._wait_until(
-                "Boolean(document.querySelector('.ab-iframe') || document.querySelector('.title-block'))",
-                label="active workspace ready",
+                f"(() => {{ const f = document.querySelector('.ab-iframe'); return Boolean(f && (f.getAttribute('src') || '').startsWith({json.dumps(RUNTIME_ORIGIN)})); }})()",
+                label="active workspace iframe ready",
             )
         elif workspace_id == "swarm":
             self._wait_until(
@@ -1247,6 +1275,19 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
         self.assertGreaterEqual(len(asset_responses), 2, "Expected built JS and CSS assets to load")
         for resp in asset_responses:
             self.assertEqual(resp["status"], 200, f"Asset failed: {resp}")
+
+        # Verify origin-isolated runtime iframe loaded cleanly under frame-src CSP
+        runtime_responses = [
+            r for r in self.cdp.responses
+            if r["url"].startswith(RUNTIME_ORIGIN)
+        ]
+        self.assertGreater(
+            len(runtime_responses),
+            0,
+            f"Expected origin-isolated runtime iframe response from {RUNTIME_ORIGIN}",
+        )
+        for resp in runtime_responses:
+            self.assertEqual(resp["status"], 200, f"Runtime iframe failed: {resp}")
 
         # Zero external CDN or third-party origins loaded anywhere
         for resp in self.cdp.responses:
