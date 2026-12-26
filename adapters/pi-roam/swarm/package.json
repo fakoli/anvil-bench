@@ -1,0 +1,21 @@
+{
+  "name": "@anvil-bench/pi-roam-anvil-swarm",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Anvil Bench anvil.swarm Chord Kinds (role, board, policy) and in-memory server store",
+  "main": "./server.ts",
+  "exports": {
+    ".": "./server.ts",
+    "./contract": "./contract.ts",
+    "./mentions": "./mentions.ts",
+    "./policy": "./policy.ts",
+    "./server": "./server.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test *.test.ts"
+  }
+}

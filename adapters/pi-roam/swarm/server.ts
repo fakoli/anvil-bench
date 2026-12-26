@@ -1,0 +1,1159 @@
+/**
+ * In-memory, snapshot-friendly Chord Kinds server store for `anvil.swarm`:
+ * - `anvil.swarm.role`
+ * - `anvil.swarm.policy`
+ * - `anvil.swarm.board`
+ *
+ * Enforces `contracts/swarm-board.v1.json` parity, deterministic `@mention`
+ * extraction, idempotent `requestId` posting, `maxWorkers` and provider/metered
+ * policy guardrails, and `recordUsage` budget enforcement (`pause` /
+ * `fallback-local` with idempotent `kind: "budget"` `@coordinator` alerts).
+ */
+
+import {
+  BOARD_CHORD_KIND,
+  CHORD_KIND_BOARD,
+  CHORD_KIND_POLICY,
+  CHORD_KIND_ROLE,
+  POLICY_CHORD_KIND,
+  ROLE_CHORD_KIND,
+  assertAnvilStateLink,
+  assertBoardPost,
+  assertRoleBudget,
+  assertRoleSpec,
+  assertSwarmBoard,
+  assertSwarmMember,
+} from "./contract.ts";
+import type {
+  AnvilStateLink,
+  BoardPost,
+  BoardPostKind,
+  PolicyConfig,
+  ResolvedPolicyConfig,
+  RoleBudget,
+  RoleSpec,
+  SwarmBoard,
+  SwarmMember,
+  SwarmStatus,
+  WorkspaceMode,
+} from "./contract.ts";
+import {
+  MENTION_ALL,
+  MENTION_COORDINATOR,
+  extractMentions,
+  isValidMentionHandle,
+} from "./mentions.ts";
+import {
+  PolicyViolationError,
+  assertModelAllowed,
+  assertPolicyEnforceable,
+  createDefaultPolicyConfig,
+  effectiveMaxTokens,
+  mergePolicyConfig,
+} from "./policy.ts";
+
+export {
+  BOARD_CHORD_KIND,
+  CHORD_KIND_BOARD,
+  CHORD_KIND_POLICY,
+  CHORD_KIND_ROLE,
+  POLICY_CHORD_KIND,
+  ROLE_CHORD_KIND,
+};
+
+export type SwarmStoreErrorCode =
+  | "INVALID_ID"
+  | "INVALID_MEMBER_NAME"
+  | "INVALID_DELTA_TOKENS"
+  | "ROLE_NOT_FOUND"
+  | "BOARD_NOT_FOUND"
+  | "BOARD_ALREADY_EXISTS"
+  | "MEMBER_NOT_FOUND"
+  | "MEMBER_ALREADY_EXISTS"
+  | "MEMBER_ARCHIVED"
+  | "BUDGET_EXCEEDED"
+  | "REQUEST_ID_CONFLICT"
+  | "INVALID_SNAPSHOT";
+
+export class SwarmStoreError extends Error {
+  readonly code: SwarmStoreErrorCode;
+
+  constructor(code: SwarmStoreErrorCode, message: string) {
+    super(message);
+    this.name = "SwarmStoreError";
+    this.code = code;
+  }
+}
+
+export interface SwarmStoreOptions {
+  policy?: PolicyConfig;
+  roles?: readonly RoleSpec[];
+  now?: () => number;
+}
+
+export interface CreateBoardInput {
+  boardId: string;
+  goal?: string;
+  status?: SwarmStatus;
+  members?: readonly SwarmMember[];
+  posts?: readonly BoardPost[];
+  stateLink?: AnvilStateLink;
+}
+
+export interface UpdateBoardInput {
+  goal?: string;
+  status?: SwarmStatus;
+  stateLink?: AnvilStateLink | null;
+}
+
+export interface PostMessageInput {
+  boardId: string;
+  from: string;
+  kind?: BoardPostKind;
+  body: string;
+  requestId?: string | null;
+  at?: number;
+}
+
+export interface HireMemberInput {
+  boardId: string;
+  name: string;
+  roleId: string;
+  roleSpec?: RoleSpec;
+  conversation?: string | null;
+  workspaceMode?: WorkspaceMode;
+  worktreePath?: string | null;
+  model?: string | null;
+  budget?: Partial<RoleBudget>;
+  meteredOptIn?: boolean;
+  joinedAt?: number;
+}
+
+export interface MemberTargetInput {
+  boardId: string;
+  memberName: string;
+}
+
+export interface ResumeMemberInput extends MemberTargetInput {
+  meteredOptIn?: boolean;
+  force?: boolean;
+}
+
+export interface RestoreMemberInput extends MemberTargetInput {
+  meteredOptIn?: boolean;
+}
+
+export interface UpdateMemberBudgetInput extends MemberTargetInput {
+  budget: Partial<RoleBudget>;
+  meteredOptIn?: boolean;
+  at?: number;
+}
+
+export interface SetMemberModelInput extends MemberTargetInput {
+  model: string | null;
+  meteredOptIn?: boolean;
+}
+
+export interface RecordUsageInput extends MemberTargetInput {
+  deltaTokens: number;
+  at?: number;
+}
+
+export interface RecordUsageResult {
+  member: SwarmMember;
+  effectiveLimit: number;
+  limitReached: boolean;
+  actionApplied: "none" | "pause" | "fallback-local";
+  alertPost: BoardPost | null;
+}
+
+export interface SwarmStoreSnapshot {
+  schemaVersion: 1;
+  policy: ResolvedPolicyConfig;
+  roles: Record<string, RoleSpec>;
+  boards: Record<string, SwarmBoard>;
+}
+
+export type SwarmStoreEvent =
+  | { type: "policy.updated"; policy: ResolvedPolicyConfig }
+  | { type: "role.upserted"; role: RoleSpec }
+  | { type: "role.deleted"; roleId: string }
+  | { type: "board.created"; boardId: string; board: SwarmBoard }
+  | { type: "board.updated"; boardId: string; board: SwarmBoard }
+  | { type: "board.deleted"; boardId: string }
+  | { type: "board.post"; boardId: string; post: BoardPost }
+  | { type: "member.updated"; boardId: string; member: SwarmMember }
+  | {
+      type: "member.budget_limit";
+      boardId: string;
+      member: SwarmMember;
+      effectiveLimit: number;
+      action: "pause" | "fallback-local";
+      alertPost: BoardPost;
+    };
+
+export type SwarmStoreListener = (event: SwarmStoreEvent) => void;
+
+interface StoredBoard {
+  board: SwarmBoard;
+  postsByRequestId: Map<string, BoardPost>;
+}
+
+const MAX_BOARD_ID_LEN = 128;
+
+function cloneBudget(budget: RoleBudget): RoleBudget {
+  return {
+    allowedProviders: [...budget.allowedProviders],
+    maxTokens: budget.maxTokens,
+    onLimit: budget.onLimit,
+  };
+}
+
+function cloneRole(role: RoleSpec): RoleSpec {
+  return {
+    roleId: role.roleId,
+    title: role.title,
+    source: role.source,
+    instructions: role.instructions,
+    tools: [...role.tools],
+    workspaceMode: role.workspaceMode,
+    model: role.model,
+    budget: cloneBudget(role.budget),
+    wakeOn: [...role.wakeOn],
+    memoryScope: role.memoryScope,
+  };
+}
+
+function clonePolicy(policy: ResolvedPolicyConfig): ResolvedPolicyConfig {
+  return {
+    defaultModel: policy.defaultModel,
+    allowedProviders: [...policy.allowedProviders],
+    meteredProviders: [...policy.meteredProviders],
+    requireOptInForMetered: policy.requireOptInForMetered,
+    maxWorkers: policy.maxWorkers,
+    defaultOnLimit: policy.defaultOnLimit,
+    defaultMaxTokens: policy.defaultMaxTokens,
+    monitorIntervalSeconds: policy.monitorIntervalSeconds,
+    autoCreateBoardOnPrdInit: policy.autoCreateBoardOnPrdInit,
+  };
+}
+
+function cloneMember(member: SwarmMember): SwarmMember {
+  return {
+    name: member.name,
+    roleId: member.roleId,
+    roleTitle: member.roleTitle,
+    roleSource: member.roleSource,
+    conversation: member.conversation,
+    workspaceMode: member.workspaceMode,
+    worktreePath: member.worktreePath,
+    model: member.model,
+    budget: cloneBudget(member.budget),
+    tokensUsed: member.tokensUsed,
+    paused: member.paused,
+    fallbackActive: member.fallbackActive,
+    archived: member.archived,
+    joinedAt: member.joinedAt,
+  };
+}
+
+function clonePost(post: BoardPost): BoardPost {
+  return {
+    seq: post.seq,
+    at: post.at,
+    from: post.from,
+    kind: post.kind,
+    body: post.body,
+    mentions: [...post.mentions],
+    requestId: post.requestId,
+  };
+}
+
+function cloneStateLink(link: AnvilStateLink): AnvilStateLink {
+  return {
+    projectId: link.projectId,
+    prdId: link.prdId,
+    revision: link.revision,
+    openDecisions: link.openDecisions,
+    readyTasks: link.readyTasks,
+    activeClaims: link.activeClaims,
+    lastEventSeq: link.lastEventSeq,
+  };
+}
+
+function cloneBoard(board: SwarmBoard): SwarmBoard {
+  const cloned: SwarmBoard = {
+    goal: board.goal,
+    status: board.status,
+    members: board.members.map(cloneMember),
+    posts: board.posts.map(clonePost),
+  };
+  if (board.stateLink !== undefined) {
+    cloned.stateLink = cloneStateLink(board.stateLink);
+  }
+  return cloned;
+}
+
+function assertBoardId(boardId: string): void {
+  if (
+    typeof boardId !== "string" ||
+    boardId.trim().length === 0 ||
+    boardId.trim() !== boardId ||
+    boardId.length > MAX_BOARD_ID_LEN
+  ) {
+    throw new SwarmStoreError(
+      "INVALID_ID",
+      `boardId must be a non-empty trimmed string of length 1..${MAX_BOARD_ID_LEN}`,
+    );
+  }
+}
+
+function assertMemberName(name: string): void {
+  if (typeof name !== "string" || !isValidMentionHandle(name)) {
+    throw new SwarmStoreError(
+      "INVALID_MEMBER_NAME",
+      `Member name "${name}" must match ^[a-z0-9][a-z0-9_-]{0,31}$`,
+    );
+  }
+  if (name === MENTION_ALL) {
+    throw new SwarmStoreError(
+      "INVALID_MEMBER_NAME",
+      `Member name "${MENTION_ALL}" is reserved for broadcast mentions`,
+    );
+  }
+}
+
+function buildBudgetAlertRequestId(
+  memberName: string,
+  action: "pause" | "fallback-local",
+  limit: number,
+): string {
+  return `budget:${memberName}:${action}:${limit}`;
+}
+
+export class SwarmStore {
+  #policy: ResolvedPolicyConfig;
+  #roles = new Map<string, RoleSpec>();
+  #boards = new Map<string, StoredBoard>();
+  #listeners = new Set<SwarmStoreListener>();
+  #now: () => number;
+
+  constructor(options: SwarmStoreOptions = {}) {
+    this.#now = options.now ?? (() => Date.now());
+    this.#policy = options.policy
+      ? assertPolicyEnforceable(options.policy)
+      : createDefaultPolicyConfig();
+
+    if (options.roles) {
+      for (const role of options.roles) {
+        this.putRole(role);
+      }
+    }
+  }
+
+  subscribe(listener: SwarmStoreListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #emit(event: SwarmStoreEvent): void {
+    for (const listener of this.#listeners) {
+      listener(event);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Policy CRUD (`anvil.swarm.policy`)
+  // ---------------------------------------------------------------------------
+
+  getPolicy(): ResolvedPolicyConfig {
+    return clonePolicy(this.#policy);
+  }
+
+  setPolicy(policy: PolicyConfig): ResolvedPolicyConfig {
+    const resolved = assertPolicyEnforceable(policy);
+    this.#policy = clonePolicy(resolved);
+    const out = clonePolicy(this.#policy);
+    this.#emit({ type: "policy.updated", policy: out });
+    return clonePolicy(this.#policy);
+  }
+
+  updatePolicy(patch: Partial<PolicyConfig>): ResolvedPolicyConfig {
+    const merged = mergePolicyConfig(this.#policy, patch);
+    return this.setPolicy(merged);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Role CRUD (`anvil.swarm.role`)
+  // ---------------------------------------------------------------------------
+
+  putRole(role: RoleSpec): RoleSpec {
+    assertRoleSpec(role);
+    const stored = cloneRole(role);
+    this.#roles.set(stored.roleId, stored);
+    const out = cloneRole(stored);
+    this.#emit({ type: "role.upserted", role: out });
+    return cloneRole(stored);
+  }
+
+  getRole(roleId: string): RoleSpec | undefined {
+    const found = this.#roles.get(roleId);
+    return found ? cloneRole(found) : undefined;
+  }
+
+  listRoles(filter?: { source?: string }): RoleSpec[] {
+    const roles: RoleSpec[] = [];
+    for (const role of this.#roles.values()) {
+      if (filter?.source !== undefined && role.source !== filter.source) {
+        continue;
+      }
+      roles.push(cloneRole(role));
+    }
+    roles.sort((a, b) => a.roleId.localeCompare(b.roleId));
+    return roles;
+  }
+
+  deleteRole(roleId: string): boolean {
+    const deleted = this.#roles.delete(roleId);
+    if (deleted) {
+      this.#emit({ type: "role.deleted", roleId });
+    }
+    return deleted;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Board CRUD (`anvil.swarm.board`)
+  // ---------------------------------------------------------------------------
+
+  #requireBoard(boardId: string): StoredBoard {
+    const entry = this.#boards.get(boardId);
+    if (!entry) {
+      throw new SwarmStoreError("BOARD_NOT_FOUND", `Swarm board "${boardId}" not found`);
+    }
+    return entry;
+  }
+
+  #requireMember(boardId: string, memberName: string): {
+    entry: StoredBoard;
+    member: SwarmMember;
+  } {
+    const entry = this.#requireBoard(boardId);
+    const member = entry.board.members.find((m) => m.name === memberName);
+    if (!member) {
+      throw new SwarmStoreError(
+        "MEMBER_NOT_FOUND",
+        `Member "${memberName}" not found on board "${boardId}"`,
+      );
+    }
+    return { entry, member };
+  }
+
+  #buildStoredBoard(rawBoard: SwarmBoard): StoredBoard {
+    assertSwarmBoard(rawBoard);
+    const board = cloneBoard(rawBoard);
+
+    const seenMembers = new Set<string>();
+    let activeWorkers = 0;
+    for (const member of board.members) {
+      assertMemberName(member.name);
+      if (seenMembers.has(member.name)) {
+        throw new SwarmStoreError(
+          "MEMBER_ALREADY_EXISTS",
+          `Duplicate member name "${member.name}" in board`,
+        );
+      }
+      seenMembers.add(member.name);
+      if (!member.archived) {
+        activeWorkers += 1;
+      }
+    }
+    if (activeWorkers > this.#policy.maxWorkers) {
+      throw new PolicyViolationError(
+        "MAX_WORKERS_EXCEEDED",
+        `Active member count ${activeWorkers} exceeds policy.maxWorkers (${this.#policy.maxWorkers})`,
+      );
+    }
+
+    const postsByRequestId = new Map<string, BoardPost>();
+    let prevSeq = 0;
+    for (const post of board.posts) {
+      if (post.seq <= prevSeq) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          `Board post seq ${post.seq} is not strictly greater than previous seq ${prevSeq}`,
+        );
+      }
+      prevSeq = post.seq;
+      if (post.requestId !== null) {
+        if (postsByRequestId.has(post.requestId)) {
+          throw new SwarmStoreError(
+            "REQUEST_ID_CONFLICT",
+            `Duplicate requestId "${post.requestId}" found in board posts`,
+          );
+        }
+        postsByRequestId.set(post.requestId, post);
+      }
+    }
+
+    return { board, postsByRequestId };
+  }
+
+  createBoard(input: CreateBoardInput): SwarmBoard {
+    assertBoardId(input.boardId);
+    if (this.#boards.has(input.boardId)) {
+      throw new SwarmStoreError(
+        "BOARD_ALREADY_EXISTS",
+        `Swarm board "${input.boardId}" already exists`,
+      );
+    }
+
+    const candidate: SwarmBoard = {
+      goal: input.goal ?? "",
+      status: input.status ?? "active",
+      members: input.members ? input.members.map(cloneMember) : [],
+      posts: input.posts ? input.posts.map(clonePost) : [],
+    };
+    if (input.stateLink !== undefined) {
+      candidate.stateLink = cloneStateLink(input.stateLink);
+    }
+
+    const stored = this.#buildStoredBoard(candidate);
+    this.#boards.set(input.boardId, stored);
+
+    const out = cloneBoard(stored.board);
+    this.#emit({ type: "board.created", boardId: input.boardId, board: out });
+    return cloneBoard(stored.board);
+  }
+
+  getBoard(boardId: string): SwarmBoard | undefined {
+    const entry = this.#boards.get(boardId);
+    return entry ? cloneBoard(entry.board) : undefined;
+  }
+
+  listBoards(): Array<{ boardId: string; board: SwarmBoard }> {
+    const items: Array<{ boardId: string; board: SwarmBoard }> = [];
+    for (const [boardId, entry] of this.#boards.entries()) {
+      items.push({ boardId, board: cloneBoard(entry.board) });
+    }
+    items.sort((a, b) => a.boardId.localeCompare(b.boardId));
+    return items;
+  }
+
+  updateBoard(boardId: string, patch: UpdateBoardInput): SwarmBoard {
+    const entry = this.#requireBoard(boardId);
+    const next: SwarmBoard = cloneBoard(entry.board);
+
+    if (patch.goal !== undefined) {
+      next.goal = patch.goal;
+    }
+    if (patch.status !== undefined) {
+      next.status = patch.status;
+    }
+    if (patch.stateLink === null) {
+      delete next.stateLink;
+    } else if (patch.stateLink !== undefined) {
+      assertAnvilStateLink(patch.stateLink);
+      next.stateLink = cloneStateLink(patch.stateLink);
+    }
+
+    assertSwarmBoard(next);
+    entry.board.goal = next.goal;
+    entry.board.status = next.status;
+    if (next.stateLink !== undefined) {
+      entry.board.stateLink = next.stateLink;
+    } else {
+      delete entry.board.stateLink;
+    }
+
+    const out = cloneBoard(entry.board);
+    this.#emit({ type: "board.updated", boardId, board: out });
+    return cloneBoard(entry.board);
+  }
+
+  deleteBoard(boardId: string): boolean {
+    const deleted = this.#boards.delete(boardId);
+    if (deleted) {
+      this.#emit({ type: "board.deleted", boardId });
+    }
+    return deleted;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Append-only Idempotent Board Posts
+  // ---------------------------------------------------------------------------
+
+  postMessage(input: PostMessageInput): BoardPost {
+    const entry = this.#requireBoard(input.boardId);
+    const kind: BoardPostKind = input.kind ?? "message";
+    const requestId = input.requestId ?? null;
+    const at = input.at ?? this.#now();
+    const mentions = extractMentions(input.body);
+
+    const nextSeq = (entry.board.posts.at(-1)?.seq ?? 0) + 1;
+    const candidate: BoardPost = {
+      seq: nextSeq,
+      at,
+      from: input.from,
+      kind,
+      body: input.body,
+      mentions,
+      requestId,
+    };
+    assertBoardPost(candidate);
+
+    if (requestId !== null) {
+      const existing = entry.postsByRequestId.get(requestId);
+      if (existing) {
+        const samePayload =
+          existing.from === candidate.from &&
+          existing.kind === candidate.kind &&
+          existing.body === candidate.body;
+        if (!samePayload) {
+          throw new SwarmStoreError(
+            "REQUEST_ID_CONFLICT",
+            `requestId "${requestId}" was already used with a different payload on board "${input.boardId}"`,
+          );
+        }
+        return clonePost(existing);
+      }
+    }
+
+    entry.board.posts.push(candidate);
+    if (requestId !== null) {
+      entry.postsByRequestId.set(requestId, candidate);
+    }
+
+    const out = clonePost(candidate);
+    this.#emit({ type: "board.post", boardId: input.boardId, post: out });
+    return clonePost(candidate);
+  }
+
+  getPosts(
+    boardId: string,
+    options?: { sinceSeq?: number; limit?: number },
+  ): BoardPost[] {
+    const entry = this.#requireBoard(boardId);
+    const sinceSeq = options?.sinceSeq ?? 0;
+    let posts = entry.board.posts.filter((p) => p.seq > sinceSeq);
+    if (options?.limit !== undefined && options.limit >= 0) {
+      posts = posts.slice(0, options.limit);
+    }
+    return posts.map(clonePost);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Member Lifecycle (`hire`, `pause`, `resume`, `archive`, `restore`,
+  // `updateBudget`, `setModel`)
+  // ---------------------------------------------------------------------------
+
+  getMember(boardId: string, memberName: string): SwarmMember | undefined {
+    const entry = this.#boards.get(boardId);
+    if (!entry) {
+      return undefined;
+    }
+    const found = entry.board.members.find((m) => m.name === memberName);
+    return found ? cloneMember(found) : undefined;
+  }
+
+  listMembers(
+    boardId: string,
+    options?: { includeArchived?: boolean },
+  ): SwarmMember[] {
+    const entry = this.#requireBoard(boardId);
+    const includeArchived = options?.includeArchived ?? true;
+    return entry.board.members
+      .filter((m) => includeArchived || !m.archived)
+      .map(cloneMember);
+  }
+
+  #countActiveWorkers(board: SwarmBoard): number {
+    let count = 0;
+    for (const m of board.members) {
+      if (!m.archived) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  hireMember(input: HireMemberInput): SwarmMember {
+    const entry = this.#requireBoard(input.boardId);
+    assertMemberName(input.name);
+
+    if (entry.board.members.some((m) => m.name === input.name)) {
+      throw new SwarmStoreError(
+        "MEMBER_ALREADY_EXISTS",
+        `Member "${input.name}" already exists on board "${input.boardId}"`,
+      );
+    }
+
+    const activeWorkers = this.#countActiveWorkers(entry.board);
+    if (activeWorkers >= this.#policy.maxWorkers) {
+      throw new PolicyViolationError(
+        "MAX_WORKERS_EXCEEDED",
+        `Cannot hire "${input.name}": board "${input.boardId}" already has ${activeWorkers} active workers (maxWorkers=${this.#policy.maxWorkers})`,
+      );
+    }
+
+    let role: RoleSpec;
+    if (input.roleSpec !== undefined) {
+      assertRoleSpec(input.roleSpec);
+      if (input.roleSpec.roleId !== input.roleId) {
+        throw new SwarmStoreError(
+          "INVALID_ID",
+          `roleSpec.roleId "${input.roleSpec.roleId}" does not match roleId "${input.roleId}"`,
+        );
+      }
+      role = cloneRole(input.roleSpec);
+    } else {
+      const registered = this.#roles.get(input.roleId);
+      if (!registered) {
+        throw new SwarmStoreError(
+          "ROLE_NOT_FOUND",
+          `Role "${input.roleId}" is not registered`,
+        );
+      }
+      role = cloneRole(registered);
+    }
+
+    const budget: RoleBudget = assertRoleBudget({
+      allowedProviders:
+        input.budget?.allowedProviders !== undefined
+          ? [...input.budget.allowedProviders]
+          : [...role.budget.allowedProviders],
+      maxTokens: input.budget?.maxTokens ?? role.budget.maxTokens,
+      onLimit: input.budget?.onLimit ?? role.budget.onLimit,
+    });
+
+    const resolvedModel: string | null =
+      input.model !== undefined
+        ? input.model
+        : role.model ?? this.#policy.defaultModel;
+
+    if (resolvedModel !== null) {
+      assertModelAllowed(resolvedModel, this.#policy, {
+        budget,
+        meteredOptIn: input.meteredOptIn,
+      });
+    }
+
+    const member: SwarmMember = assertSwarmMember({
+      name: input.name,
+      roleId: role.roleId,
+      roleTitle: role.title,
+      roleSource: role.source,
+      conversation: input.conversation ?? null,
+      workspaceMode: input.workspaceMode ?? role.workspaceMode,
+      worktreePath: input.worktreePath ?? null,
+      model: resolvedModel,
+      budget,
+      tokensUsed: 0,
+      paused: false,
+      fallbackActive: false,
+      archived: false,
+      joinedAt: input.joinedAt ?? this.#now(),
+    });
+
+    entry.board.members.push(member);
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  pauseMember(input: MemberTargetInput): SwarmMember {
+    const { member } = this.#requireMember(input.boardId, input.memberName);
+    if (member.archived) {
+      throw new SwarmStoreError(
+        "MEMBER_ARCHIVED",
+        `Cannot pause archived member "${input.memberName}"`,
+      );
+    }
+    member.paused = true;
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  resumeMember(input: ResumeMemberInput): SwarmMember {
+    const { member } = this.#requireMember(input.boardId, input.memberName);
+    if (member.archived) {
+      throw new SwarmStoreError(
+        "MEMBER_ARCHIVED",
+        `Cannot resume archived member "${input.memberName}"; restore it first`,
+      );
+    }
+
+    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    if (
+      !input.force &&
+      limit > 0 &&
+      member.tokensUsed >= limit &&
+      member.budget.onLimit === "pause"
+    ) {
+      throw new SwarmStoreError(
+        "BUDGET_EXCEEDED",
+        `Cannot resume member "${input.memberName}": tokensUsed (${member.tokensUsed}) reached limit (${limit}); increase budget first`,
+      );
+    }
+
+    if (member.model !== null) {
+      const isFallbackLocal =
+        member.fallbackActive && member.model === this.#policy.defaultModel;
+      assertModelAllowed(member.model, this.#policy, {
+        budget: isFallbackLocal ? undefined : member.budget,
+        meteredOptIn: input.meteredOptIn,
+      });
+    }
+
+    member.paused = false;
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  archiveMember(input: MemberTargetInput): SwarmMember {
+    const { member } = this.#requireMember(input.boardId, input.memberName);
+    member.archived = true;
+    member.paused = true;
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  restoreMember(input: RestoreMemberInput): SwarmMember {
+    const { entry, member } = this.#requireMember(input.boardId, input.memberName);
+    if (!member.archived) {
+      return cloneMember(member);
+    }
+
+    const activeWorkers = this.#countActiveWorkers(entry.board);
+    if (activeWorkers >= this.#policy.maxWorkers) {
+      throw new PolicyViolationError(
+        "MAX_WORKERS_EXCEEDED",
+        `Cannot restore "${input.memberName}": board "${input.boardId}" already has ${activeWorkers} active workers (maxWorkers=${this.#policy.maxWorkers})`,
+      );
+    }
+
+    if (member.model !== null) {
+      const isFallbackLocal =
+        member.fallbackActive && member.model === this.#policy.defaultModel;
+      assertModelAllowed(member.model, this.#policy, {
+        budget: isFallbackLocal ? undefined : member.budget,
+        meteredOptIn: input.meteredOptIn,
+      });
+    }
+
+    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const stillOverPauseLimit =
+      limit > 0 &&
+      member.tokensUsed >= limit &&
+      member.budget.onLimit === "pause";
+
+    member.archived = false;
+    member.paused = stillOverPauseLimit;
+
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  updateMemberBudget(input: UpdateMemberBudgetInput): SwarmMember {
+    const { entry, member } = this.#requireMember(input.boardId, input.memberName);
+    const nextBudget = assertRoleBudget({
+      allowedProviders:
+        input.budget.allowedProviders !== undefined
+          ? [...input.budget.allowedProviders]
+          : [...member.budget.allowedProviders],
+      maxTokens: input.budget.maxTokens ?? member.budget.maxTokens,
+      onLimit: input.budget.onLimit ?? member.budget.onLimit,
+    });
+
+    if (member.model !== null) {
+      const isFallbackLocal =
+        member.fallbackActive && member.model === this.#policy.defaultModel;
+      assertModelAllowed(member.model, this.#policy, {
+        budget: isFallbackLocal ? undefined : nextBudget,
+        meteredOptIn: input.meteredOptIn,
+      });
+    }
+
+    member.budget = nextBudget;
+    this.#applyBudgetGuardrail(input.boardId, entry, member, input.at);
+
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  setMemberModel(input: SetMemberModelInput): SwarmMember {
+    const { member } = this.#requireMember(input.boardId, input.memberName);
+
+    if (input.model !== null) {
+      assertModelAllowed(input.model, this.#policy, {
+        budget: member.budget,
+        meteredOptIn: input.meteredOptIn,
+      });
+    }
+
+    const nextCandidate: SwarmMember = {
+      ...cloneMember(member),
+      model: input.model,
+      fallbackActive:
+        input.model === this.#policy.defaultModel ? member.fallbackActive : false,
+    };
+    assertSwarmMember(nextCandidate);
+
+    member.model = nextCandidate.model;
+    member.fallbackActive = nextCandidate.fallbackActive;
+
+    const out = cloneMember(member);
+    this.#emit({ type: "member.updated", boardId: input.boardId, member: out });
+    return cloneMember(member);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Token Usage & Budget Guardrail Enforcement
+  // ---------------------------------------------------------------------------
+
+  #applyBudgetGuardrail(
+    boardId: string,
+    entry: StoredBoard,
+    member: SwarmMember,
+    at?: number,
+  ): {
+    effectiveLimit: number;
+    limitReached: boolean;
+    actionApplied: "none" | "pause" | "fallback-local";
+    alertPost: BoardPost | null;
+  } {
+    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const limitReached = limit > 0 && member.tokensUsed >= limit;
+    if (!limitReached) {
+      return {
+        effectiveLimit: limit,
+        limitReached: false,
+        actionApplied: "none",
+        alertPost: null,
+      };
+    }
+
+    const action = member.budget.onLimit;
+    const alertRequestId = buildBudgetAlertRequestId(member.name, action, limit);
+    const alreadyAlerted = entry.postsByRequestId.has(alertRequestId);
+
+    if (action === "pause") {
+      member.paused = true;
+    } else {
+      member.fallbackActive = true;
+      member.model = this.#policy.defaultModel;
+    }
+
+    if (alreadyAlerted) {
+      return {
+        effectiveLimit: limit,
+        limitReached: true,
+        actionApplied: "none",
+        alertPost: null,
+      };
+    }
+
+    const body =
+      action === "pause"
+        ? `@${MENTION_COORDINATOR} Budget limit reached for @${member.name} (${member.tokensUsed}/${limit} tokens); action=pause, member paused.`
+        : `@${MENTION_COORDINATOR} Budget limit reached for @${member.name} (${member.tokensUsed}/${limit} tokens); action=fallback-local, switched model to ${this.#policy.defaultModel}.`;
+
+    const alertPost = this.postMessage({
+      boardId,
+      from: "system",
+      kind: "budget",
+      body,
+      requestId: alertRequestId,
+      at,
+    });
+
+    this.#emit({
+      type: "member.budget_limit",
+      boardId,
+      member: cloneMember(member),
+      effectiveLimit: limit,
+      action,
+      alertPost: clonePost(alertPost),
+    });
+
+    return {
+      effectiveLimit: limit,
+      limitReached: true,
+      actionApplied: action,
+      alertPost,
+    };
+  }
+
+  recordUsage(input: RecordUsageInput): RecordUsageResult {
+    if (
+      typeof input.deltaTokens !== "number" ||
+      !Number.isFinite(input.deltaTokens) ||
+      !Number.isSafeInteger(input.deltaTokens) ||
+      input.deltaTokens < 0
+    ) {
+      throw new SwarmStoreError(
+        "INVALID_DELTA_TOKENS",
+        `deltaTokens must be a non-negative finite safe integer (received ${String(input.deltaTokens)})`,
+      );
+    }
+
+    const { entry, member } = this.#requireMember(input.boardId, input.memberName);
+
+    const nextTokensUsed = member.tokensUsed + input.deltaTokens;
+    if (!Number.isSafeInteger(nextTokensUsed)) {
+      throw new SwarmStoreError(
+        "INVALID_DELTA_TOKENS",
+        "tokensUsed overflowed Number.MAX_SAFE_INTEGER",
+      );
+    }
+
+    member.tokensUsed = nextTokensUsed;
+    const guardrail = this.#applyBudgetGuardrail(
+      input.boardId,
+      entry,
+      member,
+      input.at,
+    );
+
+    const outMember = cloneMember(member);
+    this.#emit({
+      type: "member.updated",
+      boardId: input.boardId,
+      member: outMember,
+    });
+
+    return {
+      member: cloneMember(member),
+      effectiveLimit: guardrail.effectiveLimit,
+      limitReached: guardrail.limitReached,
+      actionApplied: guardrail.actionApplied,
+      alertPost: guardrail.alertPost,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Snapshots
+  // ---------------------------------------------------------------------------
+
+  exportSnapshot(): SwarmStoreSnapshot {
+    const roles: Record<string, RoleSpec> = {};
+    for (const role of this.listRoles()) {
+      roles[role.roleId] = role;
+    }
+
+    const boards: Record<string, SwarmBoard> = {};
+    for (const { boardId, board } of this.listBoards()) {
+      boards[boardId] = board;
+    }
+
+    return {
+      schemaVersion: 1,
+      policy: this.getPolicy(),
+      roles,
+      boards,
+    };
+  }
+
+  static fromSnapshot(
+    snapshot: unknown,
+    options?: Pick<SwarmStoreOptions, "now">,
+  ): SwarmStore {
+    if (
+      typeof snapshot !== "object" ||
+      snapshot === null ||
+      Array.isArray(snapshot)
+    ) {
+      throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot must be an object");
+    }
+
+    const raw = snapshot as Record<string, unknown>;
+    const allowedSnapshotKeys = new Set([
+      "schemaVersion",
+      "policy",
+      "roles",
+      "boards",
+    ]);
+    for (const key of Object.keys(raw)) {
+      if (!allowedSnapshotKeys.has(key)) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          `Unexpected snapshot property "${key}"`,
+        );
+      }
+    }
+    if (raw.schemaVersion !== 1) {
+      throw new SwarmStoreError(
+        "INVALID_SNAPSHOT",
+        `Unsupported snapshot schemaVersion: ${String(raw.schemaVersion)}`,
+      );
+    }
+
+    if (
+      typeof raw.roles !== "object" ||
+      raw.roles === null ||
+      Array.isArray(raw.roles)
+    ) {
+      throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot roles must be an object map");
+    }
+
+    if (
+      typeof raw.boards !== "object" ||
+      raw.boards === null ||
+      Array.isArray(raw.boards)
+    ) {
+      throw new SwarmStoreError("INVALID_SNAPSHOT", "Snapshot boards must be an object map");
+    }
+
+    if (
+      typeof raw.policy !== "object" ||
+      raw.policy === null ||
+      Array.isArray(raw.policy)
+    ) {
+      throw new SwarmStoreError(
+        "INVALID_SNAPSHOT",
+        "Snapshot policy must be a PolicyConfig object",
+      );
+    }
+    const validatedPolicy = assertPolicyEnforceable(raw.policy as PolicyConfig);
+
+    const store = new SwarmStore({
+      policy: validatedPolicy,
+      now: options?.now,
+    });
+
+    for (const [roleId, roleValue] of Object.entries(
+      raw.roles as Record<string, unknown>,
+    )) {
+      const role = assertRoleSpec(roleValue);
+      if (role.roleId !== roleId) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          `Snapshot role key "${roleId}" does not match role.roleId "${role.roleId}"`,
+        );
+      }
+      store.putRole(role);
+    }
+
+    for (const [boardId, boardValue] of Object.entries(
+      raw.boards as Record<string, unknown>,
+    )) {
+      const board = assertSwarmBoard(boardValue);
+      store.createBoard({
+        boardId,
+        goal: board.goal,
+        status: board.status,
+        members: board.members,
+        posts: board.posts,
+        stateLink: board.stateLink,
+      });
+    }
+
+    return store;
+  }
+}

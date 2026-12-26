@@ -1,0 +1,1107 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import {
+  BOARD_CHORD_KIND,
+  CHORD_KIND_BOARD,
+  CHORD_KIND_DESCRIPTORS,
+  CHORD_KIND_POLICY,
+  CHORD_KIND_ROLE,
+  ContractValidationError,
+  POLICY_CHORD_KIND,
+  ROLE_CHORD_KIND,
+  ROLE_SOURCE_ANVIL_STATE,
+  SWARM_SCHEMA_ID,
+  assertAnvilStateLink,
+  assertBoardPost,
+  assertPolicyConfig,
+  assertRoleBudget,
+  assertRoleSpec,
+  assertSwarmBoard,
+  assertSwarmMember,
+  validateAnvilStateLink,
+  validateBoardPost,
+  validatePolicyConfig,
+  validateRoleBudget,
+  validateRoleSpec,
+  validateSwarmBoard,
+  validateSwarmMember,
+} from "./contract.ts";
+import type {
+  AnvilStateLink,
+  BoardPost,
+  PolicyConfig,
+  RoleBudget,
+  RoleSpec,
+  SwarmBoard,
+  SwarmMember,
+} from "./contract.ts";
+import {
+  MENTION_ALL,
+  MENTION_COORDINATOR,
+  extractMentions,
+  isValidMentionHandle,
+  mentionsTargetMember,
+} from "./mentions.ts";
+import {
+  DEFAULT_POLICY_CONFIG,
+  PolicyViolationError,
+  assertModelAllowed,
+  assertPolicyEnforceable,
+  createDefaultPolicyConfig,
+  createDefaultRoleBudget,
+  effectiveMaxTokens,
+  evaluateModelAccess,
+  extractModelProvider,
+  mergePolicyConfig,
+  resolvePolicyConfig,
+} from "./policy.ts";
+import { SwarmStore, SwarmStoreError } from "./server.ts";
+import type { SwarmStoreEvent } from "./server.ts";
+
+function makeRole(overrides: Partial<RoleSpec> = {}): RoleSpec {
+  return {
+    roleId: "implementer",
+    title: "Implementer",
+    source: ROLE_SOURCE_ANVIL_STATE,
+    instructions: "Claim assigned tasks, implement cleanly, and run tests.",
+    tools: ["read_file", "edit_file", "run_command"],
+    workspaceMode: "branch",
+    model: "anvil/llm.primary",
+    budget: {
+      allowedProviders: ["anvil"],
+      maxTokens: 200000,
+      onLimit: "pause",
+    },
+    wakeOn: ["mention"],
+    memoryScope: "swarm",
+    ...overrides,
+  };
+}
+
+function makeMember(overrides: Partial<SwarmMember> = {}): SwarmMember {
+  return {
+    name: "impl-1",
+    roleId: "implementer",
+    roleTitle: "Implementer",
+    roleSource: ROLE_SOURCE_ANVIL_STATE,
+    conversation: "conv-impl-1",
+    workspaceMode: "branch",
+    worktreePath: "/sandbox/data/worktrees/impl-1",
+    model: "anvil/llm.primary",
+    budget: {
+      allowedProviders: ["anvil"],
+      maxTokens: 200000,
+      onLimit: "pause",
+    },
+    tokensUsed: 0,
+    paused: false,
+    fallbackActive: false,
+    archived: false,
+    joinedAt: 1700000000000,
+    ...overrides,
+  };
+}
+
+function makePost(overrides: Partial<BoardPost> = {}): BoardPost {
+  return {
+    seq: 1,
+    at: 1700000001000,
+    from: "operator",
+    kind: "brief",
+    body: "@impl-1 claim task T402",
+    mentions: ["impl-1"],
+    requestId: "req-1",
+    ...overrides,
+  };
+}
+
+function makeStateLink(overrides: Partial<AnvilStateLink> = {}): AnvilStateLink {
+  return {
+    projectId: "anvil-bench",
+    prdId: "PRD-bench-state-and-swarm",
+    revision: 1,
+    openDecisions: 0,
+    readyTasks: 3,
+    activeClaims: 1,
+    lastEventSeq: 42,
+    ...overrides,
+  };
+}
+
+describe("contract.ts — schema parity with contracts/swarm-board.v1.json", () => {
+  it("matches $id, $defs keys, enums, and bounds in contracts/swarm-board.v1.json", () => {
+    const schemaPath = resolve(
+      import.meta.dirname,
+      "../../../contracts/swarm-board.v1.json",
+    );
+    const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
+      $id: string;
+      $defs: Record<string, Record<string, unknown>>;
+    };
+
+    assert.equal(schema.$id, SWARM_SCHEMA_ID);
+    assert.deepEqual(
+      Object.keys(schema.$defs).sort(),
+      [
+        "AnvilStateLink",
+        "BoardPost",
+        "BoardPostKind",
+        "BudgetLimitAction",
+        "MemoryScope",
+        "PolicyConfig",
+        "RoleBudget",
+        "RoleSpec",
+        "SwarmBoard",
+        "SwarmMember",
+        "SwarmStatus",
+        "WorkspaceMode",
+      ].sort(),
+    );
+
+    assert.equal(CHORD_KIND_ROLE, "anvil.swarm.role");
+    assert.equal(CHORD_KIND_BOARD, "anvil.swarm.board");
+    assert.equal(CHORD_KIND_POLICY, "anvil.swarm.policy");
+    assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_ROLE], ROLE_CHORD_KIND);
+    assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_BOARD], BOARD_CHORD_KIND);
+    assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_POLICY], POLICY_CHORD_KIND);
+  });
+
+  it("validates valid instances of every contract definition", () => {
+    const budget: RoleBudget = {
+      allowedProviders: ["anvil"],
+      maxTokens: 0,
+      onLimit: "fallback-local",
+    };
+    assert.equal(validateRoleBudget(budget).ok, true);
+    assert.deepEqual(assertRoleBudget(budget), budget);
+
+    const role = makeRole({ instructions: "", model: null });
+    assert.equal(validateRoleSpec(role).ok, true);
+    assert.deepEqual(assertRoleSpec(role), role);
+
+    const minimalPolicy: PolicyConfig = {
+      defaultModel: "anvil/llm.primary",
+      allowedProviders: ["anvil"],
+      meteredProviders: [],
+      requireOptInForMetered: true,
+      maxWorkers: 4,
+      defaultOnLimit: "pause",
+    };
+    assert.equal(validatePolicyConfig(minimalPolicy).ok, true);
+    assert.deepEqual(assertPolicyConfig(minimalPolicy), minimalPolicy);
+
+    const fullPolicy: PolicyConfig = {
+      ...minimalPolicy,
+      defaultMaxTokens: 200000,
+      monitorIntervalSeconds: 300,
+      autoCreateBoardOnPrdInit: true,
+    };
+    assert.equal(validatePolicyConfig(fullPolicy).ok, true);
+
+    const member = makeMember({
+      conversation: null,
+      worktreePath: null,
+      model: null,
+    });
+    assert.equal(validateSwarmMember(member).ok, true);
+    assert.deepEqual(assertSwarmMember(member), member);
+
+    const post = makePost({ requestId: null });
+    assert.equal(validateBoardPost(post).ok, true);
+    assert.deepEqual(assertBoardPost(post), post);
+
+    const link = makeStateLink();
+    assert.equal(validateAnvilStateLink(link).ok, true);
+    assert.deepEqual(assertAnvilStateLink(link), link);
+
+    const board: SwarmBoard = {
+      goal: "",
+      status: "active",
+      members: [member],
+      posts: [post],
+      stateLink: link,
+    };
+    assert.equal(validateSwarmBoard(board).ok, true);
+    assert.deepEqual(assertSwarmBoard(board), board);
+  });
+
+  it("rejects additionalProperties: false violations across all object defs", () => {
+    assert.equal(
+      validateRoleBudget({
+        allowedProviders: ["anvil"],
+        maxTokens: 100,
+        onLimit: "pause",
+        extra: true,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleSpec({ ...makeRole(), unexpected: 1 }).ok,
+      false,
+    );
+    assert.equal(
+      validatePolicyConfig({ ...createDefaultPolicyConfig(), extra: "no" }).ok,
+      false,
+    );
+    assert.equal(
+      validateSwarmMember({ ...makeMember(), extra: "no" }).ok,
+      false,
+    );
+    assert.equal(
+      validateBoardPost({ ...makePost(), extra: "no" }).ok,
+      false,
+    );
+    assert.equal(
+      validateAnvilStateLink({ ...makeStateLink(), extra: 1 }).ok,
+      false,
+    );
+    assert.equal(
+      validateSwarmBoard({
+        goal: "Ship T402",
+        status: "active",
+        members: [],
+        posts: [],
+        boardId: "not-in-schema",
+      }).ok,
+      false,
+    );
+  });
+
+  it("enforces exact field length, integer, enum, and nullability bounds", () => {
+    // RoleBudget bounds
+    assert.equal(
+      validateRoleBudget({
+        allowedProviders: [""],
+        maxTokens: 10,
+        onLimit: "pause",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleBudget({
+        allowedProviders: ["a".repeat(65)],
+        maxTokens: 10,
+        onLimit: "pause",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleBudget({
+        allowedProviders: ["anvil"],
+        maxTokens: -1,
+        onLimit: "pause",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleBudget({
+        allowedProviders: ["anvil"],
+        maxTokens: 12.5,
+        onLimit: "pause",
+      }).ok,
+      false,
+    );
+
+    // RoleSpec bounds
+    assert.equal(validateRoleSpec(makeRole({ roleId: "" })).ok, false);
+    assert.equal(
+      validateRoleSpec(makeRole({ roleId: "r".repeat(49) })).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleSpec(makeRole({ instructions: "x".repeat(64001) })).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleSpec(makeRole({ model: "" })).ok,
+      false,
+    );
+    assert.equal(
+      validateRoleSpec(makeRole({ workspaceMode: "fork" as never })).ok,
+      false,
+    );
+
+    // PolicyConfig bounds
+    assert.equal(
+      validatePolicyConfig({ ...createDefaultPolicyConfig(), maxWorkers: 0 }).ok,
+      false,
+    );
+    assert.equal(
+      validatePolicyConfig({ ...createDefaultPolicyConfig(), maxWorkers: 65 }).ok,
+      false,
+    );
+    assert.equal(
+      validatePolicyConfig({
+        ...createDefaultPolicyConfig(),
+        monitorIntervalSeconds: 29,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validatePolicyConfig({
+        ...createDefaultPolicyConfig(),
+        defaultMaxTokens: null as never,
+      }).ok,
+      false,
+    );
+
+    // BoardPost bounds
+    assert.equal(validateBoardPost(makePost({ seq: 0 })).ok, false);
+    assert.equal(validateBoardPost(makePost({ at: -1 })).ok, false);
+    assert.equal(validateBoardPost(makePost({ body: "" })).ok, false);
+    assert.equal(
+      validateBoardPost(makePost({ body: "b".repeat(64001) })).ok,
+      false,
+    );
+    assert.equal(validateBoardPost(makePost({ requestId: "" })).ok, false);
+    assert.equal(
+      validateBoardPost(makePost({ requestId: "q".repeat(129) })).ok,
+      false,
+    );
+
+    // AnvilStateLink bounds
+    assert.equal(validateAnvilStateLink(makeStateLink({ revision: 0 })).ok, false);
+    assert.equal(
+      validateAnvilStateLink(makeStateLink({ readyTasks: -1 })).ok,
+      false,
+    );
+
+    // SwarmBoard bounds
+    assert.equal(
+      validateSwarmBoard({
+        goal: "g".repeat(4001),
+        status: "active",
+        members: [],
+        posts: [],
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateSwarmBoard({
+        goal: "ok",
+        status: "active",
+        members: [],
+        posts: [],
+        stateLink: null as never,
+      }).ok,
+      false,
+    );
+
+    // ContractValidationError thrown by assert*
+    assert.throws(
+      () => assertBoardPost(makePost({ seq: 0 })),
+      (err: unknown) =>
+        err instanceof ContractValidationError &&
+        err.schemaDef === "BoardPost" &&
+        err.issues.length > 0,
+    );
+  });
+});
+
+describe("mentions.ts — deterministic @mention extraction", () => {
+  it("extracts valid handles deduplicated in first-appearance order", () => {
+    const body =
+      "@coordinator please notify @prd-lead, @impl_1, @verifier, and @all; cc @prd-lead again (@impl_1).";
+    assert.deepEqual(extractMentions(body), [
+      MENTION_COORDINATOR,
+      "prd-lead",
+      "impl_1",
+      "verifier",
+      MENTION_ALL,
+    ]);
+  });
+
+  it("excludes email addresses and malformed or over-long handles", () => {
+    const body = [
+      "Contact alice@example.test or bob.smith+dev@bench.example.test.",
+      "Do not match @@verifier or @alice@example.test or @MixedCase.",
+      `Too long: @${"a".repeat(33)}`,
+      `Exact max 32: @${"b".repeat(32)}`,
+      "Punctuation: (@prd-lead) cc:@verifier, done @impl-1!",
+    ].join(" ");
+
+    assert.deepEqual(extractMentions(body), [
+      "b".repeat(32),
+      "prd-lead",
+      "verifier",
+      "impl-1",
+    ]);
+  });
+
+  it("validates handles and checks member targeting including @all", () => {
+    assert.equal(isValidMentionHandle("impl-1"), true);
+    assert.equal(isValidMentionHandle("a"), true);
+    assert.equal(isValidMentionHandle("a".repeat(32)), true);
+    assert.equal(isValidMentionHandle("a".repeat(33)), false);
+    assert.equal(isValidMentionHandle("-leading-dash"), false);
+    assert.equal(isValidMentionHandle("Upper"), false);
+
+    assert.equal(mentionsTargetMember(["verifier"], "verifier"), true);
+    assert.equal(mentionsTargetMember(["verifier"], "impl-1"), false);
+    assert.equal(mentionsTargetMember(["all"], "impl-1"), true);
+  });
+});
+
+describe("policy.ts — defaults, provider allowlist, and metered opt-in", () => {
+  it("exposes exact PRD default PolicyConfig values", () => {
+    const policy = createDefaultPolicyConfig();
+    assert.deepEqual(policy, {
+      defaultModel: "anvil/llm.primary",
+      allowedProviders: ["anvil"],
+      meteredProviders: [],
+      requireOptInForMetered: true,
+      maxWorkers: 4,
+      defaultOnLimit: "pause",
+      defaultMaxTokens: 200000,
+      monitorIntervalSeconds: 300,
+      autoCreateBoardOnPrdInit: true,
+    });
+    assert.deepEqual(DEFAULT_POLICY_CONFIG, policy);
+  });
+
+  it("fills schema defaults in resolvePolicyConfig and merges overrides cleanly", () => {
+    const resolved = resolvePolicyConfig({
+      defaultModel: "anvil/llm.primary",
+      allowedProviders: ["anvil"],
+      meteredProviders: [],
+      requireOptInForMetered: true,
+      maxWorkers: 2,
+      defaultOnLimit: "fallback-local",
+    });
+    assert.equal(resolved.defaultMaxTokens, 200000);
+    assert.equal(resolved.monitorIntervalSeconds, 300);
+    assert.equal(resolved.autoCreateBoardOnPrdInit, true);
+
+    const merged = mergePolicyConfig(resolved, {
+      maxWorkers: 6,
+      defaultMaxTokens: 500000,
+    });
+    assert.equal(merged.maxWorkers, 6);
+    assert.equal(merged.defaultMaxTokens, 500000);
+    assert.equal(merged.defaultOnLimit, "fallback-local");
+  });
+
+  it("fails closed on malformed models, unallowed providers, and metered providers without opt-in", () => {
+    assert.equal(extractModelProvider("anvil/llm.primary"), "anvil");
+    assert.equal(extractModelProvider("no-slash"), null);
+    assert.equal(extractModelProvider("/missing-provider"), null);
+    assert.equal(extractModelProvider("anvil/"), null);
+    assert.equal(extractModelProvider(" anvil/llm.primary"), null);
+
+    const policy = resolvePolicyConfig({
+      defaultModel: "anvil/llm.primary",
+      allowedProviders: ["anvil", "openrouter"],
+      meteredProviders: ["openrouter"],
+      requireOptInForMetered: true,
+      maxWorkers: 4,
+      defaultOnLimit: "pause",
+    });
+
+    // Local allowed model succeeds
+    assert.deepEqual(evaluateModelAccess("anvil/llm.primary", policy), {
+      allowed: true,
+      provider: "anvil",
+      metered: false,
+    });
+
+    // Unallowed provider fails closed even with meteredOptIn: true
+    const deniedProvider = evaluateModelAccess("external/gpt-x", policy, {
+      meteredOptIn: true,
+    });
+    assert.equal(deniedProvider.allowed, false);
+    if (!deniedProvider.allowed) {
+      assert.equal(deniedProvider.code, "PROVIDER_NOT_ALLOWED");
+    }
+
+    // Metered provider denied without opt-in
+    const deniedMetered = evaluateModelAccess("openrouter/model-a", policy);
+    assert.equal(deniedMetered.allowed, false);
+    if (!deniedMetered.allowed) {
+      assert.equal(deniedMetered.code, "METERED_PROVIDER_OPT_IN_REQUIRED");
+    }
+
+    // Metered provider allowed only with explicit opt-in
+    assert.deepEqual(
+      evaluateModelAccess("openrouter/model-a", policy, { meteredOptIn: true }),
+      { allowed: true, provider: "openrouter", metered: true },
+    );
+
+    // Role budget allowlist further restricts providers
+    const roleBudget = createDefaultRoleBudget(createDefaultPolicyConfig());
+    assert.throws(
+      () =>
+        assertModelAllowed("openrouter/model-a", policy, {
+          budget: roleBudget,
+          meteredOptIn: true,
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "ROLE_PROVIDER_NOT_ALLOWED",
+    );
+
+    // Policy whose defaultModel is metered under requireOptInForMetered fails closed
+    assert.throws(
+      () =>
+        assertPolicyEnforceable({
+          ...policy,
+          defaultModel: "openrouter/model-a",
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "INVALID_DEFAULT_MODEL",
+    );
+
+    // effectiveMaxTokens falls back to policy.defaultMaxTokens when budget.maxTokens === 0
+    assert.equal(
+      effectiveMaxTokens(
+        { allowedProviders: ["anvil"], maxTokens: 0, onLimit: "pause" },
+        policy,
+      ),
+      200000,
+    );
+    assert.equal(
+      effectiveMaxTokens(
+        { allowedProviders: ["anvil"], maxTokens: 5000, onLimit: "pause" },
+        policy,
+      ),
+      5000,
+    );
+  });
+});
+
+describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and snapshots", () => {
+  it("manages role CRUD preserving source provenance (anvil.state) and board CRUD", () => {
+    let clock = 1700000000000;
+    const store = new SwarmStore({ now: () => (clock += 1000) });
+
+    const prdLead = store.putRole(
+      makeRole({
+        roleId: "prd-lead",
+        title: "PRD Lead",
+        source: ROLE_SOURCE_ANVIL_STATE,
+        workspaceMode: "inherit",
+        tools: ["parse_prd", "show_prd", "list_tasks"],
+      }),
+    );
+    assert.equal(prdLead.source, "anvil.state");
+
+    const localRole = store.putRole(
+      makeRole({
+        roleId: "monitor",
+        title: "Monitor",
+        source: "local",
+        workspaceMode: "inherit",
+      }),
+    );
+    assert.equal(localRole.source, "local");
+
+    assert.deepEqual(
+      store.listRoles({ source: "anvil.state" }).map((r) => r.roleId),
+      ["prd-lead"],
+    );
+    assert.deepEqual(
+      store.listRoles().map((r) => r.roleId),
+      ["monitor", "prd-lead"],
+    );
+
+    const board = store.createBoard({
+      boardId: "swarm-t402",
+      goal: "Ship anvil.swarm store",
+      stateLink: makeStateLink(),
+    });
+    assert.equal(board.status, "active");
+    assert.equal(board.stateLink?.prdId, "PRD-bench-state-and-swarm");
+    assert.equal(validateSwarmBoard(board).ok, true);
+
+    assert.throws(
+      () => store.createBoard({ boardId: "swarm-t402" }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "BOARD_ALREADY_EXISTS",
+    );
+
+    const updated = store.updateBoard("swarm-t402", {
+      status: "paused",
+      stateLink: null,
+    });
+    assert.equal(updated.status, "paused");
+    assert.equal(updated.stateLink, undefined);
+    assert.equal(store.deleteRole("monitor"), true);
+    assert.equal(store.deleteBoard("swarm-t402"), true);
+  });
+
+  it("enforces monotonic seq, automatic @mention extraction, idempotent requestId replay, and payload conflict rejection", () => {
+    let clock = 1700000000000;
+    const events: SwarmStoreEvent[] = [];
+    const store = new SwarmStore({ now: () => (clock += 1000) });
+    store.subscribe((e) => events.push(e));
+    store.createBoard({ boardId: "b1", goal: "Coordinate delivery" });
+
+    const first = store.postMessage({
+      boardId: "b1",
+      from: "operator",
+      kind: "brief",
+      body: "@prd-lead plan wave; notify alice@example.test and @verifier @prd-lead",
+      requestId: "req-brief-1",
+    });
+    assert.equal(first.seq, 1);
+    assert.deepEqual(first.mentions, ["prd-lead", "verifier"]);
+    assert.equal(first.requestId, "req-brief-1");
+
+    // Exact replay with same requestId returns original post with no duplicate seq or event
+    const eventsBeforeReplay = events.length;
+    const replayed = store.postMessage({
+      boardId: "b1",
+      from: "operator",
+      kind: "brief",
+      body: "@prd-lead plan wave; notify alice@example.test and @verifier @prd-lead",
+      requestId: "req-brief-1",
+    });
+    assert.deepEqual(replayed, first);
+    assert.equal(store.getPosts("b1").length, 1);
+    assert.equal(events.length, eventsBeforeReplay);
+
+    // Conflicting payload with same requestId fails closed
+    assert.throws(
+      () =>
+        store.postMessage({
+          boardId: "b1",
+          from: "operator",
+          kind: "brief",
+          body: "Different body reusing requestId",
+          requestId: "req-brief-1",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "REQUEST_ID_CONFLICT",
+    );
+    assert.equal(store.getPosts("b1").length, 1);
+
+    // Next post advances monotonic seq to 2
+    const second = store.postMessage({
+      boardId: "b1",
+      from: "prd-lead",
+      kind: "decision",
+      body: "@all wave ready",
+      requestId: null,
+    });
+    assert.equal(second.seq, 2);
+    assert.deepEqual(second.mentions, ["all"]);
+    assert.equal(store.getPosts("b1", { sinceSeq: 1 }).length, 1);
+  });
+
+  it("enforces recordUsage pause & fallback-local budgets with idempotent @coordinator alerts", () => {
+    let clock = 1700000000000;
+    const store = new SwarmStore({
+      now: () => (clock += 1000),
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil", "openrouter"],
+        meteredProviders: ["openrouter"],
+        requireOptInForMetered: true,
+        maxWorkers: 4,
+        defaultOnLimit: "pause",
+        defaultMaxTokens: 1000,
+      },
+    });
+
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        source: ROLE_SOURCE_ANVIL_STATE,
+        budget: {
+          allowedProviders: ["anvil", "openrouter"],
+          maxTokens: 0, // inherits policy.defaultMaxTokens (1000)
+          onLimit: "pause",
+        },
+      }),
+    );
+    store.createBoard({ boardId: "b-budget", goal: "Budget guardrails" });
+
+    // Member 1: inherits policy defaultMaxTokens (1000), onLimit: "pause"
+    const m1 = store.hireMember({
+      boardId: "b-budget",
+      name: "impl-1",
+      roleId: "implementer",
+    });
+    assert.equal(m1.roleSource, "anvil.state");
+    assert.equal(m1.budget.maxTokens, 0);
+
+    // Reject negative, NaN, Infinity, and non-integer deltas
+    for (const badDelta of [-1, -100, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      assert.throws(
+        () =>
+          store.recordUsage({
+            boardId: "b-budget",
+            memberName: "impl-1",
+            deltaTokens: badDelta,
+          }),
+        (err: unknown) =>
+          err instanceof SwarmStoreError && err.code === "INVALID_DELTA_TOKENS",
+      );
+    }
+
+    // Under limit
+    const under = store.recordUsage({
+      boardId: "b-budget",
+      memberName: "impl-1",
+      deltaTokens: 600,
+    });
+    assert.equal(under.member.tokensUsed, 600);
+    assert.equal(under.effectiveLimit, 1000);
+    assert.equal(under.limitReached, false);
+    assert.equal(under.member.paused, false);
+    assert.equal(under.alertPost, null);
+
+    // Reaching inherited defaultMaxTokens (1000) triggers pause + kind:"budget" alert
+    const hitPause = store.recordUsage({
+      boardId: "b-budget",
+      memberName: "impl-1",
+      deltaTokens: 400,
+    });
+    assert.equal(hitPause.limitReached, true);
+    assert.equal(hitPause.actionApplied, "pause");
+    assert.equal(hitPause.member.paused, true);
+    assert.equal(hitPause.member.fallbackActive, false);
+    assert.ok(hitPause.alertPost !== null);
+    assert.equal(hitPause.alertPost.kind, "budget");
+    assert.ok(hitPause.alertPost.mentions.includes("coordinator"));
+    assert.ok(hitPause.alertPost.mentions.includes("impl-1"));
+
+    // Repeated post-limit usage does NOT spam duplicate budget alerts
+    const postCountBefore = store.getPosts("b-budget").length;
+    const repeatPause = store.recordUsage({
+      boardId: "b-budget",
+      memberName: "impl-1",
+      deltaTokens: 250,
+    });
+    assert.equal(repeatPause.member.tokensUsed, 1250);
+    assert.equal(repeatPause.member.paused, true);
+    assert.equal(repeatPause.actionApplied, "none");
+    assert.equal(repeatPause.alertPost, null);
+    assert.equal(store.getPosts("b-budget").length, postCountBefore);
+
+    // Resume fails closed while still over pause budget, succeeds after raising budget
+    assert.throws(
+      () => store.resumeMember({ boardId: "b-budget", memberName: "impl-1" }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "BUDGET_EXCEEDED",
+    );
+    store.updateMemberBudget({
+      boardId: "b-budget",
+      memberName: "impl-1",
+      budget: { maxTokens: 2000 },
+    });
+    const resumed = store.resumeMember({
+      boardId: "b-budget",
+      memberName: "impl-1",
+    });
+    assert.equal(resumed.paused, false);
+
+    // Member 2: fallback-local on metered provider with explicit opt-in
+    const m2 = store.hireMember({
+      boardId: "b-budget",
+      name: "impl-2",
+      roleId: "implementer",
+      model: "openrouter/model-a",
+      meteredOptIn: true,
+      budget: {
+        allowedProviders: ["anvil", "openrouter"],
+        maxTokens: 500,
+        onLimit: "fallback-local",
+      },
+    });
+    assert.equal(m2.model, "openrouter/model-a");
+
+    const hitFallback = store.recordUsage({
+      boardId: "b-budget",
+      memberName: "impl-2",
+      deltaTokens: 550,
+    });
+    assert.equal(hitFallback.limitReached, true);
+    assert.equal(hitFallback.actionApplied, "fallback-local");
+    assert.equal(hitFallback.member.fallbackActive, true);
+    assert.equal(hitFallback.member.paused, false);
+    assert.equal(hitFallback.member.model, "anvil/llm.primary");
+    assert.ok(hitFallback.alertPost !== null);
+    assert.equal(hitFallback.alertPost.kind, "budget");
+    assert.ok(hitFallback.alertPost.mentions.includes("coordinator"));
+
+    // Repeated usage after fallback-local is also idempotent on alert
+    const postsAfterFallback = store.getPosts("b-budget").length;
+    const repeatFallback = store.recordUsage({
+      boardId: "b-budget",
+      memberName: "impl-2",
+      deltaTokens: 100,
+    });
+    assert.equal(repeatFallback.alertPost, null);
+    assert.equal(store.getPosts("b-budget").length, postsAfterFallback);
+  });
+
+  it("enforces maxWorkers cap, archive/restore slot reclamation, and metered provider opt-in on hire/setModel", () => {
+    const store = new SwarmStore({
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil", "openrouter"],
+        meteredProviders: ["openrouter"],
+        requireOptInForMetered: true,
+        maxWorkers: 2,
+        defaultOnLimit: "pause",
+      },
+    });
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        budget: {
+          allowedProviders: ["anvil", "openrouter"],
+          maxTokens: 5000,
+          onLimit: "pause",
+        },
+      }),
+    );
+    store.createBoard({ boardId: "b-cap" });
+
+    // Metered hire denied without meteredOptIn
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-cap",
+          name: "impl-1",
+          roleId: "implementer",
+          model: "openrouter/model-a",
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "METERED_PROVIDER_OPT_IN_REQUIRED",
+    );
+
+    store.hireMember({ boardId: "b-cap", name: "impl-1", roleId: "implementer" });
+    store.hireMember({ boardId: "b-cap", name: "impl-2", roleId: "implementer" });
+
+    // 3rd active worker exceeds maxWorkers=2
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-cap",
+          name: "impl-3",
+          roleId: "implementer",
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "MAX_WORKERS_EXCEEDED",
+    );
+
+    // setModel fails closed on metered model without opt-in, succeeds with opt-in
+    assert.throws(
+      () =>
+        store.setMemberModel({
+          boardId: "b-cap",
+          memberName: "impl-1",
+          model: "openrouter/model-a",
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "METERED_PROVIDER_OPT_IN_REQUIRED",
+    );
+    const upgraded = store.setMemberModel({
+      boardId: "b-cap",
+      memberName: "impl-1",
+      model: "openrouter/model-a",
+      meteredOptIn: true,
+    });
+    assert.equal(upgraded.model, "openrouter/model-a");
+
+    // Archive frees a worker slot; restore enforces maxWorkers again
+    const archived = store.archiveMember({
+      boardId: "b-cap",
+      memberName: "impl-2",
+    });
+    assert.equal(archived.archived, true);
+    assert.equal(archived.paused, true);
+
+    store.hireMember({ boardId: "b-cap", name: "impl-3", roleId: "implementer" });
+
+    assert.throws(
+      () => store.restoreMember({ boardId: "b-cap", memberName: "impl-2" }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "MAX_WORKERS_EXCEEDED",
+    );
+
+    store.archiveMember({ boardId: "b-cap", memberName: "impl-3" });
+    const restored = store.restoreMember({
+      boardId: "b-cap",
+      memberName: "impl-2",
+    });
+    assert.equal(restored.archived, false);
+    assert.equal(restored.paused, false);
+  });
+
+  it("round-trips snapshots cleanly preserving requestId idempotency and budget alert latches", () => {
+    let clock = 1700000000000;
+    const store = new SwarmStore({ now: () => (clock += 1000) });
+    store.putRole(
+      makeRole({
+        roleId: "verifier",
+        title: "Verifier",
+        source: ROLE_SOURCE_ANVIL_STATE,
+        workspaceMode: "inherit",
+        budget: { allowedProviders: ["anvil"], maxTokens: 100, onLimit: "pause" },
+      }),
+    );
+    store.createBoard({ boardId: "b-snap", goal: "Snapshot round-trip" });
+    store.hireMember({ boardId: "b-snap", name: "verifier", roleId: "verifier" });
+    const post1 = store.postMessage({
+      boardId: "b-snap",
+      from: "operator",
+      body: "@verifier check commit",
+      requestId: "req-snap-1",
+    });
+    const usage1 = store.recordUsage({
+      boardId: "b-snap",
+      memberName: "verifier",
+      deltaTokens: 120,
+    });
+    assert.ok(usage1.alertPost !== null);
+
+    const snapshotJson = JSON.stringify(store.exportSnapshot());
+    const restored = SwarmStore.fromSnapshot(JSON.parse(snapshotJson), {
+      now: () => (clock += 1000),
+    });
+
+    // Replaying requestId after snapshot restore returns original post
+    const replayed = restored.postMessage({
+      boardId: "b-snap",
+      from: "operator",
+      body: "@verifier check commit",
+      requestId: "req-snap-1",
+    });
+    assert.deepEqual(replayed, post1);
+
+    // Additional usage after snapshot restore does NOT emit duplicate budget alert
+    const postsBefore = restored.getPosts("b-snap").length;
+    const usage2 = restored.recordUsage({
+      boardId: "b-snap",
+      memberName: "verifier",
+      deltaTokens: 50,
+    });
+    assert.equal(usage2.alertPost, null);
+    assert.equal(restored.getPosts("b-snap").length, postsBefore);
+
+    // Invalid snapshot fails closed (bad schemaVersion, missing policy, unknown key)
+    assert.throws(
+      () => SwarmStore.fromSnapshot({ schemaVersion: 2, policy: {}, roles: {}, boards: {} }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_SNAPSHOT",
+    );
+    assert.throws(
+      () => SwarmStore.fromSnapshot({ schemaVersion: 1, roles: {}, boards: {} }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_SNAPSHOT",
+    );
+    assert.throws(
+      () =>
+        SwarmStore.fromSnapshot({
+          ...JSON.parse(snapshotJson),
+          extraField: true,
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_SNAPSHOT",
+    );
+  });
+
+  it("enforces fail-closed invariants on updateMemberBudget, pause/resume archived members, and non-monotonic board posts", () => {
+    const store = new SwarmStore({
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil", "openrouter"],
+        meteredProviders: ["openrouter"],
+        requireOptInForMetered: true,
+        maxWorkers: 4,
+        defaultOnLimit: "pause",
+      },
+    });
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        budget: {
+          allowedProviders: ["anvil", "openrouter"],
+          maxTokens: 1000,
+          onLimit: "pause",
+        },
+      }),
+    );
+    store.createBoard({ boardId: "b-edge" });
+    store.hireMember({
+      boardId: "b-edge",
+      name: "impl-1",
+      roleId: "implementer",
+      model: "openrouter/model-a",
+      meteredOptIn: true,
+    });
+
+    // Removing currently active provider from member budget fails closed without partial mutation
+    assert.throws(
+      () =>
+        store.updateMemberBudget({
+          boardId: "b-edge",
+          memberName: "impl-1",
+          budget: { allowedProviders: ["anvil"] },
+          meteredOptIn: true,
+        }),
+      (err: unknown) =>
+        err instanceof PolicyViolationError &&
+        err.code === "ROLE_PROVIDER_NOT_ALLOWED",
+    );
+    assert.deepEqual(
+      store.getMember("b-edge", "impl-1")?.budget.allowedProviders,
+      ["anvil", "openrouter"],
+    );
+
+    // Pause/resume on archived member fails closed
+    store.archiveMember({ boardId: "b-edge", memberName: "impl-1" });
+    assert.throws(
+      () => store.pauseMember({ boardId: "b-edge", memberName: "impl-1" }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "MEMBER_ARCHIVED",
+    );
+    assert.throws(
+      () => store.resumeMember({ boardId: "b-edge", memberName: "impl-1" }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "MEMBER_ARCHIVED",
+    );
+
+    // Reserved broadcast name @all cannot be hired
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-edge",
+          name: "all",
+          roleId: "implementer",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_MEMBER_NAME",
+    );
+
+    // Non-monotonic seq or duplicate requestId rejected when creating board
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-bad-seq",
+          posts: [makePost({ seq: 2, requestId: "r1" }), makePost({ seq: 2, requestId: "r2" })],
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_SNAPSHOT",
+    );
+    assert.throws(
+      () =>
+        store.createBoard({
+          boardId: "b-dup-req",
+          posts: [makePost({ seq: 1, requestId: "dup" }), makePost({ seq: 2, requestId: "dup" })],
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "REQUEST_ID_CONFLICT",
+    );
+  });
+});
