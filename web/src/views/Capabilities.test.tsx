@@ -720,4 +720,72 @@ describe("Capabilities workspace", () => {
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
   });
+
+  it("r2 F1: disables Revoke during scope save and ignores stale scope save if key becomes revoked concurrently", async () => {
+    let resolveSave!: (value: RouterKeySummary) => void;
+    const onUpdateRouterKeyModels = vi.fn(
+      () =>
+        new Promise<RouterKeySummary>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    let callCount = 0;
+    renderCapabilities({ onUpdateRouterKeyModels }, () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve(SAMPLE_CAPABILITIES);
+      }
+      // Second load (Refresh) returns KEY_ALPHA as revoked
+      return Promise.resolve({
+        ...SAMPLE_CAPABILITIES,
+        router_keys: [{ ...KEY_ALPHA, status: "revoked" }, KEY_BETA],
+      });
+    });
+
+    await screen.findByText(/Allowed \/v1\/models scope/i);
+    const checkbox = screen.getByLabelText("openai/gpt-5.4") as HTMLInputElement;
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: /Save model scope/i }));
+
+    // Revoke button for KEY_ALPHA is disabled while its scope save is in flight
+    const revokeAlphaBtn = screen.getByRole("button", {
+      name: /Revoke router key Workstation CLI/i,
+    }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(revokeAlphaBtn.disabled).toBe(true);
+    });
+
+    // Concurrently refresh -> KEY_ALPHA is now revoked on the server
+    fireEvent.click(screen.getByRole("button", { name: /^Refresh$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("revoked")).toBeTruthy();
+      expect(
+        screen.queryByRole("button", {
+          name: /Revoke router key Workstation CLI/i,
+        })
+      ).toBeNull();
+    });
+
+    // Now the stale scope save resolves with status: "active" -> must NOT revive KEY_ALPHA!
+    await act(async () => {
+      resolveSave({
+        ...KEY_ALPHA,
+        status: "active",
+        allowed_models: [
+          "deepseek/v4.1",
+          "openai/gpt-5.4",
+          "qwen/qwen3-coder",
+        ],
+      });
+    });
+
+    expect(screen.getByText("revoked")).toBeTruthy();
+    expect(
+      screen.queryByRole("button", {
+        name: /Revoke router key Workstation CLI/i,
+      })
+    ).toBeNull();
+    expect(screen.getByText(/Editing scope for "CI Runner"/i)).toBeTruthy();
+  });
 });

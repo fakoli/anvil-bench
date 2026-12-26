@@ -539,12 +539,19 @@ export function Capabilities({
       const updated = updatedRaw ? normalizeRouterKey(updatedRaw) : null;
       const committed = updated ? updated.allowed_models : normalized;
 
+      const latestTarget = routerKeysRef.current.find(
+        (item) => item.key_id === targetKeyId
+      );
+      if (!latestTarget || isKeyRevoked(latestTarget)) {
+        return;
+      }
+
       setRouterKeys((prev) =>
-        prev.map((item) =>
-          item.key_id === targetKeyId
-            ? updated ?? { ...item, allowed_models: committed }
-            : item
-        )
+        prev.map((item) => {
+          if (item.key_id !== targetKeyId) return item;
+          if (isKeyRevoked(item)) return item;
+          return updated ?? { ...item, allowed_models: committed };
+        })
       );
 
       if (
@@ -1308,7 +1315,10 @@ export function Capabilities({
                                     type="button"
                                     className="btn btn-danger-outline btn-sm"
                                     onClick={() => setRevokeTarget(key)}
-                                    disabled={isRevoking}
+                                    disabled={
+                                      isRevoking ||
+                                      savingScopeKeyIds.has(key.key_id)
+                                    }
                                     aria-busy={isRevoking}
                                     aria-label={`Revoke router key ${key.label}`}
                                   >
