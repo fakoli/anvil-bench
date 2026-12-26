@@ -58,7 +58,7 @@ anvil-bench/
 │   ├── connect/                    # Pinned Anvil Connect deployment manifests (local_tunnel enabled)
 │   ├── openshell/                  # Guest OpenShell gateway units & policy baseline
 │   └── systemd/                    # 4 isolated anvil-bench-*.service units, backup service/timer, forward@.service, sysusers.d, tmpfiles.d
-├── prds/                           # Parser-verified Anvil State RS PRDs (bench-foundation .. bench-web-mvp)
+├── prds/                           # Parser-verified Anvil State RS PRDs (bench-foundation .. bench-web-integration-e2e)
 ├── tests/
 │   ├── integration/                # End-to-end proxy/egress/api/swarmbridge tests
 │   └── qualification/              # Two-user isolation, SSRF matrix, backup/restore drill, live browser checks

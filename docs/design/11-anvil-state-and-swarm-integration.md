@@ -94,7 +94,7 @@ sequenceDiagram
 
 ## 5. Control API Bridge (`internal/swarmbridge`)
 
-`bench-api` bridges authenticated customer requests (`acai1` verified, scoped via `?bench_id=` or same-origin `__Host-roam-target`) over validated per-sandbox host Unix domain sockets (`unix:///run/anvil-bench/sandboxes/<id>/{state,swarm}.sock`, inside `02770 1000:bench-api` bind mounts; Track A uses `/run/anvil-bench/operator/{state,swarm}.sock`):
+`bench-api` bridges authenticated customer requests (`acai1` verified, scoped via `?bench_id=` or same-origin `__Host-roam-target`) over validated per-sandbox host Unix domain sockets (`unix:///run/anvil-bench/sandboxes/<id>/{state,swarm}.sock`, inside `02770 1000:bench-api` bind mounts; singleton Track A uses `unix:///run/anvil-bench/operator/{state,swarm}.sock`):
 
 | Endpoint | Purpose |
 | --- | --- |

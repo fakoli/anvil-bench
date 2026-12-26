@@ -9,6 +9,12 @@ erDiagram
     PRINCIPAL ||--o{ PRINCIPAL_ALIAS : "maps legacy OIDC iss/sub"
     PRINCIPAL ||--o{ GRANT : "holds"
     PRINCIPAL ||--o| BENCH : "owns"
+    PRINCIPAL ||--o{ ROUTER_KEY : "owns"
+    PRINCIPAL ||--o{ ROUTER_APPROVAL : "requests"
+    PRINCIPAL ||--o| MEMORY_DRAFT : "saves"
+    BENCH ||--o{ INVITE : "issues"
+    BENCH ||--o{ BENCH_COLLABORATOR : "enrolls"
+    PRINCIPAL ||--o{ BENCH_COLLABORATOR : "joins"
     BENCH ||--|| VOLUME_RECEIPT : "mounts"
     VOLUME_RECEIPT ||--o{ BACKUP_SNAPSHOT : "snapshots"
     BENCH ||--o| SESSION_ROUTE : "routes"
@@ -40,7 +46,7 @@ Each privileged service owns its own single-writer SQLite WAL database (`0600` i
 | `router_keys` | `key_id` (PK), `owner_principal`, `prefix`, `key_sha256`, `allowed_models_json`, `revoked_at` | Stores SHA-256 digests only; plaintext returned once on creation. |
 | `router_approvals` | `approval_id` (PK), `principal_id`, `requested_models_json`, `status`, `decided_by`, `decided_at` | Operator Console approval queue separated from personal Router API Keys. |
 | `memory_drafts` | `owner_principal` (PK), `content`, `updated_at` | Server-backed personal memory review drafts. |
-| `benches` | `sandbox_id` (PK, `1..48` `[a-zA-Z0-9._-]`), `owner_principal` (UNIQUE FK), `track` (`operator`\|`guest`), `workspace_name`, `port`, `phase`, `image_digest`, `memory_attached`, `memory_bank_id`, `updated_at` | `sandbox_id` is permanently bound to `owner_principal` (never reassigned after revocation). `workspace_name` enforces `<= 19` chars (`g-<sha256[:12]>` when hashed). |
+| `benches` | `sandbox_id` (PK, `1..48`, `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$`), `owner_principal` (UNIQUE FK), `track` (`operator`\|`guest`), `workspace_name`, `port`, `phase`, `image_digest`, `memory_attached`, `memory_bank_id`, `updated_at` | `sandbox_id` is permanently bound to `owner_principal` (never reassigned after revocation); leading alphanumeric rejects `"."` and `".."`. `workspace_name` enforces `<= 19` chars (`g-<sha256[:12]>` when hashed). |
 | `volume_receipts` | `sandbox_id` (PK FK), `volume_name`, `fs_uuid` (UNIQUE), `image_path`, `mount_target`, `size_bytes`, `inode_limit`, `owner_principal` | Defaults to `17179869184` bytes (`16 GiB`) and `524288` inodes; `root_owner=1000:1000`, `nosuid,nodev` enforced on mount. |
 | `backup_snapshots` | `snapshot_id` (PK), `sandbox_id` (FK), `method` (`xfs-reflink`\|`restic`\|`borg`), `created_at`, `verified_at`, `size_bytes`, `checksum`, `status` | Records only crash-consistent snapshots (`fsfreeze` + reflink or mounted-tree backup; raw mounted `.ext4` copies forbidden). |
 | `revocations` | `id` (PK), `sub` (nullable), `sandbox_id` (nullable), `expires_at`, `reason` | Stored in `bench-proxy`'s standalone FK-free `revocations.db` (`CHECK (sub IS NOT NULL OR sandbox_id IS NOT NULL)`). |

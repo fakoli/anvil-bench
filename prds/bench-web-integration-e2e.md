@@ -206,10 +206,10 @@ Rebuild `web/dist/` via `npm --prefix web run build` (including updated hashed a
 
 **Feature:** F003
 **Priority:** critical
-**Likely files:** adapters/pi-roam/guest/Dockerfile, tests/qualification/test_guest_images.py, tests/qualification/test_ui_viewports.py, tests/qualification/test_mvp_e2e.py
+**Likely files:** adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/pi.json, tests/qualification/test_guest_images.py, tests/qualification/test_ui_viewports.py, tests/qualification/test_mvp_e2e.py
 **Dependencies:** T902, T906
 
-Copy compiled `plugins/anvil-bench-shell` (`plugin.json`, `dist/web.js`, `theme.css`) into `/etc/pi/plugins/anvil.bench-shell`, assert all 3 required plugins in `test_guest_images.py`, and upgrade `test_ui_viewports.py` + `test_mvp_e2e.py` to exercise real compiled `anvil-bench` daemons, `internal/api`, UDS `swarmbridge`, `anvil.swarm`, `anvil-rs web 0.1.0`, and compiled `anvil.bench-shell` inside single-origin `/_runtime/`—covering all 5 workspaces, `<dialog>` modals at `1280×800` and `390×844`, CSRF mutations, 6-step SSE, non-admin `403`, cross-tenant denial (`403`), and multi-collaborator joins.
+Copy compiled `plugins/anvil-bench-shell` (`plugin.json`, `dist/web.js`, `theme.css`) into `/etc/pi/plugins/anvil.bench-shell`, append `"anvil.bench-shell"` to `adapters/pi-roam/guest/pi.json` `"required"`, assert all 3 required plugins in `test_guest_images.py`, and upgrade `test_ui_viewports.py` + `test_mvp_e2e.py` to exercise real compiled `anvil-bench` daemons, `internal/api`, UDS `swarmbridge`, `anvil.swarm`, `anvil-rs web 0.1.0`, and compiled `anvil.bench-shell` inside single-origin `/_runtime/`—covering all 5 workspaces, `<dialog>` modals at `1280×800` and `390×844`, CSRF mutations, 6-step SSE, non-admin `403`, cross-tenant denial (`403`), and multi-collaborator joins.
 
 **Acceptance criteria:**
 - When `test_guest_images.py`, `test_ui_viewports.py`, and `test_mvp_e2e.py` run, then all three `pi.json` plugins install cleanly, real Go API/bridge/swarm mutations succeed, cross-tenant switches return `403`, and multiple collaborators join sequentially.

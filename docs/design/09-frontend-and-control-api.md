@@ -22,7 +22,7 @@ flowchart LR
     Browser["Browser (Desktop / Mobile)"] --> Edge["Cloudflare + Caddy\n+ Anvil Connect (acai1)"]
     Edge -->|"Static assets"| Web["web/dist/\n(Strict CSP, zero external CDNs)"]
     Edge -->|"/api/v1/*"| API["bench-api\n(127.0.0.1:18468\nverifies acai1)"]
-    API -->|"ensure / status / upgrade"| Prov["bench-provisioner\n(provision.sock)"]
+    API -->|"ensure / status / upgrade / admin"| Prov["bench-provisioner\n(api-bridge/admin.sock)"]
     API -->|"revoke / live connections"| Proxy["bench-proxy\n(control.sock)"]
     API -->|"create user / grants / sessions"| Conn["Anvil Connect\n(admin.sock)"]
     API -->|"read-only probes"| Health["Edge & Service Health\n(Tunnel, Caddy, Authelia, /data)"]

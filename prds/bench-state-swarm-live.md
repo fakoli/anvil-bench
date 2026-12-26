@@ -38,7 +38,7 @@ The initial swarm library is purely in-memory with zero HTTP/SSE server, zero SQ
 - R001: `contracts/swarm-board.v1.json` and `adapters/pi-roam/swarm/contract.ts` allow `BoardPost.from` up to `64` chars; `SwarmStore` adds idempotent `hireMember` (`hiresByRequestId`), `getBoardSummary()`, and clears member latches when `!limitReached`; `SwarmWakeCarrier` drops `@` on worker names in `[loop-guard]`/`[stall-alert]`, wakes only `monitor`/`coordinator` on stall alerts, and cleans deleted boards; `replay.ts` uses symlink-safe atomic `0600` temp writes and scrubs `hrt1`/`csrf1`/padded base64/URL userinfo while preserving `Unexpected token: }`.
 - R002: `adapters/pi-roam/swarm/package.json` exports `./roles`; `SwarmWorkerExtension` syncs operator `setMemberModel` changes to `AgentKind`, serializes per-conversation turns (`beforeTurn` → `afterTurn`), honors `RoleInheritanceRegistry`, aligns canonical tool IDs, and removes archived worktrees; `WorktreeManager` handles unborn `HEAD` in `inherit` mode, slugs long/colon `boardId`s, runs `git worktree prune`, and deletes tracked managed branch names.
 - R003: `adapters/pi-roam/swarm` ships `plugin.json` (`"id": "anvil.swarm"`), `plugin.ts` (`pi-durable` binding), `sqlite-store.ts` (`node:sqlite` WAL at `/sandbox/data/d/anvil-swarm/swarm.db`, `0700`/`0600`, `O_NOFOLLOW`), and `http-server.ts` serving `/api/v1/swarms*` HTTP/SSE/replay on `/.openshell/run/swarm.sock` (`0660`) and optional `127.0.0.1` port verifying `X-Anvil-Caller-*`.
-- R004: `internal/swarmbridge` dials both `unix:///run/anvil-bench/{sandboxes,operator}/<id>/{state,swarm}.sock` (verified under `AllowedSocketRoots` via `openat(O_NOFOLLOW)`, `<= 104` bytes) and `http://127.0.0.1:<port>`, adapts `/api/v1/me/state/{prds,tasks}` over real `anvil-rs web 0.1.0` `/api/v2/catalog` + `/snapshot` + `/conflicts`, enforces strict member-control validation (required `action`+`name`, URL-vs-body match, single `Content-Type: application/json`), and emits `15s` SSE keepalives with downstream write deadlines.
+- R004: `internal/swarmbridge` dials both `unix:///run/anvil-bench/sandboxes/<id>/{state,swarm}.sock` (and singleton Track A `unix:///run/anvil-bench/operator/{state,swarm}.sock`, verified under `AllowedSocketRoots` via `openat(O_NOFOLLOW)`, `<= 104` bytes) and `http://127.0.0.1:<port>`, adapts `/api/v1/me/state/{prds,tasks}` over real `anvil-rs web 0.1.0` `/api/v2/catalog` + `/snapshot` + `/conflicts`, enforces strict member-control validation (required `action`+`name`, URL-vs-body match, single `Content-Type: application/json`), and emits `15s` SSE keepalives with downstream write deadlines.
 - R005: `adapters/pi-roam/guest/{Dockerfile,entrypoint.sh}` packages `anvil.swarm` into `/etc/pi/plugins/anvil.swarm`, starts and supervises it on `/.openshell/run/swarm.sock` (`0660`), and `tests/qualification/test_state_wiring.py` verifies live round-trips against both real `anvil-rs web 0.1.0` and real `anvil.swarm` over UDS.
 
 ## Architecture & Technical Constraints
@@ -153,7 +153,7 @@ Persist boards, posts, members, roles, policy, latches, opt-ins, and `deliveredW
 **Likely files:** internal/swarmbridge/bridge.go, internal/swarmbridge/uds.go, internal/swarmbridge/state_adapter.go, internal/swarmbridge/sse.go, internal/swarmbridge/bridge_test.go
 **Dependencies:** None
 
-Support `unix:///run/anvil-bench/{sandboxes,operator}/<id>/{state,swarm}.sock` validated under `AllowedSocketRoots` via `openat(O_NOFOLLOW)` (`<= 104` bytes) alongside `http://127.0.0.1:<port>`; project `/api/v1/me/state/{prds,tasks}` from `anvil-rs web 0.1.0` `/api/v2/catalog` + `/snapshot` + `/conflicts`; require `action`+`name`, canonicalize keys, enforce URL-vs-body match, require single `Content-Type: application/json`; add `15s` SSE keepalive + downstream `SetWriteDeadline`.
+Support `unix:///run/anvil-bench/sandboxes/<id>/{state,swarm}.sock` and singleton Track A `unix:///run/anvil-bench/operator/{state,swarm}.sock` validated under `AllowedSocketRoots` via `openat(O_NOFOLLOW)` (`<= 104` bytes) alongside `http://127.0.0.1:<port>`; project `/api/v1/me/state/{prds,tasks}` from `anvil-rs web 0.1.0` `/api/v2/catalog` + `/snapshot` + `/conflicts`; require `action`+`name`, canonicalize keys, enforce URL-vs-body match, require single `Content-Type: application/json`; add `15s` SSE keepalive + downstream `SetWriteDeadline`.
 
 **Acceptance criteria:**
 - When `swarmbridge` dials a valid UDS under `AllowedSocketRoots` or adapts an `anvil-rs` `/api/v2/catalog`+`/snapshot`+`/conflicts` fixture, then responses return `200` with canonical PRD/task projections and keepalive SSE frames.
@@ -166,10 +166,10 @@ Support `unix:///run/anvil-bench/{sandboxes,operator}/<id>/{state,swarm}.sock` v
 
 **Feature:** F002
 **Priority:** high
-**Likely files:** adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/entrypoint.sh, tests/qualification/test_state_wiring.py
+**Likely files:** adapters/pi-roam/guest/Dockerfile, adapters/pi-roam/guest/entrypoint.sh, adapters/pi-roam/guest/pi.json, tests/qualification/test_state_wiring.py
 **Dependencies:** T803, T804
 
-Copy `adapters/pi-roam/swarm` into `/etc/pi/plugins/anvil.swarm`, start/supervise `anvil.swarm` on `/.openshell/run/swarm.sock` (`0660`) in `entrypoint.sh`, and test live UDS round-trips against real `anvil-rs web 0.1.0` (with parsed sample PRD) and real `anvil.swarm` SQLite daemon in `test_state_wiring.py`.
+Copy `adapters/pi-roam/swarm` into `/etc/pi/plugins/anvil.swarm`, append `"anvil.swarm"` to `adapters/pi-roam/guest/pi.json` `"required"`, start/supervise `anvil.swarm` on `/.openshell/run/swarm.sock` (`0660`) in `entrypoint.sh`, and test live UDS round-trips against real `anvil-rs web 0.1.0` (with parsed sample PRD) and real `anvil.swarm` SQLite daemon in `test_state_wiring.py`.
 
 **Acceptance criteria:**
 - When `test_state_wiring.py` runs against real `anvil-rs web 0.1.0` and real `anvil.swarm` over temp Unix sockets, then PRDs, tasks, board posts, and SSE updates round-trip end-to-end.
