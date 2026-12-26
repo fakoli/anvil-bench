@@ -991,15 +991,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleMine(errW, r, claims)
 		return
 	case strings.HasPrefix(r.URL.Path, RouteSwitchPrefix):
-		if p.handleSwitchInterstitial(errW, r, claims) {
-			return
-		}
 		p.handleSwitch(errW, r, claims)
 		return
 	case strings.HasPrefix(r.URL.Path, RouteJoinPrefix):
-		if p.handleJoinInterstitial(errW, r, claims) {
-			return
-		}
 		p.handleJoin(errW, r, claims)
 		return
 	case r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/"):

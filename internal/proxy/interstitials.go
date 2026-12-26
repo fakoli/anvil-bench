@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/fakoli/anvil-bench/internal/crypto"
 )
 
 const (
@@ -306,85 +304,21 @@ func isSafeRelativePath(target string) bool {
 	return true
 }
 
-// handleSwitchInterstitial intercepts cross-site GET confirmation pages and
-// same-origin confirmation POSTs for /_anvil/switch/<sandbox_id>.
-// It returns true when the response has been handled.
-func (p *Proxy) handleSwitchInterstitial(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) bool {
-	if r.Method == http.MethodGet && !isCrossSiteRequest(r, p.publicOrigin) {
-		return false
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET and POST are allowed")
-		return true
-	}
-	if isWS, invalid := classifyUpgrade(r); isWS || invalid {
-		writeProxyError(w, http.StatusForbidden, "websocket_path_forbidden", "websocket upgrade not allowed on this path")
-		return true
-	}
-
-	sandboxID := strings.TrimPrefix(r.URL.Path, RouteSwitchPrefix)
-	if strings.Contains(sandboxID, "/") || !isSafeSandboxID(sandboxID) {
-		writeProxyError(w, http.StatusBadRequest, "invalid_sandbox_id", "invalid target sandbox_id")
-		return true
-	}
-	actionPath := RouteSwitchPrefix + sandboxID
-	if !isSafeRelativePath(actionPath) {
-		writeProxyError(w, http.StatusBadRequest, "invalid_sandbox_id", "invalid target sandbox_id")
-		return true
-	}
-
-	table, routesErr := p.currentRoutes()
-	if routesErr != nil {
-		writeRoutesError(w, routesErr)
-		return true
-	}
-
-	targetRoute, ok := table.BySandboxID(sandboxID)
-	if !ok {
-		writeProxyError(w, http.StatusNotFound, "route_not_found", "target bench route not found")
-		return true
-	}
-	if p.IsRevoked(r.Context(), claims.Sub, targetRoute.SandboxID) {
-		writeProxyError(w, http.StatusForbidden, "revoked", "access to target bench is revoked")
-		return true
-	}
-	if !p.authorizeRoute(claims, targetRoute, p.signInPrefix) {
-		writeProxyError(w, http.StatusForbidden, "forbidden", "caller is not authorized to switch to target bench")
-		return true
-	}
-
-	if r.Method == http.MethodPost {
-		if !isSameOriginPost(r, p.publicOrigin) {
-			writeProxyError(w, http.StatusForbidden, errCodeCrossSiteForbidden, "cross-site bench switch submission is forbidden")
-			return true
-		}
-		if !isSafeRelativePath(p.signInPrefix) {
-			writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe sign-in redirect path")
-			return true
-		}
-		cookie, err := p.mintTargetCookie(claims, targetRoute.SandboxID)
-		if err != nil {
-			writeProxyError(w, http.StatusUnauthorized, "session_expired", "cannot mint target cookie for expired session")
-			return true
-		}
-		http.SetCookie(w, cookie)
-		p.writeHandoffHTML(w, p.signInPrefix, "Switching bench")
-		return true
-	}
-
-	// Cross-site GET: never mint cookies on GET.
+// writeCrossSiteSwitchInterstitial writes either a Vellum HTML confirmation page
+// (for browsers preferring text/html) or a 403 JSON error (for non-HTML callers)
+// on cross-site GET /_anvil/switch/<sandbox_id> without minting any cookies.
+func (p *Proxy) writeCrossSiteSwitchInterstitial(w http.ResponseWriter, r *http.Request, targetRoute *Route, actionPath string) {
 	addVaryAccept(w.Header())
 	if !acceptsHTML(r) {
 		writeProxyError(w, http.StatusForbidden, errCodeCrossSiteConfirmationRequired, "cross-site bench switch requires interactive confirmation")
-		return true
+		return
 	}
 
 	owner := targetRoute.OwnerUsername
 	if owner == "" {
 		owner = targetRoute.SandboxID
 	}
-	data := confirmPageData{
+	writeConfirmInterstitialHTML(w, confirmPageData{
 		PageTitle:   fmt.Sprintf("Continue to @%s's bench — Anvil Bench", owner),
 		StampLabel:  "CONFIRM SWITCH",
 		StampClass:  "stamp-amber",
@@ -397,102 +331,24 @@ func (p *Proxy) handleSwitchInterstitial(w http.ResponseWriter, r *http.Request,
 		SubmitLabel: fmt.Sprintf("Continue to @%s's bench", owner),
 		BackHref:    backToBenchesHref,
 		BackLabel:   "Back to Benches",
-	}
-	writeConfirmInterstitialHTML(w, data)
-	return true
+	})
 }
 
-// handleJoinInterstitial intercepts cross-site GET confirmation pages and
-// same-origin confirmation POSTs for /_anvil/join/<sandbox_id>/<token>.
-// It returns true when the response has been handled.
-func (p *Proxy) handleJoinInterstitial(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) bool {
-	if r.Method == http.MethodGet && !isCrossSiteRequest(r, p.publicOrigin) {
-		return false
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET and POST are allowed")
-		return true
-	}
-	if isWS, invalid := classifyUpgrade(r); isWS || invalid {
-		writeProxyError(w, http.StatusForbidden, "websocket_path_forbidden", "websocket upgrade not allowed on this path")
-		return true
-	}
-
-	rest := strings.TrimPrefix(r.URL.Path, RouteJoinPrefix)
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 {
-		writeProxyError(w, http.StatusBadRequest, "invalid_join_path", "expected /_anvil/join/<sandbox_id>/<token>")
-		return true
-	}
-	sandboxID, token := parts[0], parts[1]
-	if !isSafeSandboxID(sandboxID) || !isSafeInviteToken(token) {
-		writeProxyError(w, http.StatusBadRequest, "invalid_join_params", "invalid sandbox_id or invite token")
-		return true
-	}
-	actionPath := RouteJoinPrefix + sandboxID + "/" + token
-	if !isSafeRelativePath(actionPath) {
-		writeProxyError(w, http.StatusBadRequest, "invalid_join_params", "invalid sandbox_id or invite token")
-		return true
-	}
-
-	table, routesErr := p.currentRoutes()
-	if routesErr != nil {
-		writeRoutesError(w, routesErr)
-		return true
-	}
-
-	targetRoute, ok := table.BySandboxID(sandboxID)
-	if !ok {
-		writeProxyError(w, http.StatusNotFound, "route_not_found", "target bench route not found")
-		return true
-	}
-	if targetRoute.AdminOnly {
-		writeProxyError(w, http.StatusForbidden, "invites_disabled", "invites are disabled on admin-only benches")
-		return true
-	}
-	if p.IsRevoked(r.Context(), claims.Sub, targetRoute.SandboxID) {
-		writeProxyError(w, http.StatusForbidden, "revoked", "access to target bench is revoked")
-		return true
-	}
-	redeemPath := strings.TrimRight(p.signInPrefix, "/") + "/redeem"
-	if !p.authorizeRoute(claims, targetRoute, redeemPath) {
-		writeProxyError(w, http.StatusForbidden, "forbidden", "caller is not authorized to join target bench")
-		return true
-	}
-
-	if r.Method == http.MethodPost {
-		if !isSameOriginPost(r, p.publicOrigin) {
-			writeProxyError(w, http.StatusForbidden, errCodeCrossSiteForbidden, "cross-site invite submission is forbidden")
-			return true
-		}
-		redeemURL := redeemPath + "?token=" + url.QueryEscape(token)
-		if !isSafeRelativePath(redeemURL) {
-			writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe invite redirect path")
-			return true
-		}
-		cookie, err := p.mintTargetCookie(claims, targetRoute.SandboxID)
-		if err != nil {
-			writeProxyError(w, http.StatusUnauthorized, "session_expired", "cannot mint target cookie for expired session")
-			return true
-		}
-		http.SetCookie(w, cookie)
-		p.writeHandoffHTML(w, redeemURL, "Joining bench")
-		return true
-	}
-
-	// Cross-site GET: never mint cookies on GET.
+// writeCrossSiteJoinInterstitial writes either a Vellum HTML confirmation page
+// (for browsers preferring text/html) or a 403 JSON error (for non-HTML callers)
+// on cross-site GET /_anvil/join/<sandbox_id>/<token> without minting any cookies.
+func (p *Proxy) writeCrossSiteJoinInterstitial(w http.ResponseWriter, r *http.Request, targetRoute *Route, actionPath string) {
 	addVaryAccept(w.Header())
 	if !acceptsHTML(r) {
 		writeProxyError(w, http.StatusForbidden, errCodeCrossSiteConfirmationRequired, "cross-site bench invite requires interactive confirmation")
-		return true
+		return
 	}
 
 	owner := targetRoute.OwnerUsername
 	if owner == "" {
 		owner = targetRoute.SandboxID
 	}
-	data := confirmPageData{
+	writeConfirmInterstitialHTML(w, confirmPageData{
 		PageTitle:   fmt.Sprintf("Join @%s's bench — Anvil Bench", owner),
 		StampLabel:  "INVITE CONFIRMATION",
 		StampClass:  "stamp-teal",
@@ -505,9 +361,7 @@ func (p *Proxy) handleJoinInterstitial(w http.ResponseWriter, r *http.Request, c
 		SubmitLabel: fmt.Sprintf("Join @%s's bench", owner),
 		BackHref:    backToBenchesHref,
 		BackLabel:   "Back to Benches",
-	}
-	writeConfirmInterstitialHTML(w, data)
-	return true
+	})
 }
 
 func addVaryAccept(h http.Header) {
@@ -609,12 +463,12 @@ func renderErrorInterstitial(data errorPageData) ([]byte, string, error) {
 	return buf.Bytes(), data.Nonce, nil
 }
 
-func setInterstitialSecurityHeaders(w http.ResponseWriter, nonce string) {
+func setInterstitialSecurityHeaders(w http.ResponseWriter, nonce, referrerPolicy string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Referrer-Policy", referrerPolicy)
 	w.Header().Set(
 		"Content-Security-Policy",
 		fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", nonce),
@@ -627,7 +481,11 @@ func writeConfirmInterstitialHTML(w http.ResponseWriter, data confirmPageData) {
 		writeProxyError(w, http.StatusBadRequest, "invalid_interstitial", "unable to render confirmation page")
 		return
 	}
-	setInterstitialSecurityHeaders(w, nonce)
+	// Use Referrer-Policy: same-origin (not no-referrer) so browsers submitting
+	// the same-origin <form method="POST"> send the real Origin header instead
+	// of Origin: null under the WHATWG Fetch Standard while still suppressing
+	// cross-origin Referer leakage.
+	setInterstitialSecurityHeaders(w, nonce, "same-origin")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
@@ -645,7 +503,7 @@ func writeErrorInterstitialHTML(w http.ResponseWriter, r *http.Request, status i
 		_, _ = w.Write([]byte(`{"error":"internal_error","message":"unable to render error page"}` + "\n"))
 		return
 	}
-	setInterstitialSecurityHeaders(w, nonce)
+	setInterstitialSecurityHeaders(w, nonce, "no-referrer")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -738,10 +596,11 @@ func buildErrorPageData(w http.ResponseWriter, r *http.Request, status int, code
 
 	default: // http.StatusServiceUnavailable (503)
 		retryHref := safeRetryHref(r)
-		retryHint := "Wait a few seconds, then select Try again."
+		canRetryDirect := retryHref != backToBenchesHref
+		retryWait := "Wait a few seconds"
 		if ra := strings.TrimSpace(w.Header().Get("Retry-After")); ra != "" {
 			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 && secs <= 300 {
-				retryHint = fmt.Sprintf("Wait about %d seconds, then select Try again.", secs)
+				retryWait = fmt.Sprintf("Wait about %d seconds", secs)
 			}
 		}
 		data := errorPageData{
@@ -751,11 +610,18 @@ func buildErrorPageData(w http.ResponseWriter, r *http.Request, status int, code
 			StampClass:     "stamp-amber",
 			Heading:        "Anvil Bench is temporarily unavailable",
 			Summary:        "The proxy could not complete your request right now.",
-			Guidance:       retryHint,
+			Guidance:       retryWait + ", then select Try again.",
 			PrimaryHref:    retryHref,
 			PrimaryLabel:   "Try again",
 			SecondaryHref:  backToBenchesHref,
 			SecondaryLabel: "Back to Benches",
+		}
+		if !canRetryDirect {
+			data.Guidance = retryWait + ", then return to Benches and try again."
+			data.PrimaryHref = backToBenchesHref
+			data.PrimaryLabel = "Back to Benches"
+			data.SecondaryHref = RouteMine
+			data.SecondaryLabel = "Open my bench"
 		}
 		switch code {
 		case "replay_cache_full":
@@ -767,10 +633,6 @@ func buildErrorPageData(w http.ResponseWriter, r *http.Request, status int, code
 			data.Heading = "Bench startup service is temporarily unavailable"
 			data.Summary = "Anvil Bench could not reach the provisioning service to start your bench."
 		}
-		if retryHref == backToBenchesHref {
-			data.SecondaryHref = RouteMine
-			data.SecondaryLabel = "Open my bench"
-		}
 		return data
 	}
 }
@@ -779,7 +641,7 @@ func safeRetryHref(r *http.Request) string {
 	if r == nil || r.Method != http.MethodGet || r.URL == nil {
 		return backToBenchesHref
 	}
-	p := r.URL.Path
+	p := r.URL.EscapedPath()
 	if !isSafeRelativePath(p) {
 		return backToBenchesHref
 	}
@@ -1139,7 +1001,6 @@ var confirmInterstitialTmpl = template.Must(template.New("confirm-interstitial")
       </dl>
       <div class="actions">
         <form class="confirm-form" method="POST" action="{{.FormAction}}">
-          <input type="hidden" name="confirm" value="1">
           <button class="btn btn-primary" type="submit">{{.SubmitLabel}}</button>
         </form>
         <a class="btn btn-secondary" href="{{.BackHref}}">{{.BackLabel}}</a>

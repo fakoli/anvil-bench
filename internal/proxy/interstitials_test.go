@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -42,8 +43,12 @@ func assertInterstitialHTMLContract(t *testing.T, rr *httptest.ResponseRecorder,
 	if nosniff := rr.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
 		t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
 	}
-	if rp := rr.Header().Get("Referrer-Policy"); rp != "no-referrer" {
-		t.Fatalf("Referrer-Policy = %q, want no-referrer", rp)
+	wantRP := "no-referrer"
+	if wantStatus == http.StatusOK {
+		wantRP = "same-origin"
+	}
+	if rp := rr.Header().Get("Referrer-Policy"); rp != wantRP {
+		t.Fatalf("Referrer-Policy = %q, want %q", rp, wantRP)
 	}
 	if vary := rr.Header().Get("Vary"); !strings.Contains(strings.ToLower(vary), "accept") {
 		t.Fatalf("Vary = %q, want Accept", vary)
@@ -223,6 +228,9 @@ func TestCrossSiteSwitchAndJoinConfirmationInterstitials(t *testing.T) {
 		if !strings.Contains(body, `method="POST" action="/_anvil/switch/bob"`) {
 			t.Fatalf("switch confirmation missing safe same-origin POST form: %s", body)
 		}
+		if strings.Contains(body, `name="confirm"`) {
+			t.Fatalf("switch confirmation should not include unused hidden confirm input")
+		}
 		if !strings.Contains(body, `href="/#benches"`) || !strings.Contains(body, "Back to Benches") {
 			t.Fatalf("switch confirmation missing Back to Benches link")
 		}
@@ -337,6 +345,7 @@ func TestCrossSiteSwitchAndJoinConfirmationInterstitials(t *testing.T) {
 			sfs    string
 		}{
 			{name: "cross-site fetch metadata", origin: "https://evil.example.org", sfs: "cross-site"},
+			{name: "null origin from no-referrer rejected even with same-origin sfs", origin: "null", sfs: "same-origin"},
 			{name: "same-site sibling origin rejected on POST", origin: "https://runtime.bench.example.test", sfs: "same-site"},
 			{name: "mismatched origin with same-origin header", origin: "https://evil.example.org", sfs: "same-origin"},
 			{name: "missing both Origin and Sec-Fetch-Site", origin: "", sfs: ""},
@@ -531,6 +540,47 @@ func TestInterstitialXSSEscapingAndOpenRedirectGuards(t *testing.T) {
 		}
 		if !strings.Contains(htmlStr, `href="/#benches"`) {
 			t.Fatalf("expected unsafe BackHref to fall back to /#benches")
+		}
+	})
+
+	t.Run("safeRetryHref preserves percent-encoded delimiters and falls back safely", func(t *testing.T) {
+		tests := []struct {
+			name string
+			req  *http.Request
+			want string
+		}{
+			{
+				name: "encoded hash question percent preserved",
+				req:  httptest.NewRequest(http.MethodGet, "/files/c%23-notes%3F100%25", nil),
+				want: "/files/c%23-notes%3F100%25",
+			},
+			{
+				name: "decoded special characters re-escaped",
+				req:  &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/files/c#notes?100%"}},
+				want: "/files/c%23notes%3F100%25",
+			},
+			{
+				name: "POST falls back to benches",
+				req:  httptest.NewRequest(http.MethodPost, "/workspace", nil),
+				want: backToBenchesHref,
+			},
+			{
+				name: "anvil switch falls back to benches",
+				req:  httptest.NewRequest(http.MethodGet, "/_anvil/switch/bob", nil),
+				want: backToBenchesHref,
+			},
+			{
+				name: "anvil mine allowed",
+				req:  httptest.NewRequest(http.MethodGet, RouteMine, nil),
+				want: RouteMine,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := safeRetryHref(tc.req); got != tc.want {
+					t.Fatalf("safeRetryHref() = %q, want %q", got, tc.want)
+				}
+			})
 		}
 	})
 
@@ -729,6 +779,36 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 		}
 		if !strings.Contains(html503RR.Body.String(), `href="/workspace"`) {
 			t.Fatal("503 HTML missing safe manual retry link to /workspace")
+		}
+
+		// Browser hits 503 replay_cache_full on encoded delimiter path -> preserves %23/%3F/%25 encoding.
+		const encodedTarget = "/files/c%23-notes%3Fv%251"
+		htmlEncReq := newOriginRequest(http.MethodGet, encodedTarget)
+		htmlEncReq.Header.Set(crypto.ACAI1HeaderName, fSat.signACAI(t, aliceSub, "member", http.MethodGet, encodedTarget))
+		htmlEncReq.Header.Set("Accept", browserAccept)
+		htmlEncRR := httptest.NewRecorder()
+		pSat.ServeHTTP(htmlEncRR, htmlEncReq)
+		assertInterstitialHTMLContract(t, htmlEncRR, http.StatusServiceUnavailable)
+		if !strings.Contains(htmlEncRR.Body.String(), `href="/files/c%23-notes%3Fv%251"`) {
+			t.Fatalf("503 HTML corrupted encoded retry href; body=%s", htmlEncRR.Body.String())
+		}
+
+		// Browser hits 503 on non-GET POST -> primary action relabeled Back to Benches (not Try again).
+		post503Req := newOriginRequest(http.MethodPost, "/workspace")
+		post503Req.Header.Set(crypto.ACAI1HeaderName, fSat.signACAI(t, aliceSub, "member", http.MethodPost, "/workspace"))
+		post503Req.Header.Set("Accept", browserAccept)
+		post503RR := httptest.NewRecorder()
+		pSat.ServeHTTP(post503RR, post503Req)
+		assertInterstitialHTMLContract(t, post503RR, http.StatusServiceUnavailable)
+		post503Body := post503RR.Body.String()
+		if !strings.Contains(post503Body, `<a class="btn btn-primary" href="/#benches">Back to Benches</a>`) {
+			t.Fatalf("503 POST fallback primary button should be Back to Benches; body=%s", post503Body)
+		}
+		if !strings.Contains(post503Body, `<a class="btn btn-secondary" href="/_anvil/mine">Open my bench</a>`) {
+			t.Fatalf("503 POST fallback missing secondary Open my bench link")
+		}
+		if strings.Contains(post503Body, `>Try again<`) {
+			t.Fatalf("503 POST fallback should not label /#benches as Try again")
 		}
 
 		// API caller hits 503 replay_cache_full -> structured JSON.
