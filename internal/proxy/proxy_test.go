@@ -210,12 +210,19 @@ func newOriginRequest(method, target string) *http.Request {
 }
 
 type capturedUpstreamReq struct {
-	Host       string
-	Path       string
-	RawQuery   string
-	ACAIHeader string
-	ARIHeader  string
-	Cookie     string
+	Host            string
+	Path            string
+	RawPath         string
+	RawQuery        string
+	ACAIHeader      string
+	ARIHeader       string
+	Cookie          string
+	CFConnectingIP  string
+	XForwardedFor   string
+	XForwardedHost  string
+	XForwardedProto string
+	XRealIP         string
+	Forwarded       string
 }
 
 func startCaptureUpstream(t *testing.T, name string) (*httptest.Server, *atomic.Pointer[capturedUpstreamReq]) {
@@ -223,14 +230,21 @@ func startCaptureUpstream(t *testing.T, name string) (*httptest.Server, *atomic.
 	var last atomic.Pointer[capturedUpstreamReq]
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		last.Store(&capturedUpstreamReq{
-			Host:       r.Host,
-			Path:       r.URL.Path,
-			RawQuery:   r.URL.RawQuery,
-			ACAIHeader: r.Header.Get(crypto.ACAI1HeaderName),
-			ARIHeader:  r.Header.Get(crypto.ARI1HeaderName),
-			Cookie:     strings.Join(r.Header.Values("Cookie"), "; "),
+			Host:            r.Host,
+			Path:            r.URL.Path,
+			RawPath:         r.URL.RawPath,
+			RawQuery:        r.URL.RawQuery,
+			ACAIHeader:      r.Header.Get(crypto.ACAI1HeaderName),
+			ARIHeader:       r.Header.Get(crypto.ARI1HeaderName),
+			Cookie:          strings.Join(r.Header.Values("Cookie"), "; "),
+			CFConnectingIP:  r.Header.Get("Cf-Connecting-Ip"),
+			XForwardedFor:   r.Header.Get("X-Forwarded-For"),
+			XForwardedHost:  r.Header.Get("X-Forwarded-Host"),
+			XForwardedProto: r.Header.Get("X-Forwarded-Proto"),
+			XRealIP:         r.Header.Get("X-Real-IP"),
+			Forwarded:       r.Header.Get("Forwarded"),
 		})
-		// Attempt to poison cookies from guest upstream; proxy must strip all Set-Cookie headers.
+		// Attempt to poison cookies and Service-Worker scope from guest upstream; proxy must strip both.
 		http.SetCookie(w, &http.Cookie{
 			Name:  crypto.HRT1CookieName,
 			Value: "poisoned",
@@ -241,6 +255,8 @@ func startCaptureUpstream(t *testing.T, name string) (*httptest.Server, *atomic.
 			Value: "evil",
 			Path:  "/",
 		})
+		w.Header().Set("Service-Worker-Allowed", "/")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors *")
 		w.Header().Set("X-Upstream-Bench", name)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok:"+name)
@@ -263,9 +279,16 @@ func TestProxyOwnerRequestSignsARI1PreservesHostAndStripsHeaders(t *testing.T) {
 	}, nil)
 
 	req := newOriginRequest(http.MethodGet, "/workspace?tab=files")
+	req.Host = "BENCH.EXAMPLE.TEST" // uppercase Host must normalize to lowercase
 	req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/workspace?tab=files"))
 	req.Header.Set(crypto.ARI1HeaderName, "ari1.spoofed.signature")
 	req.Header.Set("Cookie", "theme=dark; lang=en")
+	req.Header.Set("Cf-Connecting-Ip", "203.0.113.9")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	req.Header.Set("X-Forwarded-Host", "evil.example.test")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Real-IP", "203.0.113.9")
+	req.Header.Set("Forwarded", "for=203.0.113.9;proto=https")
 
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, req)
@@ -278,6 +301,12 @@ func TestProxyOwnerRequestSignsARI1PreservesHostAndStripsHeaders(t *testing.T) {
 	}
 	if got := rr.Header().Values("Set-Cookie"); len(got) != 0 {
 		t.Fatalf("expected all upstream Set-Cookie headers stripped, got %v", got)
+	}
+	if got := rr.Header().Get("Service-Worker-Allowed"); got != "" {
+		t.Fatalf("expected Service-Worker-Allowed stripped, got %q", got)
+	}
+	if csp := rr.Header().Get("Content-Security-Policy"); csp != "default-src 'self'; frame-ancestors 'self'" {
+		t.Fatalf("CSP = %q, want frame-ancestors 'self' enforced", csp)
 	}
 
 	capReq := aliceCap.Load()
@@ -292,6 +321,9 @@ func TestProxyOwnerRequestSignsARI1PreservesHostAndStripsHeaders(t *testing.T) {
 	}
 	if capReq.Cookie != "theme=dark; lang=en" {
 		t.Fatalf("upstream Cookie = %q, want preserved sibling cookies", capReq.Cookie)
+	}
+	if capReq.CFConnectingIP != "" || capReq.XForwardedFor != "" || capReq.XForwardedHost != "" || capReq.XForwardedProto != "" || capReq.XRealIP != "" || capReq.Forwarded != "" {
+		t.Fatalf("expected client IP / forwarded headers stripped before guest forwarding, got %+v", capReq)
 	}
 	ari := f.verifyARI(t, capReq.ARIHeader, "alice")
 	if ari.Sub != aliceSub || ari.Username != "alice" || ari.Role != "member" || ari.SandboxID != "alice" {
@@ -433,6 +465,7 @@ func TestProxySwitchMineJoinAndBlockedPrefixes(t *testing.T) {
 			OwnerPrincipal: bobSub,
 			OwnerUsername:  "bob",
 			Upstream:       bobUp.URL,
+			Collaborators:  []string{aliceSub},
 		},
 	}, nil)
 
@@ -452,9 +485,29 @@ func TestProxySwitchMineJoinAndBlockedPrefixes(t *testing.T) {
 		}
 	}
 
-	// 2. GET /_anvil/switch/bob sets __Host-roam-target with required cookie attributes.
+	// 1b. Uninvited user (charlie) fails closed with 403 on /_anvil/switch/bob AND /_anvil/switch/alice (empty Collaborators!).
+	for _, targetPath := range []string{"/_anvil/switch/bob", "/_anvil/switch/alice"} {
+		uninvited := newOriginRequest(http.MethodGet, targetPath)
+		uninvited.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, targetPath))
+		uninvited.Header.Set("Sec-Fetch-Site", "same-origin")
+		uninvitedRR := httptest.NewRecorder()
+		p.ServeHTTP(uninvitedRR, uninvited)
+		if uninvitedRR.Code != http.StatusForbidden {
+			t.Fatalf("uninvited switch %s status = %d, want 403", targetPath, uninvitedRR.Code)
+		}
+		if len(uninvitedRR.Result().Cookies()) != 0 {
+			t.Fatalf("uninvited switch %s must not mint cookie", targetPath)
+		}
+	}
+	if aliceCap.Load() != nil || bobCap.Load() != nil {
+		t.Fatal("uninvited switches must trigger zero upstream calls")
+	}
+
+	// 2. Same-origin GET /_anvil/switch/bob sets __Host-roam-target with required cookie attributes
+	// and defaults single-origin return_to=/_runtime/ with frame-ancestors 'self'.
 	switchReq := newOriginRequest(http.MethodGet, "/_anvil/switch/bob")
 	switchReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/switch/bob"))
+	switchReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	switchRR := httptest.NewRecorder()
 	p.ServeHTTP(switchRR, switchReq)
 	if switchRR.Code != http.StatusOK {
@@ -471,8 +524,11 @@ func TestProxySwitchMineJoinAndBlockedPrefixes(t *testing.T) {
 	if !strings.Contains(switchRR.Body.String(), `localStorage.removeItem("pi.sign-in")`) {
 		t.Fatalf("switch handoff did not clear pi.sign-in: %s", switchRR.Body.String())
 	}
-	if !strings.Contains(switchRR.Header().Get("Content-Security-Policy"), "script-src 'nonce-") {
-		t.Fatalf("missing nonced CSP on handoff response: %q", switchRR.Header().Get("Content-Security-Policy"))
+	if !strings.Contains(switchRR.Body.String(), "/_pi-roam/sign-in/anvil-connect/?return_to=%2F_runtime%2F") {
+		t.Fatalf("switch handoff missing default single-origin return_to=/_runtime/: %s", switchRR.Body.String())
+	}
+	if csp := switchRR.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'nonce-") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("missing nonced CSP with frame-ancestors 'self' on handoff response: %q", csp)
 	}
 
 	// 3. Follow-up request carrying __Host-roam-target routes to bob, strips target cookie, mints ari1 for bob.
@@ -526,6 +582,9 @@ func TestProxySwitchMineJoinAndBlockedPrefixes(t *testing.T) {
 	if mineRR.Code != http.StatusOK {
 		t.Fatalf("mine status = %d, want 200", mineRR.Code)
 	}
+	if !strings.Contains(mineRR.Body.String(), "/_pi-roam/sign-in/anvil-connect/?return_to=%2F_runtime%2F") {
+		t.Fatalf("mine handoff missing single-origin return_to=/_runtime/: %s", mineRR.Body.String())
+	}
 	mineCookies := mineRR.Result().Cookies()
 	if len(mineCookies) != 1 || mineCookies[0].Name != crypto.HRT1CookieName || mineCookies[0].MaxAge != -1 {
 		t.Fatalf("expected __Host-roam-target clear cookie, got %+v", mineCookies)
@@ -545,20 +604,44 @@ func TestProxySwitchMineJoinAndBlockedPrefixes(t *testing.T) {
 		t.Fatalf("unexpected ari1 on own bench: %+v", ariForAlice)
 	}
 
-	// 6. GET /_anvil/join/bob/<token> sets __Host-roam-target and redirects to redeem?token=<token>.
+	// 6. Same-origin GET /_anvil/join/bob/<token> sets __Host-roam-target and redirects to redeem?token=<token>&return_to=/#active
+	// even for a newly invited 2nd collaborator (charlie) not yet in bob's Collaborators list!
 	joinReq := newOriginRequest(http.MethodGet, "/_anvil/join/bob/inv_token_99")
-	joinReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/join/bob/inv_token_99"))
+	joinReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, "/_anvil/join/bob/inv_token_99"))
+	joinReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	joinRR := httptest.NewRecorder()
 	p.ServeHTTP(joinRR, joinReq)
 	if joinRR.Code != http.StatusOK {
 		t.Fatalf("join status = %d, want 200; body=%s", joinRR.Code, joinRR.Body.String())
 	}
-	if !strings.Contains(joinRR.Body.String(), "/_pi-roam/sign-in/anvil-connect/redeem?token=inv_token_99") {
-		t.Fatalf("join response missing redeem URL: %s", joinRR.Body.String())
+	if !strings.Contains(joinRR.Body.String(), "/_pi-roam/sign-in/anvil-connect/redeem?token=inv_token_99") ||
+		!strings.Contains(joinRR.Body.String(), "return_to=%2F%23active") {
+		t.Fatalf("join response missing redeem URL or default /#active return_to: %s", joinRR.Body.String())
 	}
 	joinCookies := joinRR.Result().Cookies()
 	if len(joinCookies) != 1 || joinCookies[0].Name != crypto.HRT1CookieName {
 		t.Fatalf("expected target cookie on join, got %+v", joinCookies)
+	}
+
+	// Validated custom relative return_to is preserved; unsafe return_to falls back to /#active.
+	joinCustomTarget := "/_anvil/join/bob/inv_token_100?return_to=%2F%23benches"
+	joinCustom := newOriginRequest(http.MethodGet, joinCustomTarget)
+	joinCustom.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, joinCustomTarget))
+	joinCustom.Header.Set("Sec-Fetch-Site", "same-origin")
+	joinCustomRR := httptest.NewRecorder()
+	p.ServeHTTP(joinCustomRR, joinCustom)
+	if joinCustomRR.Code != http.StatusOK || !strings.Contains(joinCustomRR.Body.String(), "return_to=%2F%23benches") {
+		t.Fatalf("custom return_to join failed: code=%d body=%s", joinCustomRR.Code, joinCustomRR.Body.String())
+	}
+
+	joinUnsafeTarget := "/_anvil/join/bob/inv_token_101?return_to=https%3A%2F%2Fevil.example.org"
+	joinUnsafe := newOriginRequest(http.MethodGet, joinUnsafeTarget)
+	joinUnsafe.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, joinUnsafeTarget))
+	joinUnsafe.Header.Set("Sec-Fetch-Site", "same-origin")
+	joinUnsafeRR := httptest.NewRecorder()
+	p.ServeHTTP(joinUnsafeRR, joinUnsafe)
+	if joinUnsafeRR.Code != http.StatusOK || strings.Contains(joinUnsafeRR.Body.String(), "evil.example.org") || !strings.Contains(joinUnsafeRR.Body.String(), "return_to=%2F%23active") {
+		t.Fatalf("unsafe return_to must fall back to /#active: code=%d body=%s", joinUnsafeRR.Code, joinUnsafeRR.Body.String())
 	}
 }
 
@@ -779,10 +862,14 @@ func TestProxyOnDemandProvisionSocketReturns202AndBlocksCrossSite(t *testing.T) 
 	if !strings.Contains(rrHTML.Body.String(), `<meta http-equiv="refresh" content="3">`) {
 		t.Fatalf("expected auto-refresh meta in 202 HTML: %s", rrHTML.Body.String())
 	}
+	if csp := rrHTML.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("202 HTML CSP = %q, want frame-ancestors 'self'", csp)
+	}
 
-	// 2. Verified same-site GET /_anvil/mine with Accept: application/json -> 202 JSON.
+	// 2. Verified same-origin GET /_anvil/mine with Accept: application/json -> 202 JSON.
 	reqJSON := newOriginRequest(http.MethodGet, "/_anvil/mine")
 	reqJSON.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/mine"))
+	reqJSON.Header.Set("Sec-Fetch-Site", "same-origin")
 	reqJSON.Header.Set("Accept", "application/json")
 	rrJSON := httptest.NewRecorder()
 	p.ServeHTTP(rrJSON, reqJSON)
@@ -800,25 +887,74 @@ func TestProxyOnDemandProvisionSocketReturns202AndBlocksCrossSite(t *testing.T) 
 	// 3. Ungranted caller -> 404.
 	reqUngranted := newOriginRequest(http.MethodGet, "/")
 	reqUngranted.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, "/"))
+	reqUngranted.Header.Set("Sec-Fetch-Site", "same-origin")
 	rrUngranted := httptest.NewRecorder()
 	p.ServeHTTP(rrUngranted, reqUngranted)
 	if rrUngranted.Code != http.StatusNotFound {
 		t.Fatalf("ungranted status = %d, want 404", rrUngranted.Code)
 	}
 
-	// 4. Cross-site request must NEVER trigger provision.sock (returns 404).
+	// 4. Cross-site, same-site, and empty Fetch-Metadata requests must NEVER trigger provision.sock (returns 404).
 	callsBefore := provisionCalls.Load()
-	reqCross := newOriginRequest(http.MethodGet, "/")
-	reqCross.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/"))
-	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
-	rrCross := httptest.NewRecorder()
-	p.ServeHTTP(rrCross, reqCross)
-	if rrCross.Code != http.StatusNotFound {
-		t.Fatalf("cross-site unrouted status = %d, want 404", rrCross.Code)
+	for _, tc := range []struct {
+		name string
+		sfs  string
+	}{
+		{name: "cross-site", sfs: "cross-site"},
+		{name: "same-site", sfs: "same-site"},
+		{name: "empty-headers", sfs: ""},
+	} {
+		reqBlocked := newOriginRequest(http.MethodGet, "/")
+		reqBlocked.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/"))
+		if tc.sfs != "" {
+			reqBlocked.Header.Set("Sec-Fetch-Site", tc.sfs)
+		}
+		rrBlocked := httptest.NewRecorder()
+		p.ServeHTTP(rrBlocked, reqBlocked)
+		if rrBlocked.Code != http.StatusNotFound {
+			t.Fatalf("%s unrouted status = %d, want 404", tc.name, rrBlocked.Code)
+		}
 	}
 	if provisionCalls.Load() != callsBefore {
-		t.Fatalf("cross-site request unexpectedly triggered provision.sock")
+		t.Fatalf("cross-site/same-site/empty-metadata request unexpectedly triggered provision.sock")
 	}
+
+	// 5. When EnsureBench returns "ready" after updating routes.json, Proxy immediately calls
+	// ReloadRoutes() and serves 200 OK instead of stale 404/202!
+	aliceUp, _ := startCaptureUpstream(t, "alice")
+	readyRoutesPath := filepath.Join(t.TempDir(), "routes.json")
+	writeRoutesJSON(t, readyRoutesPath, []Route{})
+
+	pReady := f.newProxy(t, nil, func(cfg *Config) {
+		cfg.RoutesPath = readyRoutesPath
+		cfg.Provisioner = provisionerFunc(func(_ context.Context, sub string) (ProvisionResponse, error) {
+			if sub == aliceSub {
+				writeRoutesJSON(t, readyRoutesPath, []Route{{
+					SandboxID:      "alice",
+					OwnerPrincipal: aliceSub,
+					OwnerUsername:  "alice",
+					Upstream:       aliceUp.URL,
+				}})
+				return ProvisionResponse{Status: "ready"}, nil
+			}
+			return ProvisionResponse{Status: "ungranted"}, nil
+		})
+	})
+
+	readyReq := newOriginRequest(http.MethodGet, "/_runtime/")
+	readyReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/"))
+	readyReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	readyRR := httptest.NewRecorder()
+	pReady.ServeHTTP(readyRR, readyReq)
+	if readyRR.Code != http.StatusOK || readyRR.Body.String() != "ok:alice" {
+		t.Fatalf("EnsureBench ready reload status=%d body=%q, want 200 ok:alice", readyRR.Code, readyRR.Body.String())
+	}
+}
+
+type provisionerFunc func(ctx context.Context, sub string) (ProvisionResponse, error)
+
+func (fn provisionerFunc) EnsureBench(ctx context.Context, sub string) (ProvisionResponse, error) {
+	return fn(ctx, sub)
 }
 
 func startMockWSUpstream(t *testing.T, expectedSandboxID string, f *testFixture) (*httptest.Server, *atomic.Pointer[capturedUpstreamReq]) {
@@ -1164,38 +1300,94 @@ func TestProxyReloadRoutesCustomWSPrefixAndEdgeCases(t *testing.T) {
 		t.Fatal("isAllowedWebSocketPath must fail closed on empty or root prefix")
 	}
 
-	// Regression F2: collaborator-restricted bench rejects uninvited /_anvil/join with 403 and no Set-Cookie,
-	// while permitting allowlisted collaborators consistently through both /_anvil/join and /redeem.
+	// Regression AB-002: authorizeRoute fails closed when Collaborators is empty OR populated
+	// for uninvited switches and direct runtime requests (zero upstream calls), while permitting
+	// sequential 1st, 2nd, Nth invited collaborators to reach /_anvil/join/ and the guest's redeem handler.
+	bobEmptyUp, bobEmptyCap := startCaptureUpstream(t, "bob-empty")
 	restrictedProxy := f.newProxy(t, []Route{
 		{
 			SandboxID:      "bob",
 			OwnerPrincipal: bobSub,
 			OwnerUsername:  "bob",
-			Upstream:       bobUp.URL,
-			Collaborators:  []string{aliceSub},
+			Upstream:       bobEmptyUp.URL,
 		},
 	}, nil)
 
-	uninvitedJoin := newOriginRequest(http.MethodGet, "/_anvil/join/bob/inv_tok_1")
-	uninvitedJoin.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, "/_anvil/join/bob/inv_tok_1"))
-	uninvitedRR := httptest.NewRecorder()
-	restrictedProxy.ServeHTTP(uninvitedRR, uninvitedJoin)
-	if uninvitedRR.Code != http.StatusForbidden {
-		t.Fatalf("uninvited join on collaborator-restricted bench status = %d, want 403", uninvitedRR.Code)
+	// Uninvited switch fails closed 403 even with empty Collaborators.
+	uninvitedSwitch := newOriginRequest(http.MethodGet, "/_anvil/switch/bob")
+	uninvitedSwitch.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/switch/bob"))
+	uninvitedSwitch.Header.Set("Sec-Fetch-Site", "same-origin")
+	uninvitedSwitchRR := httptest.NewRecorder()
+	restrictedProxy.ServeHTTP(uninvitedSwitchRR, uninvitedSwitch)
+	if uninvitedSwitchRR.Code != http.StatusForbidden {
+		t.Fatalf("uninvited switch with empty Collaborators status = %d, want 403", uninvitedSwitchRR.Code)
 	}
-	if got := uninvitedRR.Header().Values("Set-Cookie"); len(got) != 0 {
-		t.Fatalf("uninvited join must not mint Set-Cookie, got %v", got)
+	if len(uninvitedSwitchRR.Result().Cookies()) != 0 {
+		t.Fatalf("uninvited switch must not mint Set-Cookie")
 	}
 
-	invitedJoin := newOriginRequest(http.MethodGet, "/_anvil/join/bob/inv_tok_1")
-	invitedJoin.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/join/bob/inv_tok_1"))
-	invitedRR := httptest.NewRecorder()
-	restrictedProxy.ServeHTTP(invitedRR, invitedJoin)
-	if invitedRR.Code != http.StatusOK {
-		t.Fatalf("allowlisted collaborator join status = %d, want 200", invitedRR.Code)
-	}
-	if len(invitedRR.Result().Cookies()) != 1 {
-		t.Fatalf("allowlisted collaborator join expected 1 target cookie, got %d", len(invitedRR.Result().Cookies()))
+	// Sequential 1st (alice), 2nd (charlie), 3rd (operator) invited collaborators can redeem via /_anvil/join + /redeem,
+	// while direct runtime requests before collaborator admission fail closed 403 with zero upstream calls!
+	for idx, invitee := range []string{aliceSub, charlieSub, operatorSub} {
+		tok := fmt.Sprintf("inv_seq_%d", idx+1)
+		joinPath := "/_anvil/join/bob/" + tok
+		joinReq := newOriginRequest(http.MethodGet, joinPath)
+		joinReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, invitee, "member", http.MethodGet, joinPath))
+		joinReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		joinRR := httptest.NewRecorder()
+		restrictedProxy.ServeHTTP(joinRR, joinReq)
+		if joinRR.Code != http.StatusOK {
+			t.Fatalf("sequential invitee %d join status = %d, want 200; body=%s", idx+1, joinRR.Code, joinRR.Body.String())
+		}
+		cookies := joinRR.Result().Cookies()
+		if len(cookies) != 1 || cookies[0].Name != crypto.HRT1CookieName {
+			t.Fatalf("sequential invitee %d join expected 1 target cookie, got %+v", idx+1, cookies)
+		}
+
+		// Direct runtime request carrying the target cookie is STILL blocked 403 before redemption!
+		bobEmptyCap.Store(nil)
+		directRT := newOriginRequest(http.MethodGet, "/_runtime/")
+		directRT.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, invitee, "member", http.MethodGet, "/_runtime/"))
+		directRT.Header.Set("Cookie", cookies[0].Name+"="+cookies[0].Value)
+		directRR := httptest.NewRecorder()
+		restrictedProxy.ServeHTTP(directRR, directRT)
+		if directRR.Code != http.StatusForbidden {
+			t.Fatalf("unadmitted invitee %d direct /_runtime/ status = %d, want 403", idx+1, directRR.Code)
+		}
+		if bobEmptyCap.Load() != nil {
+			t.Fatalf("unadmitted invitee %d direct /_runtime/ reached upstream", idx+1)
+		}
+
+		// Redeem path reaches the guest's anvil.connect invite redemption handler!
+		redeemTarget := "/_pi-roam/sign-in/anvil-connect/redeem?token=" + tok
+		redeemReq := newOriginRequest(http.MethodGet, redeemTarget)
+		redeemReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, invitee, "member", http.MethodGet, redeemTarget))
+		redeemReq.Header.Set("Cookie", cookies[0].Name+"="+cookies[0].Value)
+		redeemRR := httptest.NewRecorder()
+		restrictedProxy.ServeHTTP(redeemRR, redeemReq)
+		if redeemRR.Code != http.StatusOK {
+			t.Fatalf("sequential invitee %d redeem status = %d, want 200; body=%s", idx+1, redeemRR.Code, redeemRR.Body.String())
+		}
+		if bobEmptyCap.Load() == nil {
+			t.Fatalf("sequential invitee %d redeem did not reach upstream", idx+1)
+		}
+
+		// Simulate guest adding invitee to Collaborators in routes.json before the next invitee joins!
+		collabs := make([]string, 0, idx+1)
+		for j := 0; j <= idx; j++ {
+			collabs = append(collabs, []string{aliceSub, charlieSub, operatorSub}[j])
+		}
+		nextTable, err := NewRouteTable([]Route{{
+			SandboxID:      "bob",
+			OwnerPrincipal: bobSub,
+			OwnerUsername:  "bob",
+			Upstream:       bobEmptyUp.URL,
+			Collaborators:  collabs,
+		}})
+		if err != nil {
+			t.Fatalf("NewRouteTable sequential update: %v", err)
+		}
+		restrictedProxy.SetRoutes(nextTable)
 	}
 
 	// Regression F3: BySandboxID and ByOwner return isolated shallow copies (cloning Collaborators).
@@ -1358,4 +1550,368 @@ func TestProxyReloadRoutesCustomWSPrefixAndEdgeCases(t *testing.T) {
 	if wH2C.Code != http.StatusForbidden {
 		t.Fatalf("Upgrade: h2c status = %d, want 403", wH2C.Code)
 	}
+}
+
+func TestProxyReplayScopeQuotaExceeded429(t *testing.T) {
+	f := newTestFixture(t, 128)
+	// Replace verifier with a scoped replay cache: global capacity 10, per-subject limit 2.
+	scopedVerifier, err := crypto.NewACAI1Verifier(crypto.ACAI1VerifierConfig{
+		Secret:      f.acaiSecret,
+		KID:         testKID,
+		Resource:    testResource,
+		Host:        testPublicHost,
+		ReplayCache: crypto.NewScopedReplayCache(10, 2, f.currentNow),
+		Now:         f.currentNow,
+	})
+	if err != nil {
+		t.Fatalf("NewACAI1Verifier(scoped): %v", err)
+	}
+	f.acaiVerifier = scopedVerifier
+
+	aliceUp, _ := startCaptureUpstream(t, "alice")
+	bobUp, _ := startCaptureUpstream(t, "bob")
+	p := f.newProxy(t, []Route{
+		{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: aliceUp.URL},
+		{SandboxID: "bob", OwnerPrincipal: bobSub, OwnerUsername: "bob", Upstream: bobUp.URL},
+	}, nil)
+
+	// Alice uses 2 live JTI slots -> both succeed.
+	for i := 1; i <= 2; i++ {
+		target := fmt.Sprintf("/_runtime/req-%d", i)
+		req := newOriginRequest(http.MethodGet, target)
+		req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, target))
+		rr := httptest.NewRecorder()
+		p.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("alice request %d status = %d, want 200", i, rr.Code)
+		}
+	}
+
+	// Alice's 3rd distinct JTI hits ErrReplayScopeQuotaExceeded -> HTTP 429 + Retry-After: 5.
+	req3 := newOriginRequest(http.MethodGet, "/_runtime/req-3")
+	req3.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/req-3"))
+	rr3 := httptest.NewRecorder()
+	p.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice quota-exceeded status = %d, want 429; body=%s", rr3.Code, rr3.Body.String())
+	}
+	if ra := rr3.Header().Get("Retry-After"); ra != "5" {
+		t.Fatalf("429 Retry-After = %q, want 5", ra)
+	}
+	var errPayload map[string]string
+	if err := json.Unmarshal(rr3.Body.Bytes(), &errPayload); err != nil {
+		t.Fatalf("decode 429 JSON: %v", err)
+	}
+	if errPayload["error"] != "replay_quota_exceeded" {
+		t.Fatalf("429 error code = %q, want replay_quota_exceeded", errPayload["error"])
+	}
+
+	// Bob remains completely unaffected (200 OK).
+	bobReq := newOriginRequest(http.MethodGet, "/_runtime/")
+	bobReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, bobSub, "member", http.MethodGet, "/_runtime/"))
+	bobRR := httptest.NewRecorder()
+	p.ServeHTTP(bobRR, bobReq)
+	if bobRR.Code != http.StatusOK {
+		t.Fatalf("bob unaffected request status = %d, want 200", bobRR.Code)
+	}
+}
+
+func TestProxySingleOriginRuntimePrefixStrippingAndHeaders(t *testing.T) {
+	f := newTestFixture(t, 128)
+	aliceUp, aliceCap := startCaptureUpstream(t, "alice")
+
+	// Also test an upstream that sends NO Content-Security-Policy header so proxy sets frame-ancestors 'self'.
+	var noCSPLast atomic.Pointer[capturedUpstreamReq]
+	noCSPUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noCSPLast.Store(&capturedUpstreamReq{Path: r.URL.Path, RawQuery: r.URL.RawQuery})
+		w.Header().Set("Service-Worker-Allowed", "/")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok:nocsp")
+	}))
+	t.Cleanup(noCSPUp.Close)
+
+	p := f.newProxy(t, []Route{
+		{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: aliceUp.URL},
+		{SandboxID: "bob", OwnerPrincipal: bobSub, OwnerUsername: "bob", Upstream: noCSPUp.URL},
+	}, nil)
+
+	cases := []struct {
+		name      string
+		inbound   string
+		wantPath  string
+		wantQuery string
+	}{
+		{name: "bare /_runtime", inbound: "/_runtime", wantPath: "/", wantQuery: ""},
+		{name: "slash /_runtime/", inbound: "/_runtime/", wantPath: "/", wantQuery: ""},
+		{name: "nested /_runtime/<rest> with query", inbound: "/_runtime/workspace/app.js?v=2", wantPath: "/workspace/app.js", wantQuery: "v=2"},
+		{name: "boundary /_runtime-other kept unstripped", inbound: "/_runtime-other/x", wantPath: "/_runtime-other/x", wantQuery: ""},
+		{name: "sign-in /_pi-roam kept unstripped", inbound: "/_pi-roam/sign-in/anvil-connect/", wantPath: "/_pi-roam/sign-in/anvil-connect/", wantQuery: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			aliceCap.Store(nil)
+			req := newOriginRequest(http.MethodGet, tc.inbound)
+			// acai1 MUST verify against the UNMODIFIED inbound target!
+			req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, tc.inbound))
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+			}
+			seen := aliceCap.Load()
+			if seen == nil {
+				t.Fatal("upstream did not receive request")
+			}
+			if seen.Path != tc.wantPath || seen.RawQuery != tc.wantQuery {
+				t.Fatalf("upstream got path=%q query=%q, want path=%q query=%q", seen.Path, seen.RawQuery, tc.wantPath, tc.wantQuery)
+			}
+			if rr.Header().Get("Service-Worker-Allowed") != "" {
+				t.Fatal("Service-Worker-Allowed was not stripped")
+			}
+			if !strings.Contains(rr.Header().Get("Content-Security-Policy"), "frame-ancestors 'self'") {
+				t.Fatalf("CSP missing frame-ancestors 'self': %q", rr.Header().Get("Content-Security-Policy"))
+			}
+		})
+	}
+
+	// Verify acai1 signed for stripped target ("/") fails closed when inbound is "/_runtime/"!
+	badTargetReq := newOriginRequest(http.MethodGet, "/_runtime/")
+	badTargetReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/"))
+	badTargetRR := httptest.NewRecorder()
+	p.ServeHTTP(badTargetRR, badTargetReq)
+	if badTargetRR.Code != http.StatusUnauthorized {
+		t.Fatalf("acai1 signed for stripped target status = %d, want 401", badTargetRR.Code)
+	}
+
+	// Blocked prefixes nested beneath /_runtime are still blocked with 403.
+	for _, nestedBlocked := range []string{"/_runtime/_pi-roam/invite/tok", "/_runtime/_p4/legacy"} {
+		req := newOriginRequest(http.MethodGet, nestedBlocked)
+		req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, nestedBlocked))
+		rr := httptest.NewRecorder()
+		p.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("nested blocked %q status = %d, want 403", nestedBlocked, rr.Code)
+		}
+	}
+
+	// Upstream with no CSP header gets Content-Security-Policy: frame-ancestors 'self'.
+	bobReq := newOriginRequest(http.MethodGet, "/_runtime/status")
+	bobReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, bobSub, "member", http.MethodGet, "/_runtime/status"))
+	bobRR := httptest.NewRecorder()
+	p.ServeHTTP(bobRR, bobReq)
+	if bobRR.Code != http.StatusOK {
+		t.Fatalf("bob status = %d, want 200", bobRR.Code)
+	}
+	if csp := bobRR.Header().Get("Content-Security-Policy"); csp != "frame-ancestors 'self'" {
+		t.Fatalf("CSP = %q, want frame-ancestors 'self'", csp)
+	}
+	if bobRR.Header().Get("Service-Worker-Allowed") != "" {
+		t.Fatal("Service-Worker-Allowed not stripped on no-CSP upstream")
+	}
+}
+
+func TestProxyHealthzLoopbackOnly(t *testing.T) {
+	f := newTestFixture(t, 128)
+	p := f.newProxy(t, []Route{}, nil)
+
+	// 1. Loopback IPv4 and IPv6 succeed without acai1 and with loopback Host.
+	for _, addr := range []string{"127.0.0.1:41234", "[::1]:41234"} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = "127.0.0.1:18470"
+		req.RemoteAddr = addr
+		rr := httptest.NewRecorder()
+		p.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("healthz from %s status = %d, want 200; body=%s", addr, rr.Code, rr.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil || body["status"] != "ok" {
+			t.Fatalf("healthz body = %q, want {\"status\":\"ok\"}", rr.Body.String())
+		}
+	}
+
+	// 2. Non-loopback RemoteAddr fails closed with 403.
+	for _, addr := range []string{"192.0.2.1:1234", "10.0.0.5:443", ""} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = testPublicHost
+		req.RemoteAddr = addr
+		rr := httptest.NewRecorder()
+		p.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("healthz from non-loopback %q status = %d, want 403", addr, rr.Code)
+		}
+	}
+
+	// 3. Non-GET on loopback returns 405.
+	postReq := httptest.NewRequest(http.MethodPost, "/healthz", nil)
+	postReq.Host = "127.0.0.1:18470"
+	postReq.RemoteAddr = "127.0.0.1:41234"
+	postRR := httptest.NewRecorder()
+	p.ServeHTTP(postRR, postReq)
+	if postRR.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /healthz status = %d, want 405", postRR.Code)
+	}
+}
+
+func TestProxyWebSocketIdleTimeoutAndNon101Bounds(t *testing.T) {
+	t.Run("rolling WSIdleTimeout keeps active tunnels alive and closes idle tunnels", func(t *testing.T) {
+		f := newTestFixture(t, 128)
+		aliceWSUp, _ := startMockWSUpstream(t, "alice", f)
+
+		p := f.newProxy(t, []Route{
+			{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: aliceWSUp.URL},
+		}, func(cfg *Config) {
+			cfg.WSIdleTimeout = 150 * time.Millisecond
+		})
+		proxySrv := httptest.NewServer(p)
+		t.Cleanup(proxySrv.Close)
+		proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
+
+		conn, br, resp := dialProxyWebSocket(t, proxyAddr, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+		defer func() { _ = conn.Close() }()
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("WS status = %d, want 101", resp.StatusCode)
+		}
+
+		// Keep sending frames every 50ms for 250ms (exceeding 150ms timeout) -> tunnel MUST stay open!
+		for i := 0; i < 5; i++ {
+			time.Sleep(50 * time.Millisecond)
+			msg := fmt.Sprintf("keepalive-%d", i)
+			if _, err := io.WriteString(conn, msg+"\n"); err != nil {
+				t.Fatalf("write keepalive %d failed: %v", i, err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			line, err := br.ReadString('\n')
+			if err != nil || line != "echo:alice:"+msg+"\n" {
+				t.Fatalf("keepalive %d echo = %q err=%v", i, line, err)
+			}
+		}
+
+		// Now go idle -> tunnel MUST close promptly after ~150ms idle timeout.
+		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if _, err := br.ReadString('\n'); err == nil {
+			t.Fatal("expected idle WebSocket tunnel to close after WSIdleTimeout")
+		}
+		deadline := time.Now().Add(1 * time.Second)
+		for p.ActiveWebSockets() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := p.ActiveWebSockets(); got != 0 {
+			t.Fatalf("ActiveWebSockets after idle close = %d, want 0", got)
+		}
+	})
+
+	t.Run("non-101 WS upgrade response caps body at 64 KiB and strips hop-by-hop headers", func(t *testing.T) {
+		f := newTestFixture(t, 128)
+		bigBody := bytes.Repeat([]byte("A"), 128*1024)
+
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = rawLn.Close() })
+		go func() {
+			for {
+				c, err := rawLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = http.ReadRequest(bufio.NewReader(conn))
+					_, _ = fmt.Fprintf(conn,
+						"HTTP/1.1 403 Forbidden\r\n"+
+							"Content-Type: text/plain\r\n"+
+							"Connection: Keep-Alive, X-Secret-Hop\r\n"+
+							"Keep-Alive: timeout=99\r\n"+
+							"Upgrade: websocket\r\n"+
+							"X-Secret-Hop: drop-me\r\n"+
+							"X-Safe-Header: keep-me\r\n"+
+							"Set-Cookie: evil=1; Path=/\r\n"+
+							"Service-Worker-Allowed: /\r\n"+
+							"Content-Length: %d\r\n"+
+							"\r\n", len(bigBody))
+					_, _ = conn.Write(bigBody)
+				}(c)
+			}
+		}()
+
+		p := f.newProxy(t, []Route{
+			{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: "http://" + rawLn.Addr().String()},
+		}, nil)
+		proxySrv := httptest.NewServer(p)
+		t.Cleanup(proxySrv.Close)
+		proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
+
+		conn, _, resp := dialProxyWebSocket(t, proxyAddr, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+		defer func() { _ = conn.Close() }()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("non-101 status = %d, want 403", resp.StatusCode)
+		}
+		gotBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read non-101 body: %v", err)
+		}
+		if int64(len(gotBody)) != maxWSNon101BodyBytes {
+			t.Fatalf("non-101 body len = %d, want capped %d", len(gotBody), maxWSNon101BodyBytes)
+		}
+		for _, stripped := range []string{"Keep-Alive", "Upgrade", "X-Secret-Hop", "Set-Cookie", "Service-Worker-Allowed"} {
+			if v := resp.Header.Get(stripped); v != "" {
+				t.Fatalf("expected header %s stripped on non-101 reply, got %q", stripped, v)
+			}
+		}
+		if got := resp.Header.Get("X-Safe-Header"); got != "keep-me" {
+			t.Fatalf("X-Safe-Header = %q, want keep-me", got)
+		}
+		if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'self'") {
+			t.Fatalf("non-101 CSP missing frame-ancestors 'self': %q", resp.Header.Get("Content-Security-Policy"))
+		}
+	})
+
+	t.Run("stalled non-101 WS upgrade body terminates on read deadline", func(t *testing.T) {
+		f := newTestFixture(t, 128)
+		release := make(chan struct{})
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() {
+			close(release)
+			_ = rawLn.Close()
+		})
+		go func() {
+			for {
+				c, err := rawLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = http.ReadRequest(bufio.NewReader(conn))
+					_, _ = io.WriteString(conn, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4096\r\n\r\npartial")
+					<-release
+				}(c)
+			}
+		}()
+
+		p := f.newProxy(t, []Route{
+			{SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: "http://" + rawLn.Addr().String()},
+		}, func(cfg *Config) {
+			cfg.DialTimeout = 150 * time.Millisecond
+		})
+		proxySrv := httptest.NewServer(p)
+		t.Cleanup(proxySrv.Close)
+		proxyAddr := strings.TrimPrefix(proxySrv.URL, "http://")
+
+		start := time.Now()
+		conn, _, resp := dialProxyWebSocket(t, proxyAddr, "/chord", f.signACAI(t, aliceSub, "member", http.MethodGet, "/chord"), "")
+		defer func() { _ = conn.Close() }()
+		elapsed := time.Since(start)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("stalled non-101 status = %d, want 502", resp.StatusCode)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("stalled non-101 took %v, expected bounded read deadline abort", elapsed)
+		}
+	})
 }

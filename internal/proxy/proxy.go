@@ -58,6 +58,18 @@ const (
 	// RouteJoinPrefix sets __Host-roam-target and redirects into the runtime invite redeem flow.
 	RouteJoinPrefix = "/_anvil/join/"
 
+	// RuntimePrefix is the single-origin runtime path prefix stripped before forwarding HTTP upstream.
+	RuntimePrefix = "/_runtime"
+
+	// DefaultRuntimeReturnPath is the default in-iframe return_to path for /_anvil/switch and /_anvil/mine.
+	DefaultRuntimeReturnPath = "/_runtime/"
+
+	// DefaultJoinReturnPath is the default top-level return_to path for /_anvil/join.
+	DefaultJoinReturnPath = "/#active"
+
+	// RouteHealthz is the loopback-only liveness probe path served ahead of acai1 auth.
+	RouteHealthz = "/healthz"
+
 	// DefaultTargetCookieTTL is the default lifetime for __Host-roam-target cookies
 	// (always capped by the verified acai1 session_exp).
 	DefaultTargetCookieTTL = 12 * time.Hour
@@ -71,11 +83,15 @@ const (
 	// DefaultDialTimeout is the default TCP dial timeout to loopback bench upstreams.
 	DefaultDialTimeout = 5 * time.Second
 
+	// DefaultWSIdleTimeout is the default rolling idle timeout for hijacked WebSocket relays.
+	DefaultWSIdleTimeout = 5 * time.Minute
+
 	// RoutesSchemaVersion is the canonical schema identifier for routes.json.
 	RoutesSchemaVersion = "anvil-bench-routes/v1"
 
 	maxRoutesFileBytes        int64 = 1 << 20 // 1 MiB
 	maxProvisionResponseBytes int64 = 16 * 1024
+	maxWSNon101BodyBytes      int64 = 64 * 1024
 )
 
 var (
@@ -511,6 +527,72 @@ func (t *tunnelCloser) Close() error {
 	return err
 }
 
+type cancelCloser struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelCloser) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return nil
+}
+
+type wsIdleWatcher struct {
+	timeout time.Duration
+	onIdle  func()
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+}
+
+func newWSIdleWatcher(timeout time.Duration, onIdle func()) *wsIdleWatcher {
+	w := &wsIdleWatcher{
+		timeout: timeout,
+		onIdle:  onIdle,
+	}
+	if timeout > 0 && onIdle != nil {
+		w.timer = time.AfterFunc(timeout, onIdle)
+	}
+	return w
+}
+
+func (w *wsIdleWatcher) touch() {
+	if w == nil || w.timeout <= 0 {
+		return
+	}
+	w.mu.Lock()
+	if !w.stopped && w.timer != nil {
+		w.timer.Reset(w.timeout)
+	}
+	w.mu.Unlock()
+}
+
+func (w *wsIdleWatcher) stop() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+}
+
+type idleActivityReader struct {
+	r     io.Reader
+	touch func()
+}
+
+func (ir *idleActivityReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 && ir.touch != nil {
+		ir.touch()
+	}
+	return n, err
+}
+
 type activeRevocation struct {
 	sub       string
 	sandboxID string
@@ -632,12 +714,14 @@ type Config struct {
 	ProvisionTimeout    time.Duration
 
 	Store             *db.Store
+	RevocationStore   *db.RevocationStore
 	RevocationChecker func(ctx context.Context, sub, sandboxID string) (revoked bool, reason string)
 	UsernameLookup    func(ctx context.Context, sub string) string
 
 	Now               func() time.Time
 	UpstreamTransport *http.Transport
 	DialTimeout       time.Duration
+	WSIdleTimeout     time.Duration
 	Logger            *slog.Logger
 }
 
@@ -665,16 +749,19 @@ type Proxy struct {
 	provisioner ProvisionerClient
 
 	store             *db.Store
+	revStore          *db.RevocationStore
 	revocations       revocationTable
 	revocationChecker func(ctx context.Context, sub, sandboxID string) (bool, string)
 	usernameLookup    func(ctx context.Context, sub string) string
 
-	conns *ConnRegistry
+	conns       *ConnRegistry
+	httpStreams *ConnRegistry
 
-	now         func() time.Time
-	transport   *http.Transport
-	dialTimeout time.Duration
-	logger      *slog.Logger
+	now           func() time.Time
+	transport     *http.Transport
+	dialTimeout   time.Duration
+	wsIdleTimeout time.Duration
+	logger        *slog.Logger
 }
 
 // New constructs a validated Proxy handler. Missing cryptographic primitives or
@@ -747,6 +834,11 @@ func New(cfg Config) (*Proxy, error) {
 		dialTimeout = DefaultDialTimeout
 	}
 
+	wsIdleTimeout := cfg.WSIdleTimeout
+	if wsIdleTimeout <= 0 {
+		wsIdleTimeout = DefaultWSIdleTimeout
+	}
+
 	transport := cfg.UpstreamTransport
 	if transport == nil {
 		transport = &http.Transport{
@@ -790,12 +882,15 @@ func New(cfg Config) (*Proxy, error) {
 		routes:            cfg.Routes,
 		provisioner:       provisioner,
 		store:             cfg.Store,
+		revStore:          cfg.RevocationStore,
 		revocationChecker: cfg.RevocationChecker,
 		usernameLookup:    cfg.UsernameLookup,
 		conns:             NewConnRegistry(),
+		httpStreams:       NewConnRegistry(),
 		now:               nowFn,
 		transport:         transport,
 		dialTimeout:       dialTimeout,
+		wsIdleTimeout:     wsIdleTimeout,
 		logger:            logger,
 	}
 
@@ -805,7 +900,11 @@ func New(cfg Config) (*Proxy, error) {
 		_ = p.ReloadRoutes()
 	}
 
-	if p.store != nil {
+	if p.revStore != nil {
+		if err := p.LoadRevocationStore(context.Background(), p.revStore); err != nil {
+			return nil, fmt.Errorf("load persisted revocations: %w", err)
+		}
+	} else if p.store != nil {
 		if err := p.LoadRevocations(context.Background(), p.store); err != nil {
 			return nil, fmt.Errorf("load persisted revocations: %w", err)
 		}
@@ -866,25 +965,34 @@ func (p *Proxy) TrackConn(sub, sandboxID string, conn io.Closer) func() {
 	return p.conns.TrackConn(sub, sandboxID, conn)
 }
 
-// RevokeBySub immediately closes all live WebSocket connections belonging to sub
-// without closing unrelated sockets.
+// RevokeBySub immediately closes all live WebSocket connections and cancels
+// active HTTP streams belonging to sub without affecting unrelated tenants.
 func (p *Proxy) RevokeBySub(sub string) int {
-	return p.conns.RevokeBySub(sub)
+	return p.conns.RevokeBySub(sub) + p.httpStreams.RevokeBySub(sub)
 }
 
-// RevokeBySandbox immediately closes all live WebSocket connections targeting
-// sandboxID without closing unrelated sockets.
+// RevokeBySandbox immediately closes all live WebSocket connections and cancels
+// active HTTP streams targeting sandboxID without affecting unrelated tenants.
 func (p *Proxy) RevokeBySandbox(sandboxID string) int {
-	return p.conns.RevokeBySandbox(sandboxID)
+	return p.conns.RevokeBySandbox(sandboxID) + p.httpStreams.RevokeBySandbox(sandboxID)
 }
 
 // Revoke records an in-memory TTL revocation for (sub, sandboxID) and immediately
-// closes matching active WebSocket connections.
+// closes matching active WebSocket connections and cancels matching active HTTP streams.
 func (p *Proxy) Revoke(sub, sandboxID string, ttl time.Duration, reason string) int {
 	if ttl > 0 && (sub != "" || sandboxID != "") {
 		p.revocations.add(sub, sandboxID, p.now().UTC().Add(ttl), reason)
 	}
-	return p.conns.RevokeMatching(sub, sandboxID)
+	return p.conns.RevokeMatching(sub, sandboxID) + p.httpStreams.RevokeMatching(sub, sandboxID)
+}
+
+// revokeUntil records an in-memory revocation until expiresAt (when in the future)
+// and immediately closes matching live WebSockets and active HTTP streams.
+func (p *Proxy) revokeUntil(sub, sandboxID string, expiresAt time.Time, reason string) int {
+	if expiresAt.UTC().After(p.now().UTC()) && (sub != "" || sandboxID != "") {
+		p.revocations.add(sub, sandboxID, expiresAt, reason)
+	}
+	return p.conns.RevokeMatching(sub, sandboxID) + p.httpStreams.RevokeMatching(sub, sandboxID)
 }
 
 // AddRevocation registers an in-memory revocation cutoff until expiresAt.
@@ -895,6 +1003,20 @@ func (p *Proxy) AddRevocation(sub, sandboxID string, expiresAt time.Time, reason
 // LoadRevocations replaces the in-memory revocation table with all unexpired
 // revocations persisted in SQLite.
 func (p *Proxy) LoadRevocations(ctx context.Context, store *db.Store) error {
+	if store == nil {
+		return nil
+	}
+	revs, err := store.ListActiveRevocations(ctx, p.now().UTC())
+	if err != nil {
+		return err
+	}
+	p.revocations.replaceFromDB(revs)
+	return nil
+}
+
+// LoadRevocationStore replaces the in-memory revocation table with all unexpired
+// revocations persisted in bench-proxy's standalone FK-free revocations.db store.
+func (p *Proxy) LoadRevocationStore(ctx context.Context, store *db.RevocationStore) error {
 	if store == nil {
 		return nil
 	}
@@ -933,20 +1055,29 @@ func (p *Proxy) CloseActiveWebSockets() int {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	errW := wrapNegotiatingWriter(w, r)
 
-	// 1. Require exact public Host match before touching the replay cache.
-	if r.Host != p.publicHost {
-		writeProxyError(errW, http.StatusUnauthorized, "invalid_host", "request host does not match configured public host")
-		return
-	}
-
-	// 2. Validate canonical safe request target (reject //, \, \0, traversal encodings, non-origin-form).
+	// 0. Validate canonical safe request target first, then handle loopback-only
+	// GET /healthz ahead of public Host and acai1 identity checks.
 	rawTarget := extractRawRequestTarget(r)
 	if err := validateRequestTarget(rawTarget); err != nil {
 		writeProxyError(errW, http.StatusBadRequest, "invalid_target", "unsafe request target")
 		return
 	}
 
-	// 3. Require exactly one X-Anvil-Connect-Identity header and verify acai1.
+	if r.URL.Path == RouteHealthz {
+		p.handleHealthz(w, r)
+		return
+	}
+
+	// 1. Normalize Host to lowercase and require exact public Host match before
+	// touching the replay cache.
+	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+	if reqHost != p.publicHost {
+		writeProxyError(errW, http.StatusUnauthorized, "invalid_host", "request host does not match configured public host")
+		return
+	}
+
+	// 2. Require exactly one X-Anvil-Connect-Identity header and verify acai1
+	// over the unmodified inbound request target (before any /_runtime stripping).
 	acaiValues := r.Header.Values(crypto.ACAI1HeaderName)
 	if len(acaiValues) != 1 {
 		writeProxyError(errW, http.StatusUnauthorized, "missing_identity", "missing or duplicate connect identity header")
@@ -955,7 +1086,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	claims, err := p.acaiVerifier.Verify(acaiValues[0], crypto.ACAI1VerifyRequest{
 		Resource:     p.resourceID,
-		Host:         r.Host,
+		Host:         reqHost,
 		Method:       r.Method,
 		TargetSHA256: crypto.TargetSHA256(rawTarget),
 	})
@@ -974,23 +1105,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Unconditionally strip acai1 and any caller-supplied ari1 header.
+	// 3. Unconditionally strip acai1 and any caller-supplied ari1 header.
 	r.Header.Del(crypto.ACAI1HeaderName)
 	r.Header.Del(crypto.ARI1HeaderName)
 
-	// 5. Enforce global sub revocations immediately after identity verification.
+	// 4. Enforce global sub revocations immediately after identity verification.
 	if p.IsRevoked(r.Context(), claims.Sub, "") {
 		writeProxyError(errW, http.StatusForbidden, "revoked", "session has been revoked")
 		return
 	}
 
-	// 6. Block direct unrelayed invite and legacy prefixes unconditionally.
-	if p.isBlockedPath(r.URL.Path) {
+	// 5. Block direct unrelayed invite and legacy prefixes unconditionally
+	// (both directly and if nested beneath /_runtime).
+	strippedPath, _, isRuntimeStripped := stripRuntimePrefix(r.URL)
+	if p.isBlockedPath(r.URL.Path) || (isRuntimeStripped && p.isBlockedPath(strippedPath)) {
 		writeProxyError(errW, http.StatusForbidden, "blocked_path", "direct path access is forbidden")
 		return
 	}
 
-	// 7. Handle single-origin switching and invite join routes.
+	// 6. Handle single-origin switching and invite join routes.
 	switch {
 	case r.URL.Path == RouteMine:
 		p.handleMine(errW, r, claims)
@@ -1006,7 +1139,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 8. Check WebSocket / Upgrade classification before forwarding.
+	// 7. Check WebSocket / Upgrade classification before forwarding.
 	isWS, upgradeInvalid := classifyUpgrade(r)
 	if upgradeInvalid {
 		writeProxyError(errW, http.StatusForbidden, "unsupported_upgrade", "unsupported upgrade protocol")
@@ -1019,7 +1152,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 9. Resolve target bench (via __Host-roam-target or caller's own route).
+	// 8. Resolve target bench (via __Host-roam-target or caller's own route).
 	table, routesErr := p.currentRoutes()
 	if routesErr != nil {
 		writeRoutesError(errW, routesErr)
@@ -1031,17 +1164,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 10. Enforce per-route revocations, admin_only isolation, and redeem guards.
+	// 9. Enforce per-route revocations, admin_only isolation, and fail-closed authorization.
 	if p.IsRevoked(r.Context(), claims.Sub, targetRoute.SandboxID) {
 		writeProxyError(errW, http.StatusForbidden, "revoked", "access to target bench is revoked")
 		return
 	}
-	if !p.authorizeRoute(claims, targetRoute, r.URL.Path) {
+	if !p.authorizeRoute(claims, targetRoute, r.URL.Path) || (isRuntimeStripped && targetRoute.AdminOnly && p.isRedeemPath(strippedPath)) {
 		writeProxyError(errW, http.StatusForbidden, "forbidden", "caller is not authorized for target bench")
 		return
 	}
 
-	// 11. Mint 30s Ed25519 ari1 assertion bound to target sandbox_id.
+	// 10. Mint 30s Ed25519 ari1 assertion bound to target sandbox_id.
 	username := p.resolveUsername(r.Context(), claims.Sub, table, targetRoute)
 	ariToken, err := p.ariSigner.Sign(crypto.ARI1Claims{
 		SandboxID: targetRoute.SandboxID,
@@ -1054,13 +1187,36 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 12. Forward WebSocket or HTTP request to loopback upstream, preserving public Host
-	// and stripping __Host-roam-target + all upstream Set-Cookie headers.
+	// 11. Forward WebSocket or HTTP request to loopback upstream, preserving public Host,
+	// stripping /_runtime (HTTP only), client IP headers, __Host-roam-target,
+	// upstream Set-Cookie, and Service-Worker-Allowed, and setting frame-ancestors 'self'.
 	if isWS {
 		p.proxyWebSocket(w, r, claims, targetRoute, ariToken)
 		return
 	}
-	p.proxyHTTP(w, r, targetRoute, ariToken)
+	p.proxyHTTP(w, r, claims, targetRoute, ariToken)
+}
+
+func (p *Proxy) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		writeProxyError(w, http.StatusForbidden, "forbidden", "healthz is restricted to loopback callers")
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeProxyError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET is allowed")
+		return
+	}
+	if isWS, invalid := classifyUpgrade(r); isWS || invalid {
+		writeProxyError(w, http.StatusForbidden, "websocket_path_forbidden", "websocket upgrade not allowed on this path")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
 }
 
 func (p *Proxy) currentRoutes() (*RouteTable, error) {
@@ -1097,28 +1253,53 @@ func (p *Proxy) resolveUsername(ctx context.Context, sub string, table *RouteTab
 	return fallbackUsernameFromSub(sub)
 }
 
-func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, targetRoute *Route, ariToken string) {
+func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, targetRoute *Route, ariToken string) {
+	reqCtx, cancel := context.WithCancel(r.Context())
+	untrack := p.httpStreams.TrackConn(claims.Sub, targetRoute.SandboxID, cancelCloser{cancel: cancel})
+	defer func() {
+		untrack()
+		cancel()
+	}()
+
+	// Re-check revocations after tracking to close any TOCTOU window with concurrent revokes.
+	if p.IsRevoked(reqCtx, claims.Sub, targetRoute.SandboxID) {
+		writeProxyError(wrapNegotiatingWriter(w, r), http.StatusForbidden, "revoked", "access to target bench is revoked")
+		return
+	}
+
 	targetURL := targetRoute.upstreamURL
 	rp := &httputil.ReverseProxy{
 		Transport: p.transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
+			if strippedPath, strippedRawPath, stripped := stripRuntimePrefix(pr.In.URL); stripped {
+				pr.Out.URL.Path = strippedPath
+				pr.Out.URL.RawPath = strippedRawPath
+			}
 			// Preserve public Host (e.g. bench.example.test) so upstream CSP matches public origin.
 			pr.Out.Host = p.publicHost
 			pr.Out.Header.Del(crypto.ACAI1HeaderName)
 			pr.Out.Header.Set(crypto.ARI1HeaderName, ariToken)
 			stripTargetCookieFromHeader(pr.Out.Header)
+			stripForwardedClientHeaders(pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// Strip all upstream Set-Cookie headers so a guest bench cannot poison __Host-roam-target.
+			// Strip upstream Set-Cookie and Service-Worker-Allowed headers so guest benches
+			// cannot poison __Host-roam-target or register root-scoped Service Workers.
 			resp.Header.Del("Set-Cookie")
+			resp.Header.Del("Service-Worker-Allowed")
+			enforceFrameAncestorsSelf(resp.Header)
 			return nil
 		},
-		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
-			writeProxyError(rw, http.StatusBadGateway, "upstream_error", "bench upstream unavailable")
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, _ error) {
+			if reqCtx.Err() != nil && r.Context().Err() == nil {
+				writeProxyError(wrapNegotiatingWriter(rw, req), http.StatusForbidden, "revoked", "access to target bench is revoked")
+				return
+			}
+			writeProxyError(wrapNegotiatingWriter(rw, req), http.StatusBadGateway, "upstream_error", "bench upstream unavailable")
 		},
 	}
-	rp.ServeHTTP(w, r)
+	rp.ServeHTTP(w, r.WithContext(reqCtx))
 }
 
 func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, targetRoute *Route, ariToken string) {
@@ -1147,6 +1328,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 	outReq.Header.Del(crypto.ACAI1HeaderName)
 	outReq.Header.Set(crypto.ARI1HeaderName, ariToken)
 	stripTargetCookieFromHeader(outReq.Header)
+	stripForwardedClientHeaders(outReq.Header)
 
 	_ = upstreamConn.SetDeadline(time.Now().Add(p.dialTimeout))
 	if err := outReq.Write(upstreamConn); err != nil {
@@ -1162,10 +1344,10 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 		writeProxyError(w, http.StatusBadGateway, "upstream_error", "failed to read websocket upgrade response")
 		return
 	}
-	_ = upstreamConn.SetDeadline(time.Time{})
 
-	// Always strip upstream Set-Cookie headers on both 101 and non-101 upgrade replies.
+	// Always strip upstream Set-Cookie and Service-Worker-Allowed headers on upgrade replies.
 	upResp.Header.Del("Set-Cookie")
+	upResp.Header.Del("Service-Worker-Allowed")
 
 	if upResp.StatusCode != http.StatusSwitchingProtocols {
 		defer func() {
@@ -1174,13 +1356,28 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 			}
 			_ = upstreamConn.Close()
 		}()
-		copyHeaders(w.Header(), upResp.Header)
-		w.WriteHeader(upResp.StatusCode)
+		_ = upstreamConn.SetReadDeadline(time.Now().Add(p.dialTimeout))
+		var body []byte
 		if upResp.Body != nil {
-			_, _ = io.Copy(w, upResp.Body)
+			var readErr error
+			body, readErr = io.ReadAll(io.LimitReader(upResp.Body, maxWSNon101BodyBytes))
+			if readErr != nil {
+				writeProxyError(w, http.StatusBadGateway, "upstream_error", "failed to read websocket upgrade error response")
+				return
+			}
+		}
+		stripHopByHopHeaders(upResp.Header)
+		upResp.Header.Del("Content-Length")
+		copyHeaders(w.Header(), upResp.Header)
+		enforceFrameAncestorsSelf(w.Header())
+		w.WriteHeader(upResp.StatusCode)
+		if len(body) > 0 {
+			_, _ = w.Write(body)
 		}
 		return
 	}
+
+	_ = upstreamConn.SetDeadline(time.Time{})
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -1211,7 +1408,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 		return
 	}
 
-	// Write the 101 Switching Protocols response (with Set-Cookie stripped) to the client.
+	// Write the 101 Switching Protocols response (with Set-Cookie/Service-Worker-Allowed stripped) to the client.
 	var hdrBuf bytes.Buffer
 	hdrBuf.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
 	if err := upResp.Header.Write(&hdrBuf); err != nil {
@@ -1222,15 +1419,20 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 		return
 	}
 
+	idle := newWSIdleWatcher(p.wsIdleTimeout, func() {
+		_ = tunnel.Close()
+	})
+	defer idle.stop()
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstreamBR)
+		_, _ = io.Copy(clientConn, &idleActivityReader{r: upstreamBR, touch: idle.touch})
 		_ = tunnel.Close()
 	}()
 
-	_, _ = io.Copy(upstreamConn, clientRW.Reader)
+	_, _ = io.Copy(upstreamConn, &idleActivityReader{r: clientRW.Reader, touch: idle.touch})
 	_ = tunnel.Close()
 	wg.Wait()
 }
@@ -1367,11 +1569,14 @@ func normalizePublicOriginAndHost(origin, host string) (string, string, error) {
 	if strings.EqualFold(u.Hostname(), "localhost") {
 		return "", "", fmt.Errorf("%w: PublicOrigin must not use localhost", ErrInvalidConfig)
 	}
-	canonicalOrigin := "https://" + u.Host
+	canonicalHost := strings.ToLower(u.Host)
+	canonicalOrigin := "https://" + canonicalHost
 	if host == "" {
-		host = u.Host
-	} else if host != u.Host {
-		return "", "", fmt.Errorf("%w: PublicHost %q does not match PublicOrigin host %q", ErrInvalidConfig, host, u.Host)
+		host = canonicalHost
+	} else if strings.ToLower(host) != canonicalHost {
+		return "", "", fmt.Errorf("%w: PublicHost %q does not match PublicOrigin host %q", ErrInvalidConfig, host, canonicalHost)
+	} else {
+		host = canonicalHost
 	}
 	return canonicalOrigin, host, nil
 }
@@ -1426,16 +1631,131 @@ func validateLoopbackUpstream(raw string) (*url.URL, error) {
 }
 
 func isSafeSandboxID(id string) bool {
-	if len(id) == 0 || len(id) > 48 || id == "." || id == ".." {
+	return db.IsValidSandboxID(id)
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-			return false
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+		host = host[:zoneIdx]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func stripRuntimePrefix(u *url.URL) (path, rawPath string, stripped bool) {
+	if u == nil {
+		return "", "", false
+	}
+	p := u.Path
+	if p == RuntimePrefix {
+		return "/", "", true
+	}
+	if !strings.HasPrefix(p, RuntimePrefix+"/") {
+		return p, u.RawPath, false
+	}
+	newPath := strings.TrimPrefix(p, RuntimePrefix)
+	if newPath == "" {
+		newPath = "/"
+	}
+	newRawPath := ""
+	if u.RawPath != "" {
+		if u.RawPath == RuntimePrefix {
+			newRawPath = ""
+		} else if strings.HasPrefix(u.RawPath, RuntimePrefix+"/") {
+			newRawPath = strings.TrimPrefix(u.RawPath, RuntimePrefix)
 		}
 	}
-	return true
+	return newPath, newRawPath, true
+}
+
+func stripForwardedClientHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	h.Del("Cf-Connecting-Ip")
+	h.Del("X-Real-IP")
+	h.Del("Forwarded")
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+			delete(h, k)
+		}
+	}
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
+}
+
+func enforceFrameAncestorsSelf(h http.Header) {
+	if h == nil {
+		return
+	}
+	vals := h.Values("Content-Security-Policy")
+	if len(vals) == 0 {
+		h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		return
+	}
+	h.Del("Content-Security-Policy")
+	for _, val := range vals {
+		h.Add("Content-Security-Policy", rewriteCSPFrameAncestorsSelf(val))
+	}
+}
+
+func rewriteCSPFrameAncestorsSelf(csp string) string {
+	parts := strings.Split(csp, ";")
+	out := make([]string, 0, len(parts)+1)
+	replaced := false
+	for _, raw := range parts {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		fields := strings.Fields(d)
+		if len(fields) > 0 && strings.EqualFold(fields[0], "frame-ancestors") {
+			if !replaced {
+				out = append(out, "frame-ancestors 'self'")
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, d)
+	}
+	if !replaced {
+		out = append(out, "frame-ancestors 'self'")
+	}
+	return strings.Join(out, "; ")
 }
 
 func isSafeUsername(u string) bool {

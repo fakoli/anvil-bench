@@ -17,7 +17,7 @@ import (
 	"github.com/fakoli/anvil-bench/internal/crypto"
 )
 
-var cspStyleNonceRe = regexp.MustCompile(`^default-src 'none'; style-src 'nonce-([A-Za-z0-9_-]{16,})'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'$`)
+var cspStyleNonceRe = regexp.MustCompile(`^default-src 'none'; style-src 'nonce-([A-Za-z0-9_-]{16,})'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'$`)
 
 type stubProvisioner struct {
 	resp ProvisionResponse
@@ -199,6 +199,7 @@ func TestCrossSiteSwitchAndJoinConfirmationInterstitials(t *testing.T) {
 			OwnerPrincipal: bobSub,
 			OwnerUsername:  "bob",
 			Upstream:       bobUp.URL,
+			Collaborators:  []string{aliceSub},
 		},
 		{
 			SandboxID:      "operator",
@@ -280,25 +281,47 @@ func TestCrossSiteSwitchAndJoinConfirmationInterstitials(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-site via Referer or Origin also blocks auto-cookie and shows confirmation", func(t *testing.T) {
-		for _, hdr := range []struct {
-			key string
-			val string
+	t.Run("same-site, empty Fetch-Metadata, Referer, or Origin also block auto-cookie and show confirmation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			hdrs map[string]string
 		}{
-			{"Origin", "https://external.example.org"},
-			{"Referer", "https://external.example.org/thread/42"},
+			{name: "Origin mismatch", hdrs: map[string]string{"Origin": "https://external.example.org"}},
+			{name: "Referer mismatch", hdrs: map[string]string{"Referer": "https://external.example.org/thread/42"}},
+			{name: "Sec-Fetch-Site same-site", hdrs: map[string]string{"Sec-Fetch-Site": "same-site"}},
+			{name: "empty Sec-Fetch-Site Origin and Referer", hdrs: map[string]string{}},
 		} {
-			req := newOriginRequest(http.MethodGet, "/_anvil/switch/bob")
-			req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_anvil/switch/bob"))
-			req.Header.Set("Accept", browserAccept)
-			req.Header.Set(hdr.key, hdr.val)
+			t.Run(tc.name, func(t *testing.T) {
+				for _, target := range []string{"/_anvil/switch/bob", "/_anvil/join/bob/inv_meta_check"} {
+					req := newOriginRequest(http.MethodGet, target)
+					req.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, target))
+					req.Header.Set("Accept", browserAccept)
+					for k, v := range tc.hdrs {
+						req.Header.Set(k, v)
+					}
 
-			rr := httptest.NewRecorder()
-			p.ServeHTTP(rr, req)
-			assertInterstitialHTMLContract(t, rr, http.StatusOK)
-			if len(rr.Result().Cookies()) != 0 {
-				t.Fatalf("%s=%s unexpectedly minted cookie on GET", hdr.key, hdr.val)
-			}
+					rr := httptest.NewRecorder()
+					p.ServeHTTP(rr, req)
+					assertInterstitialHTMLContract(t, rr, http.StatusOK)
+					if len(rr.Result().Cookies()) != 0 {
+						t.Fatalf("%s on %s unexpectedly minted cookie on GET", tc.name, target)
+					}
+
+					// Non-HTML caller on same-site or headerless request receives 403 JSON without cookie.
+					apiReq := newOriginRequest(http.MethodGet, target)
+					apiReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, target))
+					apiReq.Header.Set("Accept", "application/json")
+					for k, v := range tc.hdrs {
+						apiReq.Header.Set(k, v)
+					}
+					apiRR := httptest.NewRecorder()
+					p.ServeHTTP(apiRR, apiReq)
+					assertStructuredJSONError(t, apiRR, http.StatusForbidden, errCodeCrossSiteConfirmationRequired)
+					if len(apiRR.Result().Cookies()) != 0 {
+						t.Fatalf("%s non-HTML on %s unexpectedly minted cookie", tc.name, target)
+					}
+				}
+			})
 		}
 	})
 
@@ -741,6 +764,7 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 
 		reqUngranted := newOriginRequest(http.MethodGet, "/")
 		reqUngranted.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, charlieSub, "member", http.MethodGet, "/"))
+		reqUngranted.Header.Set("Sec-Fetch-Site", "same-origin")
 		reqUngranted.Header.Set("Accept", browserAccept)
 		rrUngranted := httptest.NewRecorder()
 		pEmpty.ServeHTTP(rrUngranted, reqUngranted)
@@ -858,6 +882,7 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 		})
 		provReq := newOriginRequest(http.MethodGet, "/")
 		provReq.Header.Set(crypto.ACAI1HeaderName, fProv.signACAI(t, aliceSub, "member", http.MethodGet, "/"))
+		provReq.Header.Set("Sec-Fetch-Site", "same-origin")
 		provReq.Header.Set("Accept", browserAccept)
 		provRR := httptest.NewRecorder()
 		pProv.ServeHTTP(provRR, provReq)
@@ -894,6 +919,37 @@ func TestErrorRecoveryPagesAndJSONPreservation(t *testing.T) {
 		if !strings.Contains(rr.Body.String(), "Bench routing is temporarily locked") {
 			t.Fatal("403 HTML missing routes_malformed copy")
 		}
+	})
+
+	t.Run("502 Bad Gateway renders Vellum HTML with frame-ancestors self vs JSON preservation", func(t *testing.T) {
+		f := newTestFixture(t, 128)
+		deadUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		deadURL := deadUp.URL
+		deadUp.Close()
+
+		p := f.newProxy(t, []Route{{
+			SandboxID:      "alice",
+			OwnerPrincipal: aliceSub,
+			OwnerUsername:  "alice",
+			Upstream:       deadURL,
+		}}, nil)
+
+		htmlReq := newOriginRequest(http.MethodGet, "/_runtime/")
+		htmlReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/"))
+		htmlReq.Header.Set("Accept", browserAccept)
+		htmlRR := httptest.NewRecorder()
+		p.ServeHTTP(htmlRR, htmlReq)
+		assertInterstitialHTMLContract(t, htmlRR, http.StatusBadGateway)
+		if !strings.Contains(htmlRR.Body.String(), "Bench upstream is temporarily unavailable") {
+			t.Fatal("502 HTML missing upstream unavailable copy")
+		}
+
+		apiReq := newOriginRequest(http.MethodGet, "/_runtime/")
+		apiReq.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, aliceSub, "member", http.MethodGet, "/_runtime/"))
+		apiReq.Header.Set("Accept", "application/json")
+		apiRR := httptest.NewRecorder()
+		p.ServeHTTP(apiRR, apiReq)
+		assertStructuredJSONError(t, apiRR, http.StatusBadGateway, "upstream_error")
 	})
 
 	t.Run("non-recovery status codes remain JSON even with Accept text/html", func(t *testing.T) {

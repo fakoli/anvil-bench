@@ -48,7 +48,7 @@ func wrapNegotiatingWriter(w http.ResponseWriter, r *http.Request) http.Response
 
 func isHTMLRecoveryStatus(status int) bool {
 	switch status {
-	case http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable:
+	case http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway, http.StatusServiceUnavailable:
 		return true
 	default:
 		return false
@@ -222,32 +222,41 @@ func parseQValue(raw string) (int, bool) {
 	}
 }
 
-// isCrossSiteRequest reports whether r originated from a cross-site context
-// based on Fetch Metadata (Sec-Fetch-Site), Origin, and fallback Referer.
+// isCrossSiteRequest reports whether r originated from a cross-site, same-site,
+// mismatched-origin, or headerless context based on Fetch Metadata (Sec-Fetch-Site),
+// Origin, and fallback Referer. Only explicit same-origin or direct user navigations
+// (Sec-Fetch-Site: same-origin or none, or matching Origin/Referer with no conflicting
+// headers) return false; missing all three headers fails closed (true).
 func isCrossSiteRequest(r *http.Request, publicOrigin string) bool {
 	if r == nil {
-		return false
-	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && origin != publicOrigin {
 		return true
 	}
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+	sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	ref := strings.TrimSpace(r.Header.Get("Referer"))
+
+	if origin != "" && !strings.EqualFold(origin, publicOrigin) {
+		return true
+	}
+	if sfs != "" {
 		switch strings.ToLower(sfs) {
-		case "same-origin", "same-site", "none":
-			return false
+		case "same-origin", "none":
 		default:
 			return true
 		}
 	}
-	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+	if ref != "" {
 		u, err := url.Parse(ref)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return true
 		}
-		refOrigin := strings.ToLower(u.Scheme) + "://" + u.Host
+		refOrigin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		if refOrigin != publicOrigin {
 			return true
 		}
+	}
+	if sfs == "" && origin == "" && ref == "" {
+		return true
 	}
 	return false
 }
@@ -265,10 +274,10 @@ func isSameOriginPost(r *http.Request, publicOrigin string) bool {
 	if sfs != "" && sfs != "same-origin" {
 		return false
 	}
-	if origin != "" && origin != publicOrigin {
+	if origin != "" && !strings.EqualFold(origin, publicOrigin) {
 		return false
 	}
-	return sfs == "same-origin" || origin == publicOrigin
+	return sfs == "same-origin" || strings.EqualFold(origin, publicOrigin)
 }
 
 // isSafeRelativePath verifies that target is a clean same-origin relative path
@@ -471,7 +480,7 @@ func setInterstitialSecurityHeaders(w http.ResponseWriter, nonce, referrerPolicy
 	w.Header().Set("Referrer-Policy", referrerPolicy)
 	w.Header().Set(
 		"Content-Security-Policy",
-		fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", nonce),
+		fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'", nonce),
 	)
 }
 
@@ -591,6 +600,31 @@ func buildErrorPageData(w http.ResponseWriter, r *http.Request, status int, code
 			data.Heading = "That Anvil Bench link does not exist"
 			data.Summary = "The control link you opened is not recognized."
 			data.Guidance = "Return to Benches & Invites to navigate to an active bench."
+		}
+		return data
+
+	case http.StatusBadGateway:
+		retryHref := safeRetryHref(r)
+		canRetryDirect := retryHref != backToBenchesHref
+		data := errorPageData{
+			PageTitle:      "Bench Upstream Unavailable — Anvil Bench",
+			StatusCode:     statusStr,
+			StampLabel:     "502 · BAD GATEWAY",
+			StampClass:     "stamp-amber",
+			Heading:        "Bench upstream is temporarily unavailable",
+			Summary:        "The proxy could not reach the bench runtime upstream right now.",
+			Guidance:       "Wait a few seconds, then select Try again.",
+			PrimaryHref:    retryHref,
+			PrimaryLabel:   "Try again",
+			SecondaryHref:  backToBenchesHref,
+			SecondaryLabel: "Back to Benches",
+		}
+		if !canRetryDirect {
+			data.Guidance = "Wait a few seconds, then return to Benches and try again."
+			data.PrimaryHref = backToBenchesHref
+			data.PrimaryLabel = "Back to Benches"
+			data.SecondaryHref = RouteMine
+			data.SecondaryLabel = "Open my bench"
 		}
 		return data
 
@@ -1033,7 +1067,7 @@ var errorInterstitialTmpl = template.Must(template.New("error-interstitial").Par
 <body>
 <header class="topbar">
   <a class="brand" href="{{.BrandHref}}"><span class="brand-mark" aria-hidden="true">AB</span><span>Anvil Bench</span></a>
-  <span class="frame-note"><span class="status-dot {{if eq .StatusCode "403"}}status-dot-red{{else if eq .StatusCode "503"}}status-dot-amber{{else}}status-dot-cobalt{{end}}" aria-hidden="true"></span><span>HTTP {{.StatusCode}}</span></span>
+  <span class="frame-note"><span class="status-dot {{if eq .StatusCode "403"}}status-dot-red{{else if or (eq .StatusCode "502") (eq .StatusCode "503")}}status-dot-amber{{else}}status-dot-cobalt{{end}}" aria-hidden="true"></span><span>HTTP {{.StatusCode}}</span></span>
 </header>
 <main class="shell">
   <section class="plate" aria-labelledby="interstitial-heading">

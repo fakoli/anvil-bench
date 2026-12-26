@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -34,7 +35,9 @@ func (p *Proxy) isRedeemPath(reqPath string) bool {
 	return reqPath == redeemBase || strings.HasPrefix(reqPath, redeemBase+"/")
 }
 
-// authorizeRoute enforces strict admin_only isolation and optional explicit collaborator lists.
+// authorizeRoute enforces strict admin_only isolation and fail-closed owner/collaborator
+// authorization (even when Collaborators is empty), while permitting valid invite redemption
+// paths on non-admin benches so sequential 1st, 2nd, Nth invited collaborators can redeem.
 func (p *Proxy) authorizeRoute(claims *crypto.ACAI1Claims, route *Route, reqPath string) bool {
 	if route == nil || claims == nil {
 		return false
@@ -54,11 +57,37 @@ func (p *Proxy) authorizeRoute(claims *crypto.ACAI1Claims, route *Route, reqPath
 	if claims.Sub == route.OwnerPrincipal {
 		return true
 	}
-	if len(route.collabSet) > 0 {
-		_, allowed := route.collabSet[claims.Sub]
-		return allowed
+	if _, allowed := route.collabSet[claims.Sub]; allowed {
+		return true
 	}
-	return true
+	// Permit uninvited callers ONLY onto the guest's invite redemption handler so
+	// sequential invited collaborators can present their cryptographic invite token.
+	return p.isRedeemPath(reqPath)
+}
+
+func resolveValidatedReturnTo(r *http.Request) (string, bool) {
+	if r == nil || r.URL == nil {
+		return "", false
+	}
+	candidate := strings.TrimSpace(r.URL.Query().Get("return_to"))
+	if candidate == "" || !isSafeRelativePath(candidate) {
+		return "", false
+	}
+	pathOnly := candidate
+	if idx := strings.IndexAny(pathOnly, "?#"); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	if pathOnly == "/_anvil" || strings.HasPrefix(pathOnly, "/_anvil/") {
+		return "", false
+	}
+	return candidate, true
+}
+
+func resolveReturnTo(r *http.Request, defaultPath string) string {
+	if candidate, ok := resolveValidatedReturnTo(r); ok {
+		return candidate
+	}
+	return defaultPath
 }
 
 func (p *Proxy) handleMine(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
@@ -82,11 +111,15 @@ func (p *Proxy) handleMine(w http.ResponseWriter, r *http.Request, claims *crypt
 	if !ok {
 		// Clear any stale cross-bench target cookie before attempting on-demand provisioning.
 		http.SetCookie(w, crypto.NewTargetCookie("", -1))
-		if p.tryOnDemandProvision(w, r, claims) {
+		readyRoute, handled := p.tryOnDemandProvision(w, r, claims)
+		if handled {
 			return
 		}
-		writeProxyError(w, http.StatusNotFound, "route_not_found", "no bench route found for caller")
-		return
+		if readyRoute == nil {
+			writeProxyError(w, http.StatusNotFound, "route_not_found", "no bench route found for caller")
+			return
+		}
+		ownRoute = readyRoute
 	}
 
 	if p.IsRevoked(r.Context(), claims.Sub, ownRoute.SandboxID) {
@@ -98,8 +131,15 @@ func (p *Proxy) handleMine(w http.ResponseWriter, r *http.Request, claims *crypt
 		return
 	}
 
+	returnTo := resolveReturnTo(r, DefaultRuntimeReturnPath)
+	signInURL := p.signInPrefix + "?return_to=" + url.QueryEscape(returnTo)
+	if !isSafeRelativePath(signInURL) {
+		writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe sign-in redirect path")
+		return
+	}
+
 	http.SetCookie(w, crypto.NewTargetCookie("", -1))
-	p.writeHandoffHTML(w, p.signInPrefix, "Returning to your bench")
+	p.writeHandoffHTML(w, signInURL, "Returning to your bench")
 }
 
 func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
@@ -118,6 +158,9 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 	if strings.Contains(sandboxID, "/") || !isSafeSandboxID(sandboxID) || !isSafeRelativePath(actionPath) {
 		writeProxyError(w, http.StatusBadRequest, "invalid_sandbox_id", "invalid target sandbox_id")
 		return
+	}
+	if rt, ok := resolveValidatedReturnTo(r); ok {
+		actionPath += "?return_to=" + url.QueryEscape(rt)
 	}
 
 	table, routesErr := p.currentRoutes()
@@ -151,7 +194,9 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 		return
 	}
 
-	if !isSafeRelativePath(p.signInPrefix) {
+	returnTo := resolveReturnTo(r, DefaultRuntimeReturnPath)
+	signInURL := p.signInPrefix + "?return_to=" + url.QueryEscape(returnTo)
+	if !isSafeRelativePath(signInURL) {
 		writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe sign-in redirect path")
 		return
 	}
@@ -163,7 +208,7 @@ func (p *Proxy) handleSwitch(w http.ResponseWriter, r *http.Request, claims *cry
 	}
 
 	http.SetCookie(w, cookie)
-	p.writeHandoffHTML(w, p.signInPrefix, "Switching bench")
+	p.writeHandoffHTML(w, signInURL, "Switching bench")
 }
 
 func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
@@ -188,6 +233,9 @@ func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypt
 	if !isSafeSandboxID(sandboxID) || !isSafeInviteToken(token) || !isSafeRelativePath(actionPath) {
 		writeProxyError(w, http.StatusBadRequest, "invalid_join_params", "invalid sandbox_id or invite token")
 		return
+	}
+	if rt, ok := resolveValidatedReturnTo(r); ok {
+		actionPath += "?return_to=" + url.QueryEscape(rt)
 	}
 
 	table, routesErr := p.currentRoutes()
@@ -229,7 +277,8 @@ func (p *Proxy) handleJoin(w http.ResponseWriter, r *http.Request, claims *crypt
 		return
 	}
 
-	redeemURL := redeemPath + "?token=" + url.QueryEscape(token)
+	returnTo := resolveReturnTo(r, DefaultJoinReturnPath)
+	redeemURL := redeemPath + "?token=" + url.QueryEscape(token) + "&return_to=" + url.QueryEscape(returnTo)
 	if !isSafeRelativePath(redeemURL) {
 		writeProxyError(w, http.StatusInternalServerError, "invalid_redirect", "unsafe invite redirect path")
 		return
@@ -286,8 +335,14 @@ func (p *Proxy) resolveTargetRoute(
 		return ownRoute, false
 	}
 
-	if !isWS && p.tryOnDemandProvision(w, r, claims) {
-		return nil, true
+	if !isWS {
+		readyRoute, handled := p.tryOnDemandProvision(w, r, claims)
+		if handled {
+			return nil, true
+		}
+		if readyRoute != nil {
+			return readyRoute, false
+		}
 	}
 
 	writeProxyError(w, http.StatusNotFound, "route_not_found", "no bench route found for caller")
@@ -326,22 +381,34 @@ func (p *Proxy) mintTargetCookie(claims *crypto.ACAI1Claims, sandboxID string) (
 	return crypto.NewTargetCookie(token, maxAge), nil
 }
 
-func (p *Proxy) tryOnDemandProvision(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) bool {
+func (p *Proxy) tryOnDemandProvision(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) (readyRoute *Route, handled bool) {
 	if p.provisioner == nil {
-		return false
+		return nil, false
 	}
 	if !p.isProvisionEligible(r) {
-		return false
+		return nil, false
 	}
 
 	resp, err := p.provisioner.EnsureBench(r.Context(), claims.Sub)
 	if err != nil {
 		writeProxyError(w, http.StatusServiceUnavailable, "provisioner_unavailable", "bench provisioning service unavailable")
-		return true
+		return nil, true
 	}
 
 	switch strings.ToLower(strings.TrimSpace(resp.Status)) {
-	case "provisioning", "queued", "pending", "starting", "cold", "ready":
+	case "ready":
+		if strings.TrimSpace(p.RoutesPath()) != "" {
+			if reloadErr := p.ReloadRoutes(); reloadErr != nil {
+				if errors.Is(reloadErr, ErrRoutesMalformed) {
+					writeRoutesError(w, reloadErr)
+					return nil, true
+				}
+			} else if table, tableErr := p.currentRoutes(); tableErr == nil {
+				if ownRoute, ok := table.ByOwner(claims.Sub); ok {
+					return ownRoute, false
+				}
+			}
+		}
 		retryAfter := resp.RetryAfter
 		if retryAfter <= 0 {
 			retryAfter = DefaultProvisionRetryAfter
@@ -350,13 +417,23 @@ func (p *Proxy) tryOnDemandProvision(w http.ResponseWriter, r *http.Request, cla
 			retryAfter = 60
 		}
 		writeProvisioning202(w, r, retryAfter)
-		return true
+		return nil, true
+	case "provisioning", "queued", "pending", "starting", "cold":
+		retryAfter := resp.RetryAfter
+		if retryAfter <= 0 {
+			retryAfter = DefaultProvisionRetryAfter
+		}
+		if retryAfter > 60 {
+			retryAfter = 60
+		}
+		writeProvisioning202(w, r, retryAfter)
+		return nil, true
 	case "denied", "ungranted", "not_found":
 		writeProxyError(w, http.StatusNotFound, "not_granted", "no bench grant found for caller")
-		return true
+		return nil, true
 	default:
 		writeProxyError(w, http.StatusServiceUnavailable, "provisioner_error", "unexpected response from bench provisioner")
-		return true
+		return nil, true
 	}
 }
 
@@ -367,23 +444,13 @@ func (p *Proxy) isProvisionEligible(r *http.Request) bool {
 
 	signInTrimmed := strings.TrimRight(p.signInPrefix, "/")
 	switch r.URL.Path {
-	case "/", RouteMine, p.signInPrefix, signInTrimmed:
+	case "/", RuntimePrefix, RuntimePrefix + "/", RouteMine, p.signInPrefix, signInTrimmed:
 	default:
 		return false
 	}
 
-	// Cross-site requests must never trigger on-demand provisioning.
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		switch strings.ToLower(sfs) {
-		case "same-origin", "same-site", "none":
-		default:
-			return false
-		}
-	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && origin != p.publicOrigin {
-		return false
-	}
-	return true
+	// Cross-site, same-site, and headerless requests must never trigger on-demand provisioning.
+	return !isCrossSiteRequest(r, p.publicOrigin)
 }
 
 func writeProvisioning202(w http.ResponseWriter, r *http.Request, retryAfter int) {
@@ -404,7 +471,7 @@ func writeProvisioning202(w http.ResponseWriter, r *http.Request, retryAfter int
 		return
 	}
 
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = fmt.Fprintf(w, `<!doctype html>
@@ -436,7 +503,7 @@ func (p *Proxy) writeHandoffHTML(w http.ResponseWriter, targetURL, title string)
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set(
 		"Content-Security-Policy",
-		fmt.Sprintf("default-src 'none'; script-src 'nonce-%s'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'", nonce),
+		fmt.Sprintf("default-src 'none'; script-src 'nonce-%s'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'", nonce),
 	)
 	w.WriteHeader(http.StatusOK)
 
