@@ -162,6 +162,14 @@ func NewReplayCache(capacity int, now func() time.Time) *ReplayCache {
 // live JTI limit. A non-positive capacity defaults to DefaultReplayCapacity, a
 // non-positive perScopeLimit defaults to DefaultPerScopeLimit, and a nil clock
 // defaults to time.Now.
+//
+// perScopeLimit is intentionally not clamped to capacity. When perScopeLimit
+// >= capacity (for example a small test or single-tenant cache with the
+// default 2048 limit), a single scope reaches the global cap first and the
+// cache fails closed with ErrReplayCacheFull, exactly as an unscoped cache
+// would. Multi-tenant deployments should keep perScopeLimit well below
+// capacity (the defaults allow at least 24 saturated subjects before the
+// global cap) so a flooding subject receives ErrReplayScopeQuotaExceeded.
 func NewScopedReplayCache(capacity, perScopeLimit int, now func() time.Time) *ReplayCache {
 	if capacity <= 0 {
 		capacity = DefaultReplayCapacity

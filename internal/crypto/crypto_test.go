@@ -1569,6 +1569,21 @@ func TestReplayCacheScopedQuota(t *testing.T) {
 		t.Fatalf("expected empty scope counts after full prune, got %v", c.scopeCounts)
 	}
 
+	// perScopeLimit >= capacity is not clamped: the global cap fails closed first.
+	small := NewReplayCache(2, clk.Now)
+	if small.PerScopeLimit() != DefaultPerScopeLimit {
+		t.Fatalf("per-scope limit must not be clamped to capacity, got %d", small.PerScopeLimit())
+	}
+	nowSmall := clk.Now()
+	for i := 0; i < 2; i++ {
+		if err := small.CheckAndRecordScoped(testPrincipalAlice, formatHexJTI(40+i), nowSmall.Add(time.Minute)); err != nil {
+			t.Fatalf("small cache record %d: %v", i, err)
+		}
+	}
+	if err := small.CheckAndRecordScoped(testPrincipalAlice, formatHexJTI(42), nowSmall.Add(time.Minute)); !errors.Is(err, ErrReplayCacheFull) {
+		t.Fatalf("expected ErrReplayCacheFull when perScopeLimit >= capacity, got %v", err)
+	}
+
 	// Unscoped records still count against the global cap only.
 	g := NewScopedReplayCache(2, 1, clk.Now)
 	now := clk.Now()
