@@ -1,0 +1,23 @@
+{
+  "ownFolder": false,
+  "modelCatalog": "disabled",
+  "plugins": {
+    "allowDir": "/etc/pi/plugins",
+    "required": [
+      "anvil.connect",
+      "anvil.pi-swarm",
+      "anvil.workbench"
+    ],
+    "disabled": [
+      "pi.radius",
+      "pi.ssh",
+      "pi.html-widgets"
+    ]
+  },
+  "providers": {
+    "pi.providers.model-provider": "none"
+  },
+  "workspace": {
+    "root": "/sandbox/data/workspace"
+  }
+}

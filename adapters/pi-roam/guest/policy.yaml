@@ -1,0 +1,72 @@
+# OpenShell v1 Guest Network Policy for PiRoamRuntime
+#
+# Invariants:
+# - Zero hardcoded tailnet hostnames.
+# - Inference and personal Hindsight memory traverse host-local 127.0.0.1
+#   endpoints via L7 credential injection (`protocol: rest`, `enforcement: enforce`)
+#   restricted strictly to `/opt/node/bin/node`, with strictly separated
+#   path-scoped credentials (`ANVIL_ROUTER_KEY` vs `ANVIL_MEMORY_KEY`).
+# - Outbound internet access traverses the SSRF-hardened host egress proxy via
+#   the in-container loopback-to-UDS relay (`127.0.0.1:18469` -> `/run/anvil-bench/egress.sock`)
+#   with `allow_direct_registries: false`.
+# - RFC1918, cloud metadata, link-local, CGNAT, ULA, and IPv4-mapped IPv6 ranges
+#   are strictly denied.
+
+version: 1
+
+egress:
+  allow_direct_registries: false
+  default_action: deny
+
+  deny:
+    # RFC1918 private networks
+    - cidr: "10.0.0.0/8"
+      reason: "deny_rfc1918"
+    - cidr: "172.16.0.0/12"
+      reason: "deny_rfc1918"
+    - cidr: "192.168.0.0/16"
+      reason: "deny_rfc1918"
+    # Link-local and cloud metadata endpoints
+    - cidr: "169.254.0.0/16"
+      reason: "deny_link_local_metadata"
+    - cidr: "169.254.169.254/32"
+      reason: "deny_cloud_metadata"
+    - cidr: "fe80::/10"
+      reason: "deny_ipv6_link_local"
+    # CGNAT / Tailscale carrier-grade NAT range
+    - cidr: "100.64.0.0/10"
+      reason: "deny_cgnat"
+    # IPv6 ULA and IPv4-mapped IPv6 bypass ranges
+    - cidr: "fc00::/7"
+      reason: "deny_ipv6_ula"
+    - cidr: "::ffff:0:0/96"
+      reason: "deny_ipv4_mapped_ipv6"
+
+  endpoints:
+    anvil_router:
+      host: "127.0.0.1"
+      port: 18470
+      protocol: rest
+      enforcement: enforce
+      binaries:
+        - "/opt/node/bin/node"
+      routes:
+        - name: inference
+          paths:
+            - "/v1/models"
+            - "/v1/chat/completions"
+            - "/v1/responses"
+          inject_headers:
+            Authorization: "Bearer ${ANVIL_ROUTER_KEY}"
+        - name: memory_user
+          paths:
+            - "/v1/memory"
+            - "/v1/memory/mcp"
+          inject_headers:
+            Authorization: "Bearer ${ANVIL_MEMORY_KEY}"
+
+    guest_egress_proxy:
+      host: "127.0.0.1"
+      port: 18469
+      tls: skip
+      uds_target: "/run/anvil-bench/egress.sock"
