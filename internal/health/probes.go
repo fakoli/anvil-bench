@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -934,31 +935,30 @@ func (p *AutheliaProbe) Check(ctx context.Context) ProbeResult {
 	}
 
 	trimmed := bytes.TrimSpace(body)
-	isJSON := strings.Contains(strings.ToLower(contentType), "application/json") ||
-		(len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || bytes.Equal(trimmed, []byte("null"))))
-	if isJSON {
-		var payload *autheliaHealthPayload
-		if err := decodeStrictJSON(trimmed, &payload); err != nil {
-			res.Status = StatusUnhealthy
-			res.ErrorCode = ErrCodeMalformedResponse
-			res.Error = "malformed Authelia health JSON"
-			return res
-		}
-		if payload == nil || strings.TrimSpace(payload.Status) == "" {
-			res.Status = StatusUnhealthy
-			res.ErrorCode = ErrCodeMalformedResponse
-			res.Error = "Authelia health JSON missing status"
-			return res
-		}
-		switch strings.ToLower(strings.TrimSpace(payload.Status)) {
-		case "ok", "healthy", "up", "ready":
-			// healthy
-		default:
-			res.Status = StatusUnhealthy
-			res.ErrorCode = ErrCodeBadStatus
-			res.Error = "Authelia reported non-OK status"
-			return res
-		}
+	if len(trimmed) == 0 || strings.Contains(strings.ToLower(contentType), "text/html") {
+		res.Status = StatusUnhealthy
+		res.ErrorCode = ErrCodeMalformedResponse
+		res.Error = "Authelia health response is empty or not JSON"
+		return res
+	}
+	var payload *autheliaHealthPayload
+	if err := decodeStrictJSON(trimmed, &payload); err != nil {
+		res.Status = StatusUnhealthy
+		res.ErrorCode = ErrCodeMalformedResponse
+		res.Error = "malformed Authelia health JSON"
+		return res
+	}
+	if payload == nil || strings.TrimSpace(payload.Status) == "" {
+		res.Status = StatusUnhealthy
+		res.ErrorCode = ErrCodeMalformedResponse
+		res.Error = "Authelia health JSON missing status"
+		return res
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.Status), "ok") {
+		res.Status = StatusUnhealthy
+		res.ErrorCode = ErrCodeBadStatus
+		res.Error = "Authelia reported non-OK status"
+		return res
 	}
 
 	res.Status = StatusHealthy
@@ -972,10 +972,13 @@ func (p *AutheliaProbe) Check(ctx context.Context) ProbeResult {
 // DaemonProbe performs a bounded HTTP or Unix-domain-socket liveness check for
 // local control-plane daemons (bench-proxy, bench-egress, bench-provisioner).
 type DaemonProbe struct {
-	ProbeName        string
-	Endpoint         string
-	SocketPath       string
-	SocketHTTPPath   string
+	ProbeName      string
+	Endpoint       string
+	SocketPath     string
+	SocketHTTPPath string
+	// SocketNDJSON sends {"action":"status"}\n over the Unix socket and expects
+	// a single JSON line with "ok": true or a healthy status.
+	SocketNDJSON     bool
 	ProbeTimeout     time.Duration
 	MaxResponseBytes int64
 	HTTPClient       *http.Client
@@ -1055,6 +1058,8 @@ func (p *DaemonProbe) Check(ctx context.Context) ProbeResult {
 	)
 	if hasEndpoint {
 		_, _, code, msg = fetchBoundedHTTP(ctx, p.HTTPClient, p.Endpoint, maxBytes)
+	} else if p.SocketNDJSON {
+		code, msg = checkUnixSocketNDJSON(ctx, p.SocketPath, maxBytes)
 	} else if strings.TrimSpace(p.SocketHTTPPath) != "" {
 		code, msg = checkUnixSocketHTTP(ctx, p.SocketPath, p.SocketHTTPPath, maxBytes)
 	} else {
@@ -1089,6 +1094,83 @@ func checkUnixSocketDial(ctx context.Context, socketPath string) (string, string
 	}
 	_ = conn.Close()
 	return ErrCodeNone, ""
+}
+
+func checkUnixSocketNDJSON(ctx context.Context, socketPath string, maxBytes int64) (string, string) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ErrCodeTimeout, "unix socket probe timed out"
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ErrCodeCanceled, "unix socket probe canceled"
+		}
+		return ErrCodeDialFailed, "failed to connect to unix socket"
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(DefaultProbeTimeout))
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+
+	if _, err := conn.Write([]byte("{\"action\":\"status\"}\n")); err != nil {
+		if ctx.Err() != nil {
+			return classifyContextErr(ctx)
+		}
+		return ErrCodeReadFailed, "failed to write status request"
+	}
+	// Bounded read of exactly one line.
+	line := make([]byte, 0, 512)
+	buf := make([]byte, 1)
+	for {
+		n, err := conn.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+			if int64(len(line)) > maxBytes {
+				return ErrCodeResponseTooLarge, "status response exceeds maximum allowed size"
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0 {
+				break
+			}
+			if ctx.Err() != nil {
+				return classifyContextErr(ctx)
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return ErrCodeTimeout, "unix socket probe timed out"
+			}
+			return ErrCodeReadFailed, "failed to read status response"
+		}
+	}
+	var payload struct {
+		OK     *bool  `json:"ok"`
+		Status string `json:"status"`
+	}
+	if err := decodeStrictJSON(bytes.TrimSpace(line), &payload); err != nil {
+		return ErrCodeMalformedResponse, "malformed daemon status JSON"
+	}
+	if payload.OK != nil {
+		if *payload.OK {
+			return ErrCodeNone, ""
+		}
+		return ErrCodeBadStatus, "daemon reported not ok"
+	}
+	switch strings.ToLower(strings.TrimSpace(payload.Status)) {
+	case "ok", "healthy", "ready", "up":
+		return ErrCodeNone, ""
+	case "":
+		return ErrCodeMalformedResponse, "daemon status JSON missing ok/status"
+	}
+	return ErrCodeBadStatus, "daemon reported non-healthy status"
 }
 
 func checkUnixSocketHTTP(ctx context.Context, socketPath, httpPath string, maxBytes int64) (string, string) {
@@ -1191,11 +1273,15 @@ func fetchBoundedHTTP(ctx context.Context, customClient *http.Client, endpoint s
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, string, string) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, ErrCodeReadFailed, "failed to open file"
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, ErrCodeReadFailed, "path is not a regular file"
+	}
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {

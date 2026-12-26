@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -787,15 +788,19 @@ func (p panickingProbe) Check(context.Context) ProbeResult {
 
 type panickingNameProbe struct{}
 
-func (panickingNameProbe) Name() string                      { panic("name panic") }
-func (panickingNameProbe) Timeout() time.Duration            { return time.Second }
-func (panickingNameProbe) Check(context.Context) ProbeResult { return ProbeResult{Status: StatusHealthy} }
+func (panickingNameProbe) Name() string           { panic("name panic") }
+func (panickingNameProbe) Timeout() time.Duration { return time.Second }
+func (panickingNameProbe) Check(context.Context) ProbeResult {
+	return ProbeResult{Status: StatusHealthy}
+}
 
 type panickingTimeoutProbe struct{}
 
-func (panickingTimeoutProbe) Name() string                      { return "timeout-panic-probe" }
-func (panickingTimeoutProbe) Timeout() time.Duration            { panic("timeout panic") }
-func (panickingTimeoutProbe) Check(context.Context) ProbeResult { return ProbeResult{Status: StatusHealthy} }
+func (panickingTimeoutProbe) Name() string           { return "timeout-panic-probe" }
+func (panickingTimeoutProbe) Timeout() time.Duration { panic("timeout panic") }
+func (panickingTimeoutProbe) Check(context.Context) ProbeResult {
+	return ProbeResult{Status: StatusHealthy}
+}
 
 func TestRunAllMetadataPanicsAndTypedNilIsolation(t *testing.T) {
 	var typedNil *CloudflareTunnelProbe
@@ -983,5 +988,118 @@ func TestRunAllAggregateDegradedAndHealthy(t *testing.T) {
 	)
 	if rDegraded.Status != StatusDegraded {
 		t.Fatalf("got status %q, want degraded", rDegraded.Status)
+	}
+}
+
+func TestAutheliaProbeStrictPayload(t *testing.T) {
+	cases := []struct {
+		name, ctype, body, wantCode string
+	}{
+		{"html 200", "text/html", "<html>login</html>", ErrCodeMalformedResponse},
+		{"empty 200", "application/json", "", ErrCodeMalformedResponse},
+		{"plain text", "text/plain", "OK", ErrCodeMalformedResponse},
+		{"valid", "application/json", `{"status":"OK"}`, ErrCodeNone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.ctype)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			res := (&AutheliaProbe{Endpoint: srv.URL + "/api/health"}).Check(context.Background())
+			if res.ErrorCode != tc.wantCode {
+				t.Fatalf("got code=%q status=%q, want %q", res.ErrorCode, res.Status, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestDaemonProbeNDJSONSocket(t *testing.T) {
+	serve := func(t *testing.T, reply string, hang bool) string {
+		sockPath := filepath.Join(t.TempDir(), "admin.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					buf := make([]byte, 64)
+					n, _ := c.Read(buf)
+					if string(buf[:n]) != "{\"action\":\"status\"}\n" {
+						return
+					}
+					if hang {
+						time.Sleep(2 * time.Second)
+						return
+					}
+					_, _ = c.Write([]byte(reply))
+				}()
+			}
+		}()
+		return sockPath
+	}
+	run := func(sock string, d time.Duration) ProbeResult {
+		p := &DaemonProbe{ProbeName: "api-bridge", SocketPath: sock, SocketNDJSON: true, ProbeTimeout: d, MaxResponseBytes: 256}
+		ctx, cancel := context.WithTimeout(context.Background(), d)
+		defer cancel()
+		return p.Check(ctx)
+	}
+	if res := run(serve(t, "{\"ok\":true}\n", false), time.Second); res.Status != StatusHealthy {
+		t.Fatalf("ok:true: %+v", res)
+	}
+	if res := run(serve(t, "{\"status\":\"healthy\"}\n", false), time.Second); res.Status != StatusHealthy {
+		t.Fatalf("healthy: %+v", res)
+	}
+	if res := run(serve(t, "{\"ok\":false}\n", false), time.Second); res.ErrorCode != ErrCodeBadStatus {
+		t.Fatalf("ok:false: %+v", res)
+	}
+	if res := run(serve(t, "garbage\n", false), time.Second); res.ErrorCode != ErrCodeMalformedResponse {
+		t.Fatalf("garbage: %+v", res)
+	}
+	if res := run(serve(t, strings.Repeat("x", 1024), false), time.Second); res.ErrorCode != ErrCodeResponseTooLarge {
+		t.Fatalf("too large: %+v", res)
+	}
+	if res := run(serve(t, "", true), 200*time.Millisecond); res.Status != StatusUnhealthy || res.ErrorCode != ErrCodeTimeout {
+		t.Fatalf("hang: %+v", res)
+	}
+}
+
+func TestReadBoundedFileRejectsNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	reg := filepath.Join(dir, "reg")
+	if err := os.WriteFile(reg, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, code, _ := readBoundedFile(reg, 16); code != ErrCodeNone || string(data) != "hi" {
+		t.Fatalf("regular file: %q %q", data, code)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(reg, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, _ := readBoundedFile(link, 16); code != ErrCodeReadFailed {
+		t.Fatalf("symlink code=%q", code)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { _, code, _ := readBoundedFile(fifo, 16); done <- code }()
+	select {
+	case code := <-done:
+		if code != ErrCodeReadFailed {
+			t.Fatalf("fifo code=%q", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fifo read blocked")
 	}
 }
