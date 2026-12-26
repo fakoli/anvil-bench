@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fakoli/anvil-bench/internal/config"
@@ -673,5 +674,97 @@ func TestRunArgsJSONErrorOnEarlyInvalidFlag(t *testing.T) {
 	}
 	if strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
 		t.Fatalf("expected plain-text error for --json=false, got %q", stderr.String())
+	}
+
+	// Positional argument before --json must also emit structured JSON error.
+	stdout.Reset()
+	stderr.Reset()
+	code = RunArgs([]string{"extra-pos", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for positional arg before --json, got %d", code)
+	}
+	var posEnv jsonErrorEnvelope
+	if err := json.Unmarshal(stderr.Bytes(), &posEnv); err != nil {
+		t.Fatalf("expected JSON error for positional arg before --json, got %q (%v)", stderr.String(), err)
+	}
+	if posEnv.OK || posEnv.Error == nil || posEnv.Error.Code != "unexpected_argument" {
+		t.Fatalf("unexpected error envelope: %+v", posEnv)
+	}
+}
+
+func TestOutputPathCollisionsRejected(t *testing.T) {
+	t.Parallel()
+
+	baseDir := t.TempDir()
+	cases := []struct {
+		name       string
+		configPath string
+		outputDir  string
+	}{
+		{
+			name:       "manifest_equals_unit_dir",
+			configPath: filepath.Join(baseDir, "out", "systemd"),
+			outputDir:  filepath.Join(baseDir, "out"),
+		},
+		{
+			name:       "manifest_ancestor_of_unit_dir",
+			configPath: filepath.Join(baseDir, "overlap"),
+			outputDir:  filepath.Join(baseDir, "overlap"),
+		},
+		{
+			name:       "manifest_collides_with_rendered_unit",
+			configPath: filepath.Join(baseDir, "out", "systemd", UnitProxy),
+			outputDir:  filepath.Join(baseDir, "out"),
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Run(Options{
+				ConfigPath: tc.configPath,
+				OutputDir:  tc.outputDir,
+				Yes:        true,
+				Force:      true,
+				DryRun:     true,
+			})
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("%s: expected ErrInvalidInput, got %v", tc.name, err)
+			}
+			var initErr *Error
+			if !errors.As(err, &initErr) || initErr.Code != "invalid_path" {
+				t.Fatalf("%s: expected invalid_path error code, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestNewParentDirectoriesChmoddedUnderRestrictiveUmask(t *testing.T) {
+	// Not parallel because syscall.Umask mutates process-wide umask.
+	oldMask := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(oldMask) })
+
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "nested", "bench")
+	if _, err := Run(Options{
+		OutputDir: outDir,
+		Yes:       true,
+	}); err != nil {
+		t.Fatalf("Run under umask 0077 failed: %v", err)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(tmpDir, "nested"),
+		outDir,
+		filepath.Join(outDir, "systemd"),
+	} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", dir, err)
+		}
+		if got := info.Mode().Perm(); got != 0o755 {
+			t.Fatalf("dir %s: expected 0755 despite umask 0077, got %04o", dir, got)
+		}
 	}
 }

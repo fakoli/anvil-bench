@@ -494,10 +494,14 @@ func writeFileAtomicNoSymlink(targetPath string, data []byte, fileMode uint32, f
 	curPath := string(os.PathSeparator)
 	for _, seg := range segments[:len(segments)-1] {
 		curPath = filepath.Join(curPath, seg)
+		created := false
 		nextFD, openErr := openatNoEINTR(dirFD, seg, dirFlags, 0)
 		if openErr != nil {
 			if errors.Is(openErr, syscall.ENOENT) {
-				if mkErr := syscall.Mkdirat(dirFD, seg, dirCreateMode); mkErr != nil && !errors.Is(mkErr, syscall.EEXIST) {
+				mkErr := syscall.Mkdirat(dirFD, seg, dirCreateMode)
+				if mkErr == nil {
+					created = true
+				} else if !errors.Is(mkErr, syscall.EEXIST) {
 					return &Error{
 						Code:    "io_error",
 						Message: fmt.Sprintf("failed to create directory %q: %v", curPath, mkErr),
@@ -522,6 +526,17 @@ func writeFileAtomicNoSymlink(targetPath string, data []byte, fileMode uint32, f
 				Message: fmt.Sprintf("failed to open directory %q: %v", curPath, openErr),
 				Path:    curPath,
 				cause:   openErr,
+			}
+		}
+		if created {
+			if chmodErr := syscall.Fchmod(nextFD, dirCreateMode); chmodErr != nil {
+				_ = syscall.Close(nextFD)
+				return &Error{
+					Code:    "io_error",
+					Message: fmt.Sprintf("failed to set permissions on directory %q: %v", curPath, chmodErr),
+					Path:    curPath,
+					cause:   chmodErr,
+				}
 			}
 		}
 		_ = syscall.Close(dirFD)

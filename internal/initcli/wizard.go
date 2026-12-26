@@ -132,28 +132,8 @@ func DefaultManifest(edgeMode, identityMode string) (*config.Manifest, error) {
 
 	var edgeCfg config.EdgeConfig
 	switch edgeMode {
-	case config.EdgeModeCloudflare:
-		edgeCfg = config.EdgeConfig{
-			Mode:                          config.EdgeModeCloudflare,
-			CaddyListen:                   DefaultCloudflareCaddyListen,
-			LocalTunnelEnabled:            true,
-			TrustCFConnectingIPOnLoopback: true,
-			Cloudflare: &config.CloudflareConfig{
-				AccountID:           DefaultCloudflareAccountID,
-				ZoneName:            DefaultCloudflareZoneName,
-				TunnelID:            DefaultCloudflareTunnelID,
-				CAPoolPath:          DefaultCloudflareCAPoolPath,
-				TokenCredentialName: DefaultCloudflareTokenCredName,
-			},
-		}
-	case config.EdgeModeDirectACME:
-		edgeCfg = config.EdgeConfig{
-			Mode:                          config.EdgeModeDirectACME,
-			CaddyListen:                   DefaultDirectACMECaddyListen,
-			LocalTunnelEnabled:            false,
-			TrustCFConnectingIPOnLoopback: false,
-			Cloudflare:                    nil,
-		}
+	case config.EdgeModeCloudflare, config.EdgeModeDirectACME:
+		applyEdgeModeDefaults(&edgeCfg, edgeMode)
 	default:
 		return nil, &Error{
 			Code:    "invalid_input",
@@ -375,7 +355,7 @@ func RunArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		emitError(stderr, opts.JSON, &Error{
+		emitError(stderr, opts.JSON || jsonPref, &Error{
 			Code:    "unexpected_argument",
 			Message: fmt.Sprintf("unexpected positional argument %q", fs.Arg(0)),
 			cause:   ErrInvalidInput,
@@ -487,13 +467,41 @@ func resolveOutputPaths(configPath, outputDir string) (manifestPath, unitDir str
 		unitDir = DefaultSystemdDir
 	}
 
-	if err := validateSystemdArgPath("manifest_path", manifestPath); err != nil {
-		return "", "", err
-	}
-	if err := validateSystemdArgPath("unit_dir", unitDir); err != nil {
+	if err := checkOutputPathCollisions(manifestPath, unitDir); err != nil {
 		return "", "", err
 	}
 	return manifestPath, unitDir, nil
+}
+
+func checkOutputPathCollisions(manifestPath, unitDir string) error {
+	if manifestPath == unitDir {
+		return &Error{
+			Code:    "invalid_path",
+			Message: fmt.Sprintf("manifest path %q collides with systemd unit directory %q", manifestPath, unitDir),
+			Path:    manifestPath,
+			cause:   ErrInvalidInput,
+		}
+	}
+	if manifestPath == string(filepath.Separator) || strings.HasPrefix(unitDir, manifestPath+string(filepath.Separator)) {
+		return &Error{
+			Code:    "invalid_path",
+			Message: fmt.Sprintf("manifest path %q overlaps as an ancestor of systemd unit directory %q", manifestPath, unitDir),
+			Path:    manifestPath,
+			cause:   ErrInvalidInput,
+		}
+	}
+	for _, unitName := range []string{UnitProxy, UnitEgress, UnitAPI, UnitProvisioner} {
+		unitPath := filepath.Join(unitDir, unitName)
+		if manifestPath == unitPath {
+			return &Error{
+				Code:    "invalid_path",
+				Message: fmt.Sprintf("manifest path %q collides with rendered systemd unit %q", manifestPath, unitPath),
+				Path:    manifestPath,
+				cause:   ErrInvalidInput,
+			}
+		}
+	}
+	return nil
 }
 
 func runInteractiveWizard(m *config.Manifest, in io.Reader, out io.Writer, dryRun bool) error {
