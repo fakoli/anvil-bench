@@ -280,7 +280,46 @@ function validateHealthResponse(raw: unknown): AdminHealthResponse | null {
     if (typeof b.healthy !== "boolean" || typeof b.status !== "string") {
       return null;
     }
-    backup = obj.backup as BackupHealthSummary;
+    if (b.method !== undefined && typeof b.method !== "string") {
+      return null;
+    }
+    if (
+      b.last_snapshot_id !== undefined &&
+      typeof b.last_snapshot_id !== "string"
+    ) {
+      return null;
+    }
+    if (
+      b.last_snapshot_at !== undefined &&
+      b.last_snapshot_at !== null &&
+      typeof b.last_snapshot_at !== "string"
+    ) {
+      return null;
+    }
+    if (
+      b.last_verified_at !== undefined &&
+      b.last_verified_at !== null &&
+      typeof b.last_verified_at !== "string"
+    ) {
+      return null;
+    }
+    if (
+      b.preserves_data_dir !== undefined &&
+      typeof b.preserves_data_dir !== "boolean"
+    ) {
+      return null;
+    }
+    backup = {
+      healthy: b.healthy,
+      status: b.status,
+      method: b.method,
+      last_snapshot_id: b.last_snapshot_id,
+      last_snapshot_at:
+        typeof b.last_snapshot_at === "string" ? b.last_snapshot_at : undefined,
+      last_verified_at:
+        typeof b.last_verified_at === "string" ? b.last_verified_at : undefined,
+      preserves_data_dir: b.preserves_data_dir,
+    };
   }
 
   return {

@@ -708,6 +708,29 @@ describe("AdminHealth", () => {
     ).toBeTruthy();
   });
 
+  it("rejects malformed backup fields (non-string method/snapshot_id, non-boolean preserves_data_dir) safely (F004)", async () => {
+    const malformedBackups = [
+      { healthy: true, status: "healthy", method: 123 },
+      { healthy: true, status: "healthy", last_snapshot_id: {} },
+      { healthy: true, status: "healthy", preserves_data_dir: "yes" },
+    ];
+
+    for (const badBackup of malformedBackups) {
+      const api = new AnvilApiClient();
+      vi.spyOn(api, "getAdminHealth").mockResolvedValueOnce(
+        makeHealthResponse({
+          backup: badBackup as unknown as AdminHealthResponse["backup"],
+        })
+      );
+
+      render(<AdminHealth context={makeContext(api)} />);
+      expect(
+        await screen.findByText(/Health probe telemetry payload was malformed/i)
+      ).toBeTruthy();
+      cleanup();
+    }
+  });
+
   it("enforces strict 403 zero-leak gate and aborts late GET race on AdminHealth", async () => {
     const api = new AnvilApiClient();
     const initialHealth = makeHealthResponse();
