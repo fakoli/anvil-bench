@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1740,5 +1741,170 @@ describe("T709 hardening: FileAccessStore, owner invite preservation, POST body 
       missingServer.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("rolls back FileAccessStore in-memory state when persist() fails and reports expired invites consistently", () => {
+    const dir = makeTempDir();
+    try {
+      let nowMs = BASE_NOW_SEC * 1000;
+      const storePath = path.join(dir, "anvil-connect-access.json");
+      const store = new FileAccessStore("alice", storePath, () => nowMs);
+      store.addCollaborator(COLLAB_SUB, "member", "bob");
+      const invite = store.createInvite({
+        role: "member",
+        maxUses: 1,
+        expiresAtMs: nowMs + 60_000,
+      });
+      const expiringInvite = store.createInvite({
+        role: "member",
+        maxUses: 1,
+        expiresAtMs: nowMs + 5_000,
+      });
+
+      // Expired invite returns "invite token expired" (matching InMemoryAccessStore) and prunes from disk.
+      nowMs += 10_000;
+      const expiredResult = store.redeemInvite(expiringInvite.token, {
+        v: 1,
+        sandbox_id: "alice",
+        sub: UNINVITED_SUB,
+        username: "eve",
+        role: "member",
+        iat: BASE_NOW_SEC + 10,
+        exp: BASE_NOW_SEC + 40,
+        jti: randomJti(),
+      });
+      assert.equal(expiredResult.ok, false);
+      assert.equal(expiredResult.error, "invite token expired");
+      assert.equal(
+        store.listInvites().some((i) => i.token === expiringInvite.token),
+        false,
+      );
+
+      // Simulate persist() failure by replacing the store file with a symlink (rejected fail-closed).
+      const decoy = path.join(dir, "decoy.json");
+      fs.writeFileSync(decoy, "{}", { mode: 0o600 });
+      fs.unlinkSync(storePath);
+      fs.symlinkSync(decoy, storePath);
+
+      // 1. addCollaborator rolls back on persist failure.
+      assert.throws(
+        () => store.addCollaborator(UNINVITED_SUB, "member", "eve"),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(UNINVITED_SUB), false);
+
+      // 2. revokeCollaborator rolls back so retry remains possible.
+      assert.throws(
+        () => store.revokeCollaborator(COLLAB_SUB),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(COLLAB_SUB), true);
+
+      // 3. createInvite rolls back on persist failure.
+      assert.throws(
+        () => store.createInvite({ token: "unpersisted-token" }),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(
+        store.listInvites().some((i) => i.token === "unpersisted-token"),
+        false,
+      );
+
+      // 4. redeemInvite rolls back uses and collaborator state on persist failure.
+      assert.throws(
+        () =>
+          store.redeemInvite(invite.token, {
+            v: 1,
+            sandbox_id: "alice",
+            sub: UNINVITED_SUB,
+            username: "eve",
+            role: "member",
+            iat: BASE_NOW_SEC + 10,
+            exp: BASE_NOW_SEC + 40,
+            jti: randomJti(),
+          }),
+        (err) =>
+          err instanceof AriVerificationError && err.code === "symlink_forbidden",
+      );
+      assert.equal(store.hasCollaborator(UNINVITED_SUB), false);
+      const rolledBackInvite = store.listInvites().find((i) => i.token === invite.token);
+      assert.ok(rolledBackInvite);
+      assert.equal(rolledBackInvite.uses, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores prematurely aborted POST requests without calling authenticateRequest, redeemInvite, or onAdmit", async () => {
+    const { privateKey, publicPem } = makeEd25519Pair();
+    const nowMs = BASE_NOW_SEC * 1000;
+    let redeemCalls = 0;
+    let admitCalls = 0;
+    const runtime = new AnvilConnectRuntime({
+      publicKeyPem: publicPem,
+      sandboxConfig: {
+        sandbox_id: "alice",
+        owner_principal: OWNER_SUB,
+        owner_username: "alice",
+        public_origin: PUBLIC_ORIGIN,
+        admin_only: false,
+      },
+      now: () => nowMs,
+      accessStore: {
+        getCollaboratorRole() {
+          return null;
+        },
+        redeemInvite() {
+          redeemCalls += 1;
+          return { ok: true, role: "member" };
+        },
+      },
+      onAdmit() {
+        admitCalls += 1;
+      },
+    });
+
+    const abortedReq = Object.assign(new EventEmitter(), {
+      method: "POST",
+      url: `${REDEEM_PATH}?token=inv_abort_1`,
+      headers: {
+        [ARI1_HEADER_NAME]: signAri1Claims(privateKey, {
+          sub: COLLAB_SUB,
+          username: "bob",
+        }),
+        "content-length": "512",
+      },
+      readableEnded: false,
+      complete: false,
+      resume() {},
+    });
+
+    let ended = false;
+    let statusWritten = false;
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      writeHead() {
+        statusWritten = true;
+        this.headersSent = true;
+      },
+      end() {
+        ended = true;
+        this.writableEnded = true;
+      },
+    };
+
+    const handlePromise = runtime.handleRequest(abortedReq, res);
+    abortedReq.emit("data", Buffer.from("partial"));
+    abortedReq.emit("close");
+    await handlePromise;
+
+    assert.equal(ended, true);
+    assert.equal(statusWritten, false);
+    assert.equal(redeemCalls, 0);
+    assert.equal(admitCalls, 0);
   });
 });

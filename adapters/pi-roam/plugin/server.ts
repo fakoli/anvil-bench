@@ -2023,6 +2023,44 @@ export class FileAccessStore implements AccessStore {
     this.loadFromDisk();
   }
 
+  private snapshotState(): {
+    collaborators: Map<string, CollaboratorRecord>;
+    invites: InviteRecord[];
+  } {
+    const collaborators = new Map<string, CollaboratorRecord>();
+    for (const [k, v] of this.collaborators.entries()) {
+      collaborators.set(k, { ...v });
+    }
+    const invites = this.invites.map((inv) => ({ ...inv }));
+    return { collaborators, invites };
+  }
+
+  private restoreState(snapshot: {
+    collaborators: Map<string, CollaboratorRecord>;
+    invites: InviteRecord[];
+  }): void {
+    this.collaborators.clear();
+    for (const [k, v] of snapshot.collaborators.entries()) {
+      this.collaborators.set(k, v);
+    }
+    this.invites.length = 0;
+    this.invites.push(...snapshot.invites);
+  }
+
+  private runWithPersistRollback<T>(fn: () => { value: T; dirty: boolean }): T {
+    const snapshot = this.snapshotState();
+    try {
+      const { value, dirty } = fn();
+      if (dirty) {
+        this.persist();
+      }
+      return value;
+    } catch (err) {
+      this.restoreState(snapshot);
+      throw err;
+    }
+  }
+
   createInvite(options: InviteCreateOptions = {}): InviteRecord {
     const token =
       options.token ?? crypto.randomBytes(24).toString("base64url");
@@ -2064,18 +2102,19 @@ export class FileAccessStore implements AccessStore {
       expiresAtMs = options.expiresAtMs;
     }
 
-    this.pruneExpiredInternal(this.nowFn());
-    const record: InviteRecord = {
-      token,
-      sandbox_id: this.sandboxId,
-      role,
-      expires_at_ms: expiresAtMs,
-      max_uses: maxUses,
-      uses: 0,
-    };
-    this.invites.push(record);
-    this.persist();
-    return { ...record };
+    return this.runWithPersistRollback(() => {
+      this.pruneExpiredInternal(this.nowFn());
+      const record: InviteRecord = {
+        token,
+        sandbox_id: this.sandboxId,
+        role,
+        expires_at_ms: expiresAtMs,
+        max_uses: maxUses,
+        uses: 0,
+      };
+      this.invites.push(record);
+      return { value: { ...record }, dirty: true };
+    });
   }
 
   addCollaborator(
@@ -2090,23 +2129,25 @@ export class FileAccessStore implements AccessStore {
         500,
       );
     }
-    this.pruneExpiredInternal(this.nowFn());
-    this.collaborators.set(sub, {
-      sub,
-      role,
-      username,
-      redeemed_at_ms: this.nowFn(),
+    this.runWithPersistRollback(() => {
+      const nowMs = this.nowFn();
+      this.pruneExpiredInternal(nowMs);
+      this.collaborators.set(sub, {
+        sub,
+        role,
+        username,
+        redeemed_at_ms: nowMs,
+      });
+      return { value: undefined, dirty: true };
     });
-    this.persist();
   }
 
   revokeCollaborator(sub: string): boolean {
-    const deleted = this.collaborators.delete(sub);
-    const pruned = this.pruneExpiredInternal(this.nowFn());
-    if (deleted || pruned > 0) {
-      this.persist();
-    }
-    return deleted;
+    return this.runWithPersistRollback(() => {
+      const deleted = this.collaborators.delete(sub);
+      const pruned = this.pruneExpiredInternal(this.nowFn());
+      return { value: deleted, dirty: deleted || pruned > 0 };
+    });
   }
 
   hasCollaborator(sub: string): boolean {
@@ -2128,11 +2169,10 @@ export class FileAccessStore implements AccessStore {
   }
 
   pruneExpired(): number {
-    const pruned = this.pruneExpiredInternal(this.nowFn());
-    if (pruned > 0) {
-      this.persist();
-    }
-    return pruned;
+    return this.runWithPersistRollback(() => {
+      const pruned = this.pruneExpiredInternal(this.nowFn());
+      return { value: pruned, dirty: pruned > 0 };
+    });
   }
 
   redeemInvite(token: string, claims: Ari1Claims): InviteRedemptionResult {
@@ -2143,43 +2183,55 @@ export class FileAccessStore implements AccessStore {
       return { ok: false, error: "invite sandbox mismatch" };
     }
 
-    const nowMs = this.nowFn();
-    const pruned = this.pruneExpiredInternal(nowMs);
+    return this.runWithPersistRollback(() => {
+      const nowMs = this.nowFn();
 
-    let matched: InviteRecord | null = null;
-    for (const inv of this.invites) {
-      if (constantTimeStringEqual(inv.token, token)) {
-        matched = inv;
+      // Lookup before pruning so expired invites return "invite token expired"
+      // consistently with InMemoryAccessStore.
+      let matched: InviteRecord | null = null;
+      for (const inv of this.invites) {
+        if (constantTimeStringEqual(inv.token, token)) {
+          matched = inv;
+        }
       }
-    }
-    if (!matched) {
-      if (pruned > 0) {
-        this.persist();
-      }
-      return { ok: false, error: "unknown invite token" };
-    }
 
-    if (matched.expires_at_ms !== null && nowMs >= matched.expires_at_ms) {
+      if (!matched) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "unknown invite token" },
+          dirty: pruned > 0,
+        };
+      }
+
+      if (matched.expires_at_ms !== null && nowMs >= matched.expires_at_ms) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "invite token expired" },
+          dirty: pruned > 0,
+        };
+      }
+
+      if (matched.uses >= matched.max_uses) {
+        const pruned = this.pruneExpiredInternal(nowMs);
+        return {
+          value: { ok: false, error: "invite token already redeemed" },
+          dirty: pruned > 0,
+        };
+      }
+
+      matched.uses += 1;
+      this.collaborators.set(claims.sub, {
+        sub: claims.sub,
+        role: matched.role,
+        username: claims.username,
+        redeemed_at_ms: nowMs,
+      });
       this.pruneExpiredInternal(nowMs);
-      this.persist();
-      return { ok: false, error: "invite token expired" };
-    }
-    if (matched.uses >= matched.max_uses) {
-      if (pruned > 0) {
-        this.persist();
-      }
-      return { ok: false, error: "invite token already redeemed" };
-    }
-
-    matched.uses += 1;
-    this.collaborators.set(claims.sub, {
-      sub: claims.sub,
-      role: matched.role,
-      username: claims.username,
-      redeemed_at_ms: nowMs,
+      return {
+        value: { ok: true, role: matched.role },
+        dirty: true,
+      };
     });
-    this.persist();
-    return { ok: true, role: matched.role };
   }
 
   private pruneExpiredInternal(nowMs: number): number {
@@ -2451,7 +2503,7 @@ function extractSingleIdentityHeader(req: RequestLike): string {
 function drainAndCapRequestBody(
   req: IncomingMessage,
   maxBytes: number,
-): Promise<"ok" | "too_large"> {
+): Promise<"ok" | "too_large" | "aborted"> {
   return new Promise((resolve, reject) => {
     const rawContentLength = req.headers?.["content-length"];
     if (rawContentLength !== undefined) {
@@ -2526,7 +2578,7 @@ function drainAndCapRequestBody(
       }
       settled = true;
       cleanup();
-      resolve("ok");
+      resolve(req.complete ? "ok" : "aborted");
     };
 
     req.on("data", onData);
@@ -2919,6 +2971,12 @@ export class AnvilConnectRuntime {
           req,
           MAX_POST_BODY_BYTES,
         );
+        if (bodyStatus === "aborted") {
+          if (!res.writableEnded) {
+            res.end();
+          }
+          return;
+        }
         if (bodyStatus === "too_large") {
           const denied = makeDeniedResponse(
             413,
