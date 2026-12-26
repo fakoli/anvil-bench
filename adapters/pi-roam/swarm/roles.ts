@@ -713,16 +713,18 @@ export function resolveRoleOverrides(
   };
 }
 
-function encodeBoardIdSegment(segment: string): string {
-  return segment
-    .replace(/%/g, "%25")
-    .replace(/:/g, "%3A")
-    .replace(/~/g, "%7E");
+function sanitizeBoardIdSlug(value: string, maxLen: number): string {
+  const cleaned = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned.slice(0, maxLen).replace(/-+$/g, "");
 }
 
 /**
- * Builds an injective, deterministic, contract-valid board identifier
- * (`<= 128` chars) for a `(projectId, prdId)` pair.
+ * Builds a deterministic, collision-resistant, `WorktreeManager`-safe board
+ * identifier (`<= 64` ASCII chars matching `/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`
+ * with no `..`) for a `(projectId, prdId)` pair.
  */
 export function buildPrdBoardId(projectId: string, prdId: string): string {
   const trimmedProject = typeof projectId === "string" ? projectId.trim() : "";
@@ -738,27 +740,18 @@ export function buildPrdBoardId(projectId: string, prdId: string): string {
       "projectId and prdId must be non-empty trimmed strings",
     );
   }
-  const encodedProject = encodeBoardIdSegment(trimmedProject);
-  const encodedPrd = encodeBoardIdSegment(trimmedPrd);
-  const candidate = `prd:${encodedProject}:${encodedPrd}`;
-  if (candidate.length <= MAX_BOARD_ID_LEN) {
-    return candidate;
-  }
   const digest = createHash("sha256")
-    .update(`${trimmedProject.length}:${trimmedProject}:${trimmedPrd}`)
+    .update(
+      `${trimmedProject.length}:${trimmedProject}\0${trimmedPrd.length}:${trimmedPrd}`,
+    )
     .digest("hex")
     .slice(0, 24);
-  const suffix = `~${digest}`;
-  const prefixLen = MAX_BOARD_ID_LEN - suffix.length;
-  const hashedBody = `prd-h:${encodedProject}:${encodedPrd}`;
-  let prefix = hashedBody.slice(0, prefixLen);
-  if (prefix.length > 0) {
-    const lastCodeUnit = prefix.charCodeAt(prefix.length - 1);
-    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
-      prefix = prefix.slice(0, -1);
-    }
-  }
-  return `${prefix}${suffix}`;
+  const projectSlug = sanitizeBoardIdSlug(trimmedProject, 16);
+  const prdSlug = sanitizeBoardIdSlug(trimmedPrd, 16);
+  const slugParts = [projectSlug, prdSlug].filter((s) => s.length > 0);
+  return slugParts.length > 0
+    ? `prd-${slugParts.join("-")}-${digest}`
+    : `prd-${digest}`;
 }
 
 /**
@@ -1091,17 +1084,12 @@ export class RoleInheritanceRegistry {
       },
     );
 
-    const hireInput: HireMemberInput = {
+    return this.#store.hireMember({
       ...input,
       roleSpec: resolved.role,
       workspaceMode: effectiveWorkspaceMode,
       budget: effectiveBudget,
       meteredOptIn: effectiveMeteredOptIn,
-    };
-    if (input.model === undefined) {
-      delete hireInput.model;
-    }
-
-    return this.#store.hireMember(hireInput);
+    });
   }
 }

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -24,6 +28,7 @@ import {
   seedStandingRoles,
 } from "./roles.ts";
 import { SwarmStore } from "./server.ts";
+import { WorktreeManager } from "./worktree.ts";
 
 const MUTATING_CODE_TOOLS = [
   "write",
@@ -612,24 +617,37 @@ describe("roles.ts — R1 review regressions (F001, F002, F004, F005)", () => {
     assert.equal(consented.model, "openrouter/model-b");
   });
 
-  it("F004: buildPrdBoardId is injective across colons/percent and bounded <= 128 chars for max-length IDs", () => {
-    const idA = buildPrdBoardId("a", "b:c");
-    const idB = buildPrdBoardId("a:b", "c");
-    const idC = buildPrdBoardId("a%3Ab", "c");
-    assert.notEqual(idA, idB);
-    assert.notEqual(idB, idC);
-    assert.notEqual(idA, idC);
+  it("F004: buildPrdBoardId is deterministic, collision-resistant, <= 64 ASCII chars, and WorktreeManager-safe", () => {
+    const safeSegmentPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+    const cases: Array<[string, string]> = [
+      ["proj-demo", "PRD-bench-demo"],
+      ["a", "b:c"],
+      ["a:b", "c"],
+      ["a-b", "c"],
+      ["a", "b-c"],
+      ["a%3Ab", "c"],
+      ["..proj..", "..prd.."],
+      ["p".repeat(64), `${"q".repeat(63)}1`],
+      ["p".repeat(64), `${"q".repeat(63)}2`],
+      ["p".repeat(64), `${"q".repeat(31)}🚀${"z".repeat(30)}`],
+      ["🚀", "🔥"],
+    ];
 
-    const longProj = "p".repeat(64);
-    const longPrd1 = "q".repeat(63) + "1";
-    const longPrd2 = "q".repeat(63) + "2";
-    const longId1 = buildPrdBoardId(longProj, longPrd1);
-    const longId2 = buildPrdBoardId(longProj, longPrd2);
-    assert.ok(longId1.length <= 128);
-    assert.ok(longId2.length <= 128);
-    assert.notEqual(longId1, longId2);
+    const seen = new Set<string>();
+    for (const [proj, prd] of cases) {
+      const id = buildPrdBoardId(proj, prd);
+      assert.equal(id, buildPrdBoardId(proj, prd), "must be deterministic");
+      assert.ok(id.length <= 64, `expected <= 64 chars, got ${id.length}: ${id}`);
+      assert.match(id, safeSegmentPattern);
+      assert.equal(id.includes(".."), false);
+      assert.equal(seen.has(id), false, `collision detected for (${proj}, ${prd}): ${id}`);
+      seen.add(id);
+    }
 
     // Two distinct max-length PRDs both create distinct boards in SwarmStore
+    const longProj = "p".repeat(64);
+    const longPrd1 = `${"q".repeat(63)}1`;
+    const longPrd2 = `${"q".repeat(63)}2`;
     const store = new SwarmStore();
     const res1 = ensurePrdSwarmBoard(store, {
       projectId: longProj,
@@ -695,33 +713,46 @@ describe("roles.ts — R1 review regressions (F001, F002, F004, F005)", () => {
   });
 });
 
-describe("roles.ts — R2 review regressions (F001, F002)", () => {
-  it("R2-F001: truncated hashed PRD board IDs use prd-h: prefix and escape ~ so they never collide with unshortened prd: IDs", () => {
-    const longProj = "p".repeat(64);
-    const longPrd = "q".repeat(64);
-    const shortened = buildPrdBoardId(longProj, longPrd);
-    assert.ok(shortened.startsWith("prd-h:"));
-    assert.equal(shortened.length, 128);
+describe("roles.ts — R2/R4 review regressions (WorktreeManager boardId compatibility & defaultModel fallback)", () => {
+  it("R4-F001: auto-created PRD board IDs work directly with WorktreeManager.createWorktree", () => {
+    const tempBase = mkdtempSync(join(tmpdir(), "anvil-roles-wt-"));
+    try {
+      const repoRoot = join(tempBase, "repo");
+      execFileSync("git", ["init", "-b", "main", repoRoot], { stdio: "pipe" });
+      execFileSync("git", ["-C", repoRoot, "config", "user.name", "Test Bot"], {
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["-C", repoRoot, "config", "user.email", "bot@example.test"],
+        { stdio: "pipe" },
+      );
+      writeFileSync(join(repoRoot, "README.md"), "seed\n", "utf8");
+      execFileSync("git", ["-C", repoRoot, "add", "README.md"], {
+        stdio: "pipe",
+      });
+      execFileSync("git", ["-C", repoRoot, "commit", "-m", "init"], {
+        stdio: "pipe",
+      });
 
-    // An ordinary ID containing a literal ~<24-hex> suffix keeps prd: prefix and escapes ~
-    const digestPart = shortened.slice(shortened.lastIndexOf("~") + 1);
-    const literalId = buildPrdBoardId(
-      "p".repeat(64),
-      `${"q".repeat(30)}~${digestPart}`,
-    );
-    assert.ok(literalId.startsWith("prd:"));
-    assert.ok(literalId.includes("%7E"));
-    assert.notEqual(shortened, literalId);
+      const store = new SwarmStore();
+      const prdBoard = ensurePrdSwarmBoard(store, {
+        projectId: "proj:demo/with..dots",
+        prdId: "PRD-bench-state-and-swarm:🚀",
+      });
+      assert.ok(prdBoard.boardId);
 
-    // R3-F002: truncation landing mid-surrogate pair must trim trailing high surrogate
-    // prefixLen = 103; "prd-h:" (6) + 64 ("p") + ":" (1) = 71; 31 ASCII + 1 astral emoji (2 code units)
-    // places high surrogate at index 102 (last code unit of slice(0, 103)) and low surrogate at 103.
-    const unicodePrd = `${"q".repeat(31)}🚀${"z".repeat(30)}`;
-    const unicodeBoardId = buildPrdBoardId("p".repeat(64), unicodePrd);
-    assert.ok(unicodeBoardId.startsWith("prd-h:"));
-    assert.ok(unicodeBoardId.length <= 128);
-    assert.equal(unicodeBoardId.isWellFormed(), true);
-    assert.doesNotThrow(() => encodeURIComponent(unicodeBoardId));
+      const worktreeManager = new WorktreeManager({ repoRoot });
+      const wtInfo = worktreeManager.createWorktree({
+        mode: "inherit",
+        boardId: prdBoard.boardId,
+        memberName: "prd-lead-1",
+      });
+      assert.equal(wtInfo.mode, "inherit");
+      assert.equal(wtInfo.managed, false);
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
   });
 
   it("R2-F002: hireInheritedMember falls back to policy.defaultModel and validates budget when resolved role.model is null", () => {
