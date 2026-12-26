@@ -594,8 +594,20 @@ func TestACAI1StrictParsingOversizedAndMalformed(t *testing.T) {
 		t.Fatalf("embedded newline in base64url: expected ErrMalformedToken, got %v", err)
 	}
 
+	// Invalid UTF-8 bytes in JSON payload must fail closed (never silently replaced with U+FFFD).
+	rawInvalidUTF8 := fmt.Sprintf(
+		"{\"v\":1,\"iss\":\"anvil-connect\",\"kid\":%q,\"sub\":\"human:\xff\xfe\",\"role\":\"member\",\"resource\":%q,\"host\":%q,\"method\":\"GET\",\"target_sha256\":%q,\"sid\":%q,\"epoch\":%q,\"pg\":1,\"sg\":1,\"iat\":%d,\"exp\":%d,\"session_exp\":%d,\"jti\":%q}",
+		testKID, testResource, testHost, target, testSID, testEpoch, iat, iat+30, iat+3600, formatHexJTI(48),
+	)
+	if _, err := v.Verify(signRawHMACToken(ACAI1Prefix, rawInvalidUTF8, secret), validACAI1Req()); !errors.Is(err, ErrMalformedToken) {
+		t.Fatalf("invalid UTF-8 payload: expected ErrMalformedToken, got %v", err)
+	}
+
 	// Padded base64url signature must be rejected.
-	goodTok, _ := SignACAI1(secret, validACAI1Claims(t0))
+	goodTok, err := SignACAI1(secret, validACAI1Claims(t0))
+	if err != nil {
+		t.Fatalf("SignACAI1: %v", err)
+	}
 	if _, err := v.Verify(goodTok+"=", validACAI1Req()); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("padded signature: expected ErrInvalidSignature, got %v", err)
 	}
@@ -806,12 +818,18 @@ func TestARI1RejectsNonEd25519AndBadKeysOrSigs(t *testing.T) {
 		t.Fatalf("ParseEd25519PrivateKeyPEM failed: %v", err)
 	}
 
-	ecPubDER, _ := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
+	ecPubDER, err := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey ECDSA: %v", err)
+	}
 	ecPubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecPubDER})
 	if _, err := ParseEd25519PublicKeyPEM(ecPubPEM); !errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("ECDSA SPKI PEM must be rejected with ErrInvalidKey, got %v", err)
 	}
-	ecPrivDER, _ := x509.MarshalPKCS8PrivateKey(ecKey)
+	ecPrivDER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey ECDSA: %v", err)
+	}
 	ecPrivPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecPrivDER})
 	if _, err := ParseEd25519PrivateKeyPEM(ecPrivPEM); !errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("ECDSA PKCS8 PEM must be rejected with ErrInvalidKey, got %v", err)
@@ -821,17 +839,26 @@ func TestARI1RejectsNonEd25519AndBadKeysOrSigs(t *testing.T) {
 	}
 
 	// Wrong public key & wrong signature lengths rejected.
-	signer, _ := NewARI1Signer(ARI1SignerConfig{PrivateKey: priv, Now: clk.Now})
+	signer, err := NewARI1Signer(ARI1SignerConfig{PrivateKey: priv, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("NewARI1Signer: %v", err)
+	}
 	tok, err := signer.Sign(ARI1Claims{SandboxID: "alice", Sub: testPrincipalAlice, Username: "alice", Role: "admin"})
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	wrongKeyVerifier, _ := NewARI1Verifier(ARI1VerifierConfig{PublicKey: otherPub, Now: clk.Now})
+	wrongKeyVerifier, err := NewARI1Verifier(ARI1VerifierConfig{PublicKey: otherPub, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("NewARI1Verifier wrong key: %v", err)
+	}
 	if _, err := wrongKeyVerifier.Verify(tok, "alice"); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("wrong key expected ErrInvalidSignature, got %v", err)
 	}
 
-	rightVerifier, _ := NewARI1Verifier(ARI1VerifierConfig{PublicKey: pub, Now: clk.Now})
+	rightVerifier, err := NewARI1Verifier(ARI1VerifierConfig{PublicKey: pub, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("NewARI1Verifier right key: %v", err)
+	}
 	if _, err := rightVerifier.Verify(tok[:len(tok)-2], "alice"); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("truncated sig expected ErrInvalidSignature, got %v", err)
 	}
@@ -891,6 +918,10 @@ func TestARI1TemporalStrictJSONAndSaturation(t *testing.T) {
 	rawLongTTL := fmt.Sprintf(`{"v":1,"sandbox_id":"alice","sub":%q,"username":"alice","role":"member","iat":%d,"exp":%d,"jti":%q}`, testPrincipalAlice, iat, iat+31, formatHexJTI(54))
 	if _, err := verifier.Verify(signRawEd25519Token(ARI1Prefix, rawLongTTL, priv), "alice"); !errors.Is(err, ErrInvalidClaim) {
 		t.Fatalf("ari1 ttl >30s: expected ErrInvalidClaim, got %v", err)
+	}
+	rawInvalidUTF8 := fmt.Sprintf("{\"v\":1,\"sandbox_id\":\"alice\",\"sub\":%q,\"username\":\"alice\xff\",\"role\":\"member\",\"iat\":%d,\"exp\":%d,\"jti\":%q}", testPrincipalAlice, iat, iat+30, formatHexJTI(55))
+	if _, err := verifier.Verify(signRawEd25519Token(ARI1Prefix, rawInvalidUTF8, priv), "alice"); !errors.Is(err, ErrMalformedToken) {
+		t.Fatalf("ari1 invalid UTF-8: expected ErrMalformedToken, got %v", err)
 	}
 
 	// Saturation returns ErrReplayCacheFull without evicting live entries.
@@ -1036,14 +1067,26 @@ func TestHRT1StrictJSONForgedAndDomainSeparation(t *testing.T) {
 	}
 
 	// Domain separation: acai1 prefix swapped to hrt1 must fail signature check.
-	acaiTok, _ := SignACAI1(secret, validACAI1Claims(t0))
+	acaiTok, err := SignACAI1(secret, validACAI1Claims(t0))
+	if err != nil {
+		t.Fatalf("SignACAI1: %v", err)
+	}
 	swapped := HRT1Prefix + acaiTok[len(ACAI1Prefix):]
 	if _, err := codec.Verify(swapped, binding); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("prefix swap across token domains must fail signature check, got %v", err)
 	}
 
+	// Invalid UTF-8 payload bytes in hrt1 must fail closed.
+	rawInvalidUTF8 := fmt.Sprintf("{\"sub\":\"human:\xff\",\"epoch\":%q,\"pg\":1,\"target_sandbox_id\":\"bob\",\"exp\":%d}", testEpoch, exp)
+	if _, err := codec.Verify(signRawHMACToken(HRT1Prefix, rawInvalidUTF8, secret), binding); !errors.Is(err, ErrMalformedToken) {
+		t.Fatalf("hrt1 invalid UTF-8: expected ErrMalformedToken, got %v", err)
+	}
+
 	// Invalid binding fails closed.
-	goodTok, _ := codec.Sign(HRT1Claims{Sub: testPrincipalAlice, Epoch: testEpoch, PG: 1, TargetSandboxID: "bob", Exp: exp})
+	goodTok, err := codec.Sign(HRT1Claims{Sub: testPrincipalAlice, Epoch: testEpoch, PG: 1, TargetSandboxID: "bob", Exp: exp})
+	if err != nil {
+		t.Fatalf("Sign hrt1: %v", err)
+	}
 	if _, err := codec.Verify(goodTok, HRT1Binding{Sub: "", Epoch: testEpoch, PG: 1}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("empty binding sub should fail with ErrInvalidConfig, got %v", err)
 	}

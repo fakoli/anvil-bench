@@ -283,17 +283,15 @@ func (v *ACAI1Verifier) Verify(token string, req ACAI1VerifyRequest) (*ACAI1Clai
 	now := v.now().UTC()
 	iatTime := time.Unix(claims.IAT, 0).UTC()
 	expTime := time.Unix(claims.Exp, 0).UTC()
-	sessExpTime := time.Unix(claims.SessionExp, 0).UTC()
 
 	if iatTime.After(now.Add(v.maxClockSkew)) {
 		return nil, fmt.Errorf("%w: iat exceeds clock skew", ErrTokenNotYetValid)
 	}
+	// claims.Exp <= claims.SessionExp is already enforced structurally, so
+	// now < expTime + maxClockSkew guarantees session_exp is also within skew.
 	retainUntil := expTime.Add(v.maxClockSkew)
 	if !now.Before(retainUntil) {
 		return nil, fmt.Errorf("%w: token exp elapsed", ErrTokenExpired)
-	}
-	if !now.Before(sessExpTime.Add(v.maxClockSkew)) {
-		return nil, fmt.Errorf("%w: session_exp elapsed", ErrTokenExpired)
 	}
 
 	// Record JTI only after every cryptographic, binding, and temporal check passes.

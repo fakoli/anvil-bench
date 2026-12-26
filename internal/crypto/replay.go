@@ -296,9 +296,13 @@ func decodeStrictBase64URL(s string) ([]byte, error) {
 }
 
 // decodeStrictJSONObject parses a flat JSON object whose keys must match
-// requiredKeys exactly (case-sensitive), rejecting unknown keys, duplicate keys,
-// missing keys, null values, nested objects/arrays, and trailing data.
+// requiredKeys exactly (case-sensitive), rejecting invalid UTF-8, unknown keys,
+// duplicate keys, missing keys, null values, nested objects/arrays, and trailing data.
 func decodeStrictJSONObject(payload []byte, requiredKeys []string) (map[string]any, error) {
+	if !utf8.Valid(payload) {
+		return nil, fmt.Errorf("%w: payload is not valid UTF-8", ErrMalformedToken)
+	}
+
 	allowed := make(map[string]struct{}, len(requiredKeys))
 	for _, k := range requiredKeys {
 		allowed[k] = struct{}{}
@@ -368,11 +372,7 @@ func decodeStrictJSONObject(payload []byte, requiredKeys []string) (map[string]a
 }
 
 func requireStringClaim(fields map[string]any, key string) (string, error) {
-	v, ok := fields[key]
-	if !ok {
-		return "", fmt.Errorf("%w: %q", ErrMissingClaim, key)
-	}
-	s, ok := v.(string)
+	s, ok := fields[key].(string)
 	if !ok {
 		return "", fmt.Errorf("%w: claim %q must be a string", ErrInvalidClaim, key)
 	}
@@ -380,11 +380,7 @@ func requireStringClaim(fields map[string]any, key string) (string, error) {
 }
 
 func requireInt64Claim(fields map[string]any, key string) (int64, error) {
-	v, ok := fields[key]
-	if !ok {
-		return 0, fmt.Errorf("%w: %q", ErrMissingClaim, key)
-	}
-	num, ok := v.(json.Number)
+	num, ok := fields[key].(json.Number)
 	if !ok {
 		return 0, fmt.Errorf("%w: claim %q must be an integer", ErrInvalidClaim, key)
 	}
