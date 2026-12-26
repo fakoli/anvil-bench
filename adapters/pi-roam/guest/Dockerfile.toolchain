@@ -1,0 +1,147 @@
+# syntax=docker/dockerfile:1.7
+# Layer 1 — PiRoamRuntime Digest-Pinned Polyglot Toolchain Image
+#
+# Build policy:
+# - Base image and every downloaded upstream archive are pinned by 64-hex SHA-256
+#   digests and verified with `sha256sum -c -` before extraction.
+# - Placeholder digests below use deterministic synthetic 64-hex values; CI/release
+#   pipelines replace them with verified upstream release SHA-256 digests and fail
+#   closed on any checksum mismatch.
+# - Headless Chrome wrapper passes `--no-sandbox --no-zygote --disable-dev-shm-usage
+#   --disable-gpu` for OpenShell v1 shared-kernel compatibility. This is acceptable
+#   for invited/trusted collaborators in v1.0 and is explicitly slated for v2
+#   Firecracker/Kata VM kernel isolation hardening.
+# - `/tmp` inside OpenShell containers is mounted `noexec` (256 MiB tmpfs); runnable
+#   user binaries and build artifacts belong under `/sandbox/data`.
+
+# Placeholder digest — replace with verified upstream ubuntu:26.04 release digest in CI
+FROM ubuntu:26.04@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Pinned toolchain versions and SHA-256 checksums
+# Placeholder digests — replace with verified upstream release SHA-256 in CI
+ARG RUST_VERSION=1.101.0
+ARG RUST_SHA256=1111111111111111111111111111111111111111111111111111111111111111
+
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_SHA256=2222222222222222222222222222222222222222222222222222222222222222
+
+ARG PIXI_VERSION=v0.87.0
+ARG PIXI_SHA256=3333333333333333333333333333333333333333333333333333333333333333
+
+ARG CHROME_VERSION=159.0.8154.112
+ARG CHROME_SHA256=4444444444444444444444444444444444444444444444444444444444444444
+
+# Base C/C++, Python, CLI utilities, socat (for Layer 2 UDS relay), and Chrome shared libs
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        curl \
+        wget \
+        openssh-client \
+        build-essential \
+        pkg-config \
+        cmake \
+        python3 \
+        python3-venv \
+        python3-pip \
+        python3-dev \
+        sqlite3 \
+        jq \
+        ripgrep \
+        fd-find \
+        fzf \
+        tree \
+        tmux \
+        vim-tiny \
+        nano \
+        less \
+        file \
+        procps \
+        socat \
+        zip \
+        unzip \
+        xz-utils \
+        zstd \
+        patch \
+        diffutils \
+        rsync \
+        libnss3 \
+        libnspr4 \
+        libatk1.0-0 \
+        libatk-bridge2.0-0 \
+        libcups2 \
+        libdrm2 \
+        libdbus-1-3 \
+        libxkbcommon0 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxfixes3 \
+        libxrandr2 \
+        libgbm1 \
+        libasound2t64 \
+        libpango-1.0-0 \
+        libcairo2 \
+        fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+# Rust 1.101.0 (rustc, cargo, rustfmt, clippy) -> /opt/rust
+RUN set -eux; \
+    mkdir -p /opt/rust /tmp/rust-stage; \
+    curl -fsSL "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" \
+        -o /tmp/rust-stage/rust.tar.xz; \
+    echo "${RUST_SHA256}  /tmp/rust-stage/rust.tar.xz" | sha256sum -c -; \
+    tar -xJf /tmp/rust-stage/rust.tar.xz -C /tmp/rust-stage --strip-components=1; \
+    /tmp/rust-stage/install.sh --prefix=/opt/rust --without=rust-docs; \
+    rm -rf /tmp/rust-stage
+
+# Zig 0.17.1 -> /opt/zig
+RUN set -eux; \
+    mkdir -p /opt/zig /tmp/zig-stage; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" \
+        -o /tmp/zig-stage/zig.tar.xz; \
+    echo "${ZIG_SHA256}  /tmp/zig-stage/zig.tar.xz" | sha256sum -c -; \
+    tar -xJf /tmp/zig-stage/zig.tar.xz -C /opt/zig --strip-components=1; \
+    rm -rf /tmp/zig-stage
+
+# Pixi v0.87.0 -> /opt/pixi/bin/pixi
+RUN set -eux; \
+    mkdir -p /opt/pixi/bin /tmp/pixi-stage; \
+    curl -fsSL "https://github.com/prefix-dev/pixi/releases/download/${PIXI_VERSION}/pixi-x86_64-unknown-linux-musl.tar.gz" \
+        -o /tmp/pixi-stage/pixi.tar.gz; \
+    echo "${PIXI_SHA256}  /tmp/pixi-stage/pixi.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/pixi-stage/pixi.tar.gz -C /opt/pixi/bin; \
+    chmod 0755 /opt/pixi/bin/pixi; \
+    rm -rf /tmp/pixi-stage
+
+# Headless Chrome 159.0.8154.112 -> /opt/chrome with ldd check and OpenShell wrapper
+RUN set -eux; \
+    mkdir -p /opt/chrome/bin /tmp/chrome-stage; \
+    curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
+        -o /tmp/chrome-stage/chrome-linux64.zip; \
+    echo "${CHROME_SHA256}  /tmp/chrome-stage/chrome-linux64.zip" | sha256sum -c -; \
+    unzip -q /tmp/chrome-stage/chrome-linux64.zip -d /opt/chrome; \
+    ! ldd /opt/chrome/chrome-linux64/chrome | grep -q "not found"; \
+    cat <<'EOF' > /opt/chrome/bin/google-chrome
+#!/usr/bin/env bash
+# OpenShell v1 shared-kernel compatibility wrapper.
+# Hardening note: `--no-sandbox --no-zygote` is required inside unprivileged
+# OpenShell containers in v1.0; v2 Firecracker/Kata VM isolation will restore
+# full guest-kernel sandboxing.
+exec /opt/chrome/chrome-linux64/chrome \
+    --headless=new \
+    --no-sandbox \
+    --no-zygote \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    "$@"
+EOF
+    chmod 0755 /opt/chrome/bin/google-chrome; \
+    rm -rf /tmp/chrome-stage
+
+ENV PATH="/opt/rust/bin:/opt/zig:/opt/pixi/bin:/opt/chrome/bin:${PATH}" \
+    CHROME_BIN="/opt/chrome/bin/google-chrome" \
+    PUPPETEER_EXECUTABLE_PATH="/opt/chrome/bin/google-chrome" \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/opt/chrome/bin/google-chrome"

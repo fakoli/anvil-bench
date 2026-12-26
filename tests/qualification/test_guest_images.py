@@ -1,0 +1,281 @@
+"""Static qualification tests for PiRoamRuntime two-layer guest images (T304)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+GUEST_DIR = REPO_ROOT / "adapters" / "pi-roam" / "guest"
+
+DOCKERFILE_TOOLCHAIN = GUEST_DIR / "Dockerfile.toolchain"
+DOCKERFILE_RUNTIME = GUEST_DIR / "Dockerfile"
+POLICY_YAML = GUEST_DIR / "policy.yaml"
+PI_JSON = GUEST_DIR / "pi.json"
+MODELS_JSON = GUEST_DIR / "models.json"
+MCP_JSON = GUEST_DIR / "mcp.json"
+
+ALL_GUEST_FILES = (
+    DOCKERFILE_TOOLCHAIN,
+    DOCKERFILE_RUNTIME,
+    POLICY_YAML,
+    PI_JSON,
+    MODELS_JSON,
+    MCP_JSON,
+)
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+PLACEHOLDER_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]*\}$")
+BEARER_PLACEHOLDER_RE = re.compile(r"^Bearer \$\{[A-Z][A-Z0-9_]*\}$")
+
+
+def _extract_args(text: str) -> dict[str, str]:
+    args: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*ARG\s+([A-Z0-9_]+)=(.+?)\s*$", line)
+        if m:
+            args[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    return args
+
+
+def _strip_comments(text: str) -> str:
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+class TestGuestImagesContract(unittest.TestCase):
+    """Validates R005/T304 static invariants for PiRoamRuntime guest artifacts."""
+
+    def test_all_guest_files_exist(self) -> None:
+        for path in ALL_GUEST_FILES:
+            self.assertTrue(path.is_file(), f"missing guest artifact: {path}")
+
+    def test_layer1_toolchain_digest_and_versions(self) -> None:
+        text = DOCKERFILE_TOOLCHAIN.read_text(encoding="utf-8")
+        self.assertRegex(
+            text,
+            r"(?m)^FROM\s+ubuntu:26\.04@sha256:[0-9a-f]{64}\s*$",
+            "Layer 1 must pin ubuntu:26.04 by 64-hex sha256 digest",
+        )
+
+        args = _extract_args(text)
+        expected_versions = {
+            "RUST_VERSION": "1.101.0",
+            "ZIG_VERSION": "0.17.1",
+            "PIXI_VERSION": "v0.87.0",
+            "CHROME_VERSION": "159.0.8154.112",
+        }
+        for key, expected in expected_versions.items():
+            self.assertEqual(args.get(key), expected, f"{key} must be {expected}")
+
+        required_checksums = (
+            "RUST_SHA256",
+            "ZIG_SHA256",
+            "PIXI_SHA256",
+            "CHROME_SHA256",
+        )
+        for key in required_checksums:
+            val = args.get(key, "")
+            self.assertRegex(val, SHA256_HEX_RE, f"{key} must be a 64-hex SHA-256")
+            self.assertIn(
+                f'echo "${{{key}}}',
+                text,
+                f"{key} must be verified with sha256sum -c -",
+            )
+
+        # Every curl download must have a corresponding sha256sum -c - check
+        non_comment = _strip_comments(text)
+        curl_count = len(re.findall(r"\bcurl\s+-fsSL\b", non_comment))
+        sha_check_count = len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment))
+        self.assertEqual(curl_count, 4, "expected 4 toolchain archive downloads")
+        self.assertEqual(
+            sha_check_count,
+            curl_count,
+            "every downloaded archive must be verified via sha256sum -c -",
+        )
+
+        # Headless Chrome wrapper flags + v2 Firecracker hardening note
+        for flag in (
+            "--no-sandbox",
+            "--no-zygote",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ):
+            self.assertIn(flag, text, f"Chrome wrapper missing {flag}")
+        self.assertIn("Firecracker", text, "Chrome wrapper must document v2 Firecracker hardening")
+
+        # C/C++/Python/CLI tools
+        for pkg in ("build-essential", "cmake", "python3", "git", "jq", "ripgrep"):
+            self.assertIn(pkg, text, f"Layer 1 missing base tool {pkg}")
+
+    def test_layer2_runtime_offline_and_env_contract(self) -> None:
+        text = DOCKERFILE_RUNTIME.read_text(encoding="utf-8")
+        non_comment = _strip_comments(text)
+
+        # Documented --network=none build layer and zero online fetch commands
+        self.assertIn("--network=none", text, "Layer 2 must document --network=none build")
+        for forbidden_cmd in ("curl ", "wget ", "apt-get "):
+            self.assertNotIn(
+                forbidden_cmd,
+                non_comment,
+                f"Layer 2 offline build must not invoke {forbidden_cmd.strip()}",
+            )
+
+        args = _extract_args(text)
+        expected_versions = {
+            "NODE_VERSION": "v26.15.1",
+            "PI_ROAM_VERSION": "1.11.0",
+            "UV_VERSION": "0.12.10",
+            "GH_VERSION": "2.100.0",
+        }
+        for key, expected in expected_versions.items():
+            self.assertEqual(args.get(key), expected, f"{key} must be {expected}")
+
+        for key in ("NODE_SHA256", "PI_ROAM_SHA256", "UV_SHA256", "GH_SHA256"):
+            self.assertRegex(
+                args.get(key, ""),
+                SHA256_HEX_RE,
+                f"Layer 2 {key} must be a 64-hex SHA-256",
+            )
+            self.assertIn(f'echo "${{{key}}}', text)
+
+        self.assertEqual(
+            len(re.findall(r"\bsha256sum\s+-c\s+-", non_comment)),
+            4,
+            "all 4 Layer 2 staged archives must be verified with sha256sum -c -",
+        )
+
+        # Mandatory PI_ROAM_MODEL_CATALOG=disabled (NEVER empty string)
+        self.assertRegex(
+            non_comment,
+            r"(?m)^ENV\s+PI_ROAM_MODEL_CATALOG=disabled\s*$",
+            "Dockerfile must set ENV PI_ROAM_MODEL_CATALOG=disabled",
+        )
+        self.assertNotRegex(
+            non_comment,
+            r'PI_ROAM_MODEL_CATALOG=(""|\'\'|\s*$)',
+            "PI_ROAM_MODEL_CATALOG must never be empty",
+        )
+
+        # Short XDG paths and persistent /sandbox/data env vars
+        required_envs = (
+            "HOME=/sandbox/data/h",
+            "XDG_CONFIG_HOME=/sandbox/data/cfg",
+            "XDG_DATA_HOME=/sandbox/data/d",
+            "XDG_STATE_HOME=/sandbox/data/s",
+            "XDG_CACHE_HOME=/sandbox/data/c",
+            "XDG_RUNTIME_DIR=/sandbox/data/r",
+            "CARGO_HOME=/sandbox/data/h/.cargo",
+            "RUSTUP_HOME=/sandbox/data/h/.rustup",
+            "UV_CACHE_DIR=/sandbox/data/c/uv",
+            "NPM_CONFIG_CACHE=/sandbox/data/c/npm",
+            "NPM_CONFIG_PREFIX=/sandbox/data/npm-global",
+            "PIXI_HOME=/sandbox/data/h/.pixi",
+            "ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig",
+            "GOPATH=/sandbox/data/d/go",
+        )
+        for env_pair in required_envs:
+            self.assertIn(env_pair, non_comment, f"missing persistent env {env_pair}")
+
+        # In-container loopback-to-UDS egress relay targeting 127.0.0.1
+        for proxy_setting in (
+            "ANVIL_EGRESS_SOCKET=/run/anvil-bench/egress.sock",
+            "ANVIL_EGRESS_LISTEN=127.0.0.1:18469",
+            "ANVIL_ALLOW_DIRECT_REGISTRIES=false",
+            "HTTP_PROXY=http://127.0.0.1:18469",
+            "HTTPS_PROXY=http://127.0.0.1:18469",
+            "NODE_USE_ENV_PROXY=1",
+        ):
+            self.assertIn(proxy_setting, non_comment, f"missing egress env {proxy_setting}")
+        self.assertIn("bind=127.0.0.1", non_comment)
+        self.assertIn("UNIX-CONNECT:", non_comment)
+
+        # Immutable /etc/pi/ ownership & permissions and non-root runtime user
+        self.assertIn("chown -R root:root /etc/pi", non_comment)
+        self.assertIn("chmod 0555 /etc/pi /etc/pi/plugins", non_comment)
+        self.assertIn("chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json", non_comment)
+        self.assertRegex(non_comment, r"(?m)^USER\s+1000:1000\s*$")
+
+    def test_policy_yaml_enforcement_and_ssrf_denies(self) -> None:
+        text = POLICY_YAML.read_text(encoding="utf-8")
+        non_comment = _strip_comments(text)
+
+        self.assertIn("allow_direct_registries: false", non_comment)
+        self.assertIn("default_action: deny", non_comment)
+
+        # anvil_router block invariants
+        self.assertIn("anvil_router:", non_comment)
+        self.assertRegex(
+            non_comment,
+            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+host:\s*\"127\.0\.0\.1\"",
+            "anvil_router must target host-local 127.0.0.1",
+        )
+        self.assertRegex(
+            non_comment,
+            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+protocol:\s*rest\b",
+            "anvil_router must set protocol: rest",
+        )
+        self.assertRegex(
+            non_comment,
+            r"anvil_router:\s*\n(?:[ \t]+.*\n)*?[ \t]+enforcement:\s*enforce\b",
+            "anvil_router must set enforcement: enforce",
+        )
+        self.assertIn('"/opt/node/bin/node"', non_comment)
+
+        # Strict deny on RFC1918, metadata/link-local, CGNAT, ULA, IPv4-mapped IPv6
+        for cidr in (
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "fe80::/10",
+            "100.64.0.0/10",
+            "fc00::/7",
+            "::ffff:0:0/96",
+        ):
+            self.assertIn(cidr, non_comment, f"policy.yaml must deny {cidr}")
+
+    def test_pi_models_and_mcp_json_placeholders_only(self) -> None:
+        pi_cfg = json.loads(PI_JSON.read_text(encoding="utf-8"))
+        self.assertFalse(pi_cfg.get("ownFolder"))
+        self.assertEqual(pi_cfg.get("modelCatalog"), "disabled")
+        self.assertEqual(pi_cfg["plugins"]["allowDir"], "/etc/pi/plugins")
+        self.assertEqual(pi_cfg["providers"]["pi.providers.model-provider"], "none")
+        for disabled_plugin in ("pi.radius", "pi.ssh", "pi.html-widgets"):
+            self.assertIn(disabled_plugin, pi_cfg["plugins"]["disabled"])
+
+        models_cfg = json.loads(MODELS_JSON.read_text(encoding="utf-8"))
+        self.assertRegex(models_cfg["defaultModel"], PLACEHOLDER_RE)
+        router = models_cfg["providers"]["anvil-router"]
+        self.assertRegex(router["baseUrl"], PLACEHOLDER_RE)
+        self.assertRegex(router["apiKey"], PLACEHOLDER_RE)
+
+        mcp_cfg = json.loads(MCP_JSON.read_text(encoding="utf-8"))
+        memory = mcp_cfg["mcpServers"]["memory_user"]
+        self.assertRegex(memory["url"], PLACEHOLDER_RE)
+        self.assertRegex(memory["headers"]["Authorization"], BEARER_PLACEHOLDER_RE)
+
+    def test_zero_secrets_tailnet_localhost_or_legacy_anvil_paths(self) -> None:
+        forbidden_patterns = (
+            (re.compile(r"\.ts\.net\b", re.IGNORECASE), "hardcoded tailnet hostname"),
+            (re.compile(r"https?://localhost\b", re.IGNORECASE), "localhost URL"),
+            (re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY"), "literal private key"),
+            (re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,})\b"), "literal API token"),
+            (re.compile(r"~/\.anvil\b|(?<!\w)\.anvil(?:/|\b)"), "legacy .anvil path reference"),
+        )
+        for path in ALL_GUEST_FILES:
+            text = path.read_text(encoding="utf-8")
+            non_comment = _strip_comments(text)
+            for pattern, label in forbidden_patterns:
+                self.assertIsNone(
+                    pattern.search(non_comment),
+                    f"{path.name} contains forbidden {label}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

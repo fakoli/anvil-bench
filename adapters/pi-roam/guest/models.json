@@ -1,0 +1,10 @@
+{
+  "defaultModel": "${ANVIL_DEFAULT_MODEL}",
+  "providers": {
+    "anvil-router": {
+      "type": "openai-compatible",
+      "baseUrl": "${ANVIL_ROUTER_BASE_URL}",
+      "apiKey": "${ANVIL_ROUTER_API_KEY}"
+    }
+  }
+}
