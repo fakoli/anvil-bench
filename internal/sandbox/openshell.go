@@ -452,7 +452,7 @@ func isSensitiveHostPath(cleanPath string) bool {
 		return true
 	}
 	for _, p := range sensitiveHostPrefixes {
-		if hasPathPrefix(cleanPath, p) {
+		if hasPathPrefix(cleanPath, p) || hasPathPrefix(p, cleanPath) {
 			return true
 		}
 	}
@@ -511,7 +511,7 @@ func ValidateProviderSpec(spec ProviderSpec) error {
 		return err
 	}
 
-	if containsLiteralSecret(spec.CredentialEnv) || !reEnvVarName.MatchString(spec.CredentialEnv) || isHexOnlyLongToken(spec.CredentialEnv) {
+	if containsLiteralSecret(spec.CredentialEnv) || !reEnvVarName.MatchString(spec.CredentialEnv) {
 		return fmt.Errorf("%w: provider %q credential_env must be an uppercase env variable name, not a literal key", ErrInvalidProvider, spec.Name)
 	}
 
@@ -611,8 +611,17 @@ func isAuthHeaderName(name string) bool {
 	return false
 }
 
+var allowedAuthSchemes = map[string]struct{}{
+	"bearer": {},
+	"basic":  {},
+	"token":  {},
+	"apikey": {},
+}
+
 // isValidAuthPlaceholderValue accepts strictly "$VAR", "${VAR}",
-// "<Scheme> $VAR", or "<Scheme> ${VAR}" where VAR matches reEnvVarName.
+// "<AllowedScheme> $VAR", or "<AllowedScheme> ${VAR}" where AllowedScheme is
+// an explicit HTTP auth scheme (Bearer, Basic, Token, ApiKey) and VAR matches
+// reEnvVarName.
 func isValidAuthPlaceholderValue(val string) bool {
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" {
@@ -624,8 +633,7 @@ func isValidAuthPlaceholderValue(val string) bool {
 	case 1:
 		placeholder = fields[0]
 	case 2:
-		scheme := fields[0]
-		if !reSafeIdentifier.MatchString(scheme) {
+		if _, ok := allowedAuthSchemes[strings.ToLower(fields[0])]; !ok {
 			return false
 		}
 		placeholder = fields[1]
@@ -638,11 +646,11 @@ func isValidAuthPlaceholderValue(val string) bool {
 func isExactEnvPlaceholder(s string) bool {
 	if strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}") {
 		name := s[2 : len(s)-1]
-		return reEnvVarName.MatchString(name) && !isHexOnlyLongToken(name)
+		return reEnvVarName.MatchString(name) && !containsLiteralSecret(name)
 	}
 	if strings.HasPrefix(s, "$") {
 		name := s[1:]
-		return reEnvVarName.MatchString(name) && !isHexOnlyLongToken(name)
+		return reEnvVarName.MatchString(name) && !containsLiteralSecret(name)
 	}
 	return false
 }
@@ -668,20 +676,6 @@ func containsLiteralSecretOpts(s string, rejectHexRuns bool) bool {
 		return true
 	}
 	return false
-}
-
-func isHexOnlyLongToken(s string) bool {
-	if len(s) < 32 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !isHex {
-			return false
-		}
-	}
-	return true
 }
 
 var forbiddenGuestEnvNames = map[string]struct{}{
@@ -1290,11 +1284,11 @@ func (d *OpenShellDriver) validateExtraMounts(mounts []MountSpec) error {
 			return err
 		}
 		cleanDest := path.Clean(m.Destination)
-		if cleanDest == DataMountDestination {
-			return fmt.Errorf("%w: extra_mounts must not override %s", ErrForbiddenMount, DataMountDestination)
+		if hasPathPrefix(cleanDest, DataMountDestination) || hasPathPrefix(DataMountDestination, cleanDest) {
+			return fmt.Errorf("%w: extra_mounts must not overlap %s", ErrForbiddenMount, DataMountDestination)
 		}
-		if cleanDest == "/tmp" {
-			return fmt.Errorf("%w: extra_mounts must not override mandatory noexec /tmp tmpfs", ErrForbiddenMount)
+		if hasPathPrefix(cleanDest, "/tmp") || hasPathPrefix("/tmp", cleanDest) {
+			return fmt.Errorf("%w: extra_mounts must not overlap mandatory noexec /tmp tmpfs", ErrForbiddenMount)
 		}
 		if _, dup := seen[cleanDest]; dup {
 			return fmt.Errorf("%w: duplicate mount destination %q", ErrForbiddenMount, cleanDest)

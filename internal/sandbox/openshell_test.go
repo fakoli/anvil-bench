@@ -1270,6 +1270,80 @@ func TestReviewRegressions_F1ToF8(t *testing.T) {
 			t.Fatalf("Start with non-running post-state: got %v, want non-running error", err)
 		}
 	})
+
+	t.Run("F10 auth header rejects literal credential in scheme position without leaking secret", func(t *testing.T) {
+		badSchemes := []string{
+			"sk-live-secret1234567890",
+			strings.Repeat("a", 40),
+			"raw-secret-token",
+		}
+		for _, scheme := range badSchemes {
+			p := validRouterProvider()
+			p.Headers = map[string]string{
+				"Authorization": scheme + " $ANVIL_ROUTER_KEY",
+			}
+			err := ValidateProviderSpec(p)
+			if !errors.Is(err, ErrInvalidProvider) {
+				t.Fatalf("scheme %q: got %v, want ErrInvalidProvider", scheme, err)
+			}
+			if strings.Contains(err.Error(), scheme) {
+				t.Fatalf("error leaked scheme secret: %v", err)
+			}
+		}
+
+		// Explicit allowed auth schemes still pass.
+		for _, okVal := range []string{"Bearer $ANVIL_ROUTER_KEY", "Basic ${ANVIL_ROUTER_KEY}", "Token $ANVIL_ROUTER_KEY", "$ANVIL_ROUTER_KEY", "${ANVIL_ROUTER_KEY}"} {
+			p := validRouterProvider()
+			p.Headers = map[string]string{"Authorization": okVal}
+			if err := ValidateProviderSpec(p); err != nil {
+				t.Fatalf("valid auth header %q rejected: %v", okVal, err)
+			}
+		}
+	})
+
+	t.Run("F11 ExtraMounts uses symmetric prefix checks for /sandbox/data and /tmp while allowing siblings", func(t *testing.T) {
+		drv, _ := NewOpenShellDriver(OpenShellConfig{Runner: &fakeRunner{}, Inspector: newFakeInspector()})
+		blocked := []MountSpec{
+			{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox"},
+			{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox/data"},
+			{Type: MountTypeVolume, Name: "vol-1", Destination: "/sandbox/data/sub"},
+			{Type: MountTypeTmpfs, Destination: "/tmp"},
+			{Type: MountTypeTmpfs, Destination: "/tmp/exec"},
+		}
+		for _, m := range blocked {
+			if err := drv.validateExtraMounts([]MountSpec{m}); !errors.Is(err, ErrForbiddenMount) {
+				t.Fatalf("ExtraMount %q: got %v, want ErrForbiddenMount", m.Destination, err)
+			}
+		}
+
+		// Sibling paths outside /sandbox/data and /tmp remain allowed.
+		if err := drv.validateExtraMounts([]MountSpec{
+			{Type: MountTypeVolume, Name: "vol-extra", Destination: "/sandbox/extra"},
+			{Type: MountTypeTmpfs, Destination: "/var/cache/anvil"},
+		}); err != nil {
+			t.Fatalf("sibling ExtraMounts unexpectedly rejected: %v", err)
+		}
+	})
+
+	t.Run("F12 isSensitiveHostPath rejects ancestor prefixes like /run, /var/run, /var while allowing openshell subpaths", func(t *testing.T) {
+		for _, ancestor := range []string{"/", "/run", "/var/run", "/var", "/etc", "/home"} {
+			if _, err := NewOpenShellDriver(OpenShellConfig{AllowedBindSourcePrefixes: []string{ancestor}}); !errors.Is(err, ErrForbiddenMount) {
+				t.Fatalf("ancestor allowlist %q: got %v, want ErrForbiddenMount", ancestor, err)
+			}
+		}
+
+		// Standard OpenShell runtime subpaths under /run and /var/lib remain permitted.
+		for _, okMount := range []MountSpec{
+			{Type: MountTypeBind, Source: "/.openshell/runtime", Destination: "/.openshell/runtime"},
+			{Type: MountTypeBind, Source: "/run/openshell/gw.sock", Destination: "/.openshell/gw.sock"},
+			{Type: MountTypeBind, Source: "/var/lib/openshell/state", Destination: "/.openshell/state"},
+			{Type: MountTypeBind, Source: "/run/user/1000/openshell/gw.sock", Destination: "/.openshell/gw.sock"},
+		} {
+			if err := ValidateMount(okMount); err != nil {
+				t.Fatalf("expected OpenShell mount %+v allowed, got %v", okMount, err)
+			}
+		}
+	})
 }
 
 func argValue(args []string, flag string) string {
