@@ -7,9 +7,9 @@ Anvil Bench treats structured project delivery (**`anvil-state-rs`**) and persis
 ```mermaid
 flowchart LR
     UI["Anvil Bench Web UI\n(web/dist/)"] --> API["bench-api\n(127.0.0.1:18468, acai1)"]
-    API -->|"PRD / Task API v2"| StateWeb["anvil-rs web\n(loopback API v2)"]
-    API -->|"Swarm Board SSE & POST"| Bridge["internal/swarmbridge"]
-    Bridge --> Board["anvil.swarm.board\n(Chord SQLite)"]
+    API -->|"PRD / Task API v2\nstate.sock"| StateWeb["anvil-rs web\n(127.0.0.1:18472 -> /.openshell/run/state.sock)"]
+    API -->|"Swarm Board SSE & POST\nswarm.sock"| Bridge["internal/swarmbridge\n(openat O_NOFOLLOW UDS)"]
+    Bridge --> Board["anvil.swarm HTTP/SSE\n(node:sqlite WAL swarm.db)"]
     subgraph Bench["User Bench (Track A or Track B OpenShell)"]
         StateCLI["anvil-rs CLI + 12 MCP tools\n($ANVIL_RS_HOME on /sandbox/data)"]
         StateWeb --- StateCLI
@@ -31,7 +31,7 @@ Both Track A operator benches and Track B guest benches ship the single `anvil-r
 | --- | --- | --- |
 | Persistent state root | `ANVIL_RS_HOME=/sandbox/data/d/anvil-rs` | Survives container restarts and explicit `--upgrade-existing` image rollouts (`events.jsonl`, SQLite WAL projections, snapshots). |
 | Stdio MCP server | `/etc/pi/mcp.json` (`anvil-rs mcp --harness pi`) | Exposes all 12 tools: `status`, `list_tasks`, `get_task`, `add_task`, `claim`, `get_packet`, `submit`, `apply`, `ask`, `release`, `parse_prd`, and `show_prd`. |
-| Local Workbench API v2 | `anvil-rs web` (loopback only, read-only default) | Backs `bench-api` PRD/task/wave/event queries and authorized write actions without shell-scraping. |
+| Local Workbench API v2 | `anvil-rs web` (`127.0.0.1:18472` bridged by `socat` to `/.openshell/run/state.sock`, `0660`) | Backs `internal/swarmbridge` projections from `/api/v2/catalog`, `/api/v2/repositories/{id}/snapshot`, and `/api/v2/repositories/{id}/conflicts`. |
 | Safety posture | Strictly isolated from legacy Python state | Zero reading, writing, or locking of `~/.anvil` or `.anvil`; rejects unsafe WAL mounts (`virtiofs`, `nfs`, `cifs`, `9p`). |
 
 ## 2. Persistent Bot Roles (`anvil.swarm.role`)
@@ -94,7 +94,7 @@ sequenceDiagram
 
 ## 5. Control API Bridge (`internal/swarmbridge`)
 
-`bench-api` bridges authenticated customer requests (`acai1` verified, scoped strictly to that user's bench) into the bench's `anvil-rs web` API v2 and `anvil.swarm` endpoints:
+`bench-api` bridges authenticated customer requests (`acai1` verified, scoped via `?bench_id=` or same-origin `__Host-roam-target`) over validated per-sandbox host Unix domain sockets (`unix:///run/anvil-bench/sandboxes/<id>/{state,swarm}.sock`, inside `02770 1000:bench-api` bind mounts; Track A uses `/run/anvil-bench/operator/{state,swarm}.sock`):
 
 | Endpoint | Purpose |
 | --- | --- |

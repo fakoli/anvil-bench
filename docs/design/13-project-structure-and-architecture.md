@@ -8,10 +8,11 @@ Incorporating the findings of our end-to-end architecture audit, Anvil Bench v1 
 
 | Systemd unit | Subcommand | OS user / group | Network policy | Readable secrets | Key capabilities / notes |
 | --- | --- | --- | --- | --- | --- |
-| `anvil-bench-proxy.service` | `anvil-bench proxy` | `bench-proxy` | `IPAddressDeny=any`<br>`IPAddressAllow=localhost` | `connect-identity.key`, `ed25519.key`, `cookie.key` (`0640 root:bench-proxy`) | Zero caps, `NoNewPrivileges=true`, `ProtectSystem=strict`. Parses browser HTTP/WS, runs `acai1` → `ari1` SSO, `control.sock`. |
-| `anvil-bench-egress.service` | `anvil-bench egress` | `bench-egress` *(dedicated)* | Outbound public `80`/`443` only (SSRF filter) | None (`InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner`) | Dedicated UID prevents any compromised proxy parser from reading signing keys or control sockets. Binds host-local bridge/UDS (no `tailscaled` dependency). |
-| `anvil-bench-api.service` | `anvil-bench api` | `bench-api` | Loopback `127.0.0.1:18468` | Per-resource `bench-api-identity.key` only *(never shared `gateway.env`)* | Serves embedded `web/dist/` (`embed.FS`), `/api/v1/*`, SSE progress, `anvil-state-rs` & `anvil.swarm` bridge. |
-| `anvil-bench-provisioner.service` | `anvil-bench provisioner` | `root` | Unix socket `0660 root:bench-proxy` + Docker | `owners.json`, router/memory keys (`0600 root:root`) | Drops privileges to runtime UID (`1000`) for `openshell`, `systemctl --user`, and router-key CLI. Owns `16 GiB` ext4 volumes & crash-consistent backups. |
+| `anvil-bench-proxy.service` | `anvil-bench proxy` | `bench-proxy` | `IPAddressDeny=any`<br>`IPAddressAllow=localhost` | `connect-identity.key`, `ed25519.key`, `cookie.key` (`0640 root:bench-proxy`) | Zero caps, `NoNewPrivileges=true`, `ProtectSystem=strict`, `StateDirectory=anvil-bench/proxy` (`revocations.db`), `/run/anvil-bench/proxy/control.sock`. Masks `volumes`, `mounts`, `sandboxes`, `api-bridge`. |
+| `anvil-bench-egress.service` | `anvil-bench egress` | `bench-egress` *(dedicated)* | Outbound public `80`/`443` only (SSRF filter) | None (`InaccessiblePaths=/etc/anvil-bench/proxy /run/anvil-bench/proxy /run/anvil-bench/provisioner /var/lib/anvil-bench/volumes /var/lib/anvil-bench/mounts /run/anvil-bench/sandboxes /run/anvil-bench/api-bridge`) | Dedicated UID binds `/run/anvil-bench/egress/egress.sock` (`0660 bench-egress:bench-egress-clients`), zero `tailscaled`. |
+| `anvil-bench-api.service` | `anvil-bench api` | `bench-api` | Loopback `127.0.0.1:18468` | Per-resource `bench-api-identity.key` only *(never shared `gateway.env`)* | Serves embedded `web/dist/` (`embed.FS`), `/api/v1/*`, SSE progress, `swarmbridge` over `/run/anvil-bench/{sandboxes,operator}/<id>/{state,swarm}.sock`, and scoped RPC client to `/run/anvil-bench/api-bridge/admin.sock` (`0660 root:bench-api`). |
+| `anvil-bench-provisioner.service` | `anvil-bench provisioner` | `root` | Unix sockets (`provision.sock` `0660 root:bench-proxy`, `api-bridge/admin.sock` `0660 root:bench-api`) + Docker | `control.db`, `owners.json`, router/memory keys (`0600 root:root`) | `DeviceAllow=/dev/loop-control rw` + `block-loop rw`, `InaccessiblePaths=/root` (preserving `/run/user/1000`), PID 1 `.mount` units, drops to UID `1000` for `openshell`/`systemctl --user` (`anvil-bench-forward@.service`). |
+| `anvil-bench-backup.service` / `.timer` | `anvil-bench backup` | `root` | Local + optional encrypted off-host | `/etc/anvil-bench/provisioner/backup.key` (`0600 root:root`) | Oneshot mounted-tree `restic` (or `fsfreeze` + reflink) backing up guest volumes + online `VACUUM INTO` `control.db` + `owners.json` to `/var/backups/anvil-bench`. |
 | `anvil-connect-caddy.service` | Caddy `v2.11.9` | `edge` *(distinct from `gateway`)* | `127.0.0.1:19443` (or `:443` direct ACME) | Edge TLS leaf cert/key | **Kept in v1:** preserves `GatewayUID != EdgeUID` `SO_PEERCRED` check and `h2c` normalization required by Connect's `ValidateHead`. |
 
 ## Finalized v1 Monorepo Directory Tree
@@ -56,7 +57,7 @@ anvil-bench/
 │   ├── authelia/                   # Authelia 4.39 templates, CRLF setup emails, branding
 │   ├── connect/                    # Pinned Anvil Connect deployment manifests (local_tunnel enabled)
 │   ├── openshell/                  # Guest OpenShell gateway units & policy baseline
-│   └── systemd/                    # 4 isolated anvil-bench-*.service units + backup timer
+│   └── systemd/                    # 4 isolated anvil-bench-*.service units, backup service/timer, forward@.service, sysusers.d, tmpfiles.d
 ├── prds/                           # Parser-verified Anvil State RS PRDs (bench-foundation .. bench-web-mvp)
 ├── tests/
 │   ├── integration/                # End-to-end proxy/egress/api/swarmbridge tests

@@ -11,7 +11,7 @@ Today's working lab UX is split across four disconnected surfaces:
 - A hardcoded `HTTP 202` HTML meta-refresh page emitted by `bench-proxy` during first-visit provisioning.
 - Hidden URL endpoints (`/_anvil/mine`, `/_anvil/switch/<id>`, `/_anvil/join/<id>/<token>`) and CLI-only new-user creation (`users create`).
 
-The new `web/` application (**React 19 + Vite + TypeScript**, compiled to `web/dist/` and embedded via Go `embed.FS`, styled with **Vellum Drafting** daylight + **Blueprint Night** from [`DESIGN.md`](../../DESIGN.md)) unifies Active Bench, live SSE provisioning, State & Swarm coordination, Benches & Invites, personal Capabilities, and the admin-only Operator Console inside one persistent shell—framing the swappable agent runtime inside an origin-isolated viewport (`https://runtime.bench.example.test`).
+The new `web/` application (**React 19 + Vite + TypeScript**, compiled to `web/dist/` and embedded via Go `embed.FS`, styled with **Vellum Drafting** daylight + **Blueprint Night** from [`DESIGN.md`](../../DESIGN.md)) unifies Active Bench, live SSE provisioning, State & Swarm coordination, Benches & Invites, personal Capabilities, and the admin-only Operator Console inside one persistent single-origin shell—framing the swappable agent runtime at `https://bench.example.test/_runtime/`.
 
 See [15 — Unified Web UI and Runtime-Agnostic Shell](15-web-ui-and-runtime-shell-design.md) for the full 5-workspace information architecture, zero-fork Pi Roam `1.11.0` reskin plugin (`anvil.bench-shell`), Hermes swap contract, and `postMessage` bridge.
 
@@ -42,10 +42,10 @@ flowchart LR
 
 | View | Capabilities | Backend route(s) |
 | --- | --- | --- |
-| **Active Bench** (`#bench`, default landing when ready) | Architectural Title-Block Strip, origin-isolated `runtime.bench.example.test` viewport (`frame-ancestors https://bench.example.test`), toggleable right State & Swarm drawer, inline **6-step SSE provisioning** when cold/upgrading, and Vellum-styled `bench-proxy` HTML interstitials for cross-site invites and `403`/`503` errors. | `GET /api/v1/me/bench`<br>`GET /api/v1/me/bench/events`<br>`GET /_anvil/mine` |
+| **Active Bench** (`#bench`, default landing when ready) | Architectural Title-Block Strip, embedded `/_runtime/` viewport (`frame-ancestors 'self'`, `Service-Worker-Allowed` stripped), toggleable right State & Swarm drawer, inline **6-step SSE provisioning** when cold/upgrading, and Vellum-styled `bench-proxy` HTML interstitials for cross-site invites and `403`/`502`/`503` errors. | `GET /api/v1/me/session`<br>`GET /api/v1/me/bench`<br>`GET /api/v1/me/bench/events`<br>`GET /_anvil/mine` |
 | **State & Swarm Control Room** (`#swarm`) | 3-pane `anvil-rs` PRDs/waves, `#seq` Agent Message Board with 4 primary tabs + `More ▾`, `⌘↵` `@`-autocomplete composer, Persistent Bot Roster with scoped pending, inline model switching, `Open transcript` `postMessage` deep-link, confirm-gated Archive/Restore, `+ Hire role`, and `Export replay`. | `GET /api/v1/me/state/*`<br>`GET /api/v1/me/swarms/{id}/board/events`<br>`POST /api/v1/me/swarms/{id}/board/posts`<br>`GET /api/v1/me/swarms/{id}/replay` |
 | **Benches & Invites** (`#benches`) | Owned and invited bench cards, `16 GiB` storage & `524k`-inode meters, toolchain chips, visual invite link creator/copy/revoke (`/_anvil/join/<id>/<token>`), and 1-click bench switching (`⌘K` switcher or card button). | `GET /api/v1/me/benches`<br>`POST /api/v1/me/invites`<br>`DELETE /api/v1/me/invites/{id}` |
-| **Capabilities** (`#capabilities`) | Tabbed personal utilities: **Router API Keys** (model search, `Select all / Clear`, one-time reveal), **Personal Memory** (idle blur-lock preserving unsaved edits across tab switches), **CLI & SSH** (device login + dynamic release links), and **Account & Security**. | `GET /api/v1/me/capabilities`<br>Connect key/memory endpoints |
+| **Capabilities** (`#capabilities`) | Tabbed personal utilities: **Router API Keys** (model search, `Select all / Clear`, one-time reveal, create/update/revoke), **Personal Memory** (idle blur-lock preserving unsaved edits across tab switches, load/save drafts), **CLI & SSH** (device login + dynamic release links), and **Account & Security**. | `GET /api/v1/me/capabilities`<br>`POST /api/v1/me/capabilities/router-keys`<br>`PATCH/DELETE /api/v1/me/capabilities/router-keys/{key_id}`<br>`GET/PUT /api/v1/me/capabilities/memory`<br>`POST /api/v1/me/signout` |
 
 ## Operator Console (Admin-Only)
 
@@ -85,7 +85,7 @@ flowchart LR
       "adapter": "pi-roam",
       "display_name": "Pi Roam",
       "version": "1.11.0",
-      "embed_url": "https://runtime.bench.example.test/",
+      "embed_url": "https://bench.example.test/_runtime/",
       "capabilities": {
         "embedded_viewport": true,
         "deep_link_conversation": true,
