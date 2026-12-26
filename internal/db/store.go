@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,7 +29,10 @@ var schemaSQL string
 
 const (
 	// SchemaVersion is the current SQLite schema migration version recorded in PRAGMA user_version.
-	SchemaVersion = 1
+	SchemaVersion = 2
+
+	// MaxSandboxIDLength is the maximum length of a bench sandbox_id.
+	MaxSandboxIDLength = 48
 
 	// OwnersMirrorSchema is the canonical schema identifier for owners.json.
 	OwnersMirrorSchema = "anvil-bench-owners/v1"
@@ -41,6 +46,9 @@ const (
 	// DefaultBusyTimeoutMillis is the SQLite WAL busy_timeout setting in milliseconds.
 	DefaultBusyTimeoutMillis = 5000
 
+	// maxOwnersMirrorBytes bounds owners.json reads so a corrupted or hostile file cannot exhaust memory.
+	maxOwnersMirrorBytes = 16 << 20
+
 	redactedValue = "[REDACTED]"
 
 	canonicalTimeLayout = "2006-01-02T15:04:05.000000Z"
@@ -53,7 +61,48 @@ const (
 	fsMagicSMB2 int64 = 0xFE534D42
 	fsMagicSMB  int64 = 0x517B
 	fsMagic9P   int64 = 0x01021997
+
+	fsMagicCeph   int64 = 0x00C36400
+	fsMagicLustre int64 = 0x0BD00BD0
+	fsMagicAFS    int64 = 0x5346414F
+	fsMagicOCFS2  int64 = 0x7461636F
+	fsMagicGFS2   int64 = 0x01161970
+	fsMagicVBoxSF int64 = 0x786F4256
+	fsMagicPrlFS  int64 = 0x7C7C6673
 )
+
+// unsafeFUSESubtypes lists FUSE subtypes (mountinfo "fuse.<subtype>") backed by network or
+// object storage whose locking and shared-memory semantics break SQLite WAL. FUSE as a whole
+// cannot be rejected by statfs magic because local FUSE filesystems share the same magic.
+var unsafeFUSESubtypes = map[string]struct{}{
+	"sshfs":     {},
+	"s3fs":      {},
+	"gcsfuse":   {},
+	"rclone":    {},
+	"glusterfs": {},
+	"ceph":      {},
+	"ceph-fuse": {},
+}
+
+// unsafeExactMountTypes lists distributed, cluster, and hypervisor shared-folder filesystems
+// that break SQLite WAL locking or mmap semantics.
+var unsafeExactMountTypes = map[string]struct{}{
+	"glusterfs": {},
+	"ceph":      {},
+	"lustre":    {},
+	"afs":       {},
+	"ocfs2":     {},
+	"gfs":       {},
+	"gfs2":      {},
+	"vboxsf":    {},
+	"prl_fs":    {},
+	"sshfs":     {},
+	"s3fs":      {},
+	"gcsfuse":   {},
+	"rclone":    {},
+}
+
+var reSandboxID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$`)
 
 var (
 	// ErrUnsafeWALMount indicates the target path resides on a filesystem unsuitable for SQLite WAL.
@@ -120,10 +169,14 @@ type Store struct {
 
 // Principal represents a canonical immutable human identity.
 type Principal struct {
-	PrincipalID string
-	Username    string
-	Disabled    bool
-	CreatedAt   time.Time
+	PrincipalID            string
+	Username               string
+	Email                  string
+	Role                   string
+	Protected              bool
+	PasswordSetupRequested bool
+	Disabled               bool
+	CreatedAt              time.Time
 }
 
 // Bench represents a persistent operator or guest bench binding.
@@ -136,6 +189,7 @@ type Bench struct {
 	Phase          string
 	ImageDigest    string
 	MemoryAttached bool
+	MemoryBankID   string
 	UpdatedAt      time.Time
 }
 
@@ -164,6 +218,8 @@ type BackupSnapshot struct {
 }
 
 // Revocation records a persisted revocation cutoff surviving proxy restarts.
+// In the control-plane Store, Sub is required. In the standalone RevocationStore,
+// Sub and SandboxID are each optional but at least one must be set.
 type Revocation struct {
 	ID        string
 	Sub       string
@@ -193,69 +249,16 @@ type OwnersMirror struct {
 // Open validates mount safety and symlink invariants fail-closed, ensures 0700/0600 permissions,
 // opens SQLite in WAL mode with foreign keys enabled, and runs atomic schema migrations.
 func Open(dbPath string, opts ...Option) (*Store, error) {
-	cfg := openConfig{
-		mountDetector: DetectMountType,
-		now:           func() time.Time { return time.Now().UTC() },
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := resolveOpenConfig(opts)
 
-	absPath, err := validateFilePath(dbPath)
+	absPath, err := prepareSecureDBPath(dbPath, cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	dir := filepath.Dir(absPath)
-
-	// Fail closed on symlinks BEFORE touching the filesystem or creating directories.
-	if err := rejectSymlinkTargetAndDir(absPath, dir); err != nil {
-		return nil, err
-	}
-	// Also reject symlinked WAL/SHM sidecar files if present.
-	for _, sidecar := range []string{absPath + "-wal", absPath + "-shm"} {
-		if err := rejectIfSymlink(sidecar); err != nil {
-			return nil, err
-		}
-	}
-
-	// Detect mount type on the deepest existing ancestor BEFORE creating directories or DB files.
-	existingAncestor, err := deepestExistingAncestor(dir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve existing ancestor for %q: %w", dir, err)
-	}
-	fsType, err := cfg.mountDetector(existingAncestor)
-	if err != nil {
-		return nil, fmt.Errorf("%w: unable to detect mount type for %q: %v", ErrUnsafeWALMount, existingAncestor, err)
-	}
-	if err := validateWALMountType(fsType, existingAncestor); err != nil {
-		return nil, err
-	}
-
-	// Ensure state directory exists with 0700 and re-verify it is not a symlink.
-	if err := ensureSecureDir(dir); err != nil {
-		return nil, err
-	}
-
-	// Ensure DB file exists (or verify existing file is non-symlink regular file) with 0600.
-	if err := ensureSecureFile(absPath); err != nil {
-		return nil, err
-	}
-
-	dsn := buildSQLiteDSN(absPath)
-	sqlDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite %q: %w", absPath, err)
-	}
-	// Single-writer connection keeps WAL pragmas consistent across all queries and avoids in-process lock thrash.
-	sqlDB.SetMaxOpenConns(1)
-	sqlDB.SetMaxIdleConns(1)
 
 	ctx := context.Background()
-	if err := configureAndVerifyPragmas(ctx, sqlDB); err != nil {
-		_ = sqlDB.Close()
+	sqlDB, err := openWALDatabase(ctx, absPath)
+	if err != nil {
 		return nil, err
 	}
 
@@ -275,6 +278,83 @@ func Open(dbPath string, opts ...Option) (*Store, error) {
 		path: absPath,
 		now:  cfg.now,
 	}, nil
+}
+
+func resolveOpenConfig(opts []Option) openConfig {
+	cfg := openConfig{
+		mountDetector: DetectMountType,
+		now:           func() time.Time { return time.Now().UTC() },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// prepareSecureDBPath validates symlink and mount invariants fail-closed and ensures a 0700
+// state directory and a 0600 regular database file exist, returning the absolute path.
+func prepareSecureDBPath(dbPath string, cfg openConfig) (string, error) {
+	absPath, err := validateFilePath(dbPath)
+	if err != nil {
+		return "", err
+	}
+
+	dir := filepath.Dir(absPath)
+
+	// Fail closed on symlinks BEFORE touching the filesystem or creating directories.
+	if err := rejectSymlinkTargetAndDir(absPath, dir); err != nil {
+		return "", err
+	}
+	// Also reject symlinked WAL/SHM sidecar files if present.
+	for _, sidecar := range []string{absPath + "-wal", absPath + "-shm"} {
+		if err := rejectIfSymlink(sidecar); err != nil {
+			return "", err
+		}
+	}
+
+	// Detect mount type on the deepest existing ancestor BEFORE creating directories or DB files.
+	existingAncestor, err := deepestExistingAncestor(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve existing ancestor for %q: %w", dir, err)
+	}
+	fsType, err := cfg.mountDetector(existingAncestor)
+	if err != nil {
+		return "", fmt.Errorf("%w: unable to detect mount type for %q: %v", ErrUnsafeWALMount, existingAncestor, err)
+	}
+	if err := validateWALMountType(fsType, existingAncestor); err != nil {
+		return "", err
+	}
+
+	// Ensure state directory exists with 0700 and re-verify it is not a symlink.
+	if err := ensureSecureDir(dir); err != nil {
+		return "", err
+	}
+
+	// Ensure DB file exists (or verify existing file is non-symlink regular file) with 0600.
+	if err := ensureSecureFile(absPath); err != nil {
+		return "", err
+	}
+	return absPath, nil
+}
+
+// openWALDatabase opens a single-connection SQLite handle in WAL mode with foreign keys,
+// busy_timeout, and IMMEDIATE transaction locking configured and verified.
+func openWALDatabase(ctx context.Context, absPath string) (*sql.DB, error) {
+	sqlDB, err := sql.Open("sqlite", buildSQLiteDSN(absPath))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", absPath, err)
+	}
+	// Single-writer connection keeps WAL pragmas consistent across all queries and avoids in-process lock thrash.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	if err := retryOnBusy(ctx, func() error { return configureAndVerifyPragmas(ctx, sqlDB) }); err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
+	return sqlDB, nil
 }
 
 // Close closes the underlying SQLite database handle.
@@ -325,21 +405,29 @@ func (s *Store) GetPrincipal(ctx context.Context, principalID string) (Principal
 	}
 
 	var (
-		p         Principal
-		disabled  int
-		createdAt string
+		p             Principal
+		email         sql.NullString
+		protected     int
+		passwordSetup int
+		disabled      int
+		createdAt     string
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT principal_id, username, disabled, created_at
+		SELECT principal_id, username, email, role, protected, password_setup_requested, disabled, created_at
 		FROM principals
 		WHERE principal_id = ?
-	`, principalID).Scan(&p.PrincipalID, &p.Username, &disabled, &createdAt)
+	`, principalID).Scan(&p.PrincipalID, &p.Username, &email, &p.Role, &protected, &passwordSetup, &disabled, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, fmt.Errorf("%w: principal %q", ErrNotFound, principalID)
 	}
 	if err != nil {
 		return Principal{}, classifyDBError("get principal", err)
 	}
+	if email.Valid {
+		p.Email = email.String
+	}
+	p.Protected = protected != 0
+	p.PasswordSetupRequested = passwordSetup != 0
 	p.Disabled = disabled != 0
 	parsed, err := parseUTCTime(createdAt)
 	if err != nil {
@@ -365,43 +453,76 @@ func (s *Store) BindAlias(ctx context.Context, issuer, subject, principalID stri
 		return fmt.Errorf("%w: %q", ErrInvalidPrincipal, principalID)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin bind alias tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var existingPrincipal string
-	err = tx.QueryRowContext(ctx, `
-		SELECT principal_id
-		FROM principal_aliases
-		WHERE issuer = ? AND subject = ?
-	`, issuer, subject).Scan(&existingPrincipal)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO principal_aliases (issuer, subject, principal_id, active)
-			VALUES (?, ?, ?, 1)
-		`, issuer, subject, principalID); err != nil {
-			return classifyDBError("insert principal alias", err)
-		}
-	case err != nil:
-		return classifyDBError("lookup principal alias", err)
-	case existingPrincipal != principalID:
-		return fmt.Errorf("%w: alias (%q, %q) is already bound to %s", ErrImmutableBinding, issuer, subject, existingPrincipal)
-	default:
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE principal_aliases
-			SET active = 1
+	// BEGIN IMMEDIATE takes the WAL write lock up front so concurrent writers wait on
+	// busy_timeout instead of failing the read-then-write upgrade with SQLITE_BUSY_SNAPSHOT.
+	return withImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+		var existingPrincipal string
+		err := conn.QueryRowContext(ctx, `
+			SELECT principal_id
+			FROM principal_aliases
 			WHERE issuer = ? AND subject = ?
-		`, issuer, subject); err != nil {
-			return classifyDBError("activate principal alias", err)
+		`, issuer, subject).Scan(&existingPrincipal)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO principal_aliases (issuer, subject, principal_id, active)
+				VALUES (?, ?, ?, 1)
+			`, issuer, subject, principalID); err != nil {
+				return classifyDBError("insert principal alias", err)
+			}
+		case err != nil:
+			return classifyDBError("lookup principal alias", err)
+		case existingPrincipal != principalID:
+			return fmt.Errorf("%w: alias (%q, %q) is already bound to %s", ErrImmutableBinding, issuer, subject, existingPrincipal)
+		default:
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE principal_aliases
+				SET active = 1
+				WHERE issuer = ? AND subject = ?
+			`, issuer, subject); err != nil {
+				return classifyDBError("activate principal alias", err)
+			}
 		}
-	}
+		return nil
+	})
+}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit bind alias tx: %w", err)
+// withImmediateTx runs fn inside an explicit BEGIN IMMEDIATE transaction on a dedicated connection.
+func withImmediateTx(ctx context.Context, sqlDB *sql.DB, fn func(conn *sql.Conn) error) error {
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire database connection: %w", err)
 	}
+	defer func() { _ = conn.Close() }()
+	return retryOnBusy(ctx, func() error {
+		return execImmediateTx(ctx, conn, func() error { return fn(conn) })
+	})
+}
+
+// execImmediateTx wraps fn in BEGIN IMMEDIATE / COMMIT on conn. On failure it rolls back with a
+// background context (so cancellation never strands an open transaction) and discards the
+// connection from the pool if the rollback itself fails.
+func execImmediateTx(ctx context.Context, conn *sql.Conn, fn func() error) (err error) {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin immediate transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if _, rbErr := conn.ExecContext(context.Background(), "ROLLBACK"); rbErr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, fmt.Errorf("rollback immediate transaction: %w", rbErr))
+		}
+	}()
+	if err := fn(); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit immediate transaction: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -435,8 +556,13 @@ func (s *Store) CreateBench(ctx context.Context, b Bench) error {
 	b.Phase = strings.TrimSpace(b.Phase)
 	b.Track = strings.TrimSpace(b.Track)
 
-	if b.SandboxID == "" || len(b.SandboxID) > 64 {
-		return fmt.Errorf("%w: sandbox_id must be 1..64 characters", ErrInvalidInput)
+	b.MemoryBankID = strings.TrimSpace(b.MemoryBankID)
+
+	if !IsValidSandboxID(b.SandboxID) {
+		return fmt.Errorf("%w: sandbox_id %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$", ErrInvalidInput, b.SandboxID)
+	}
+	if len(b.MemoryBankID) > 128 {
+		return fmt.Errorf("%w: memory_bank_id must be at most 128 characters", ErrInvalidInput)
 	}
 	if !IsValidPrincipalID(b.OwnerPrincipal) {
 		return fmt.Errorf("%w: %q", ErrInvalidPrincipal, b.OwnerPrincipal)
@@ -459,11 +585,16 @@ func (s *Store) CreateBench(ctx context.Context, b Bench) error {
 		updatedAt = s.now()
 	}
 
+	var memoryBankID any
+	if b.MemoryBankID != "" {
+		memoryBankID = b.MemoryBankID
+	}
+
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO benches (
 			sandbox_id, owner_principal, track, workspace_name, port,
-			phase, image_digest, memory_attached, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			phase, image_digest, memory_attached, memory_bank_id, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		b.SandboxID,
 		b.OwnerPrincipal,
@@ -473,6 +604,7 @@ func (s *Store) CreateBench(ctx context.Context, b Bench) error {
 		b.Phase,
 		b.ImageDigest,
 		boolToInt(b.MemoryAttached),
+		memoryBankID,
 		formatUTCTime(updatedAt),
 	)
 	if err != nil {
@@ -491,16 +623,17 @@ func (s *Store) GetBench(ctx context.Context, sandboxID string) (Bench, error) {
 	var (
 		b              Bench
 		memoryAttached int
+		memoryBankID   sql.NullString
 		updatedAt      string
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT sandbox_id, owner_principal, track, workspace_name, port,
-		       phase, image_digest, memory_attached, updated_at
+		       phase, image_digest, memory_attached, memory_bank_id, updated_at
 		FROM benches
 		WHERE sandbox_id = ?
 	`, sandboxID).Scan(
 		&b.SandboxID, &b.OwnerPrincipal, &b.Track, &b.WorkspaceName, &b.Port,
-		&b.Phase, &b.ImageDigest, &memoryAttached, &updatedAt,
+		&b.Phase, &b.ImageDigest, &memoryAttached, &memoryBankID, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Bench{}, fmt.Errorf("%w: bench %q", ErrNotFound, sandboxID)
@@ -509,6 +642,9 @@ func (s *Store) GetBench(ctx context.Context, sandboxID string) (Bench, error) {
 		return Bench{}, classifyDBError("get bench", err)
 	}
 	b.MemoryAttached = memoryAttached != 0
+	if memoryBankID.Valid {
+		b.MemoryBankID = memoryBankID.String
+	}
 	parsed, err := parseUTCTime(updatedAt)
 	if err != nil {
 		return Bench{}, fmt.Errorf("parse bench updated_at: %w", err)
@@ -730,13 +866,37 @@ func (s *Store) ListActiveRevocations(ctx context.Context, now time.Time) ([]Rev
 	if now.IsZero() {
 		now = s.now()
 	}
-	nowUTC := now.UTC()
+	return listActiveRevocations(ctx, s.db, now.UTC())
+}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, sub, sandbox_id, expires_at, reason
-		FROM revocations
-		ORDER BY expires_at ASC, id ASC
-	`)
+// PruneExpiredRevocations deletes revocations that expired before now and returns the count removed.
+func (s *Store) PruneExpiredRevocations(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = s.now()
+	}
+	return pruneExpiredRevocations(ctx, s.db, now.UTC())
+}
+
+// activeRevocationsQuery filters expired rows in SQL with a direct comparison against the
+// 19-character UTC second prefix of now ("2006-01-02T15:04:05"), so SQLite can use
+// idx_revocations_expires_at. Canonical expires_at values sort lexically, making the SQL filter
+// the inclusive same-second superset; listActiveRevocations applies the exact sub-second
+// "expires_at > now" cutoff and parseUTCTime fails closed on malformed timestamps.
+const activeRevocationsQuery = `
+	SELECT id, sub, sandbox_id, expires_at, reason
+	FROM revocations
+	WHERE expires_at >= ?
+	ORDER BY expires_at ASC, id ASC
+`
+
+const revocationSecondPrefixLayout = "2006-01-02T15:04:05"
+
+func revocationSecondPrefix(nowUTC time.Time) string {
+	return nowUTC.UTC().Truncate(time.Second).Format(revocationSecondPrefixLayout)
+}
+
+func listActiveRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Time) ([]Revocation, error) {
+	rows, err := sqlDB.QueryContext(ctx, activeRevocationsQuery, revocationSecondPrefix(nowUTC))
 	if err != nil {
 		return nil, classifyDBError("list active revocations", err)
 	}
@@ -746,10 +906,11 @@ func (s *Store) ListActiveRevocations(ctx context.Context, now time.Time) ([]Rev
 	for rows.Next() {
 		var (
 			rev       Revocation
+			sub       sql.NullString
 			sandboxID sql.NullString
 			expiresAt string
 		)
-		if err := rows.Scan(&rev.ID, &rev.Sub, &sandboxID, &expiresAt, &rev.Reason); err != nil {
+		if err := rows.Scan(&rev.ID, &sub, &sandboxID, &expiresAt, &rev.Reason); err != nil {
 			return nil, fmt.Errorf("scan revocation: %w", err)
 		}
 		parsedExp, err := parseUTCTime(expiresAt)
@@ -760,6 +921,9 @@ func (s *Store) ListActiveRevocations(ctx context.Context, now time.Time) ([]Rev
 			continue
 		}
 		rev.ExpiresAt = parsedExp
+		if sub.Valid {
+			rev.Sub = sub.String
+		}
 		if sandboxID.Valid {
 			rev.SandboxID = sandboxID.String
 		}
@@ -769,6 +933,24 @@ func (s *Store) ListActiveRevocations(ctx context.Context, now time.Time) ([]Rev
 		return nil, fmt.Errorf("iterate revocations: %w", err)
 	}
 	return out, nil
+}
+
+// pruneExpiredRevocations only deletes rows whose expiry is strictly before now's whole second
+// (a lexical comparison against the 19-character UTC second prefix), so a row is never pruned
+// while it could still be active at sub-second precision.
+func pruneExpiredRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Time) (int64, error) {
+	res, err := sqlDB.ExecContext(ctx, `
+		DELETE FROM revocations
+		WHERE expires_at < ?
+	`, revocationSecondPrefix(nowUTC))
+	if err != nil {
+		return 0, classifyDBError("prune expired revocations", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("read pruned revocation count: %w", err)
+	}
+	return n, nil
 }
 
 // AppendAuditEvent scrubs secrets from event fields and details and appends an immutable UTC RFC3339 audit record.
@@ -896,24 +1078,54 @@ func (s *Store) SyncOwnersMirror(ctx context.Context, mirrorPath string) error {
 }
 
 // WriteOwnersMirror atomically writes an owners.json mirror with schema "anvil-bench-owners/v1"
-// and strict 0600 permissions, refusing symlinked directories or targets.
+// and strict 0600 permissions, refusing symlinked directories or targets. The write is serialized
+// with UpdateOwnersMirror through the same in-process mutex and cross-process flock.
 func WriteOwnersMirror(mirrorPath string, owners map[string]string) error {
+	normalizedOwners, err := normalizeOwners(owners)
+	if err != nil {
+		return err
+	}
+	return withLockedOwnersMirror(mirrorPath, func(absPath string) error {
+		return writeOwnersMirrorFile(absPath, normalizedOwners)
+	})
+}
+
+// UpdateOwnersMirror performs a locked read-modify-write of owners.json. It holds an in-process
+// mutex plus an exclusive cross-process flock on "<dir>/.<name>.lock" (0600), re-reads the on-disk
+// mirror inside the lock (a missing file starts empty), applies fn to the owners map in place, and
+// atomically writes the result via temp file + fsync + rename. If fn returns an error, nothing is written.
+func UpdateOwnersMirror(mirrorPath string, fn func(owners map[string]string) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: owners mirror update function is required", ErrInvalidInput)
+	}
+	return withLockedOwnersMirror(mirrorPath, func(absPath string) error {
+		owners := make(map[string]string)
+		mirror, err := ReadOwnersMirror(absPath)
+		switch {
+		case err == nil:
+			owners = mirror.Owners
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("read owners mirror under lock: %w", err)
+		}
+
+		if err := fn(owners); err != nil {
+			return err
+		}
+		normalizedOwners, err := normalizeOwners(owners)
+		if err != nil {
+			return err
+		}
+		return writeOwnersMirrorFile(absPath, normalizedOwners)
+	})
+}
+
+// withLockedOwnersMirror validates the mirror path fail-closed, ensures a 0700 non-symlink parent
+// directory, and runs fn while holding the in-process mutex and cross-process flock.
+func withLockedOwnersMirror(mirrorPath string, fn func(absPath string) error) error {
 	absPath, err := validateFilePath(mirrorPath)
 	if err != nil {
 		return err
 	}
-
-	normalizedOwners := make(map[string]string, len(owners))
-	for sandboxID, principalID := range owners {
-		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
-			return fmt.Errorf("%w: owners mirror sandbox_id %q must be canonical trimmed 1..64 characters", ErrInvalidInput, sandboxID)
-		}
-		if !IsValidPrincipalID(principalID) {
-			return fmt.Errorf("%w: owners mirror principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
-		}
-		normalizedOwners[sandboxID] = principalID
-	}
-
 	dir := filepath.Dir(absPath)
 	if err := rejectSymlinkTargetAndDir(absPath, dir); err != nil {
 		return err
@@ -921,6 +1133,89 @@ func WriteOwnersMirror(mirrorPath string, owners map[string]string) error {
 	if err := ensureSecureDir(dir); err != nil {
 		return err
 	}
+
+	unlock, err := lockOwnersMirror(absPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn(absPath)
+}
+
+var ownersMirrorMutexes sync.Map // absolute mirror path -> *sync.Mutex
+
+func ownersMirrorLockPath(absPath string) string {
+	return filepath.Join(filepath.Dir(absPath), "."+filepath.Base(absPath)+".lock")
+}
+
+// lockOwnersMirror acquires the in-process mutex and then an exclusive flock on the sidecar lock file.
+func lockOwnersMirror(absPath string) (func(), error) {
+	muAny, _ := ownersMirrorMutexes.LoadOrStore(absPath, new(sync.Mutex))
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+
+	lockPath := ownersMirrorLockPath(absPath)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		mu.Unlock()
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: owners mirror lock %q", ErrSymlinkPath, lockPath)
+		}
+		return nil, fmt.Errorf("open owners mirror lock %q: %w", lockPath, err)
+	}
+	fail := func(err error) (func(), error) {
+		_ = f.Close()
+		mu.Unlock()
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return fail(fmt.Errorf("stat owners mirror lock %q: %w", lockPath, err))
+	}
+	if !info.Mode().IsRegular() {
+		return fail(fmt.Errorf("%w: owners mirror lock %q is not a regular file", ErrInvalidPath, lockPath))
+	}
+	if info.Mode().Perm() != 0o600 {
+		if err := f.Chmod(0o600); err != nil {
+			return fail(fmt.Errorf("chmod owners mirror lock %q to 0600: %w", lockPath, err))
+		}
+	}
+
+	fd := int(f.Fd())
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return fail(fmt.Errorf("flock owners mirror lock %q: %w", lockPath, err))
+	}
+
+	return func() {
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = f.Close()
+		mu.Unlock()
+	}, nil
+}
+
+func normalizeOwners(owners map[string]string) (map[string]string, error) {
+	normalizedOwners := make(map[string]string, len(owners))
+	for sandboxID, principalID := range owners {
+		if !IsValidSandboxID(sandboxID) {
+			return nil, fmt.Errorf("%w: owners mirror sandbox_id %q must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$", ErrInvalidInput, sandboxID)
+		}
+		if !IsValidPrincipalID(principalID) {
+			return nil, fmt.Errorf("%w: owners mirror principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
+		}
+		normalizedOwners[sandboxID] = principalID
+	}
+	return normalizedOwners, nil
+}
+
+// writeOwnersMirrorFile writes owners.json atomically. Callers must hold lockOwnersMirror.
+func writeOwnersMirrorFile(absPath string, normalizedOwners map[string]string) error {
+	dir := filepath.Dir(absPath)
 
 	payload := OwnersMirror{
 		Schema: OwnersMirrorSchema,
@@ -1000,9 +1295,12 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 		return OwnersMirror{}, fmt.Errorf("%w: owners mirror %q is not a regular file", ErrInvalidPath, absPath)
 	}
 
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxOwnersMirrorBytes+1))
 	if err != nil {
 		return OwnersMirror{}, fmt.Errorf("read owners mirror: %w", err)
+	}
+	if len(data) > maxOwnersMirrorBytes {
+		return OwnersMirror{}, fmt.Errorf("%w: owners mirror exceeds %d bytes", ErrInvalidInput, maxOwnersMirrorBytes)
 	}
 
 	var mirror OwnersMirror
@@ -1020,15 +1318,16 @@ func ReadOwnersMirror(mirrorPath string) (OwnersMirror, error) {
 	if mirror.Owners == nil {
 		mirror.Owners = make(map[string]string)
 	}
-	for sandboxID, principalID := range mirror.Owners {
-		if sandboxID != strings.TrimSpace(sandboxID) || sandboxID == "" || len(sandboxID) > 64 {
-			return OwnersMirror{}, fmt.Errorf("%w: invalid owners mirror sandbox_id %q", ErrInvalidInput, sandboxID)
-		}
-		if !IsValidPrincipalID(principalID) {
-			return OwnersMirror{}, fmt.Errorf("%w: invalid owners principal for %q: %q", ErrInvalidPrincipal, sandboxID, principalID)
-		}
+	if _, err := normalizeOwners(mirror.Owners); err != nil {
+		return OwnersMirror{}, err
 	}
 	return mirror, nil
+}
+
+// IsValidSandboxID reports whether id matches ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$
+// (1..48 characters with a leading alphanumeric, which rejects "." and "..").
+func IsValidSandboxID(id string) bool {
+	return reSandboxID.MatchString(id)
 }
 
 // IsValidPrincipalID reports whether id conforms to human:<64-lowercase-hex>.
@@ -1094,6 +1393,20 @@ func unsafeStatfsMagicType(fsMagic int64) (string, bool) {
 		return "smb3", true
 	case fsMagic9P:
 		return "9p", true
+	case fsMagicCeph:
+		return "ceph", true
+	case fsMagicLustre:
+		return "lustre", true
+	case fsMagicAFS:
+		return "afs", true
+	case fsMagicOCFS2:
+		return "ocfs2", true
+	case fsMagicGFS2:
+		return "gfs2", true
+	case fsMagicVBoxSF:
+		return "vboxsf", true
+	case fsMagicPrlFS:
+		return "prl_fs", true
 	default:
 		return "", false
 	}
@@ -1167,17 +1480,32 @@ func unescapeMountinfoPath(raw string) string {
 	return b.String()
 }
 
-// IsUnsafeWALMountType reports whether fsType is known to corrupt or break SQLite WAL mode.
+// IsUnsafeWALMountType reports whether fsType is known to corrupt or break SQLite WAL mode:
+// network filesystems (NFS, CIFS/SMB, 9p), virtiofs, network/object-storage FUSE subtypes
+// (sshfs, s3fs, gcsfuse, rclone, glusterfs, ceph-fuse), distributed or cluster filesystems
+// (glusterfs, ceph, lustre, afs, ocfs2, gfs/gfs2), and hypervisor shared folders (vboxsf, prl_fs).
 func IsUnsafeWALMountType(fsType string) bool {
 	norm := strings.ToLower(strings.TrimSpace(fsType))
 	if norm == "" {
 		return true
 	}
-	return strings.HasPrefix(norm, "nfs") ||
+	if strings.HasPrefix(norm, "nfs") ||
 		strings.HasPrefix(norm, "9p") ||
 		strings.HasPrefix(norm, "cifs") ||
 		strings.HasPrefix(norm, "smb") ||
-		strings.Contains(norm, "virtiofs")
+		strings.Contains(norm, "virtiofs") {
+		return true
+	}
+	if _, ok := unsafeExactMountTypes[norm]; ok {
+		return true
+	}
+	if strings.HasPrefix(norm, "fuse.") || strings.HasPrefix(norm, "fuseblk.") {
+		subtype := norm[strings.IndexByte(norm, '.')+1:]
+		if _, ok := unsafeFUSESubtypes[subtype]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func validateWALMountType(fsType, targetPath string) error {
@@ -1330,18 +1658,23 @@ func ensureSecureDir(dir string) error {
 func ensureSecureFile(filePath string) error {
 	info, err := os.Lstat(filePath)
 	if errors.Is(err, os.ErrNotExist) {
-		f, err := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-		if err != nil {
-			return fmt.Errorf("create database file %q: %w", filePath, err)
+		f, createErr := os.OpenFile(filePath, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		switch {
+		case createErr == nil:
+			if err := f.Chmod(0o600); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("chmod database file %q to 0600: %w", filePath, err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("close new database file %q: %w", filePath, err)
+			}
+			return nil
+		case errors.Is(createErr, os.ErrExist):
+			// A concurrent opener created the file first; validate it like any existing file.
+			info, err = os.Lstat(filePath)
+		default:
+			return fmt.Errorf("create database file %q: %w", filePath, createErr)
 		}
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("chmod database file %q to 0600: %w", filePath, err)
-		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("close new database file %q: %w", filePath, err)
-		}
-		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("lstat database file %q: %w", filePath, err)
@@ -1399,6 +1732,9 @@ func buildSQLiteDSN(absPath string) string {
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", DefaultBusyTimeoutMillis))
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// Every database/sql BeginTx issues BEGIN IMMEDIATE so write transactions wait on busy_timeout
+	// instead of failing a deferred read-to-write lock upgrade with SQLITE_BUSY_SNAPSHOT.
+	q.Set("_txlock", "immediate")
 	u := url.URL{
 		Scheme:   "file",
 		Path:     absPath,
@@ -1408,9 +1744,11 @@ func buildSQLiteDSN(absPath string) string {
 }
 
 func configureAndVerifyPragmas(ctx context.Context, sqlDB *sql.DB) error {
+	// busy_timeout goes first so every later pragma (and the schema read each one triggers)
+	// waits on lock contention instead of failing immediately.
 	pragmas := []string{
-		"PRAGMA foreign_keys = ON",
 		fmt.Sprintf("PRAGMA busy_timeout = %d", DefaultBusyTimeoutMillis),
+		"PRAGMA foreign_keys = ON",
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 	}
@@ -1439,36 +1777,333 @@ func configureAndVerifyPragmas(ctx context.Context, sqlDB *sql.DB) error {
 	return nil
 }
 
-func runMigrations(ctx context.Context, sqlDB *sql.DB) error {
-	tx, err := sqlDB.BeginTx(ctx, nil)
+// runMigrations brings control.db to SchemaVersion on a dedicated connection inside one explicit
+// BEGIN IMMEDIATE transaction, so concurrent openers serialize on busy_timeout instead of racing
+// the read-then-write schema check into SQLITE_BUSY_SNAPSHOT.
+func runMigrations(ctx context.Context, sqlDB *sql.DB) (err error) {
+	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("begin schema migration transaction: %w", err)
+		return fmt.Errorf("acquire schema migration connection: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = conn.Close() }()
 
-	var currentVersion int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
+	// Fast path for normal restarts: an up-to-date schema needs neither the FK toggle nor the
+	// write lock. The version is re-checked inside the transaction before migrating.
+	var observedVersion int
+	if err := retryOnBusy(ctx, func() error {
+		return conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observedVersion)
+	}); err != nil {
 		return fmt.Errorf("read schema user_version: %w", err)
 	}
-	if currentVersion < 0 || currentVersion > SchemaVersion {
+	if observedVersion == SchemaVersion {
+		return nil
+	}
+
+	// PRAGMA foreign_keys is a no-op inside a transaction, so it is disabled on this dedicated
+	// connection before BEGIN IMMEDIATE (required by the v1 -> v2 table rebuild) and always
+	// restored afterwards. Integrity is re-verified with PRAGMA foreign_key_check before COMMIT.
+	if err := retryOnBusy(ctx, func() error {
+		_, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF")
+		return err
+	}); err != nil {
+		return fmt.Errorf("disable foreign keys for schema migration: %w", err)
+	}
+	defer func() {
+		if restoreErr := restoreForeignKeys(conn); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+
+	// The whole migration transaction is idempotent (it re-reads user_version), so a transient
+	// SQLITE_BUSY that escapes busy_timeout rolls back and retries.
+	return retryOnBusy(ctx, func() error {
+		return execImmediateTx(ctx, conn, func() error {
+			return applyPendingMigrations(ctx, conn)
+		})
+	})
+}
+
+func applyPendingMigrations(ctx context.Context, conn *sql.Conn) error {
+	var currentVersion int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
+		return fmt.Errorf("read schema user_version: %w", err)
+	}
+	switch {
+	case currentVersion < 0 || currentVersion > SchemaVersion:
 		return fmt.Errorf(
 			"unsupported control store schema version %d (this binary supports up to %d): refusing downgrade",
 			currentVersion,
 			SchemaVersion,
 		)
-	}
-	if currentVersion == SchemaVersion {
+	case currentVersion == SchemaVersion:
 		return nil
+	case currentVersion == 0:
+		if err := applyFreshSchema(ctx, conn); err != nil {
+			return err
+		}
+	case currentVersion == 1:
+		if err := migrateV1ToV2(ctx, conn); err != nil {
+			return fmt.Errorf("migrate control store schema v1 -> v2: %w", err)
+		}
 	}
-
-	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("apply control-plane schema: %w", err)
+	if err := verifyForeignKeyIntegrity(ctx, conn); err != nil {
+		return err
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
 		return fmt.Errorf("record schema user_version: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit schema migration transaction: %w", err)
+	return nil
+}
+
+// isSQLiteBusy reports whether err carries an SQLITE_BUSY primary result code
+// (including SQLITE_BUSY_RECOVERY, SQLITE_BUSY_SNAPSHOT, and SQLITE_BUSY_TIMEOUT).
+func isSQLiteBusy(err error) bool {
+	var sqlErr *sqlite.Error
+	if errors.As(err, &sqlErr) {
+		return sqlErr.Code()&0xff == 5 // SQLITE_BUSY
+	}
+	return false
+}
+
+// retryOnBusy re-runs an idempotent fn when it fails with SQLITE_BUSY, using exponential backoff
+// bounded by DefaultBusyTimeoutMillis. SQLite returns SQLITE_BUSY without invoking the busy
+// handler in a few cases (schema reads racing a concurrent rollback-to-WAL switch on a fresh
+// file, deadlock avoidance), so connection setup and migrations retry explicitly.
+func retryOnBusy(ctx context.Context, fn func() error) error {
+	deadline := time.Now().Add(time.Duration(DefaultBusyTimeoutMillis) * time.Millisecond)
+	delay := 2 * time.Millisecond
+	for {
+		err := fn()
+		if err == nil || !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+		if delay < 128*time.Millisecond {
+			delay *= 2
+		}
+	}
+}
+
+// restoreForeignKeys re-enables and verifies PRAGMA foreign_keys on a pooled connection,
+// discarding the connection if enforcement cannot be confirmed.
+func restoreForeignKeys(conn *sql.Conn) error {
+	ctx := context.Background()
+	var fk int
+	err := retryOnBusy(ctx, func() error {
+		_, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+		return err
+	})
+	if err == nil {
+		err = conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk)
+	}
+	if err == nil && fk != 1 {
+		err = fmt.Errorf("PRAGMA foreign_keys = %d after migration", fk)
+	}
+	if err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return fmt.Errorf("restore foreign key enforcement: %w", err)
+	}
+	return nil
+}
+
+// applyFreshSchema applies schema.sql to an unversioned database, refusing to touch a database
+// that already holds tables without a recorded user_version.
+func applyFreshSchema(ctx context.Context, conn *sql.Conn) error {
+	var existing int
+	if err := conn.QueryRowContext(ctx, `
+		SELECT count(*) FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+	`).Scan(&existing); err != nil {
+		return fmt.Errorf("inspect unversioned schema: %w", err)
+	}
+	if existing > 0 {
+		return fmt.Errorf("refusing to initialize schema: database has %d tables but user_version = 0", existing)
+	}
+	if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("apply control-plane schema: %w", err)
+	}
+	return nil
+}
+
+// v2RebuiltTables are rebuilt from schema.sql during the v1 -> v2 upgrade because SQLite cannot
+// ALTER existing CHECK or FOREIGN KEY constraints: principals gains email/role/protected/
+// password_setup_requested, benches gains memory_bank_id and the strict sandbox_id CHECK, and
+// audit_events drops its sandbox_id foreign key.
+var v2RebuiltTables = []string{"principals", "benches", "audit_events"}
+
+// v1CrossTableTriggers reference rebuilt tables from other tables. They are dropped before the
+// rebuild so ALTER TABLE ... RENAME never re-parses a trigger body that points at a table which
+// is momentarily absent; re-applying schema.sql recreates them.
+var v1CrossTableTriggers = []string{"trg_volume_receipts_owner_matches_bench"}
+
+// migrateV1ToV2 runs inside the migration transaction with foreign keys disabled.
+func migrateV1ToV2(ctx context.Context, conn *sql.Conn) error {
+	for _, trigger := range v1CrossTableTriggers {
+		if _, err := conn.ExecContext(ctx, `DROP TRIGGER IF EXISTS "`+trigger+`"`); err != nil {
+			return fmt.Errorf("drop trigger %s: %w", trigger, err)
+		}
+	}
+	for _, table := range v2RebuiltTables {
+		if err := rebuildTableFromSchema(ctx, conn, table); err != nil {
+			return err
+		}
+	}
+	// Create the new v2 tables and recreate every index and trigger dropped with the rebuilt tables.
+	if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("apply schema v2 objects: %w", err)
+	}
+	return nil
+}
+
+// rebuildTableFromSchema performs the SQLite 12-step table rebuild using the canonical CREATE TABLE
+// statement from schema.sql: create a temporary table, copy every column shared with the old table,
+// drop the old table, rename the new one into place, and carry forward any AUTOINCREMENT sequence.
+func rebuildTableFromSchema(ctx context.Context, conn *sql.Conn, table string) error {
+	ddl, err := extractCreateTableDDL(schemaSQL, table)
+	if err != nil {
+		return err
+	}
+	tmp := table + "__v2_rebuild"
+	newDDL := strings.Replace(ddl, "CREATE TABLE IF NOT EXISTS "+table+" (", `CREATE TABLE "`+tmp+`" (`, 1)
+	if _, err := conn.ExecContext(ctx, newDDL); err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+
+	oldCols, err := tableColumns(ctx, conn, table)
+	if err != nil {
+		return err
+	}
+	if len(oldCols) == 0 {
+		return fmt.Errorf("table %s is missing from the v1 schema", table)
+	}
+	newCols, err := tableColumns(ctx, conn, tmp)
+	if err != nil {
+		return err
+	}
+	oldSet := make(map[string]struct{}, len(oldCols))
+	for _, c := range oldCols {
+		oldSet[c] = struct{}{}
+	}
+	var shared []string
+	for _, c := range newCols {
+		if _, ok := oldSet[c]; ok {
+			shared = append(shared, `"`+c+`"`)
+		}
+	}
+	colList := strings.Join(shared, ", ")
+
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO "`+tmp+`" (`+colList+`) SELECT `+colList+` FROM "`+table+`"`,
+	); err != nil {
+		return fmt.Errorf("copy %s rows into schema v2 (existing rows violate v2 constraints): %w", table, err)
+	}
+
+	var (
+		hasSequence bool
+		oldSeq      sql.NullInt64
+	)
+	if err := conn.QueryRowContext(ctx,
+		`SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`,
+	).Scan(&hasSequence); err != nil {
+		return fmt.Errorf("inspect sqlite_sequence: %w", err)
+	}
+	if hasSequence {
+		err := conn.QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name = ?`, table).Scan(&oldSeq)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read %s autoincrement sequence: %w", table, err)
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `DROP TABLE "`+table+`"`); err != nil {
+		return fmt.Errorf("drop v1 %s: %w", table, err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE "`+tmp+`" RENAME TO "`+table+`"`); err != nil {
+		return fmt.Errorf("rename %s to %s: %w", tmp, table, err)
+	}
+
+	if oldSeq.Valid {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?`, oldSeq.Int64, table)
+		if err != nil {
+			return fmt.Errorf("restore %s autoincrement sequence: %w", table, err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return fmt.Errorf("read %s autoincrement sequence update count: %w", table, err)
+		} else if n == 0 {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, table, oldSeq.Int64); err != nil {
+				return fmt.Errorf("insert %s autoincrement sequence: %w", table, err)
+			}
+		}
+	}
+	return nil
+}
+
+// extractCreateTableDDL returns the "CREATE TABLE IF NOT EXISTS <table> (" ... ");" statement from schema.
+func extractCreateTableDDL(schema, table string) (string, error) {
+	schema = strings.ReplaceAll(schema, "\r\n", "\n")
+	header := "\nCREATE TABLE IF NOT EXISTS " + table + " (\n"
+	start := strings.Index(schema, header)
+	if start < 0 {
+		return "", fmt.Errorf("schema.sql has no CREATE TABLE statement for %s", table)
+	}
+	start++ // skip the leading newline
+	end := strings.Index(schema[start:], "\n);")
+	if end < 0 {
+		return "", fmt.Errorf("schema.sql CREATE TABLE statement for %s is unterminated", table)
+	}
+	return schema[start : start+end+len("\n);")], nil
+}
+
+func tableColumns(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) ORDER BY cid`, table)
+	if err != nil {
+		return nil, fmt.Errorf("read %s columns: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var cols []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan %s column: %w", table, err)
+		}
+		cols = append(cols, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate %s columns: %w", table, err)
+	}
+	return cols, nil
+}
+
+func verifyForeignKeyIntegrity(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("run PRAGMA foreign_key_check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var violations []string
+	for rows.Next() {
+		var (
+			table, parent string
+			rowID         sql.NullInt64
+			fkid          int
+		)
+		if err := rows.Scan(&table, &rowID, &parent, &fkid); err != nil {
+			return fmt.Errorf("scan foreign_key_check row: %w", err)
+		}
+		violations = append(violations, fmt.Sprintf("%s(rowid=%d)->%s", table, rowID.Int64, parent))
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate foreign_key_check: %w", err)
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("schema migration left foreign key violations: %s", strings.Join(violations, ", "))
 	}
 	return nil
 }
@@ -1518,13 +2153,15 @@ func classifyDBError(op string, err error) error {
 var (
 	rePEMPrivateKey      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reAuthScheme         = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;}\]]+`)
-	reAnvilDotToken      = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\.[A-Za-z0-9._~+/=-]+`)
-	reAnvilKVToken       = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
-	reRoamCookie         = regexp.MustCompile(`(?i)__Host-roam-target=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
+	reAnvilDotToken      = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1|csrf1)\.[A-Za-z0-9._~+/=-]+`)
+	reAnvilKVToken       = regexp.MustCompile(`(?i)\b(acai1|ari1|hrt1|csrf1)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
+	reHostCookie         = regexp.MustCompile(`(?i)(__Host-(?:roam-target|anvil-[A-Za-z0-9_-]+))=(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;}\]]+)`)
+	reJoinToken          = regexp.MustCompile(`(/_anvil/join/[^/\s?#"'<>]+/)[^/\s?#"'<>]+`)
+	reURLUserinfo        = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#@:"'<>]*):[^\s/?#@"'<>]*@`)
 	reJWT                = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
-	reQuotedInlineSecret = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9]|_)(?:\\?["'])?(?:key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|x-anvil-connect-identity|x-anvil-roam-identity)(?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
+	reQuotedInlineSecret = regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9]|_)(?:\\?["'])?(?:key|token|secret|password|passwd|passphrase|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|authorization|proxy-authorization|cookie|set-cookie|x-anvil-connect-identity|x-anvil-roam-identity)(?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
 	reHeaderSecret       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9]|_)(authorization|proxy-authorization|cookie|set-cookie)\s*([:=])\s*([^\r\n]+)`)
-	reInlineSecret       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9]|_)(key|token|secret|password|passwd|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*([:=])\s*([^\s"',;}\]]+)`)
+	reInlineSecret       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9]|_)(key|token|secret|password|passwd|passphrase|pwd|api[_-]?key|hmac[_-]?key|router[_-]?key|memory[_-]?key|signing[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*([:=])\s*([^\s"',;}\]]+)`)
 )
 
 func decodeStrictJSONObject(raw string) (map[string]any, error) {
@@ -1618,11 +2255,11 @@ func isSensitiveAuditKey(key string) bool {
 		return true
 	}
 	for _, substr := range []string{
-		"secret", "token", "password", "passwd", "credential",
+		"secret", "token", "password", "passwd", "passphrase", "credential",
 		"private_key", "privatekey", "api_key", "apikey",
 		"hmac", "signing_key", "router_key", "memory_key",
 		"access_key", "session_key", "cookie", "authorization",
-		"bearer", "acai1", "ari1", "hrt1",
+		"bearer", "acai1", "ari1", "hrt1", "csrf",
 	} {
 		if strings.Contains(norm, substr) {
 			return true
@@ -1639,6 +2276,8 @@ func scrubSecretString(s string) string {
 		return s
 	}
 	s = rePEMPrivateKey.ReplaceAllString(s, redactedValue)
+	s = reURLUserinfo.ReplaceAllString(s, "${1}${2}:"+redactedValue+"@")
+	s = reJoinToken.ReplaceAllString(s, "${1}"+redactedValue)
 	s = reQuotedInlineSecret.ReplaceAllStringFunc(s, func(match string) string {
 		parts := reQuotedInlineSecret.FindStringSubmatch(match)
 		if len(parts) < 3 {
@@ -1658,9 +2297,9 @@ func scrubSecretString(s string) string {
 	})
 	s = scrubHeaderSecrets(s)
 	s = reAuthScheme.ReplaceAllString(s, "$1 "+redactedValue)
+	s = reHostCookie.ReplaceAllString(s, "$1="+redactedValue)
 	s = reAnvilDotToken.ReplaceAllString(s, "$1."+redactedValue)
 	s = reAnvilKVToken.ReplaceAllString(s, "$1$2"+redactedValue)
-	s = reRoamCookie.ReplaceAllString(s, "__Host-roam-target="+redactedValue)
 	s = reJWT.ReplaceAllString(s, redactedValue)
 	s = reInlineSecret.ReplaceAllString(s, "$1$2$3"+redactedValue)
 	return s
