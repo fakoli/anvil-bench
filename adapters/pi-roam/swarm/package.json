@@ -10,7 +10,11 @@
     "./contract": "./contract.ts",
     "./mentions": "./mentions.ts",
     "./policy": "./policy.ts",
-    "./server": "./server.ts"
+    "./server": "./server.ts",
+    "./worker": "./worker.ts",
+    "./worktree": "./worktree.ts",
+    "./wake": "./wake.ts",
+    "./replay": "./replay.ts"
   },
   "engines": {
     "node": ">=24.0.0"
