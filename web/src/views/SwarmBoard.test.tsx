@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -1484,5 +1485,204 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
     });
     expect(screen.queryByTestId("state-task-T603")).toBeNull();
     expect(within(countsRegion).queryByText("Conflicts")).toBeNull();
+  });
+
+  it("F013: changing windowSize updates visible limit without discarding unsent drafts or metered confirmations", async () => {
+    const manyPosts: BoardPost[] = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      at: 1735200000000 + i * 1000,
+      from: "impl-1",
+      kind: "message",
+      body: `Post ${i + 1}`,
+      mentions: [],
+      requestId: `w-${i + 1}`,
+    }));
+    const { api, mockFetch } = createApiAndFetchFixture({ posts: manyPosts });
+
+    const { rerender } = render(
+      <SwarmBoard api={api} fetchImpl={mockFetch} windowSize={10} />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-12")).toBeTruthy();
+      expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
+    });
+
+    const textarea = screen.getByLabelText("Board message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Keep this unsent draft" } });
+    fireEvent.change(screen.getByLabelText("Model for @impl-1"), {
+      target: { value: "external/metered-pro" },
+    });
+    expect(screen.getByTestId("metered-warning-impl-1")).toBeTruthy();
+
+    // Change windowSize prop on the same swarm
+    rerender(<SwarmBoard api={api} fetchImpl={mockFetch} windowSize={5} />);
+
+    // Visible limit updated (only latest 5 posts shown), while draft & metered warning remain intact!
+    expect(screen.getByTestId("board-post-12")).toBeTruthy();
+    expect(screen.queryByTestId("board-post-7")).toBeNull();
+    expect(
+      (screen.getByLabelText("Board message") as HTMLTextAreaElement).value
+    ).toBe("Keep this unsent draft");
+    expect(screen.getByTestId("metered-warning-impl-1")).toBeTruthy();
+  });
+
+  it("F014: delayed POST response from before A -> B -> A swarm switch does not wipe the newer draft on A", async () => {
+    let resolveDeferredPost!: (res: Response) => void;
+    const deferredPost = new Promise<Response>((resolve) => {
+      resolveDeferredPost = resolve;
+    });
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      swarmsResponse: () =>
+        new Response(
+          JSON.stringify({
+            swarms: [
+              {
+                id: "sw-a",
+                goal: "Swarm A",
+                status: "active",
+                policy: {
+                  defaultModel: "anvil/llm.primary",
+                  allowedProviders: ["anvil"],
+                  meteredProviders: [],
+                  requireOptInForMetered: true,
+                  maxWorkers: 4,
+                  defaultOnLimit: "pause",
+                },
+                availableModels: ["anvil/llm.primary"],
+                members: makeSampleMembers(),
+                posts: makeSamplePosts(),
+              },
+              {
+                id: "sw-b",
+                goal: "Swarm B",
+                status: "active",
+                policy: {
+                  defaultModel: "anvil/llm.primary",
+                  allowedProviders: ["anvil"],
+                  meteredProviders: [],
+                  requireOptInForMetered: true,
+                  maxWorkers: 4,
+                  defaultOnLimit: "pause",
+                },
+                availableModels: ["anvil/llm.primary"],
+                members: makeSampleMembers(),
+                posts: [],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+      onPostMessage: () => deferredPost,
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-1")).toBeTruthy();
+    });
+
+    // Start slow POST on Swarm A
+    const textarea = screen.getByLabelText("Board message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Old slow post on A" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Posting…" }).hasAttribute("disabled")
+      ).toBe(true);
+    });
+
+    // Switch A -> B -> A while original POST is still in flight
+    const swarmSelect = screen.getByLabelText("Select swarm board");
+    fireEvent.change(swarmSelect, { target: { value: "sw-b" } });
+    fireEvent.change(swarmSelect, { target: { value: "sw-a" } });
+
+    // Type a brand-new draft on A
+    fireEvent.change(screen.getByLabelText("Board message"), {
+      target: { value: "Fresh newer draft on A" },
+    });
+
+    // Now resolve the stale pre-switch POST from A
+    await act(async () => {
+      resolveDeferredPost(
+        new Response(
+          JSON.stringify({
+            seq: 99,
+            at: 1735200990000,
+            from: "alice",
+            kind: "message",
+            body: "Old slow post on A",
+            mentions: [],
+            requestId: "stale-a",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        )
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // Verify the newer draft on A is untouched
+    expect(
+      (screen.getByLabelText("Board message") as HTMLTextAreaElement).value
+    ).toBe("Fresh newer draft on A");
+  });
+
+  it("F015: allows hiring handle 'coordinator' while still rejecting reserved handle 'all'", async () => {
+    const mutations: Array<Record<string, unknown>> = [];
+    const { api, mockFetch } = createApiAndFetchFixture({
+      onMemberMutation: (body) => {
+        mutations.push(body);
+        return new Response(
+          JSON.stringify({
+            name: body.name,
+            roleId: body.roleId,
+            roleTitle: "PRD Lead",
+            roleSource: "local",
+            conversation: "conv-coordinator",
+            workspaceMode: body.workspaceMode,
+            worktreePath: null,
+            model: body.model,
+            budget: body.budget,
+            tokensUsed: 0,
+            paused: false,
+            fallbackActive: false,
+            archived: false,
+            joinedAt: 1735200300000,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Hire role" }));
+    const hireDialog = screen.getByTestId("hire-dialog");
+
+    // Reserved handle "all" is rejected
+    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+      target: { value: "all" },
+    });
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+    expect(within(hireDialog).getByRole("alert").textContent).toMatch(/reserved/i);
+    expect(mutations).toHaveLength(0);
+
+    // Store-supported handle "coordinator" succeeds
+    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+      target: { value: "coordinator" },
+    });
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-card-coordinator")).toBeTruthy();
+    });
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0]).toMatchObject({ action: "hire", name: "coordinator" });
   });
 });

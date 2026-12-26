@@ -143,7 +143,7 @@ const DEFAULT_ROLES: Array<{
 ];
 
 const SAFE_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const RESERVED_BOT_HANDLES = new Set(["all", "coordinator"]);
+const RESERVED_BOT_HANDLES = new Set(["all"]);
 const MENTION_TOKEN_RE = /(^|[^a-zA-Z0-9_])(@[a-z0-9][a-z0-9_-]{0,31})/gi;
 const ACTIVE_MENTION_QUERY_RE = /(?:^|[\s(])@([a-z0-9_-]{0,32})$/i;
 
@@ -802,6 +802,10 @@ export function SwarmBoard({
   policyRef.current = policy;
   const activeSwarmIdRef = useRef<string | null>(selectedSwarmId);
   activeSwarmIdRef.current = selectedSwarmId;
+  const selectionGenRef = useRef(0);
+  const postOpSeqRef = useRef(0);
+  const windowSizeRef = useRef(windowSize);
+  windowSizeRef.current = windowSize;
 
   const hireTitleId = useId();
   const archiveTitleId = useId();
@@ -849,9 +853,9 @@ export function SwarmBoard({
     [swarms, selectedSwarmId]
   );
 
-  // Seed board & roster state and reset swarm-scoped transient UI state when selected swarm changes
+  // Reset swarm-scoped transient UI state strictly when selectedSwarmId changes (never on windowSize changes)
   useEffect(() => {
-    // Always reset transient composer/roster/dialog state across swarm switches.
+    selectionGenRef.current += 1;
     setDraft("");
     setPostKind("message");
     setSubmittingPost(false);
@@ -872,7 +876,16 @@ export function SwarmBoard({
     setFilterKind("all");
     setMoreOpen(false);
     setSseBanner(null);
+    setVisibleLimit(windowSizeRef.current);
+  }, [selectedSwarmId]);
 
+  // Update visible post window when windowSize prop changes without clearing drafts or pending state
+  useEffect(() => {
+    setVisibleLimit(windowSize);
+  }, [windowSize]);
+
+  // Seed board & roster data when the active swarm record loads or switches
+  useEffect(() => {
     if (!activeSwarm) {
       setPosts([]);
       setMembers([]);
@@ -892,12 +905,11 @@ export function SwarmBoard({
     setHireModel(activeSwarm.policy.defaultModel);
     setHireMaxTokens(String(activeSwarm.policy.defaultMaxTokens ?? 200000));
     setHireOnLimit(activeSwarm.policy.defaultOnLimit);
-    setVisibleLimit(windowSize);
 
     const maxSeq = activeSwarm.posts.reduce((acc, p) => Math.max(acc, p.seq), 0);
     lastSeqRef.current = maxSeq;
     lastEventIdRef.current = maxSeq > 0 ? String(maxSeq) : null;
-  }, [activeSwarm, windowSize]);
+  }, [activeSwarm]);
 
   // Monotonically advance the SSE delivery cursor ONLY after an event parses and is accepted.
   const advanceSseCursor = useCallback((evtId?: string, seq?: number) => {
@@ -1444,6 +1456,8 @@ export function SwarmBoard({
   };
 
   // Composer submit with deterministic request_id reused ONLY on identical retry
+  // Guarded by monotonic selectionGenRef + postOpSeqRef so A -> B -> A switches
+  // cannot allow a stale POST response to wipe a newer draft on swarm A.
   const submitBoardPost = async () => {
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || submittingPost) return;
@@ -1452,6 +1466,13 @@ export function SwarmBoard({
       setComposerError("Enter a message before posting to the board.");
       return;
     }
+
+    const expectedGen = selectionGenRef.current;
+    const opSeq = ++postOpSeqRef.current;
+    const isCurrentOp = () =>
+      selectionGenRef.current === expectedGen &&
+      postOpSeqRef.current === opSeq &&
+      activeSwarmIdRef.current === targetSwarmId;
 
     const existingMeta = draftRequestMetaRef.current;
     const requestId =
@@ -1479,7 +1500,7 @@ export function SwarmBoard({
         request_id: requestId,
       });
 
-      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      if (!isCurrentOp()) return;
 
       // Merge returned post locally WITHOUT advancing the SSE resume cursor so
       // intervening events created during SSE backoff are never skipped.
@@ -1488,13 +1509,13 @@ export function SwarmBoard({
         setPosts((prev) => mergePosts(prev, [returnedPost]));
       }
 
-      // Clear draft & rotate request_id only after confirmed success.
+      // Clear draft & rotate request_id only after confirmed success for this exact op.
       setDraft("");
       draftRequestMetaRef.current = null;
       setMentionQuery(null);
       setMentionStartIndex(-1);
     } catch (err) {
-      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      if (!isCurrentOp()) return;
       // Keep draftRequestMetaRef intact for identical retries; edits mint a fresh ID.
       const msg =
         err instanceof ApiError
@@ -1503,7 +1524,7 @@ export function SwarmBoard({
       setComposerError(msg);
       notify?.(msg, "error");
     } finally {
-      if (activeSwarmIdRef.current === targetSwarmId) {
+      if (isCurrentOp()) {
         setSubmittingPost(false);
       }
     }
@@ -1558,6 +1579,11 @@ export function SwarmBoard({
     if (!targetSwarmId) return;
     if (pendingByBot.has(botName)) return;
 
+    const expectedGen = selectionGenRef.current;
+    const isSameSelection = () =>
+      selectionGenRef.current === expectedGen &&
+      activeSwarmIdRef.current === targetSwarmId;
+
     setPendingByBot((prev) => {
       const next = new Map(prev);
       next.set(botName, pendingLabel);
@@ -1576,7 +1602,7 @@ export function SwarmBoard({
         `/me/swarms/${encodeURIComponent(targetSwarmId)}/members`,
         { body: payload }
       );
-      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      if (!isSameSelection()) return;
       const resRec = asRecord(res);
       const returnedMember = resRec ? asRecord(resRec.member) ?? (typeof resRec.name === "string" ? resRec : null) : null;
 
@@ -1589,7 +1615,7 @@ export function SwarmBoard({
       }
       notify?.(successToast, "ok");
     } catch (err) {
-      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      if (!isSameSelection()) return;
       const msg =
         err instanceof ApiError
           ? err.userMessage
@@ -1601,7 +1627,7 @@ export function SwarmBoard({
       });
       notify?.(msg, "error");
     } finally {
-      if (activeSwarmIdRef.current === targetSwarmId) {
+      if (isSameSelection()) {
         setPendingByBot((prev) => {
           if (!prev.has(botName)) return prev;
           const next = new Map(prev);
@@ -1804,6 +1830,11 @@ export function SwarmBoard({
     const requestId =
       hireRequestIdRef.current ?? (hireRequestIdRef.current = generateRequestId("hire"));
 
+    const expectedGen = selectionGenRef.current;
+    const isSameSelection = () =>
+      selectionGenRef.current === expectedGen &&
+      activeSwarmIdRef.current === targetSwarmId;
+
     setHireSubmitting(true);
     setHireError(null);
 
@@ -1829,7 +1860,7 @@ export function SwarmBoard({
         }
       );
 
-      if (activeSwarmIdRef.current !== targetSwarmId) return;
+      if (!isSameSelection()) return;
 
       const resRec = asRecord(res);
       const returnedMember = resRec
@@ -1870,13 +1901,14 @@ export function SwarmBoard({
       hireRequestIdRef.current = null;
       notify?.(`Hired @${cleanName} (${hireRoleId}).`, "ok");
     } catch (err) {
+      if (!isSameSelection()) return;
       const msg =
         err instanceof ApiError
           ? err.userMessage
           : "Unable to hire that role right now. Review the form and try again.";
       setHireError(msg);
     } finally {
-      if (activeSwarmIdRef.current === targetSwarmId) {
+      if (isSameSelection()) {
         setHireSubmitting(false);
       }
     }
