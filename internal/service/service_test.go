@@ -2133,4 +2133,26 @@ func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
 	if err != nil || !memAfterRestart.Enrolled || memAfterRestart.BankID != "bank-alice" || memAfterRestart.Content != secretNote || memAfterRestart.UpdatedAt == nil {
 		t.Fatalf("durable memory_drafts did not survive BenchService restart: %+v err=%v", memAfterRestart, err)
 	}
+
+	// 5. Verify a full 32 KiB memory draft containing <, >, &, quotes, and newlines round-trips over real AdminSocketServer (F11).
+	chunk := "<tag attr=\"val\" & 'x'>\n"
+	maxDraft := strings.Repeat(chunk, (32*1024)/len(chunk))
+	maxDraft += strings.Repeat("a", 32*1024-len(maxDraft))
+	if len(maxDraft) != 32*1024 {
+		t.Fatalf("expected 32768-byte draft, got %d", len(maxDraft))
+	}
+	savedMax, err := restartedSvc.UpdateMyMemory(ctx, alice, api.UpdateMemoryProfileRequest{
+		BankID:  "bank-alice",
+		Content: maxDraft,
+	})
+	if err != nil {
+		t.Fatalf("UpdateMyMemory(32KiB escaped draft): %v", err)
+	}
+	if savedMax.Content != maxDraft {
+		t.Fatalf("32KiB saved memory draft mismatch (len=%d)", len(savedMax.Content))
+	}
+	readMax, err := restartedSvc.GetMyMemory(ctx, alice)
+	if err != nil || readMax.Content != maxDraft {
+		t.Fatalf("GetMyMemory(32KiB escaped draft) len=%d err=%v", len(readMax.Content), err)
+	}
 }

@@ -47,7 +47,7 @@ const (
 	// DefaultAdminClientTimeout is the default client RPC timeout for admin.sock calls.
 	DefaultAdminClientTimeout = 30 * time.Second
 
-	defaultMaxAdminRequestBytes    = 64 * 1024
+	defaultMaxAdminRequestBytes    = 256 * 1024
 	defaultMaxAdminResponseBytes   = 1 << 20 // 1 MiB
 	defaultMaxAdminConns           = 32
 	defaultMaxAdminCommandsPerConn = 64
@@ -2600,12 +2600,13 @@ func (c *UnixAdminClient) Call(ctx context.Context, req AdminRequest) (AdminResp
 	}
 	_ = conn.SetDeadline(deadline)
 
-	reqBytes, err := json.Marshal(req)
-	if err != nil {
+	var reqBuf bytes.Buffer
+	enc := json.NewEncoder(&reqBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
 		return AdminResponse{}, fmt.Errorf("marshal admin request: %w", err)
 	}
-	reqBytes = append(reqBytes, '\n')
-	if _, err := conn.Write(reqBytes); err != nil {
+	if _, err := conn.Write(reqBuf.Bytes()); err != nil {
 		return AdminResponse{}, fmt.Errorf("write admin request: %w", err)
 	}
 	if uc, ok := conn.(*net.UnixConn); ok {
