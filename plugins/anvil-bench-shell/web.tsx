@@ -5,6 +5,7 @@ export const DEFAULT_ALLOWED_ORIGIN = "https://bench.example.test";
 export const DEFAULT_STYLESHEET_HREF = "/_pi-roam/plugins/anvil-bench-shell/theme.css";
 export const THEME_STORAGE_KEY = "pi.chrome.remembered-theme";
 export const THEME_LINK_ID = "anvil-bench-shell-theme-stylesheet";
+export const SANDBOX_DATA_ROOT = "/sandbox/data";
 
 export const ALLOWED_BRIDGE_TYPES = [
   "anvil:theme",
@@ -52,7 +53,7 @@ export interface AnvilOpenConversationPayload {
 
 export interface AnvilFocusWorktreePayload {
   path: string;
-  branch: string;
+  branch?: string;
 }
 
 export interface RuntimeReadyPayload {
@@ -132,6 +133,12 @@ export interface DocumentLike {
   createElement(tagName: string): ElementLike;
 }
 
+export interface LocationLike {
+  origin?: string;
+  href?: string;
+  pathname?: string;
+}
+
 export interface MessageEventLike {
   origin: string;
   source?: unknown;
@@ -146,6 +153,7 @@ export interface WindowLike {
   self?: unknown;
   top?: unknown;
   parent?: PostMessageTargetLike | null;
+  location?: LocationLike | null;
   document?: DocumentLike | null;
   localStorage?: StorageLike | null;
   addEventListener(type: string, listener: (event: MessageEventLike) => void): void;
@@ -159,6 +167,8 @@ export interface TitleBarViewProps {
 }
 
 export type TitleBarComponent<TResult = unknown> = (props: TitleBarViewProps) => TResult;
+export type OpenConversationFn = (conversationKey: string) => void;
+export type UseOpenConversationHook = () => OpenConversationFn;
 
 export interface HostKeepsSignInRegistry {
   register?: (fn: () => boolean) => void;
@@ -172,6 +182,10 @@ export interface ComponentTokenRegistry {
 }
 
 export interface PiRoamWebHostContext {
+  allowedOrigin?: string;
+  config?: {
+    allowedOrigin?: string;
+  };
   HostKeepsSignIn?: HostKeepsSignInRegistry;
   hostKeepsSignIn?: HostKeepsSignInRegistry;
   registerHostKeepsSignIn?: (fn: () => boolean) => void;
@@ -184,9 +198,21 @@ export interface PiRoamWebHostContext {
     name: string,
     wrapper: (BuiltIn: TitleBarComponent) => TitleBarComponent,
   ) => void;
-  useOpenConversation?: () => (conversationKey: string) => void;
-  openConversation?: (conversationKey: string) => void;
+  useOpenConversation?: UseOpenConversationHook;
+  openConversation?: OpenConversationFn;
   focusWorktree?: (payload: AnvilFocusWorktreePayload) => void;
+  onActiveContextChange?: (
+    listener: (payload: RuntimeActiveContextPayload) => void,
+  ) => (() => void) | void;
+  subscribeActiveContext?: (
+    listener: (payload: RuntimeActiveContextPayload) => void,
+  ) => (() => void) | void;
+  onConnectionChange?: (
+    listener: (state: RuntimeConnectionState) => void,
+  ) => (() => void) | void;
+  subscribeConnection?: (
+    listener: (state: RuntimeConnectionState) => void,
+  ) => (() => void) | void;
 }
 
 export interface RuntimeBridgeHandlers {
@@ -199,6 +225,7 @@ export interface RuntimeBridgeOptions {
   window: WindowLike;
   parentWindow?: PostMessageTargetLike | null;
   allowedOrigin?: string;
+  host?: PiRoamWebHostContext;
   handlers?: RuntimeBridgeHandlers;
 }
 
@@ -219,10 +246,20 @@ export interface BenchShellPluginOptions {
   window?: WindowLike | null;
   document?: DocumentLike | null;
   storage?: StorageLike | null;
+  host?: PiRoamWebHostContext;
   capabilities?: Partial<RuntimeCapabilities>;
+  useOpenConversation?: UseOpenConversationHook;
   onTheme?: (payload: AnvilThemePayload) => void;
   onOpenConversation?: (payload: AnvilOpenConversationPayload) => void;
   onFocusWorktree?: (payload: AnvilFocusWorktreePayload) => void;
+}
+
+export interface BenchShellRegistration {
+  hostKeepsSignIn: () => boolean;
+  wrapTitleBarView: (BuiltIn: TitleBarComponent) => TitleBarComponent;
+  sendActiveContext: (payload: RuntimeActiveContextPayload) => boolean;
+  sendConnection: (state: RuntimeConnectionState) => boolean;
+  dispose: () => void;
 }
 
 export interface BenchShellPlugin {
@@ -239,13 +276,16 @@ export interface BenchShellPlugin {
   ): TitleBarComponent<TResult>;
   applyTheme(theme: AnvilTheme): boolean;
   ensureStylesheet(): ElementLike | null;
-  register(host: PiRoamWebHostContext): {
-    hostKeepsSignIn: () => boolean;
-    wrapTitleBarView: (BuiltIn: TitleBarComponent) => TitleBarComponent;
-    dispose: () => void;
-  };
+  sendActiveContext(payload: RuntimeActiveContextPayload): boolean;
+  sendConnection(state: RuntimeConnectionState): boolean;
+  register(host: PiRoamWebHostContext): BenchShellRegistration;
   mount(host?: PiRoamWebHostContext): () => void;
   readonly bridge: RuntimeBridge | null;
+}
+
+export interface TitleBarViewWrapperOptions {
+  useOpenConversation?: UseOpenConversationHook;
+  onOpenConversationReady?: (opener: OpenConversationFn | null) => void;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -256,14 +296,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
 /**
- * Validates and canonicalizes an explicit HTTPS parent origin.
- * Rejects wildcards (*), opaque "null", non-HTTPS schemes, userinfo,
- * paths, query strings, fragments, and whitespace.
+ * Validates and canonicalizes an explicit origin for single-origin /_runtime/
+ * or explicit parent embedding.
+ * - Accepts canonical https:// origins.
+ * - Accepts canonical http://127.0.0.1(:port) and http://[::1](:port) loopback
+ *   origins for local development and E2E qualification suites.
+ * - Fails closed on wildcards (*), opaque "null", non-loopback http://,
+ *   non-HTTP schemes, userinfo, paths, queries, fragments, and whitespace.
  */
 export function validateAllowedOrigin(origin: string): string {
   if (typeof origin !== "string" || origin.length === 0) {
-    throw new Error("anvil.bench-shell: allowedOrigin must be a non-empty HTTPS origin");
+    throw new Error("anvil.bench-shell: allowedOrigin must be a non-empty origin");
   }
   if (/\s/.test(origin)) {
     throw new Error("anvil.bench-shell: allowedOrigin must not contain whitespace");
@@ -279,9 +327,18 @@ export function validateAllowedOrigin(origin: string): string {
     throw new Error(`anvil.bench-shell: invalid allowedOrigin "${origin}"`);
   }
 
-  if (parsed.protocol !== "https:") {
-    throw new Error("anvil.bench-shell: allowedOrigin must use https://");
+  if (parsed.protocol === "https:") {
+    // Allowed canonical HTTPS origin.
+  } else if (parsed.protocol === "http:") {
+    if (!isLoopbackHostname(parsed.hostname)) {
+      throw new Error(
+        "anvil.bench-shell: non-loopback http:// allowedOrigin is forbidden",
+      );
+    }
+  } else {
+    throw new Error("anvil.bench-shell: allowedOrigin must use https:// or loopback http://");
   }
+
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error("anvil.bench-shell: allowedOrigin must not include userinfo");
   }
@@ -296,6 +353,32 @@ export function validateAllowedOrigin(origin: string): string {
   }
 
   return parsed.origin;
+}
+
+/**
+ * Resolves allowedOrigin dynamically from explicit config, host config, or
+ * window.location.origin (supporting single-origin /_runtime/ deployments).
+ * Fails closed when an explicit or window.location origin is unsafe ("null",
+ * "*", non-loopback http:, or malformed).
+ */
+export function resolveAllowedOrigin(options?: {
+  allowedOrigin?: string;
+  host?: PiRoamWebHostContext;
+  window?: WindowLike | null;
+}): string {
+  if (options?.allowedOrigin !== undefined) {
+    return validateAllowedOrigin(options.allowedOrigin);
+  }
+  if (options?.host?.allowedOrigin !== undefined) {
+    return validateAllowedOrigin(options.host.allowedOrigin);
+  }
+  if (options?.host?.config?.allowedOrigin !== undefined) {
+    return validateAllowedOrigin(options.host.config.allowedOrigin);
+  }
+  if (options?.window && options.window.location !== undefined && options.window.location !== null) {
+    return validateAllowedOrigin(options.window.location.origin ?? "");
+  }
+  return DEFAULT_ALLOWED_ORIGIN;
 }
 
 const SELF_ORIGIN_SENTINEL = "https://self.invalid";
@@ -361,6 +444,68 @@ export function validateStylesheetHref(href: string): string {
   }
 
   return href;
+}
+
+/**
+ * Validates and normalizes an anvil:focus-worktree path.
+ * Accepts:
+ * - Normalized absolute paths confined to /sandbox/data/... (including real
+ *   WorktreeManager paths like /sandbox/data/workspace.worktrees/wt-1).
+ * - Safe workspace-relative paths (e.g. worktrees/wt-1).
+ * Rejects:
+ * - Any ".." traversal segment (e.g. /sandbox/data/../etc/passwd, ../escape).
+ * - Absolute paths outside /sandbox/data (e.g. /etc/passwd, /sandbox/data2/x).
+ * - Backslashes, null bytes, ASCII control chars, or double-slash prefixes.
+ */
+export function normalizeWorktreePath(rawPath: string): string | null {
+  if (
+    typeof rawPath !== "string" ||
+    rawPath.length === 0 ||
+    rawPath !== rawPath.trim() ||
+    rawPath.length > 512 ||
+    rawPath.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(rawPath)
+  ) {
+    return null;
+  }
+
+  if (rawPath.startsWith("//")) {
+    return null;
+  }
+
+  const isAbsolutePath = rawPath.startsWith("/");
+  const rawSegments = rawPath.split("/");
+
+  for (const seg of rawSegments) {
+    if (seg === "..") {
+      return null;
+    }
+  }
+
+  const normalizedSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    normalizedSegments.push(seg);
+  }
+
+  if (normalizedSegments.length === 0) {
+    return null;
+  }
+
+  const normalized = (isAbsolutePath ? "/" : "") + normalizedSegments.join("/");
+
+  if (isAbsolutePath) {
+    if (
+      normalized !== SANDBOX_DATA_ROOT &&
+      !normalized.startsWith(`${SANDBOX_DATA_ROOT}/`)
+    ) {
+      return null;
+    }
+  }
+
+  return normalized;
 }
 
 const CAPABILITY_KEYS: readonly (keyof RuntimeCapabilities)[] = [
@@ -448,16 +593,23 @@ export function parseRuntimeBridgeMessage(data: unknown): RuntimeBridgeMessage |
 
   switch (type as RuntimeBridgeMessageType) {
     case "anvil:theme": {
+      if (Object.keys(payload).length !== 1) {
+        return null;
+      }
       if (payload.theme !== "vellum" && payload.theme !== "night") {
         return null;
       }
       return { type: "anvil:theme", payload: { theme: payload.theme } };
     }
     case "anvil:open-conversation": {
+      if (Object.keys(payload).length !== 1) {
+        return null;
+      }
       if (
         typeof payload.conversationKey !== "string" ||
         payload.conversationKey.trim().length === 0 ||
-        payload.conversationKey.length > 256
+        payload.conversationKey.length > 256 ||
+        /[\x00-\x1f\x7f]/.test(payload.conversationKey)
       ) {
         return null;
       }
@@ -467,30 +619,40 @@ export function parseRuntimeBridgeMessage(data: unknown): RuntimeBridgeMessage |
       };
     }
     case "anvil:focus-worktree": {
-      if (
-        typeof payload.path !== "string" ||
-        payload.path.trim().length === 0 ||
-        payload.path.length > 512 ||
-        payload.path.startsWith("/") ||
-        payload.path.includes("..") ||
-        payload.path.includes("\\") ||
-        payload.path.includes("\0")
-      ) {
+      for (const key of Object.keys(payload)) {
+        if (key !== "path" && key !== "branch") {
+          return null;
+        }
+      }
+      if (typeof payload.path !== "string") {
         return null;
       }
-      if (
-        typeof payload.branch !== "string" ||
-        payload.branch.trim().length === 0 ||
-        payload.branch.length > 256
-      ) {
+      const normalizedPath = normalizeWorktreePath(payload.path);
+      if (normalizedPath === null) {
         return null;
+      }
+      if (payload.branch !== undefined) {
+        if (
+          typeof payload.branch !== "string" ||
+          payload.branch.length > 256 ||
+          /[\x00-\x1f\x7f]/.test(payload.branch)
+        ) {
+          return null;
+        }
+        return {
+          type: "anvil:focus-worktree",
+          payload: { path: normalizedPath, branch: payload.branch },
+        };
       }
       return {
         type: "anvil:focus-worktree",
-        payload: { path: payload.path, branch: payload.branch },
+        payload: { path: normalizedPath },
       };
     }
     case "runtime:ready": {
+      if (Object.keys(payload).length !== 3) {
+        return null;
+      }
       if (
         typeof payload.adapter !== "string" ||
         payload.adapter.length === 0 ||
@@ -512,6 +674,9 @@ export function parseRuntimeBridgeMessage(data: unknown): RuntimeBridgeMessage |
       };
     }
     case "runtime:active-context": {
+      if (Object.keys(payload).length !== 2) {
+        return null;
+      }
       if (
         typeof payload.title !== "string" ||
         payload.title.length > 512 ||
@@ -529,6 +694,9 @@ export function parseRuntimeBridgeMessage(data: unknown): RuntimeBridgeMessage |
       };
     }
     case "runtime:connection": {
+      if (Object.keys(payload).length !== 1) {
+        return null;
+      }
       if (
         payload.state !== "connected" &&
         payload.state !== "reconnecting" &&
@@ -644,13 +812,38 @@ export function readRememberedTheme(storage?: StorageLike | null): AnvilTheme {
 }
 
 /**
- * Wraps Pi Roam 1.11.0's built-in TitleBarView component to suppress duplicate
- * home and account controls when embedded inside Anvil Bench.
+ * Wraps Pi Roam 1.11.0's built-in TitleBarView component to:
+ * 1. Legally invoke host.useOpenConversation() inside the React component render
+ *    body and publish the resulting opener into the bridge ref (never calling a
+ *    React hook inside a DOM postMessage event listener).
+ * 2. Suppress duplicate home and account controls when embedded inside Anvil Bench.
  */
 export function createTitleBarViewWrapper<TResult = unknown>(
   BuiltIn: TitleBarComponent<TResult>,
   isEmbeddedFn: () => boolean,
+  options?: TitleBarViewWrapperOptions,
 ): TitleBarComponent<TResult> {
+  const useOpenConversationHook = options?.useOpenConversation;
+  const onOpenConversationReady = options?.onOpenConversationReady;
+
+  if (typeof useOpenConversationHook === "function") {
+    return function AnvilBenchTitleBarView(props: TitleBarViewProps): TResult {
+      // Invoked unconditionally on every render (strict React Rules of Hooks).
+      const opener = useOpenConversationHook();
+      if (typeof opener === "function") {
+        onOpenConversationReady?.(opener);
+      }
+      if (!isEmbeddedFn()) {
+        return BuiltIn(props);
+      }
+      return BuiltIn({
+        ...props,
+        home: null,
+        account: null,
+      });
+    };
+  }
+
   return function AnvilBenchTitleBarView(props: TitleBarViewProps): TResult {
     if (!isEmbeddedFn()) {
       return BuiltIn(props);
@@ -669,9 +862,11 @@ export function createTitleBarViewWrapper<TResult = unknown>(
  * unknown type, or invalid payload. Always passes exact allowedOrigin on outbound calls.
  */
 export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridge {
-  const allowedOrigin = validateAllowedOrigin(
-    options.allowedOrigin ?? DEFAULT_ALLOWED_ORIGIN,
-  );
+  const allowedOrigin = resolveAllowedOrigin({
+    allowedOrigin: options.allowedOrigin,
+    host: options.host,
+    window: options.window,
+  });
   const win = options.window;
   const parentWindow = options.parentWindow !== undefined ? options.parentWindow : win.parent ?? null;
   const handlers = options.handlers ?? {};
@@ -782,35 +977,90 @@ function getDefaultWindow(): WindowLike | null {
 }
 
 /**
+ * Shared module-level active plugin reference for top-level telemetry emitters
+ * (`sendActiveContext` and `sendConnection`).
+ */
+let activeMountedPlugin: BenchShellPlugin | null = null;
+
+/**
+ * Module-level opener ref populated legally by AnvilBenchTitleBarView during
+ * React render so host integrations can observe or invoke the latest opener
+ * without ever calling React hooks outside render.
+ */
+export const openConversationBridgeRef: { current: OpenConversationFn | null } = {
+  current: null,
+};
+
+/**
+ * Emits `runtime:active-context` via the provided plugin/bridge target or the
+ * currently mounted anvil.bench-shell plugin instance.
+ */
+export function sendActiveContext(
+  payload: RuntimeActiveContextPayload,
+  target?: { sendActiveContext(p: RuntimeActiveContextPayload): boolean } | null,
+): boolean {
+  const emitter = target ?? activeMountedPlugin;
+  return emitter ? emitter.sendActiveContext(payload) : false;
+}
+
+/**
+ * Emits `runtime:connection` via the provided plugin/bridge target or the
+ * currently mounted anvil.bench-shell plugin instance.
+ */
+export function sendConnection(
+  state: RuntimeConnectionState,
+  target?: { sendConnection(s: RuntimeConnectionState): boolean } | null,
+): boolean {
+  const emitter = target ?? activeMountedPlugin;
+  return emitter ? emitter.sendConnection(state) : false;
+}
+
+/**
  * Zero-fork Pi Roam 1.11.0 plugin factory (`anvil.bench-shell`).
  * - Enables HostKeepsSignIn when embedded to suppress duplicate sign-out chrome.
- * - Wraps TitleBarView with `home: null` and `account: null` when embedded.
+ * - Wraps TitleBarView with `home: null` and `account: null` when embedded,
+ *   and invokes `useOpenConversation()` legally inside the component render body.
  * - Links 'self'-hosted theme.css (zero inline <style>, zero external CDNs).
- * - Starts the origin-pinned 6-message postMessage bridge.
+ * - Resolves allowedOrigin dynamically from config or window.location.origin.
+ * - Wires origin-pinned 6-message postMessage bridge and telemetry emitters.
  */
 export function createBenchShellPlugin(
   options: BenchShellPluginOptions = {},
 ): BenchShellPlugin {
-  const allowedOrigin = validateAllowedOrigin(
-    options.allowedOrigin ?? DEFAULT_ALLOWED_ORIGIN,
-  );
+  const win = options.window !== undefined ? options.window : getDefaultWindow();
+  const allowedOrigin = resolveAllowedOrigin({
+    allowedOrigin: options.allowedOrigin,
+    host: options.host,
+    window: win,
+  });
   const stylesheetHref = validateStylesheetHref(
     options.stylesheetHref ?? DEFAULT_STYLESHEET_HREF,
   );
-  const win = options.window !== undefined ? options.window : getDefaultWindow();
   const doc = options.document !== undefined ? options.document : win?.document ?? null;
   const storage = options.storage !== undefined ? options.storage : win?.localStorage ?? null;
   const capabilities: Readonly<RuntimeCapabilities> = Object.freeze(
     mergeCapabilities(DEFAULT_CAPABILITIES, options.capabilities),
   );
 
-  let activeHost: PiRoamWebHostContext | undefined;
+  let activeHost: PiRoamWebHostContext | undefined = options.host;
+  let mountGeneration = 0;
+  let activeDispose: (() => void) | null = null;
+  let isDisposed = false;
+  const openConversationRef: { current: OpenConversationFn | null } = { current: null };
 
   const isEmbedded = (): boolean => isWindowEmbedded(win);
   const hostKeepsSignIn = (): boolean => isEmbedded();
 
   const applyTheme = (theme: AnvilTheme): boolean => applyAnvilTheme(theme, doc, storage);
   const ensureStylesheet = (): ElementLike | null => ensureThemeStylesheet(doc, stylesheetHref);
+
+  const publishOpenConversation = (opener: OpenConversationFn | null): void => {
+    if (isDisposed) {
+      return;
+    }
+    openConversationRef.current = opener;
+    openConversationBridgeRef.current = opener;
+  };
 
   const bridge: RuntimeBridge | null = win
     ? createRuntimeBridge({
@@ -822,8 +1072,10 @@ export function createBenchShellPlugin(
             options.onTheme?.(payload);
           },
           onOpenConversation(payload) {
+            // Strictly invoke the ref published during React render (or a plain
+            // non-hook openConversation callback). Never invoke a React hook here.
             const opener =
-              activeHost?.useOpenConversation?.() ?? activeHost?.openConversation;
+              openConversationRef.current ?? activeHost?.openConversation;
             opener?.(payload.conversationKey);
             options.onOpenConversation?.(payload);
           },
@@ -835,18 +1087,42 @@ export function createBenchShellPlugin(
       })
     : null;
 
+  const sendActiveContextFn = (payload: RuntimeActiveContextPayload): boolean =>
+    bridge?.sendActiveContext(payload) ?? false;
+
+  const sendConnectionFn = (state: RuntimeConnectionState): boolean =>
+    bridge?.sendConnection(state) ?? false;
+
   function wrapTitleBarView<TResult = unknown>(
     BuiltIn: TitleBarComponent<TResult>,
   ): TitleBarComponent<TResult> {
-    return createTitleBarViewWrapper(BuiltIn, isEmbedded);
+    const resolvedHook =
+      activeHost?.useOpenConversation ?? options.useOpenConversation;
+    return createTitleBarViewWrapper(BuiltIn, isEmbedded, {
+      useOpenConversation: resolvedHook,
+      onOpenConversationReady: publishOpenConversation,
+    });
   }
 
+  let pluginInstance!: BenchShellPlugin;
+
   function mount(host?: PiRoamWebHostContext): () => void {
+    // Clean up any prior active mount before attaching new listeners/subscriptions
+    // so repeated mount() calls never leak listeners or break dispose() symmetry.
+    if (activeDispose) {
+      activeDispose();
+    }
+
     if (host) {
       activeHost = host;
     }
     ensureStylesheet();
     applyTheme(readRememberedTheme(storage));
+
+    const generation = ++mountGeneration;
+    isDisposed = false;
+    const cleanups: Array<() => void> = [];
+
     if (bridge) {
       bridge.start();
       if (isEmbedded()) {
@@ -857,12 +1133,74 @@ export function createBenchShellPlugin(
         });
       }
     }
-    return () => {
+
+    if (win) {
+      const handleOnline = () => {
+        sendConnectionFn("connected");
+      };
+      const handleOffline = () => {
+        sendConnectionFn("offline");
+      };
+      win.addEventListener("online", handleOnline as (event: MessageEventLike) => void);
+      win.addEventListener("offline", handleOffline as (event: MessageEventLike) => void);
+      cleanups.push(() => {
+        win.removeEventListener("online", handleOnline as (event: MessageEventLike) => void);
+        win.removeEventListener("offline", handleOffline as (event: MessageEventLike) => void);
+      });
+    }
+
+    const activeContextSub =
+      activeHost?.onActiveContextChange ?? activeHost?.subscribeActiveContext;
+    if (typeof activeContextSub === "function") {
+      const unsub = activeContextSub((payload) => {
+        sendActiveContextFn(payload);
+      });
+      if (typeof unsub === "function") {
+        cleanups.push(unsub);
+      }
+    }
+
+    const connectionSub =
+      activeHost?.onConnectionChange ?? activeHost?.subscribeConnection;
+    if (typeof connectionSub === "function") {
+      const unsub = connectionSub((state) => {
+        sendConnectionFn(state);
+      });
+      if (typeof unsub === "function") {
+        cleanups.push(unsub);
+      }
+    }
+
+    activeMountedPlugin = pluginInstance;
+
+    let disposed = false;
+    const dispose = (): void => {
+      if (disposed || generation !== mountGeneration) {
+        return;
+      }
+      disposed = true;
+      isDisposed = true;
+      if (activeDispose === dispose) {
+        activeDispose = null;
+      }
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
       bridge?.stop();
+      if (openConversationBridgeRef.current === openConversationRef.current) {
+        openConversationBridgeRef.current = null;
+      }
+      openConversationRef.current = null;
+      if (activeMountedPlugin === pluginInstance) {
+        activeMountedPlugin = null;
+      }
     };
+
+    activeDispose = dispose;
+    return dispose;
   }
 
-  function register(host: PiRoamWebHostContext) {
+  function register(host: PiRoamWebHostContext): BenchShellRegistration {
     activeHost = host;
 
     if (typeof host.registerHostKeepsSignIn === "function") {
@@ -897,11 +1235,13 @@ export function createBenchShellPlugin(
     return {
       hostKeepsSignIn,
       wrapTitleBarView: titleBarWrapper,
+      sendActiveContext: sendActiveContextFn,
+      sendConnection: sendConnectionFn,
       dispose,
     };
   }
 
-  return {
+  pluginInstance = {
     id: PLUGIN_ID,
     adapter: ADAPTER_ID,
     version: RUNTIME_VERSION,
@@ -913,17 +1253,24 @@ export function createBenchShellPlugin(
     wrapTitleBarView,
     applyTheme,
     ensureStylesheet,
+    sendActiveContext: sendActiveContextFn,
+    sendConnection: sendConnectionFn,
     register,
     mount,
     bridge,
   };
+
+  return pluginInstance;
 }
 
 export function register(
   host: PiRoamWebHostContext,
   options: BenchShellPluginOptions = {},
 ): BenchShellPlugin {
-  const plugin = createBenchShellPlugin(options);
+  const plugin = createBenchShellPlugin({
+    ...options,
+    host: options.host ?? host,
+  });
   plugin.register(host);
   return plugin;
 }

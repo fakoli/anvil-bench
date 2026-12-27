@@ -1,0 +1,18 @@
+{
+  "id": "anvil.bench-shell",
+  "name": "Anvil Bench Shell",
+  "version": "1.0.0",
+  "description": "Zero-fork Pi Roam 1.11.0 reskin and origin-pinned postMessage bridge plugin for Anvil Bench.",
+  "web": "./dist/web.js",
+  "styles": ["./theme.css"],
+  "runtime": {
+    "node": ">=24.0.0",
+    "adapter": "pi-roam"
+  },
+  "provides": {
+    "hostKeepsSignIn": true,
+    "titleBarView": true,
+    "themeStylesheet": "/_pi-roam/plugins/anvil-bench-shell/theme.css",
+    "bridgeProtocol": "RuntimeBridgeMessage/v1"
+  }
+}
