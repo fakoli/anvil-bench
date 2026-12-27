@@ -5,8 +5,7 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -43,8 +42,8 @@ const (
 	// DefaultResourceID is the canonical Anvil Connect resource identifier for bench.
 	DefaultResourceID = "bench"
 
-	// DefaultRuntimeOrigin is the default origin-isolated runtime viewport URL for CSP frame-src.
-	DefaultRuntimeOrigin = "https://runtime.bench.example.test"
+	// DefaultRuntimeOrigin is the default single-origin runtime viewport origin for CSP frame-src.
+	DefaultRuntimeOrigin = "https://bench.example.test"
 
 	// DefaultMaxBodyBytes bounds JSON request bodies handled directly by bench-api.
 	DefaultMaxBodyBytes int64 = 64 * 1024
@@ -57,6 +56,7 @@ const (
 	runtimeOriginPlaceholder = "__ANVIL_RUNTIME_ORIGIN__"
 	maxKeyFileBytes          = 4096
 	maxLastEventIDLen        = 128
+	maxMemoryContentBytes    = 32 * 1024
 )
 
 var (
@@ -234,11 +234,57 @@ type CapabilitiesResponse struct {
 
 // SessionResponse is returned by GET /api/v1/me/session.
 type SessionResponse struct {
-	Principal string    `json:"principal"`
-	Username  string    `json:"username"`
-	Role      string    `json:"role"`
-	CSRFToken string    `json:"csrf_token"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Principal  string    `json:"principal"`
+	Username   string    `json:"username"`
+	Role       string    `json:"role"`
+	SID        string    `json:"sid"`
+	Epoch      string    `json:"epoch"`
+	SessionExp int64     `json:"session_exp"`
+	CSRFToken  string    `json:"csrf_token"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// SignOutResponse is returned by POST /api/v1/me/signout.
+type SignOutResponse struct {
+	SignedOut bool   `json:"signed_out"`
+	LogoutURL string `json:"logout_url,omitempty"`
+}
+
+// CreateRouterKeyRequest is accepted by POST /api/v1/me/capabilities/router-keys.
+type CreateRouterKeyRequest struct {
+	Label         string   `json:"label"`
+	AllowedModels []string `json:"allowed_models"`
+}
+
+// CreateRouterKeyResponse is returned by POST /api/v1/me/capabilities/router-keys.
+type CreateRouterKeyResponse struct {
+	Key          RouterKeySummary `json:"key"`
+	PlaintextKey string           `json:"plaintext_key"`
+}
+
+// UpdateRouterKeyModelsRequest is accepted by PATCH /api/v1/me/capabilities/router-keys/{key_id}.
+type UpdateRouterKeyModelsRequest struct {
+	AllowedModels []string `json:"allowed_models"`
+}
+
+// RevokeRouterKeyResponse is returned by DELETE /api/v1/me/capabilities/router-keys/{key_id}.
+type RevokeRouterKeyResponse struct {
+	KeyID  string `json:"key_id"`
+	Status string `json:"status"`
+}
+
+// MemoryProfileResponse is returned by GET and PUT /api/v1/me/capabilities/memory.
+type MemoryProfileResponse struct {
+	BankID    string     `json:"bank_id,omitempty"`
+	Enrolled  bool       `json:"enrolled"`
+	Content   string     `json:"content"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+}
+
+// UpdateMemoryProfileRequest is accepted by PUT /api/v1/me/capabilities/memory.
+type UpdateMemoryProfileRequest struct {
+	BankID  string `json:"bank_id,omitempty"`
+	Content string `json:"content"`
 }
 
 // BenchService implements backend operations for /api/v1/me/* bench endpoints.
@@ -251,6 +297,61 @@ type BenchService interface {
 	GetMyCapabilities(ctx context.Context, caller Caller) (CapabilitiesResponse, error)
 }
 
+// CapabilitiesMutationService is an optional extension interface implemented by
+// BenchService backends that support router key and personal memory mutations.
+type CapabilitiesMutationService interface {
+	CreateRouterKey(ctx context.Context, caller Caller, req CreateRouterKeyRequest) (CreateRouterKeyResponse, error)
+	UpdateRouterKeyModels(ctx context.Context, caller Caller, keyID string, req UpdateRouterKeyModelsRequest) (RouterKeySummary, error)
+	RevokeRouterKey(ctx context.Context, caller Caller, keyID string) (RevokeRouterKeyResponse, error)
+	GetMyMemory(ctx context.Context, caller Caller) (MemoryProfileResponse, error)
+	UpdateMyMemory(ctx context.Context, caller Caller, req UpdateMemoryProfileRequest) (MemoryProfileResponse, error)
+}
+
+// ScopedBenchService is an optional extension interface implemented by BenchService
+// backends that resolve an explicitly authorized target bench (?bench_id= or verified cookie).
+type ScopedBenchService interface {
+	GetBenchByID(ctx context.Context, caller Caller, benchID string) (BenchResponse, error)
+	SubscribeBenchEventsForBench(ctx context.Context, caller Caller, benchID, lastEventID string) (<-chan BenchEvent, error)
+}
+
+type apiRouteSpec struct {
+	Method    string
+	Path      string
+	Scope     string
+	Transport string
+	CSRF      bool
+}
+
+var meAPIRoutes = []apiRouteSpec{
+	{Method: http.MethodGet, Path: "/me/session", Scope: "member"},
+	{Method: http.MethodPost, Path: "/me/signout", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/bench", Scope: "member"},
+	{Method: http.MethodGet, Path: "/me/bench/events", Scope: "member", Transport: "sse"},
+	{Method: http.MethodGet, Path: "/me/benches", Scope: "member"},
+	{Method: http.MethodPost, Path: "/me/invites", Scope: "member", CSRF: true},
+	{Method: http.MethodDelete, Path: "/me/invites/{invite_id}", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/capabilities", Scope: "member"},
+	{Method: http.MethodPost, Path: "/me/capabilities/router-keys", Scope: "member", CSRF: true},
+	{Method: http.MethodPatch, Path: "/me/capabilities/router-keys/{key_id}", Scope: "member", CSRF: true},
+	{Method: http.MethodDelete, Path: "/me/capabilities/router-keys/{key_id}", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/capabilities/memory", Scope: "member"},
+	{Method: http.MethodPut, Path: "/me/capabilities/memory", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/state/prds", Scope: "member"},
+	{Method: http.MethodGet, Path: "/me/state/tasks", Scope: "member"},
+	{Method: http.MethodGet, Path: "/me/swarms", Scope: "member"},
+	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/board/events", Scope: "member", Transport: "sse"},
+	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/board/posts", Scope: "member", CSRF: true},
+	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/members", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/replay", Scope: "member"},
+}
+
+func registeredAPIRoutes() []apiRouteSpec {
+	out := make([]apiRouteSpec, 0, len(meAPIRoutes)+len(adminAPIRoutes))
+	out = append(out, meAPIRoutes...)
+	out = append(out, adminAPIRoutes...)
+	return out
+}
+
 // Config configures the Anvil Bench Control API and embedded static web server.
 type Config struct {
 	// PublicOrigin is the canonical HTTPS origin serving the Operate shell (e.g. https://bench.example.test).
@@ -259,15 +360,22 @@ type Config struct {
 	// PublicHost optionally specifies the expected Host header; must match PublicOrigin if both are set.
 	PublicHost string
 
-	// RuntimeOrigin is the origin-isolated runtime viewport URL permitted in CSP frame-src
-	// (default "https://runtime.bench.example.test").
+	// RuntimeOrigin is the runtime viewport origin permitted in CSP frame-src.
+	// Defaults to PublicOrigin (single-origin /_runtime/ with frame-src 'self').
 	RuntimeOrigin string
+
+	// LogoutURL optionally specifies an HTTPS logout URL returned by POST /api/v1/me/signout.
+	LogoutURL string
 
 	// ResourceID is the expected acai1 resource claim (default "bench").
 	ResourceID string
 
 	// ACAIVerifier verifies X-Anvil-Connect-Identity headers using the dedicated per-resource key (required).
 	ACAIVerifier *crypto.ACAI1Verifier
+
+	// TargetCookieCodec optionally verifies HMAC-SHA256 signatures on __Host-roam-target (hrt1)
+	// fallback cookies when ?bench_id= is omitted.
+	TargetCookieCodec *crypto.HRT1Codec
 
 	// CSRFSecret optionally supplies a >=32-byte HMAC-SHA256 secret for CSRF tokens.
 	// If empty, a fresh 32-byte CSPRNG secret is generated at startup.
@@ -282,6 +390,10 @@ type Config struct {
 
 	// BenchService handles /api/v1/me/{bench,bench/events,benches,invites,capabilities}.
 	BenchService BenchService
+
+	// CapabilitiesService optionally handles router-key and personal-memory mutations.
+	// When nil, BenchService is checked for CapabilitiesMutationService implementation.
+	CapabilitiesService CapabilitiesMutationService
 
 	// AdminService handles /api/v1/admin/{users,approvals,fleet,sandboxes/*/action}.
 	AdminService AdminService
@@ -327,13 +439,17 @@ type Server struct {
 	publicOrigin  string
 	publicHost    string
 	runtimeOrigin string
+	logoutURL     string
 	resourceID    string
 
-	acaiVerifier *crypto.ACAI1Verifier
-	csrf         *CSRFManager
+	acaiVerifier      *crypto.ACAI1Verifier
+	targetCookieCodec *crypto.HRT1Codec
+	csrf              *CSRFManager
 
 	protectedOperatorPrincipal string
 	benchService               BenchService
+	capabilitiesService        CapabilitiesMutationService
+	scopedBenchService         ScopedBenchService
 	adminService               AdminService
 	healthService              HealthService
 	swarmBridge                *swarmbridge.Bridge
@@ -433,11 +549,16 @@ func NewServer(cfg Config) (*Server, error) {
 
 	runtimeOrigin := strings.TrimSpace(cfg.RuntimeOrigin)
 	if runtimeOrigin == "" {
-		runtimeOrigin = DefaultRuntimeOrigin
+		runtimeOrigin = publicOrigin
 	}
 	runtimeOrigin, _, err = normalizeOriginAndHost(runtimeOrigin, "")
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid RuntimeOrigin: %v", ErrInvalidConfig, err)
+	}
+
+	logoutURL, err := validateOptionalHTTPSURL("LogoutURL", cfg.LogoutURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 
 	resourceID := strings.TrimSpace(cfg.ResourceID)
@@ -486,17 +607,34 @@ func NewServer(cfg Config) (*Server, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	capSvc := cfg.CapabilitiesService
+	if capSvc == nil && cfg.BenchService != nil {
+		if impl, ok := cfg.BenchService.(CapabilitiesMutationService); ok {
+			capSvc = impl
+		}
+	}
+	var scopedBenchSvc ScopedBenchService
+	if cfg.BenchService != nil {
+		if impl, ok := cfg.BenchService.(ScopedBenchService); ok {
+			scopedBenchSvc = impl
+		}
+	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 
 	return &Server{
 		publicOrigin:               publicOrigin,
 		publicHost:                 publicHost,
 		runtimeOrigin:              runtimeOrigin,
+		logoutURL:                  logoutURL,
 		resourceID:                 resourceID,
 		acaiVerifier:               cfg.ACAIVerifier,
+		targetCookieCodec:          cfg.TargetCookieCodec,
 		csrf:                       csrfMgr,
 		protectedOperatorPrincipal: cfg.ProtectedOperatorPrincipal,
 		benchService:               cfg.BenchService,
+		capabilitiesService:        capSvc,
+		scopedBenchService:         scopedBenchSvc,
 		adminService:               cfg.AdminService,
 		healthService:              cfg.HealthService,
 		swarmBridge:                cfg.SwarmBridge,
@@ -550,14 +688,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isAPIPath := r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/")
-	isInternalProxyPath := r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/") ||
-		r.URL.Path == "/_pi-roam" || strings.HasPrefix(r.URL.Path, "/_pi-roam/")
+	apiPath := isAPIPath(r.URL.Path)
+	internalProxyPath := isInternalProxyPath(r.URL.Path)
 
 	// 3. Verify X-Anvil-Connect-Identity (acai1) unless static anonymous access is explicitly enabled.
 	var claims *crypto.ACAI1Claims
 	acaiValues := r.Header.Values(crypto.ACAI1HeaderName)
-	if isAPIPath || isInternalProxyPath || !s.allowAnonymousStatic || len(acaiValues) > 0 {
+	if apiPath || internalProxyPath || !s.allowAnonymousStatic || len(acaiValues) > 0 {
 		if len(acaiValues) != 1 {
 			writeAPIError(w, http.StatusUnauthorized, "missing_identity", "missing or duplicate connect identity header")
 			return
@@ -617,14 +754,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 6. Never serve /_anvil/* or /_pi-roam/* via SPA fallback.
-	if isInternalProxyPath {
+	// 6. Never serve /_anvil/*, /_pi-roam/*, /_runtime/*, or /chord/* via SPA fallback.
+	if internalProxyPath {
 		writeAPIError(w, http.StatusNotFound, "not_found", "unknown API endpoint")
 		return
 	}
 
 	// 7. Route /api/* exclusively through the Control API (never SPA fallback).
-	if isAPIPath {
+	if apiPath {
 		s.serveAPI(w, r, claims, caller)
 		return
 	}
@@ -719,12 +856,23 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, claims *crypto
 			return
 		}
 		writeAPIJSON(w, r, http.StatusOK, SessionResponse{
-			Principal: caller.Principal,
-			Username:  caller.Username,
-			Role:      caller.Role,
-			CSRFToken: token,
-			ExpiresAt: exp,
+			Principal:  caller.Principal,
+			Username:   caller.Username,
+			Role:       caller.Role,
+			SID:        caller.SID,
+			Epoch:      caller.Epoch,
+			SessionExp: caller.SessionExp,
+			CSRFToken:  token,
+			ExpiresAt:  exp,
 		})
+
+	case rel == "/signout":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed on /api/v1/me/signout")
+			return
+		}
+		s.handleMeSignOut(w, r, caller)
 
 	case rel == "/bench":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -779,9 +927,66 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, claims *crypto
 		}
 		s.handleMeCapabilities(w, r, caller)
 
+	case rel == "/capabilities/router-keys":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed on /api/v1/me/capabilities/router-keys")
+			return
+		}
+		s.handleMeCreateRouterKey(w, r, caller)
+
+	case strings.HasPrefix(rel, "/capabilities/router-keys/"):
+		keyID := strings.TrimPrefix(rel, "/capabilities/router-keys/")
+		if strings.Contains(keyID, "/") || !isSafePathSegment(keyID) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_key_id", "invalid router key identifier")
+			return
+		}
+		switch r.Method {
+		case http.MethodPatch:
+			s.handleMeUpdateRouterKeyModels(w, r, caller, keyID)
+		case http.MethodDelete:
+			s.handleMeRevokeRouterKey(w, r, caller, keyID)
+		default:
+			w.Header().Set("Allow", "PATCH, DELETE")
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed on /api/v1/me/capabilities/router-keys/{key_id}")
+		}
+
+	case rel == "/capabilities/memory":
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			s.handleMeGetMemory(w, r, caller)
+		case http.MethodPut:
+			s.handleMeUpdateMemory(w, r, caller)
+		default:
+			w.Header().Set("Allow", "GET, HEAD, PUT")
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed on /api/v1/me/capabilities/memory")
+		}
+
 	default:
 		writeAPIError(w, http.StatusNotFound, "not_found", "unknown member API endpoint")
 	}
+}
+
+func (s *Server) handleMeSignOut(w http.ResponseWriter, r *http.Request, caller Caller) {
+	if _, ok := s.readStrictJSONBody(w, r, map[string]struct{}{}, false); !ok {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     CSRFCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Secure:   true,
+		HttpOnly: false,
+		SameSite: http.SameSiteStrictMode,
+	})
+	s.recordAudit(r.Context(), caller.Principal, "session.signout", "", "success", map[string]any{
+		"sid": caller.SID,
+	})
+	writeAPIJSON(w, r, http.StatusOK, SignOutResponse{
+		SignedOut: true,
+		LogoutURL: s.logoutURL,
+	})
 }
 
 func (s *Server) handleMeBench(w http.ResponseWriter, r *http.Request, caller Caller) {
@@ -789,7 +994,29 @@ func (s *Server) handleMeBench(w http.ResponseWriter, r *http.Request, caller Ca
 		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "bench service is not configured")
 		return
 	}
-	resp, err := s.benchService.GetMyBench(r.Context(), caller)
+
+	targetBenchID, matchedSummary, ok := s.resolveAuthorizedTargetBench(w, r, caller)
+	if !ok {
+		return
+	}
+
+	var (
+		resp BenchResponse
+		err  error
+	)
+	if targetBenchID != "" {
+		if s.scopedBenchService != nil {
+			resp, err = s.scopedBenchService.GetBenchByID(r.Context(), caller, targetBenchID)
+		} else if matchedSummary != nil && matchedSummary.OwnerPrincipal == caller.Principal {
+			resp, err = s.benchService.GetMyBench(r.Context(), caller)
+		} else if matchedSummary != nil {
+			resp = s.benchResponseFromSummary(caller, *matchedSummary)
+		} else {
+			err = ErrForbidden
+		}
+	} else {
+		resp, err = s.benchService.GetMyBench(r.Context(), caller)
+	}
 	if err != nil {
 		s.writeBackendError(w, err)
 		return
@@ -810,7 +1037,7 @@ func (s *Server) handleMeBench(w http.ResponseWriter, r *http.Request, caller Ca
 		resp.Runtime.Toolchains = []string{}
 	}
 	if resp.Runtime.UI.EmbedURL == "" {
-		resp.Runtime.UI.EmbedURL = s.runtimeOrigin + "/"
+		resp.Runtime.UI.EmbedURL = s.runtimeOrigin + "/_runtime/"
 	}
 	writeAPIJSON(w, r, http.StatusOK, resp)
 }
@@ -841,12 +1068,28 @@ func (s *Server) handleMeBenchEvents(w http.ResponseWriter, r *http.Request, cal
 		lastEventID = id
 	}
 
+	targetBenchID, matchedSummary, ok := s.resolveAuthorizedTargetBench(w, r, caller)
+	if !ok {
+		return
+	}
+
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	stopBridge := context.AfterFunc(s.baseCtx, cancel)
 	defer stopBridge()
 
-	events, err := s.benchService.SubscribeBenchEvents(streamCtx, caller, lastEventID)
+	var (
+		events <-chan BenchEvent
+		err    error
+	)
+	if targetBenchID != "" && s.scopedBenchService != nil {
+		events, err = s.scopedBenchService.SubscribeBenchEventsForBench(streamCtx, caller, targetBenchID, lastEventID)
+	} else if targetBenchID != "" && matchedSummary != nil && matchedSummary.OwnerPrincipal != caller.Principal {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "scoped bench event streaming is not configured")
+		return
+	} else {
+		events, err = s.benchService.SubscribeBenchEvents(streamCtx, caller, lastEventID)
+	}
 	if err != nil {
 		s.writeBackendError(w, err)
 		return
@@ -943,6 +1186,11 @@ func (s *Server) handleMeBenches(w http.ResponseWriter, r *http.Request, caller 
 	}
 	if resp.Invites == nil {
 		resp.Invites = []InviteRecord{}
+	}
+	if cookieBench := s.extractTargetCookieBenchID(r, caller); cookieBench != "" {
+		if _, authorized := findAuthorizedBenchSummary(resp, caller, cookieBench); authorized {
+			resp.ActiveSandboxID = cookieBench
+		}
 	}
 	writeAPIJSON(w, r, http.StatusOK, resp)
 }
@@ -1052,6 +1300,231 @@ func (s *Server) handleMeCapabilities(w http.ResponseWriter, r *http.Request, ca
 	writeAPIJSON(w, r, http.StatusOK, resp)
 }
 
+var (
+	allowedCreateRouterKeyKeys = map[string]struct{}{
+		"label":          {},
+		"allowed_models": {},
+	}
+	allowedUpdateRouterKeyModelsKeys = map[string]struct{}{
+		"allowed_models": {},
+	}
+	allowedUpdateMemoryKeys = map[string]struct{}{
+		"bank_id": {},
+		"content": {},
+	}
+)
+
+func (s *Server) handleMeCreateRouterKey(w http.ResponseWriter, r *http.Request, caller Caller) {
+	if s.capabilitiesService == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "capabilities mutation service is not configured")
+		return
+	}
+	fields, ok := s.readStrictJSONBody(w, r, allowedCreateRouterKeyKeys, true)
+	if !ok {
+		return
+	}
+
+	rawLabel, exists := fields["label"]
+	if !exists {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "label is required")
+		return
+	}
+	label, err := decodeStrictString(rawLabel)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "label "+err.Error())
+		return
+	}
+	label = strings.TrimSpace(label)
+	if label == "" || utf8.RuneCountInString(label) > 120 || hasControlChars(label) {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "label must be 1..120 printable characters")
+		return
+	}
+
+	rawModels, exists := fields["allowed_models"]
+	if !exists {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models is required")
+		return
+	}
+	models, err := decodeStrictStringSlice(rawModels)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models "+err.Error())
+		return
+	}
+	if err := validateModelList("allowed_models", models, true); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	created, err := s.capabilitiesService.CreateRouterKey(r.Context(), caller, CreateRouterKeyRequest{
+		Label:         label,
+		AllowedModels: models,
+	})
+	if err != nil {
+		s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.create", "", "error", map[string]any{
+			"label":       label,
+			"model_count": len(models),
+		})
+		s.writeBackendError(w, err)
+		return
+	}
+	if created.Key.AllowedModels == nil {
+		created.Key.AllowedModels = []string{}
+	}
+	s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.create", "", "success", map[string]any{
+		"key_id":      created.Key.KeyID,
+		"label":       created.Key.Label,
+		"model_count": len(created.Key.AllowedModels),
+	})
+	writeAPIJSON(w, r, http.StatusCreated, created)
+}
+
+func (s *Server) handleMeUpdateRouterKeyModels(w http.ResponseWriter, r *http.Request, caller Caller, keyID string) {
+	if s.capabilitiesService == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "capabilities mutation service is not configured")
+		return
+	}
+	fields, ok := s.readStrictJSONBody(w, r, allowedUpdateRouterKeyModelsKeys, true)
+	if !ok {
+		return
+	}
+
+	rawModels, exists := fields["allowed_models"]
+	if !exists {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models is required")
+		return
+	}
+	models, err := decodeStrictStringSlice(rawModels)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models "+err.Error())
+		return
+	}
+	if err := validateModelList("allowed_models", models, true); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	updated, err := s.capabilitiesService.UpdateRouterKeyModels(r.Context(), caller, keyID, UpdateRouterKeyModelsRequest{
+		AllowedModels: models,
+	})
+	if err != nil {
+		s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.update", "", "error", map[string]any{
+			"key_id":      keyID,
+			"model_count": len(models),
+		})
+		s.writeBackendError(w, err)
+		return
+	}
+	if updated.AllowedModels == nil {
+		updated.AllowedModels = []string{}
+	}
+	s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.update", "", "success", map[string]any{
+		"key_id":      updated.KeyID,
+		"model_count": len(updated.AllowedModels),
+	})
+	writeAPIJSON(w, r, http.StatusOK, updated)
+}
+
+func (s *Server) handleMeRevokeRouterKey(w http.ResponseWriter, r *http.Request, caller Caller, keyID string) {
+	if s.capabilitiesService == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "capabilities mutation service is not configured")
+		return
+	}
+	resp, err := s.capabilitiesService.RevokeRouterKey(r.Context(), caller, keyID)
+	if err != nil {
+		s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.revoke", "", "error", map[string]any{
+			"key_id": keyID,
+		})
+		s.writeBackendError(w, err)
+		return
+	}
+	if resp.KeyID == "" {
+		resp.KeyID = keyID
+	}
+	if resp.Status == "" {
+		resp.Status = "revoked"
+	}
+	s.recordAudit(r.Context(), caller.Principal, "capabilities.router_key.revoke", "", "success", map[string]any{
+		"key_id": resp.KeyID,
+	})
+	writeAPIJSON(w, r, http.StatusOK, resp)
+}
+
+func (s *Server) handleMeGetMemory(w http.ResponseWriter, r *http.Request, caller Caller) {
+	if s.capabilitiesService == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "capabilities mutation service is not configured")
+		return
+	}
+	resp, err := s.capabilitiesService.GetMyMemory(r.Context(), caller)
+	if err != nil {
+		s.writeBackendError(w, err)
+		return
+	}
+	writeAPIJSON(w, r, http.StatusOK, resp)
+}
+
+func (s *Server) handleMeUpdateMemory(w http.ResponseWriter, r *http.Request, caller Caller) {
+	if s.capabilitiesService == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "capabilities mutation service is not configured")
+		return
+	}
+	fields, ok := s.readStrictJSONBody(w, r, allowedUpdateMemoryKeys, true)
+	if !ok {
+		return
+	}
+
+	var bankID string
+	if rawBankID, exists := fields["bank_id"]; exists {
+		val, err := decodeStrictString(rawBankID)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", "bank_id "+err.Error())
+			return
+		}
+		val = strings.TrimSpace(val)
+		if val != "" && !isSafeIdentifier(val, 128) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", "bank_id contains invalid characters")
+			return
+		}
+		bankID = val
+	}
+
+	rawContent, exists := fields["content"]
+	if !exists {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "content is required")
+		return
+	}
+	content, err := decodeStrictString(rawContent)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "content "+err.Error())
+		return
+	}
+	if len(content) > maxMemoryContentBytes || !utf8.ValidString(content) || strings.IndexByte(content, 0) >= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "content must be valid UTF-8 <= 32768 bytes without NUL")
+		return
+	}
+
+	updated, err := s.capabilitiesService.UpdateMyMemory(r.Context(), caller, UpdateMemoryProfileRequest{
+		BankID:  bankID,
+		Content: content,
+	})
+	if err != nil {
+		s.recordAudit(r.Context(), caller.Principal, "capabilities.memory.update", "", "error", map[string]any{
+			"bank_id":       bankID,
+			"content_bytes": len(content),
+		})
+		s.writeBackendError(w, err)
+		return
+	}
+	if updated.UpdatedAt == nil {
+		now := s.now().UTC()
+		updated.UpdatedAt = &now
+	}
+	s.recordAudit(r.Context(), caller.Principal, "capabilities.memory.update", "", "success", map[string]any{
+		"bank_id":       updated.BankID,
+		"content_bytes": len(updated.Content),
+	})
+	writeAPIJSON(w, r, http.StatusOK, updated)
+}
+
 type statusCaptureWriter struct {
 	http.ResponseWriter
 	status int
@@ -1078,11 +1551,40 @@ func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, calle
 		return
 	}
 
+	explicitBenchID, hasQuerySelector, errCode, errMsg := parseBenchIDQuerySelector(r, true)
+	if errCode != "" {
+		writeAPIError(w, http.StatusBadRequest, errCode, errMsg)
+		return
+	}
+
 	ctx := swarmbridge.WithCaller(r.Context(), swarmbridge.Caller{
 		Principal: caller.Principal,
 		Username:  caller.Username,
 		Role:      caller.Role,
 	})
+
+	if explicitBenchID != "" {
+		if s.benchService != nil {
+			benches, err := s.benchService.ListMyBenches(r.Context(), caller)
+			if err != nil {
+				s.writeBackendError(w, err)
+				return
+			}
+			if _, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID); !authorized {
+				writeAPIError(w, http.StatusForbidden, "forbidden", "not authorized for target bench")
+				return
+			}
+		}
+	} else if !hasQuerySelector {
+		if cookieBench := s.extractTargetCookieBenchID(r, caller); cookieBench != "" && s.benchService != nil {
+			if benches, err := s.benchService.ListMyBenches(r.Context(), caller); err == nil {
+				if _, authorized := findAuthorizedBenchSummary(benches, caller, cookieBench); authorized {
+					ctx = swarmbridge.WithTargetBenchID(ctx, cookieBench)
+				}
+			}
+		}
+	}
+
 	bridgeReq := r.WithContext(ctx)
 
 	if !isMutatingMethod(r.Method) {
@@ -1169,15 +1671,10 @@ func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, claims *
 }
 
 func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, htmlBytes []byte) {
-	nonce, err := generateCSPNonce()
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "csp_nonce_error", "failed to generate CSP nonce")
-		return
-	}
-
-	rendered := bytes.ReplaceAll(htmlBytes, []byte(cspNoncePlaceholder), []byte(nonce))
+	// Never emit a CSP nonce into the DOM; strip legacy placeholder if present in web/dist/index.html.
+	rendered := bytes.ReplaceAll(htmlBytes, []byte(cspNoncePlaceholder), []byte(""))
 	rendered = bytes.ReplaceAll(rendered, []byte(runtimeOriginPlaceholder), []byte(html.EscapeString(s.runtimeOrigin)))
-	csp := buildHTMLCSP(nonce, s.runtimeOrigin)
+	csp := buildHTMLCSP(s.publicOrigin, s.runtimeOrigin)
 
 	if claims != nil {
 		_, _, _ = s.csrf.Attach(w, r, claims)
@@ -1222,21 +1719,316 @@ func (s *Server) readStaticFile(relPath string) ([]byte, bool) {
 	return data, true
 }
 
-func buildHTMLCSP(nonce, runtimeOrigin string) string {
+func buildHTMLCSP(publicOrigin, runtimeOrigin string) string {
+	frameSrc := "'self'"
+	rt := strings.TrimSpace(runtimeOrigin)
+	pub := strings.TrimSpace(publicOrigin)
+	if rt != "" && rt != pub {
+		frameSrc = rt
+	}
 	return fmt.Sprintf(
-		"default-src 'self'; script-src 'self' 'nonce-%s'; style-src 'self' 'nonce-%s'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src %s; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
-		nonce,
-		nonce,
-		runtimeOrigin,
+		"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src %s; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'",
+		frameSrc,
 	)
 }
 
-func generateCSPNonce() (string, error) {
-	var raw [16]byte
-	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
-		return "", err
+func isAPIPath(reqPath string) bool {
+	lower := strings.ToLower(reqPath)
+	return lower == "/api" || strings.HasPrefix(lower, "/api/")
+}
+
+func isInternalProxyPath(reqPath string) bool {
+	lower := strings.ToLower(reqPath)
+	return lower == "/_anvil" || strings.HasPrefix(lower, "/_anvil/") ||
+		lower == "/_pi-roam" || strings.HasPrefix(lower, "/_pi-roam/") ||
+		lower == "/_runtime" || strings.HasPrefix(lower, "/_runtime/") ||
+		lower == "/chord" || strings.HasPrefix(lower, "/chord/")
+}
+
+func (s *Server) resolveAuthorizedTargetBench(
+	w http.ResponseWriter,
+	r *http.Request,
+	caller Caller,
+) (string, *BenchSummary, bool) {
+	explicitBenchID, _, errCode, errMsg := parseBenchIDQuerySelector(r, false)
+	if errCode != "" {
+		writeAPIError(w, http.StatusBadRequest, errCode, errMsg)
+		return "", nil, false
 	}
-	return base64.RawStdEncoding.EncodeToString(raw[:]), nil
+
+	if explicitBenchID != "" {
+		benches, err := s.benchService.ListMyBenches(r.Context(), caller)
+		if err != nil {
+			s.writeBackendError(w, err)
+			return "", nil, false
+		}
+		matched, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID)
+		if !authorized {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "not authorized for target bench")
+			return "", nil, false
+		}
+		return explicitBenchID, matched, true
+	}
+
+	cookieBenchID := s.extractTargetCookieBenchID(r, caller)
+	if cookieBenchID == "" {
+		return "", nil, true
+	}
+
+	benches, err := s.benchService.ListMyBenches(r.Context(), caller)
+	if err != nil {
+		// Fail closed on cookie fallback lookup error rather than trusting an unverified target.
+		return "", nil, true
+	}
+	matched, authorized := findAuthorizedBenchSummary(benches, caller, cookieBenchID)
+	if !authorized {
+		// Ignore stale/unauthorized cookie rather than routing to an unauthorized bench.
+		return "", nil, true
+	}
+	return cookieBenchID, matched, true
+}
+
+func parseBenchIDQuerySelector(r *http.Request, allowSandboxAlias bool) (benchID string, hasSelector bool, errCode string, errMsg string) {
+	rawQ := r.URL.RawQuery
+	if rawQ == "" {
+		return "", false, "", ""
+	}
+	if !utf8.ValidString(rawQ) || hasControlChars(rawQ) {
+		return "", false, "invalid_bench_id", "query string contains invalid characters"
+	}
+	vals, err := url.ParseQuery(rawQ)
+	if err != nil {
+		return "", false, "invalid_bench_id", "malformed query string"
+	}
+
+	benchVals, hasBench := vals["bench_id"]
+	sandboxVals, hasSandbox := vals["sandbox_id"]
+	if !allowSandboxAlias {
+		hasSandbox = false
+		sandboxVals = nil
+	}
+	if !hasBench && !hasSandbox {
+		return "", false, "", ""
+	}
+	if len(benchVals) > 1 || len(sandboxVals) > 1 {
+		return "", true, "invalid_bench_id", "duplicate bench_id query parameter"
+	}
+
+	var bVal, sVal string
+	if hasBench {
+		bVal = benchVals[0]
+		if !isStrictBenchID(bVal) {
+			return "", true, "invalid_bench_id", "invalid bench_id parameter"
+		}
+	}
+	if hasSandbox {
+		sVal = sandboxVals[0]
+		if !isStrictBenchID(sVal) {
+			return "", true, "invalid_bench_id", "invalid sandbox_id parameter"
+		}
+	}
+	if bVal != "" && sVal != "" && bVal != sVal {
+		return "", true, "invalid_bench_id", "conflicting bench_id and sandbox_id parameters"
+	}
+	if bVal != "" {
+		return bVal, true, "", ""
+	}
+	return sVal, true, "", ""
+}
+
+func isStrictBenchID(id string) bool {
+	if !db.IsValidSandboxID(id) || strings.Contains(id, "..") {
+		return false
+	}
+	return true
+}
+
+var allowedHRT1CookieKeys = map[string]struct{}{
+	"sub":               {},
+	"epoch":             {},
+	"pg":                {},
+	"target_sandbox_id": {},
+	"exp":               {},
+}
+
+// extractTargetCookieBenchID reads __Host-roam-target, strictly validating it via
+// HRT1Codec (when configured) or strict hrt1 structural + caller-session binding
+// (never accepting raw unverified cookie values). Callers MUST still authorize the
+// returned sandbox_id against ListMyBenches before routing.
+func (s *Server) extractTargetCookieBenchID(r *http.Request, caller Caller) string {
+	if r == nil || !db.IsValidPrincipalID(caller.Principal) {
+		return ""
+	}
+	var values []string
+	for _, c := range r.Cookies() {
+		if c.Name == crypto.HRT1CookieName {
+			values = append(values, c.Value)
+		}
+	}
+	if len(values) != 1 {
+		return ""
+	}
+	raw := values[0]
+	if raw == "" || len(raw) > crypto.MaxHRT1TokenBytes {
+		return ""
+	}
+
+	if s.targetCookieCodec != nil {
+		claims, err := s.targetCookieCodec.Verify(raw, crypto.HRT1Binding{
+			Sub:   caller.Principal,
+			Epoch: caller.Epoch,
+			PG:    caller.PG,
+		})
+		if err != nil || !isStrictBenchID(claims.TargetSandboxID) {
+			return ""
+		}
+		return claims.TargetSandboxID
+	}
+
+	// Without an HRT1Codec (e.g. UID bench-api without bench-proxy's hrt1 secret),
+	// strictly require canonical hrt1.<b64-json>.<b64-sig-43> format bound to the
+	// verified acai1 caller's sub, epoch, pg, and unexpired exp — rejecting any raw
+	// cookie value — and rely on mandatory ListMyBenches authorization next.
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 || parts[0] != crypto.HRT1Prefix || parts[1] == "" || len(parts[2]) != 43 {
+		return ""
+	}
+	if sig, err := decodeStrictBase64URL(parts[2]); err != nil || len(sig) != 32 {
+		return ""
+	}
+	payloadJSON, err := decodeStrictBase64URL(parts[1])
+	if err != nil {
+		return ""
+	}
+	fields, err := decodeStrictJSONObject(payloadJSON, allowedHRT1CookieKeys)
+	if err != nil || len(fields) != len(allowedHRT1CookieKeys) {
+		return ""
+	}
+	sub, err := decodeStrictString(fields["sub"])
+	if err != nil || subtle.ConstantTimeCompare([]byte(sub), []byte(caller.Principal)) != 1 {
+		return ""
+	}
+	epoch, err := decodeStrictString(fields["epoch"])
+	if err != nil || subtle.ConstantTimeCompare([]byte(epoch), []byte(caller.Epoch)) != 1 {
+		return ""
+	}
+	pg, err := decodeStrictInt64(fields["pg"])
+	if err != nil || pg != caller.PG {
+		return ""
+	}
+	exp, err := decodeStrictInt64(fields["exp"])
+	if err != nil || exp <= 0 || exp > 253402300799 {
+		return ""
+	}
+	now := s.now().UTC()
+	if !now.Before(time.Unix(exp, 0).UTC().Add(crypto.DefaultMaxClockSkew)) {
+		return ""
+	}
+	targetID, err := decodeStrictString(fields["target_sandbox_id"])
+	if err != nil || !isStrictBenchID(targetID) {
+		return ""
+	}
+	return targetID
+}
+
+func findAuthorizedBenchSummary(benches BenchesResponse, caller Caller, targetBenchID string) (*BenchSummary, bool) {
+	for i := range benches.Owned {
+		b := &benches.Owned[i]
+		if b.SandboxID != targetBenchID {
+			continue
+		}
+		if b.OwnerPrincipal != "" && b.OwnerPrincipal != caller.Principal {
+			continue
+		}
+		if b.Track == "operator" && caller.Role != "admin" {
+			return nil, false
+		}
+		cp := *b
+		return &cp, true
+	}
+	for i := range benches.Invited {
+		b := &benches.Invited[i]
+		if b.SandboxID != targetBenchID {
+			continue
+		}
+		if b.Track == "operator" {
+			return nil, false
+		}
+		cp := *b
+		return &cp, true
+	}
+	return nil, false
+}
+
+func (s *Server) benchResponseFromSummary(caller Caller, summary BenchSummary) BenchResponse {
+	storage := StorageMetrics{}
+	if summary.Storage != nil {
+		storage = *summary.Storage
+	}
+	toolchains := append([]string(nil), summary.Toolchains...)
+	if toolchains == nil {
+		toolchains = []string{}
+	}
+	username := summary.OwnerUsername
+	if username == "" {
+		username = caller.Username
+	}
+	guestInvites := summary.Track != "operator" && summary.OwnerPrincipal == caller.Principal
+	return BenchResponse{
+		Principal: caller.Principal,
+		Username:  username,
+		Role:      caller.Role,
+		Track:     summary.Track,
+		SandboxID: summary.SandboxID,
+		Status:    summary.Status,
+		OpenURL:   s.publicOrigin + "/",
+		Storage:   storage,
+		Runtime: RuntimeInfo{
+			Adapter:      "pi-roam",
+			Version:      "1.11.0",
+			ImageCurrent: true,
+			Toolchains:   toolchains,
+			UI: RuntimeUICapabilities{
+				Adapter:     "pi-roam",
+				DisplayName: "Pi Roam",
+				Version:     "1.11.0",
+				EmbedURL:    s.runtimeOrigin + "/_runtime/",
+				Capabilities: RuntimeCapabilityFlags{
+					EmbeddedViewport:     true,
+					DeepLinkConversation: true,
+					NativeSwarmBoard:     true,
+					GuestInvites:         guestInvites,
+					ThemeSync:            true,
+				},
+			},
+		},
+		Capabilities: BenchCapabilities{
+			InferenceAttached: summary.Status == "ready" || summary.Status == "running",
+			MemoryEnrolled:    false,
+			InternetEgress:    true,
+		},
+	}
+}
+
+func validateOptionalHTTPSURL(field, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if hasControlChars(raw) {
+			return "", fmt.Errorf("invalid %s: contains control characters", field)
+		}
+		return "", nil
+	}
+	if hasControlChars(trimmed) {
+		return "", fmt.Errorf("invalid %s: contains control characters", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid %s: must be a clean https:// URL without userinfo", field)
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		return "", fmt.Errorf("invalid %s: must not use localhost", field)
+	}
+	return trimmed, nil
 }
 
 func setAPISecurityHeaders(w http.ResponseWriter) {

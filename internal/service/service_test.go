@@ -1945,3 +1945,179 @@ func TestOfflineIdentityLayerBuilderFailsOnInspectError(t *testing.T) {
 		t.Fatal("expected EnsureIdentityLayer to fail closed on malformed docker image inspect digest")
 	}
 }
+
+func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
+	env := newServiceTestEnv(t)
+	ctx := context.Background()
+
+	seedPrincipalGrant(t, env.store, testPrincipalOperator, "operator", "operator@example.test", "admin", []string{"bench"}, false, true)
+	seedPrincipalGrant(t, env.store, testPrincipalAlice, "alice", "alice@example.test", "member", []string{"bench"}, false, false)
+	seedPrincipalGrant(t, env.store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"bench"}, false, false)
+
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalOperator); err != nil {
+		t.Fatalf("EnsureNow(operator): %v", err)
+	}
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalAlice); err != nil {
+		t.Fatalf("EnsureNow(alice): %v", err)
+	}
+	if resp, err := env.rpcClient.Call(ctx, provisioner.AdminRequest{
+		Action:         "add_collaborator",
+		Actor:          testPrincipalAlice,
+		SandboxID:      "alice",
+		CollaboratorID: testPrincipalBob,
+	}); err != nil || !resp.OK {
+		t.Fatalf("add_collaborator: resp=%+v err=%v", resp, err)
+	}
+
+	nowStr := time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	if _, err := env.store.DB().ExecContext(ctx, `
+		INSERT INTO router_keys (key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, "rk-db-alice", testPrincipalAlice, "rk_db_01", testSHA256Hex("router-db-secret"), `["anvil/llm.primary"]`, nowStr); err != nil {
+		t.Fatalf("insert router_key: %v", err)
+	}
+
+	benchSvc, err := NewBenchService(BenchServiceConfig{
+		Client:       env.rpcClient,
+		PublicOrigin: "https://bench.example.test",
+		DefaultModels: []string{
+			"anvil/llm.primary",
+			"anvil/llm.fast",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBenchService: %v", err)
+	}
+
+	alice := api.Caller{Principal: testPrincipalAlice, Username: "alice", Role: "member"}
+	bob := api.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	operator := api.Caller{Principal: testPrincipalOperator, Username: "operator", Role: "admin"}
+	rogue := api.Caller{Principal: testPrincipalRogue, Username: "rogue", Role: "member"}
+
+	// 1. ScopedBenchService: GetBenchByID authorization matrix.
+	bobOnAlice, err := benchSvc.GetBenchByID(ctx, bob, "alice")
+	if err != nil {
+		t.Fatalf("GetBenchByID(bob -> alice): %v", err)
+	}
+	if bobOnAlice.SandboxID != "alice" || bobOnAlice.Runtime.UI.EmbedURL != "https://bench.example.test/_runtime/" || bobOnAlice.Runtime.UI.Capabilities.GuestInvites {
+		t.Fatalf("unexpected collaborator bench response: %+v", bobOnAlice)
+	}
+
+	if _, err := benchSvc.GetBenchByID(ctx, rogue, "alice"); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("GetBenchByID(rogue -> alice) err = %v, want ErrForbidden", err)
+	}
+	if _, err := benchSvc.GetBenchByID(ctx, alice, "operator"); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("GetBenchByID(alice -> operator) err = %v, want ErrForbidden", err)
+	}
+	opOwn, err := benchSvc.GetBenchByID(ctx, operator, "operator")
+	if err != nil || opOwn.SandboxID != "operator" {
+		t.Fatalf("GetBenchByID(operator -> operator) = %+v err=%v", opOwn, err)
+	}
+	if _, err := benchSvc.GetBenchByID(ctx, alice, "../etc"); !errors.Is(err, api.ErrInvalidInput) {
+		t.Fatalf("GetBenchByID(invalid) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := benchSvc.SubscribeBenchEventsForBench(ctx, rogue, "alice", ""); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("SubscribeBenchEventsForBench(rogue -> alice) err = %v, want ErrForbidden", err)
+	}
+
+	// 2. Router key mutations: create, patch created key, patch DB-seeded key, revoke, conflict on revoked patch, cross-principal isolation.
+	created, err := benchSvc.CreateRouterKey(ctx, alice, api.CreateRouterKeyRequest{
+		Label:         "Workstation CLI",
+		AllowedModels: []string{"anvil/llm.primary"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterKey: %v", err)
+	}
+	if created.Key.KeyID == "" || !strings.HasPrefix(created.PlaintextKey, "ak_live_") || created.Key.Status != "active" {
+		t.Fatalf("unexpected created router key: %+v", created)
+	}
+
+	patchedDB, err := benchSvc.UpdateRouterKeyModels(ctx, alice, "rk-db-alice", api.UpdateRouterKeyModelsRequest{
+		AllowedModels: []string{"anvil/llm.primary", "anvil/llm.fast"},
+	})
+	if err != nil || len(patchedDB.AllowedModels) != 2 {
+		t.Fatalf("UpdateRouterKeyModels(rk-db-alice) = %+v err=%v", patchedDB, err)
+	}
+
+	// Bob cannot update or revoke Alice's keys.
+	if _, err := benchSvc.UpdateRouterKeyModels(ctx, bob, created.Key.KeyID, api.UpdateRouterKeyModelsRequest{
+		AllowedModels: []string{"anvil/llm.fast"},
+	}); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("UpdateRouterKeyModels(bob on alice key) err = %v, want ErrNotFound", err)
+	}
+	if _, err := benchSvc.RevokeRouterKey(ctx, bob, created.Key.KeyID); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("RevokeRouterKey(bob on alice key) err = %v, want ErrNotFound", err)
+	}
+
+	revoked, err := benchSvc.RevokeRouterKey(ctx, alice, created.Key.KeyID)
+	if err != nil || revoked.Status != "revoked" {
+		t.Fatalf("RevokeRouterKey = %+v err=%v", revoked, err)
+	}
+	if _, err := benchSvc.UpdateRouterKeyModels(ctx, alice, created.Key.KeyID, api.UpdateRouterKeyModelsRequest{
+		AllowedModels: []string{"anvil/llm.primary"},
+	}); !errors.Is(err, api.ErrConflict) {
+		t.Fatalf("UpdateRouterKeyModels(revoked) err = %v, want ErrConflict", err)
+	}
+
+	// GetMyCapabilities merges DB-seeded + locally mutated/created keys cleanly.
+	caps, err := benchSvc.GetMyCapabilities(ctx, alice)
+	if err != nil {
+		t.Fatalf("GetMyCapabilities(alice): %v", err)
+	}
+	foundDB, foundCreated := false, false
+	for _, k := range caps.RouterKeys {
+		if k.KeyID == "rk-db-alice" && len(k.AllowedModels) == 2 && k.Status == "active" {
+			foundDB = true
+		}
+		if k.KeyID == created.Key.KeyID && k.Status == "revoked" {
+			foundCreated = true
+		}
+	}
+	if !foundDB || !foundCreated {
+		t.Fatalf("GetMyCapabilities did not merge keys cleanly: %+v", caps.RouterKeys)
+	}
+
+	// 3. Personal memory read/write & tenant isolation.
+	memInit, err := benchSvc.GetMyMemory(ctx, alice)
+	if err != nil || !memInit.Enrolled || memInit.BankID != "bank-alice" || memInit.Content != "" {
+		t.Fatalf("GetMyMemory(alice initial) = %+v err=%v", memInit, err)
+	}
+	secretNote := "sensitive-personal-memory-draft-line-1\nline-2"
+	memSaved, err := benchSvc.UpdateMyMemory(ctx, alice, api.UpdateMemoryProfileRequest{
+		Content: secretNote,
+	})
+	if err != nil || !memSaved.Enrolled || memSaved.BankID != "bank-alice" || memSaved.Content != secretNote || memSaved.UpdatedAt == nil {
+		t.Fatalf("UpdateMyMemory(alice) = %+v err=%v", memSaved, err)
+	}
+	memBob, err := benchSvc.GetMyMemory(ctx, bob)
+	if err != nil || memBob.Content != "" {
+		t.Fatalf("GetMyMemory(bob) leaked alice memory: %+v err=%v", memBob, err)
+	}
+
+	// 4. Verify audit events exist in control.db and NEVER contain plaintext router key or raw memory notes.
+	auditEvents, err := env.store.ListAuditEvents(ctx, 50)
+	if err != nil {
+		t.Fatalf("ListAuditEvents: %v", err)
+	}
+	seenActions := map[string]bool{}
+	for _, ev := range auditEvents {
+		seenActions[ev.Action] = true
+		raw, _ := json.Marshal(ev.Detail)
+		if strings.Contains(string(raw), created.PlaintextKey) {
+			t.Fatalf("SQLite audit leaked plaintext router key: %s", string(raw))
+		}
+		if strings.Contains(string(raw), secretNote) {
+			t.Fatalf("SQLite audit leaked raw memory note: %s", string(raw))
+		}
+	}
+	for _, wantAction := range []string{
+		"capabilities.router_key.create",
+		"capabilities.router_key.update",
+		"capabilities.router_key.revoke",
+		"capabilities.memory.update",
+	} {
+		if !seenActions[wantAction] {
+			t.Errorf("missing expected audit action %q in SQLite audit log", wantAction)
+		}
+	}
+}

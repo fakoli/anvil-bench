@@ -29,7 +29,7 @@ import (
 const (
 	testPublicOrigin  = "https://bench.example.test"
 	testPublicHost    = "bench.example.test"
-	testRuntimeOrigin = "https://runtime.bench.example.test"
+	testRuntimeOrigin = "https://bench.example.test"
 	testResourceID    = "bench"
 	testKID           = "bench-v1"
 
@@ -67,12 +67,20 @@ func (c *testClock) Advance(d time.Duration) {
 }
 
 type mockBenchService struct {
-	mu             sync.Mutex
-	invites        map[string]InviteRecord
-	createCalls    int
-	revokeCalls    int
-	lastEventIDGot string
-	eventChFactory func(ctx context.Context, lastEventID string) <-chan BenchEvent
+	mu                 sync.Mutex
+	invites            map[string]InviteRecord
+	routerKeys         map[string]RouterKeySummary
+	memoryByPrincipal  map[string]MemoryProfileResponse
+	createCalls        int
+	revokeCalls        int
+	keyCreateCalls     int
+	keyUpdateCalls     int
+	keyRevokeCalls     int
+	memoryUpdateCalls  int
+	lastEventIDGot     string
+	lastBenchIDGot     string
+	lastEventBenchGot  string
+	eventChFactory     func(ctx context.Context, lastEventID string) <-chan BenchEvent
 }
 
 func newMockBenchService() *mockBenchService {
@@ -90,16 +98,47 @@ func newMockBenchService() *mockBenchService {
 				Uses:      0,
 			},
 		},
+		routerKeys: map[string]RouterKeySummary{
+			"rk-1": {
+				KeyID:         "rk-1",
+				Label:         "CLI key",
+				AllowedModels: []string{"anvil/llm.primary"},
+				Status:        "active",
+				CreatedAt:     now,
+			},
+		},
+		memoryByPrincipal: map[string]MemoryProfileResponse{
+			testAlicePrincipal: {
+				BankID:    "bank-alice",
+				Enrolled:  true,
+				Content:   "Prefer concise diffs and table-driven Go tests.",
+				UpdatedAt: &now,
+			},
+		},
 	}
 }
 
 func (m *mockBenchService) GetMyBench(_ context.Context, caller Caller) (BenchResponse, error) {
+	return m.buildBenchResp(caller, caller.Username, true), nil
+}
+
+func (m *mockBenchService) GetBenchByID(_ context.Context, caller Caller, benchID string) (BenchResponse, error) {
+	m.mu.Lock()
+	m.lastBenchIDGot = benchID
+	m.mu.Unlock()
+	if benchID != caller.Username && benchID != "bob" {
+		return BenchResponse{}, ErrForbidden
+	}
+	return m.buildBenchResp(caller, benchID, benchID == caller.Username), nil
+}
+
+func (m *mockBenchService) buildBenchResp(caller Caller, sandboxID string, guestInvites bool) BenchResponse {
 	return BenchResponse{
 		Principal: caller.Principal,
-		Username:  caller.Username,
+		Username:  sandboxID,
 		Role:      caller.Role,
 		Track:     "guest",
-		SandboxID: caller.Username,
+		SandboxID: sandboxID,
 		Status:    "ready",
 		OpenURL:   testPublicOrigin + "/",
 		Storage: StorageMetrics{
@@ -117,12 +156,12 @@ func (m *mockBenchService) GetMyBench(_ context.Context, caller Caller) (BenchRe
 				Adapter:     "pi-roam",
 				DisplayName: "Pi Roam",
 				Version:     "1.11.0",
-				EmbedURL:    testRuntimeOrigin + "/",
+				EmbedURL:    testPublicOrigin + "/_runtime/",
 				Capabilities: RuntimeCapabilityFlags{
 					EmbeddedViewport:     true,
 					DeepLinkConversation: true,
 					NativeSwarmBoard:     true,
-					GuestInvites:         true,
+					GuestInvites:         guestInvites,
 					ThemeSync:            true,
 				},
 			},
@@ -132,22 +171,31 @@ func (m *mockBenchService) GetMyBench(_ context.Context, caller Caller) (BenchRe
 			MemoryEnrolled:    true,
 			InternetEgress:    true,
 		},
-	}, nil
+	}
 }
 
-func (m *mockBenchService) SubscribeBenchEvents(ctx context.Context, _ Caller, lastEventID string) (<-chan BenchEvent, error) {
+func (m *mockBenchService) SubscribeBenchEvents(ctx context.Context, caller Caller, lastEventID string) (<-chan BenchEvent, error) {
+	return m.SubscribeBenchEventsForBench(ctx, caller, caller.Username, lastEventID)
+}
+
+func (m *mockBenchService) SubscribeBenchEventsForBench(ctx context.Context, _ Caller, benchID, lastEventID string) (<-chan BenchEvent, error) {
 	m.mu.Lock()
 	m.lastEventIDGot = lastEventID
+	m.lastEventBenchGot = benchID
 	factory := m.eventChFactory
 	m.mu.Unlock()
 	if factory != nil {
 		return factory(ctx, lastEventID), nil
 	}
+	sid := benchID
+	if sid == "" {
+		sid = "alice"
+	}
 	ch := make(chan BenchEvent, 2)
 	ch <- BenchEvent{
 		ID:         "1",
 		Event:      "provisioning_progress",
-		SandboxID:  "alice",
+		SandboxID:  sid,
 		Stage:      "creating_volume",
 		Step:       2,
 		TotalSteps: 6,
@@ -156,7 +204,7 @@ func (m *mockBenchService) SubscribeBenchEvents(ctx context.Context, _ Caller, l
 	ch <- BenchEvent{
 		ID:         "2",
 		Event:      "provisioning_progress",
-		SandboxID:  "alice",
+		SandboxID:  sid,
 		Stage:      "ready",
 		Step:       6,
 		TotalSteps: 6,
@@ -237,21 +285,106 @@ func (m *mockBenchService) RevokeInvite(_ context.Context, _ Caller, inviteID st
 }
 
 func (m *mockBenchService) GetMyCapabilities(_ context.Context, _ Caller) (CapabilitiesResponse, error) {
-	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]RouterKeySummary, 0, len(m.routerKeys))
+	for _, k := range m.routerKeys {
+		cp := k
+		cp.AllowedModels = append([]string(nil), k.AllowedModels...)
+		keys = append(keys, cp)
+	}
 	return CapabilitiesResponse{
 		MemoryEnrolled:  true,
 		MemoryBankID:    "bank-alice",
 		AvailableModels: []string{"anvil/llm.primary", "anvil/llm.fast"},
-		RouterKeys: []RouterKeySummary{{
-			KeyID:         "rk-1",
-			Label:         "CLI key",
-			AllowedModels: []string{"anvil/llm.primary"},
-			Status:        "active",
-			CreatedAt:     now,
-		}},
-		DeviceLoginURL: "https://auth.example.test/device",
-		AccountURL:     "https://auth.example.test/settings",
+		RouterKeys:      keys,
+		DeviceLoginURL:  "https://auth.example.test/device",
+		AccountURL:      "https://auth.example.test/settings",
 	}, nil
+}
+
+func (m *mockBenchService) CreateRouterKey(_ context.Context, _ Caller, req CreateRouterKeyRequest) (CreateRouterKeyResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyCreateCalls++
+	id := fmt.Sprintf("rk-new-%d", m.keyCreateCalls)
+	now := time.Date(2026, 12, 26, 12, 1, 0, 0, time.UTC)
+	summary := RouterKeySummary{
+		KeyID:         id,
+		Label:         req.Label,
+		AllowedModels: append([]string(nil), req.AllowedModels...),
+		Status:        "active",
+		CreatedAt:     now,
+	}
+	m.routerKeys[id] = summary
+	return CreateRouterKeyResponse{
+		Key:          summary,
+		PlaintextKey: fmt.Sprintf("ak_live_synthetic_%04d_secret", m.keyCreateCalls),
+	}, nil
+}
+
+func (m *mockBenchService) UpdateRouterKeyModels(_ context.Context, _ Caller, keyID string, req UpdateRouterKeyModelsRequest) (RouterKeySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyUpdateCalls++
+	existing, ok := m.routerKeys[keyID]
+	if !ok {
+		return RouterKeySummary{}, ErrNotFound
+	}
+	if existing.Status == "revoked" {
+		return RouterKeySummary{}, ErrConflict
+	}
+	existing.AllowedModels = append([]string(nil), req.AllowedModels...)
+	m.routerKeys[keyID] = existing
+	return existing, nil
+}
+
+func (m *mockBenchService) RevokeRouterKey(_ context.Context, _ Caller, keyID string) (RevokeRouterKeyResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keyRevokeCalls++
+	existing, ok := m.routerKeys[keyID]
+	if !ok {
+		return RevokeRouterKeyResponse{}, ErrNotFound
+	}
+	existing.Status = "revoked"
+	m.routerKeys[keyID] = existing
+	return RevokeRouterKeyResponse{
+		KeyID:  keyID,
+		Status: "revoked",
+	}, nil
+}
+
+func (m *mockBenchService) GetMyMemory(_ context.Context, caller Caller) (MemoryProfileResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if prof, ok := m.memoryByPrincipal[caller.Principal]; ok {
+		return prof, nil
+	}
+	return MemoryProfileResponse{Enrolled: false, Content: ""}, nil
+}
+
+func (m *mockBenchService) UpdateMyMemory(_ context.Context, caller Caller, req UpdateMemoryProfileRequest) (MemoryProfileResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.memoryUpdateCalls++
+	now := time.Date(2026, 12, 26, 12, 2, 0, 0, time.UTC)
+	existing := m.memoryByPrincipal[caller.Principal]
+	bankID := req.BankID
+	if bankID == "" {
+		bankID = existing.BankID
+	}
+	if bankID == "" {
+		bankID = "bank-" + caller.Username
+	}
+	updated := MemoryProfileResponse{
+		BankID:    bankID,
+		Enrolled:  true,
+		Content:   req.Content,
+		UpdatedAt: &now,
+	}
+	m.memoryByPrincipal[caller.Principal] = updated
+	return updated, nil
 }
 
 type mockAdminService struct {
@@ -526,10 +659,11 @@ type testHarness struct {
 	stateSrv  *httptest.Server
 	swarmSrv  *httptest.Server
 	bridge    *swarmbridge.Bridge
-	jtiSeq    atomic.Uint64
-	lastState http.Header
-	lastSwarm http.Header
-	hdrMu     sync.Mutex
+	jtiSeq           atomic.Uint64
+	lastState        http.Header
+	lastSwarm        http.Header
+	lastBridgeBench  string
+	hdrMu            sync.Mutex
 }
 
 func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *testHarness {
@@ -598,9 +732,16 @@ func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *tes
 	t.Cleanup(h.swarmSrv.Close)
 
 	br, err := swarmbridge.New(swarmbridge.Config{
-		Resolver: swarmbridge.RouteResolverFunc(func(_ context.Context, caller swarmbridge.Caller, _ string) (swarmbridge.BenchRoute, error) {
+		Resolver: swarmbridge.RouteResolverFunc(func(_ context.Context, caller swarmbridge.Caller, benchID string) (swarmbridge.BenchRoute, error) {
+			resolvedID := benchID
+			if resolvedID == "" {
+				resolvedID = caller.Username
+			}
+			h.hdrMu.Lock()
+			h.lastBridgeBench = resolvedID
+			h.hdrMu.Unlock()
 			return swarmbridge.BenchRoute{
-				SandboxID:      caller.Username,
+				SandboxID:      resolvedID,
 				OwnerPrincipal: caller.Principal,
 				StateUpstream:  h.stateSrv.URL,
 				SwarmUpstream:  h.swarmSrv.URL,
@@ -767,6 +908,9 @@ func (h *testHarness) fetchCSRF(sub, role string) string {
 	}
 	if sess.CSRFToken != hdrTok {
 		h.t.Fatalf("session body csrf_token mismatch header")
+	}
+	if sess.Principal != sub || sess.Role != role || sess.SID == "" || sess.Epoch != testEpoch || sess.SessionExp <= 0 {
+		h.t.Fatalf("session body missing required identity fields: %+v", sess)
 	}
 	// F3 regression check: /api/v1/me/session must emit exactly ONE Set-Cookie header matching body & header.
 	setCookies := rr.Header().Values("Set-Cookie")
@@ -997,7 +1141,7 @@ func TestMemberEndpointsAndSwarmBridgeWiring(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &bench); err != nil {
 		t.Fatalf("decode bench: %v", err)
 	}
-	if bench.Principal != testAlicePrincipal || bench.Runtime.UI.Adapter != "pi-roam" || bench.Runtime.UI.EmbedURL != testRuntimeOrigin+"/" {
+	if bench.Principal != testAlicePrincipal || bench.Runtime.UI.Adapter != "pi-roam" || bench.Runtime.UI.EmbedURL != testPublicOrigin+"/_runtime/" {
 		t.Fatalf("unexpected bench payload: %+v", bench)
 	}
 	if !bench.Runtime.UI.Capabilities.EmbeddedViewport || !bench.Runtime.UI.Capabilities.ThemeSync {
@@ -1046,12 +1190,146 @@ func TestMemberEndpointsAndSwarmBridgeWiring(t *testing.T) {
 		t.Fatalf("second DELETE /me/invites status=%d, want 404", rr.Code)
 	}
 
-	// 4. GET /api/v1/me/capabilities
+	// 4. GET /api/v1/me/capabilities + router-key & memory mutations + POST /api/v1/me/signout
 	rr = h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/capabilities", ""))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /me/capabilities status=%d", rr.Code)
 	}
 	assertAPISecurityHeaders(t, rr)
+
+	// 4a. POST /api/v1/me/capabilities/router-keys -> 201
+	reqCreateKey := h.newAuthReq(testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/capabilities/router-keys", `{"label":"Laptop CLI","allowed_models":["anvil/llm.primary"]}`)
+	reqCreateKey.Header.Set(CSRFHeaderName, csrfTok)
+	reqCreateKey.Header.Set("Origin", testPublicOrigin)
+	reqCreateKey.Header.Set("Sec-Fetch-Site", "same-origin")
+	rr = h.do(reqCreateKey)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("POST /me/capabilities/router-keys status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var createdKey CreateRouterKeyResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &createdKey); err != nil {
+		t.Fatalf("decode created router key: %v", err)
+	}
+	if createdKey.Key.KeyID == "" || createdKey.Key.Label != "Laptop CLI" || createdKey.PlaintextKey == "" {
+		t.Fatalf("unexpected created router key: %+v", createdKey)
+	}
+
+	// Strict JSON rejection on router key creation (empty allowed_models, unknown field).
+	reqBadKey := h.newAuthReq(testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/capabilities/router-keys", `{"label":"Bad","allowed_models":[]}`)
+	reqBadKey.Header.Set(CSRFHeaderName, csrfTok)
+	if rr := h.do(reqBadKey); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty allowed_models, got %d", rr.Code)
+	}
+
+	// 4b. PATCH /api/v1/me/capabilities/router-keys/{key_id} -> 200
+	reqPatchKey := h.newAuthReq(testAlicePrincipal, "member", http.MethodPatch, "/api/v1/me/capabilities/router-keys/"+createdKey.Key.KeyID, `{"allowed_models":["anvil/llm.primary","anvil/llm.fast"]}`)
+	reqPatchKey.Header.Set(CSRFHeaderName, csrfTok)
+	rr = h.do(reqPatchKey)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PATCH /me/capabilities/router-keys status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var patchedKey RouterKeySummary
+	if err := json.Unmarshal(rr.Body.Bytes(), &patchedKey); err != nil {
+		t.Fatalf("decode patched router key: %v", err)
+	}
+	if len(patchedKey.AllowedModels) != 2 {
+		t.Fatalf("expected 2 allowed models after patch, got %+v", patchedKey)
+	}
+
+	// 4c. DELETE /api/v1/me/capabilities/router-keys/{key_id} -> 200
+	reqRevokeKey := h.newAuthReq(testAlicePrincipal, "member", http.MethodDelete, "/api/v1/me/capabilities/router-keys/"+createdKey.Key.KeyID, "")
+	reqRevokeKey.Header.Set(CSRFHeaderName, csrfTok)
+	rr = h.do(reqRevokeKey)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("DELETE /me/capabilities/router-keys status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var revokedKey RevokeRouterKeyResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &revokedKey); err != nil {
+		t.Fatalf("decode revoked router key: %v", err)
+	}
+	if revokedKey.KeyID != createdKey.Key.KeyID || revokedKey.Status != "revoked" {
+		t.Fatalf("unexpected revoke response: %+v", revokedKey)
+	}
+
+	// 4d. GET + PUT /api/v1/me/capabilities/memory -> 200
+	rr = h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/capabilities/memory", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /me/capabilities/memory status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var memResp MemoryProfileResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &memResp); err != nil {
+		t.Fatalf("decode memory: %v", err)
+	}
+	if !memResp.Enrolled || memResp.BankID != "bank-alice" {
+		t.Fatalf("unexpected GET memory response: %+v", memResp)
+	}
+
+	reqPutMem := h.newAuthReq(testAlicePrincipal, "member", http.MethodPut, "/api/v1/me/capabilities/memory", `{"bank_id":"bank-alice","content":"Line 1\nLine 2 secret-memory-note"}`)
+	reqPutMem.Header.Set(CSRFHeaderName, csrfTok)
+	rr = h.do(reqPutMem)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT /me/capabilities/memory status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var updatedMem MemoryProfileResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &updatedMem); err != nil {
+		t.Fatalf("decode updated memory: %v", err)
+	}
+	if !updatedMem.Enrolled || updatedMem.Content != "Line 1\nLine 2 secret-memory-note" || updatedMem.UpdatedAt == nil {
+		t.Fatalf("unexpected PUT memory response: %+v", updatedMem)
+	}
+
+	// Verify audit trail NEVER records plaintext router key or raw memory content.
+	for _, ev := range h.audit.Snapshot() {
+		rawDetail, _ := json.Marshal(ev.Detail)
+		if strings.Contains(string(rawDetail), createdKey.PlaintextKey) {
+			t.Fatalf("audit event leaked plaintext router key: %s", string(rawDetail))
+		}
+		if strings.Contains(string(rawDetail), "secret-memory-note") {
+			t.Fatalf("audit event leaked raw memory content: %s", string(rawDetail))
+		}
+	}
+
+	// 4e. POST /api/v1/me/signout expires __Host-anvil-csrf, audits, and returns signed_out + optional logout_url.
+	hLogout := newTestHarness(t, 1000, func(cfg *Config) {
+		cfg.LogoutURL = "https://auth.example.test/logout"
+	})
+	logoutCSRF := hLogout.fetchCSRF(testAlicePrincipal, "member")
+	reqSignOut := hLogout.newAuthReq(testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/signout", "")
+	reqSignOut.Header.Set(CSRFHeaderName, logoutCSRF)
+	reqSignOut.Header.Set("Origin", testPublicOrigin)
+	reqSignOut.Header.Set("Sec-Fetch-Site", "same-origin")
+	rrSignOut := hLogout.do(reqSignOut)
+	if rrSignOut.Code != http.StatusOK {
+		t.Fatalf("POST /me/signout status=%d body=%s", rrSignOut.Code, rrSignOut.Body.String())
+	}
+	assertAPISecurityHeaders(t, rrSignOut)
+	var signOutResp SignOutResponse
+	if err := json.Unmarshal(rrSignOut.Body.Bytes(), &signOutResp); err != nil {
+		t.Fatalf("decode signout: %v", err)
+	}
+	if !signOutResp.SignedOut || signOutResp.LogoutURL != "https://auth.example.test/logout" {
+		t.Fatalf("unexpected signout response: %+v", signOutResp)
+	}
+	signOutCookies := rrSignOut.Header().Values("Set-Cookie")
+	if len(signOutCookies) != 1 {
+		t.Fatalf("expected 1 Set-Cookie on /me/signout, got %v", signOutCookies)
+	}
+	sc := signOutCookies[0]
+	for _, wantAttr := range []string{CSRFCookieName + "=;", "Path=/", "Max-Age=0", "Secure", "SameSite=Strict"} {
+		if !strings.Contains(sc, wantAttr) {
+			t.Fatalf("signout Set-Cookie %q missing %q", sc, wantAttr)
+		}
+	}
+	foundSignOutAudit := false
+	for _, ev := range hLogout.audit.Snapshot() {
+		if ev.Action == "session.signout" && ev.Actor == testAlicePrincipal && ev.Outcome == "success" {
+			foundSignOutAudit = true
+			break
+		}
+	}
+	if !foundSignOutAudit {
+		t.Fatalf("expected session.signout audit event, got %+v", hLogout.audit.Snapshot())
+	}
 
 	// 5. State & Swarm routes wired through swarmbridge.Bridge
 	stateEndpoints := []string{
@@ -1127,8 +1405,13 @@ func TestCSRFEnforcementAcrossAllMutations(t *testing.T) {
 		body   string
 	}
 	cases := []mutCase{
+		{"signout", testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/signout", ""},
 		{"create invite", testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/invites", `{"label":"x"}`},
 		{"revoke invite", testAlicePrincipal, "member", http.MethodDelete, "/api/v1/me/invites/inv-existing", ""},
+		{"create router key", testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/capabilities/router-keys", `{"label":"k","allowed_models":["anvil/llm.primary"]}`},
+		{"patch router key", testAlicePrincipal, "member", http.MethodPatch, "/api/v1/me/capabilities/router-keys/rk-1", `{"allowed_models":["anvil/llm.primary"]}`},
+		{"revoke router key", testAlicePrincipal, "member", http.MethodDelete, "/api/v1/me/capabilities/router-keys/rk-1", ""},
+		{"put memory", testAlicePrincipal, "member", http.MethodPut, "/api/v1/me/capabilities/memory", `{"content":"notes"}`},
 		{"board post", testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/swarms/sw-1/board/posts", `{"body":"hi","request_id":"r1"}`},
 		{"swarm member", testAlicePrincipal, "member", http.MethodPost, "/api/v1/me/swarms/sw-1/members", `{"action":"pause","name":"impl-1"}`},
 		{"admin create user", testAdminPrincipal, "admin", http.MethodPost, "/api/v1/admin/users", `{"username":"bob","email":"bob@example.test","role":"member","grants":["bench:member"],"send_password_setup_email":true}`},
@@ -1206,8 +1489,9 @@ func TestCSRFEnforcementAcrossAllMutations(t *testing.T) {
 
 	// Verify ZERO backend mutations were invoked across all rejected CSRF tests!
 	h.benchSvc.mu.Lock()
-	if h.benchSvc.createCalls != 0 || h.benchSvc.revokeCalls != 0 {
-		t.Fatalf("bench mutations executed despite CSRF failure: create=%d revoke=%d", h.benchSvc.createCalls, h.benchSvc.revokeCalls)
+	if h.benchSvc.createCalls != 0 || h.benchSvc.revokeCalls != 0 || h.benchSvc.keyCreateCalls != 0 || h.benchSvc.keyUpdateCalls != 0 || h.benchSvc.keyRevokeCalls != 0 || h.benchSvc.memoryUpdateCalls != 0 {
+		t.Fatalf("bench mutations executed despite CSRF failure: create=%d revoke=%d keyCreate=%d keyUpdate=%d keyRevoke=%d memUpdate=%d",
+			h.benchSvc.createCalls, h.benchSvc.revokeCalls, h.benchSvc.keyCreateCalls, h.benchSvc.keyUpdateCalls, h.benchSvc.keyRevokeCalls, h.benchSvc.memoryUpdateCalls)
 	}
 	h.benchSvc.mu.Unlock()
 
@@ -1598,28 +1882,62 @@ func TestAuditRecorderWithRealSQLiteStore(t *testing.T) {
 }
 
 func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
+	// 1. Default single-origin configuration emits tight CSP (frame-src 'self', zero 'nonce-', zero 'unsafe-inline').
+	hSingle := newTestHarness(t, 1000, func(cfg *Config) {
+		cfg.RuntimeOrigin = ""
+	})
+	rrSingle := hSingle.do(hSingle.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/", ""))
+	if rrSingle.Code != http.StatusOK {
+		t.Fatalf("GET / (single-origin) status=%d body=%s", rrSingle.Code, rrSingle.Body.String())
+	}
+	singleCSP := rrSingle.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"default-src 'self'",
+		"script-src 'self'",
+		"style-src 'self'",
+		"frame-src 'self'",
+		"frame-ancestors 'none'",
+		"object-src 'none'",
+		"base-uri 'self'",
+		"form-action 'self'",
+	} {
+		if !strings.Contains(singleCSP, want) {
+			t.Fatalf("single-origin CSP missing %q: %q", want, singleCSP)
+		}
+	}
+	for _, forbidden := range []string{"unsafe-inline", "'nonce-"} {
+		if strings.Contains(singleCSP, forbidden) {
+			t.Fatalf("single-origin CSP must never include %q: %q", forbidden, singleCSP)
+		}
+	}
+	if strings.Contains(rrSingle.Body.String(), cspNoncePlaceholder) {
+		t.Fatalf("index.html leaked unreplaced CSP nonce placeholder")
+	}
+	if strings.Contains(rrSingle.Body.String(), runtimeOriginPlaceholder) {
+		t.Fatalf("index.html leaked unreplaced runtime origin placeholder")
+	}
+	// If legacy <meta name="csp-nonce"> exists in web/dist/index.html prior to T903, its content must be "".
+	if strings.Contains(rrSingle.Body.String(), `name="csp-nonce"`) && !strings.Contains(rrSingle.Body.String(), `<meta name="csp-nonce" content="">`) {
+		t.Fatalf("legacy csp-nonce meta must never contain a non-empty nonce: %s", rrSingle.Body.String())
+	}
+	expectedSingleMeta := `<meta name="anvil-runtime-origin" content="` + testPublicOrigin + `"`
+	if !strings.Contains(rrSingle.Body.String(), expectedSingleMeta) {
+		t.Fatalf("index.html missing single-origin runtime meta %q; body=%s", expectedSingleMeta, rrSingle.Body.String())
+	}
+
+	// 1b. Explicit separate RuntimeOrigin emits frame-src <customRuntime> while still omitting nonces and unsafe-inline.
 	customRuntime := "https://custom-runtime.bench.example.test"
 	h := newTestHarness(t, 1000, func(cfg *Config) {
 		cfg.RuntimeOrigin = customRuntime
 	})
 
-	// 1. Serve embedded web/dist/index.html at "/" with unique per-response CSP nonces.
 	rr1 := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/", ""))
 	if rr1.Code != http.StatusOK {
 		t.Fatalf("GET / status=%d body=%s", rr1.Code, rr1.Body.String())
 	}
-	rr2 := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/", ""))
-	if rr2.Code != http.StatusOK {
-		t.Fatalf("second GET / status=%d", rr2.Code)
-	}
-
 	csp1 := rr1.Header().Get("Content-Security-Policy")
-	csp2 := rr2.Header().Get("Content-Security-Policy")
-	if csp1 == "" || csp1 == csp2 {
-		t.Fatalf("expected distinct per-response CSP nonces:\ncsp1=%q\ncsp2=%q", csp1, csp2)
-	}
-	if strings.Contains(csp1, "unsafe-inline") {
-		t.Fatalf("CSP must never allow unsafe-inline: %q", csp1)
+	if strings.Contains(csp1, "unsafe-inline") || strings.Contains(csp1, "'nonce-") {
+		t.Fatalf("CSP must never allow unsafe-inline or DOM nonces: %q", csp1)
 	}
 	if !strings.Contains(csp1, "frame-src "+customRuntime) {
 		t.Fatalf("CSP missing configured frame-src %q: %q", customRuntime, csp1)
@@ -1629,12 +1947,6 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 	}
 	if rr1.Header().Get("X-Content-Type-Options") != "nosniff" || rr1.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("missing nosniff or referrer-policy on HTML response")
-	}
-	if strings.Contains(rr1.Body.String(), cspNoncePlaceholder) {
-		t.Fatalf("index.html leaked unreplaced CSP nonce placeholder")
-	}
-	if strings.Contains(rr1.Body.String(), runtimeOriginPlaceholder) {
-		t.Fatalf("index.html leaked unreplaced runtime origin placeholder")
 	}
 	expectedRuntimeMeta := `<meta name="anvil-runtime-origin" content="` + customRuntime + `"`
 	if !strings.Contains(rr1.Body.String(), expectedRuntimeMeta) {
@@ -1655,20 +1967,50 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 		}
 	}
 
-	// 3. NEVER serve /api/* via SPA fallback -> 404 JSON with no-store.
-	for _, apiPath := range []string{"/api", "/api/v1/does-not-exist", "/api/v1/me/unknown", "/api/v1/admin/unknown"} {
+	// 3. NEVER serve /api/* or internal proxy paths (including mixed case) via SPA fallback -> 401/404 JSON with no-store.
+	hAnon := newTestHarness(t, 1000, func(cfg *Config) {
+		cfg.AllowAnonymousStatic = true
+	})
+	for _, guardedPath := range []string{
+		"/api",
+		"/API",
+		"/API/v1/me/bench",
+		"/api/V1/me/bench",
+		"/api/v1/does-not-exist",
+		"/api/v1/me/unknown",
+		"/api/v1/admin/unknown",
+		"/_runtime",
+		"/_RUNTIME/",
+		"/_Runtime/index.html",
+		"/_ANVIL/switch/bob",
+		"/_Pi-Roam/sign-in",
+		"/CHORD/ws",
+	} {
+		// Unauthenticated request (even with AllowAnonymousStatic=true) MUST fail closed 401 JSON.
+		reqUnauth := httptest.NewRequest(http.MethodGet, testPublicOrigin+guardedPath, nil)
+		reqUnauth.Host = testPublicHost
+		reqUnauth.RequestURI = guardedPath
+		rrUnauth := hAnon.do(reqUnauth)
+		if rrUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s status=%d, want 401 (body=%s)", guardedPath, rrUnauth.Code, rrUnauth.Body.String())
+		}
+		if !strings.Contains(rrUnauth.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("unauthenticated %s must return JSON 401, not HTML", guardedPath)
+		}
+
+		// Authenticated request MUST return 404 JSON (never SPA index.html).
 		role := "member"
 		sub := testAlicePrincipal
-		if strings.Contains(apiPath, "/admin/") {
+		if strings.Contains(strings.ToLower(guardedPath), "/admin/") {
 			role = "admin"
 			sub = testAdminPrincipal
 		}
-		rr := h.do(h.newAuthReq(sub, role, http.MethodGet, apiPath, ""))
+		rr := h.do(h.newAuthReq(sub, role, http.MethodGet, guardedPath, ""))
 		if rr.Code != http.StatusNotFound {
-			t.Fatalf("%s status=%d, want 404 (body=%s)", apiPath, rr.Code, rr.Body.String())
+			t.Fatalf("%s status=%d, want 404 (body=%s)", guardedPath, rr.Code, rr.Body.String())
 		}
 		if !strings.Contains(rr.Header().Get("Content-Type"), "application/json") {
-			t.Fatalf("%s must return JSON 404, not HTML", apiPath)
+			t.Fatalf("%s must return JSON 404, not HTML", guardedPath)
 		}
 		assertAPISecurityHeaders(t, rr)
 	}
@@ -1820,6 +2162,7 @@ func TestControlAPIContractParity(t *testing.T) {
 			Transport string `json:"transport"`
 			CSRF      bool   `json:"csrf"`
 		} `json:"endpoints"`
+		Defs map[string]json.RawMessage `json:"$defs"`
 	}
 	if err := json.Unmarshal(raw, &contract); err != nil {
 		t.Fatalf("parse control-api.v1.json: %v", err)
@@ -1828,6 +2171,130 @@ func TestControlAPIContractParity(t *testing.T) {
 		t.Fatalf("no endpoints in contract")
 	}
 
+	// 1. Verify required $defs and critical field names/defaults in contracts/control-api.v1.json.
+	requiredDefs := []string{
+		"SessionResponse",
+		"SignOutResponse",
+		"BenchResponse",
+		"RuntimeUICapabilities",
+		"RuntimeBridgeMessage",
+		"FocusWorktreePayload",
+		"CreateRouterKeyRequest",
+		"CreateRouterKeyResponse",
+		"UpdateRouterKeyModelsRequest",
+		"RevokeRouterKeyResponse",
+		"MemoryProfileResponse",
+		"UpdateMemoryProfileRequest",
+		"StatePRDsResponse",
+		"StateTasksResponse",
+		"SwarmListResponse",
+		"SwarmReplayResponse",
+		"CreateBoardPostRequest",
+		"MutateSwarmMemberRequest",
+		"FleetEdgeStatus",
+		"CreateUserRequest",
+		"SandboxActionRequest",
+	}
+	for _, name := range requiredDefs {
+		if _, ok := contract.Defs[name]; !ok {
+			t.Errorf("contracts/control-api.v1.json missing $defs.%s", name)
+		}
+	}
+
+	// Verify single-origin embed_url example, FleetEdgeStatus JSON tag parity, and optional branch on focus-worktree.
+	var rtUI struct {
+		Properties struct {
+			EmbedURL struct {
+				Default  string   `json:"default"`
+				Examples []string `json:"examples"`
+			} `json:"embed_url"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(contract.Defs["RuntimeUICapabilities"], &rtUI); err != nil {
+		t.Fatalf("parse RuntimeUICapabilities: %v", err)
+	}
+	if rtUI.Properties.EmbedURL.Default != "https://bench.example.test/_runtime/" || len(rtUI.Properties.EmbedURL.Examples) == 0 || rtUI.Properties.EmbedURL.Examples[0] != "https://bench.example.test/_runtime/" {
+		t.Fatalf("RuntimeUICapabilities.embed_url must default to single-origin https://bench.example.test/_runtime/, got %+v", rtUI.Properties.EmbedURL)
+	}
+
+	var fleetEdge struct {
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(contract.Defs["FleetEdgeStatus"], &fleetEdge); err != nil {
+		t.Fatalf("parse FleetEdgeStatus: %v", err)
+	}
+	if _, ok := fleetEdge.Properties["connect_gateway_cert_expires_in_seconds"]; !ok {
+		t.Fatalf("FleetEdgeStatus missing connect_gateway_cert_expires_in_seconds matching Go JSON tag")
+	}
+	if _, bad := fleetEdge.Properties["connect_gateway_cert_expires_seconds"]; bad {
+		t.Fatalf("FleetEdgeStatus must not contain stale connect_gateway_cert_expires_seconds")
+	}
+
+	var focusPayload struct {
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(contract.Defs["FocusWorktreePayload"], &focusPayload); err != nil {
+		t.Fatalf("parse FocusWorktreePayload: %v", err)
+	}
+	if len(focusPayload.Required) != 1 || focusPayload.Required[0] != "path" {
+		t.Fatalf("FocusWorktreePayload must require only [path] (branch optional), got %v", focusPayload.Required)
+	}
+	if _, hasBranch := focusPayload.Properties["branch"]; !hasBranch {
+		t.Fatalf("FocusWorktreePayload must declare optional branch property")
+	}
+
+	// 2. Bidirectional route parity: contract <-> registeredAPIRoutes().
+	contractRoutes := make(map[string]apiRouteSpec, len(contract.Endpoints))
+	for _, ep := range contract.Endpoints {
+		key := ep.Method + " " + ep.Path
+		if _, dup := contractRoutes[key]; dup {
+			t.Fatalf("duplicate endpoint %q in contracts/control-api.v1.json", key)
+		}
+		contractRoutes[key] = apiRouteSpec{
+			Method:    ep.Method,
+			Path:      ep.Path,
+			Scope:     ep.Scope,
+			Transport: ep.Transport,
+			CSRF:      ep.CSRF,
+		}
+	}
+
+	serverRoutes := make(map[string]apiRouteSpec)
+	for _, rt := range registeredAPIRoutes() {
+		key := rt.Method + " " + rt.Path
+		if _, dup := serverRoutes[key]; dup {
+			t.Fatalf("duplicate registered server route %q", key)
+		}
+		serverRoutes[key] = rt
+	}
+
+	// Direction A: every contract endpoint must exist in registered server routes with matching metadata.
+	for key, want := range contractRoutes {
+		got, ok := serverRoutes[key]
+		if !ok {
+			t.Errorf("contract endpoint %q is not registered in internal/api", key)
+			continue
+		}
+		if got != want {
+			t.Errorf("route metadata mismatch for %q: server=%+v contract=%+v", key, got, want)
+		}
+	}
+
+	// Direction B: every registered server route must exist in contracts/control-api.v1.json.
+	for key, want := range serverRoutes {
+		got, ok := contractRoutes[key]
+		if !ok {
+			t.Errorf("registered server route %q is missing from contracts/control-api.v1.json", key)
+			continue
+		}
+		if got != want {
+			t.Errorf("route metadata mismatch for %q: contract=%+v server=%+v", key, got, want)
+		}
+	}
+
+	// 3. Exercise every contract endpoint live against Server (authorized 200/201 + CSRF/admin gates).
 	h := newTestHarness(t, 1000)
 	memberCSRF := h.fetchCSRF(testAlicePrincipal, "member")
 	adminCSRF := h.fetchCSRF(testAdminPrincipal, "admin")
@@ -1842,6 +2309,7 @@ func TestControlAPIContractParity(t *testing.T) {
 	for _, ep := range contract.Endpoints {
 		fullPath := contract.BasePath + ep.Path
 		fullPath = strings.ReplaceAll(fullPath, "{invite_id}", "inv-existing")
+		fullPath = strings.ReplaceAll(fullPath, "{key_id}", "rk-1")
 		fullPath = strings.ReplaceAll(fullPath, "{swarm_id}", "sw-1")
 		fullPath = strings.ReplaceAll(fullPath, "{principal}", testBobPrincipal)
 		fullPath = strings.ReplaceAll(fullPath, "{approval_id}", "apr-1")
@@ -1856,6 +2324,12 @@ func TestControlAPIContractParity(t *testing.T) {
 		switch ep.Method + " " + ep.Path {
 		case "POST /me/invites":
 			body = `{"label":"contract-test"}`
+		case "POST /me/capabilities/router-keys":
+			body = `{"label":"contract-key","allowed_models":["anvil/llm.primary"]}`
+		case "PATCH /me/capabilities/router-keys/{key_id}":
+			body = `{"allowed_models":["anvil/llm.primary","anvil/llm.fast"]}`
+		case "PUT /me/capabilities/memory":
+			body = `{"bank_id":"bank-alice","content":"contract notes"}`
 		case "POST /me/swarms/{swarm_id}/board/posts":
 			body = `{"body":"hello swarm","request_id":"req-contract-1"}`
 		case "POST /me/swarms/{swarm_id}/members":
@@ -1872,6 +2346,22 @@ func TestControlAPIContractParity(t *testing.T) {
 			body = `{"action":"start","confirm":true}`
 		}
 
+		if ep.CSRF {
+			reqNoCSRF := h.newAuthReq(sub, role, ep.Method, fullPath, body)
+			if rrNoCSRF := h.do(reqNoCSRF); rrNoCSRF.Code != http.StatusForbidden {
+				t.Errorf("contract CSRF endpoint %s %s without CSRF returned %d, want 403", ep.Method, fullPath, rrNoCSRF.Code)
+			}
+		}
+		if ep.Scope == "admin" {
+			reqNonAdmin := h.newAuthReq(testAlicePrincipal, "member", ep.Method, fullPath, body)
+			if ep.CSRF {
+				reqNonAdmin.Header.Set(CSRFHeaderName, memberCSRF)
+			}
+			if rrNonAdmin := h.do(reqNonAdmin); rrNonAdmin.Code != http.StatusForbidden {
+				t.Errorf("contract admin endpoint %s %s as member returned %d, want 403", ep.Method, fullPath, rrNonAdmin.Code)
+			}
+		}
+
 		req := h.newAuthReq(sub, role, ep.Method, fullPath, body)
 		if ep.CSRF {
 			req.Header.Set(CSRFHeaderName, csrfTok)
@@ -1880,6 +2370,236 @@ func TestControlAPIContractParity(t *testing.T) {
 		if rr.Code != http.StatusOK && rr.Code != http.StatusCreated {
 			t.Errorf("contract endpoint %s %s returned %d (body=%s)", ep.Method, fullPath, rr.Code, rr.Body.String())
 		}
+	}
+}
+
+func TestACAI1ReplayScopeQuotaExceeded429(t *testing.T) {
+	clk := newTestClock()
+	verifier, err := crypto.NewACAI1Verifier(crypto.ACAI1VerifierConfig{
+		Secret:      testACAIKey,
+		KID:         testKID,
+		Resource:    testResourceID,
+		Host:        testPublicHost,
+		ReplayCache: crypto.NewScopedReplayCache(10, 2, clk.Now),
+		Now:         clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewACAI1Verifier: %v", err)
+	}
+
+	h := newTestHarness(t, 10, func(cfg *Config) {
+		cfg.ACAIVerifier = verifier
+		cfg.Now = clk.Now
+	})
+	h.clock = clk
+
+	// Alice consumes her 2-slot per-subject quota.
+	for i := 0; i < 2; i++ {
+		rr := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", ""))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("alice req %d status=%d body=%s", i+1, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Alice's 3rd live request hits ErrReplayScopeQuotaExceeded -> 429 replay_quota_exceeded + Retry-After: 5.
+	rrQuota := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", ""))
+	if rrQuota.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice 3rd req status=%d, want 429 (body=%s)", rrQuota.Code, rrQuota.Body.String())
+	}
+	if got := rrQuota.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("Retry-After=%q, want 5", got)
+	}
+	assertAPISecurityHeaders(t, rrQuota)
+	var errBody map[string]string
+	if err := json.Unmarshal(rrQuota.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decode 429 body: %v", err)
+	}
+	if errBody["error"] != "replay_quota_exceeded" {
+		t.Fatalf("429 error code=%q, want replay_quota_exceeded", errBody["error"])
+	}
+
+	// Bob on the same server is unaffected and still receives 200 OK.
+	rrBob := h.do(h.newAuthReq(testBobPrincipal, "member", http.MethodGet, "/api/v1/me/bench", ""))
+	if rrBob.Code != http.StatusOK {
+		t.Fatalf("bob req while alice throttled status=%d, want 200 (body=%s)", rrBob.Code, rrBob.Body.String())
+	}
+
+	// Once Alice's prior JTIs expire, Alice succeeds again.
+	clk.Advance(40 * time.Second)
+	rrRecover := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", ""))
+	if rrRecover.Code != http.StatusOK {
+		t.Fatalf("alice post-expiry req status=%d, want 200 (body=%s)", rrRecover.Code, rrRecover.Body.String())
+	}
+}
+
+func TestBenchIDScopingAndVerifiedTargetCookieFallback(t *testing.T) {
+	hrtSecret := []byte("0123456789abcdef0123456789abcdef-hrt1-cookie-secret")
+	h := newTestHarness(t, 1000)
+	codec, err := crypto.NewHRT1Codec(crypto.HRT1Config{
+		Secret: hrtSecret,
+		Now:    h.clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewHRT1Codec: %v", err)
+	}
+
+	hVerified := newTestHarness(t, 1000, func(cfg *Config) {
+		cfg.TargetCookieCodec = codec
+	})
+	// Keep clock synchronized with codec.
+	hVerified.clock = h.clock
+
+	signTargetCookie := func(sub, target string, pg int64, expOffset time.Duration) *http.Cookie {
+		tok, err := codec.Sign(crypto.HRT1Claims{
+			Sub:             sub,
+			Epoch:           testEpoch,
+			PG:              pg,
+			TargetSandboxID: target,
+			Exp:             h.clock.Now().UTC().Add(expOffset).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("codec.Sign: %v", err)
+		}
+		return crypto.NewTargetCookie(tok, 3600)
+	}
+
+	// 1. Valid explicit ?bench_id=bob (collaborator) works on /me/bench, /me/bench/events, /me/state/prds, /me/swarms.
+	rr := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench?bench_id=bob", ""))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /me/bench?bench_id=bob status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var bench BenchResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &bench); err != nil {
+		t.Fatalf("decode bench: %v", err)
+	}
+	if bench.SandboxID != "bob" {
+		t.Fatalf("expected sandbox_id=bob, got %q", bench.SandboxID)
+	}
+
+	rrEv := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench/events?bench_id=bob", ""))
+	if rrEv.Code != http.StatusOK || !strings.Contains(rrEv.Body.String(), `"sandbox_id":"bob"`) {
+		t.Fatalf("GET /me/bench/events?bench_id=bob status=%d body=%s", rrEv.Code, rrEv.Body.String())
+	}
+
+	for _, bridgePath := range []string{"/api/v1/me/state/prds?bench_id=bob", "/api/v1/me/swarms?bench_id=bob"} {
+		rrBr := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, bridgePath, ""))
+		if rrBr.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", bridgePath, rrBr.Code, rrBr.Body.String())
+		}
+		h.hdrMu.Lock()
+		gotBridge := h.lastBridgeBench
+		h.hdrMu.Unlock()
+		if gotBridge != "bob" {
+			t.Fatalf("%s resolved bench=%q, want bob", bridgePath, gotBridge)
+		}
+	}
+
+	// 2. Unauthorized ?bench_id=charlie returns 403 forbidden across all 4 routes.
+	for _, path := range []string{
+		"/api/v1/me/bench?bench_id=charlie",
+		"/api/v1/me/bench/events?bench_id=charlie",
+		"/api/v1/me/state/prds?bench_id=charlie",
+		"/api/v1/me/swarms?bench_id=charlie",
+	} {
+		rrForbid := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, path, ""))
+		if rrForbid.Code != http.StatusForbidden {
+			t.Fatalf("unauthorized %s status=%d, want 403 (body=%s)", path, rrForbid.Code, rrForbid.Body.String())
+		}
+	}
+
+	// 3. Invalid ?bench_id= characters return 400 across all 4 routes.
+	for _, bad := range []string{"", "../etc", "bad$id", ".leadingdot", "a..b"} {
+		for _, base := range []string{"/api/v1/me/bench", "/api/v1/me/bench/events", "/api/v1/me/state/prds", "/api/v1/me/swarms"} {
+			target := base + "?bench_id=" + bad
+			rrBad := h.do(h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, target, ""))
+			if rrBad.Code != http.StatusBadRequest {
+				t.Fatalf("invalid %s status=%d, want 400 (body=%s)", target, rrBad.Code, rrBad.Body.String())
+			}
+		}
+	}
+
+	// 4. Verified __Host-roam-target (hrt1) cookie falls back to bob on /me/bench, /me/bench/events, /me/benches, /me/state/prds, /me/swarms.
+	bobCookie := signTargetCookie(testAlicePrincipal, "bob", 1, time.Hour)
+	for _, srv := range []*testHarness{hVerified, h} {
+		reqB := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")
+		reqB.AddCookie(bobCookie)
+		rrB := srv.do(reqB)
+		if rrB.Code != http.StatusOK {
+			t.Fatalf("cookie fallback /me/bench status=%d body=%s", rrB.Code, rrB.Body.String())
+		}
+		var bResp BenchResponse
+		if err := json.Unmarshal(rrB.Body.Bytes(), &bResp); err != nil {
+			t.Fatal(err)
+		}
+		if bResp.SandboxID != "bob" {
+			t.Fatalf("expected cookie fallback sandbox_id=bob, got %q", bResp.SandboxID)
+		}
+
+		reqList := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/benches", "")
+		reqList.AddCookie(bobCookie)
+		rrList := srv.do(reqList)
+		if rrList.Code != http.StatusOK {
+			t.Fatalf("cookie fallback /me/benches status=%d", rrList.Code)
+		}
+		var listResp BenchesResponse
+		if err := json.Unmarshal(rrList.Body.Bytes(), &listResp); err != nil {
+			t.Fatal(err)
+		}
+		if listResp.ActiveSandboxID != "bob" {
+			t.Fatalf("expected active_sandbox_id=bob from verified cookie, got %q", listResp.ActiveSandboxID)
+		}
+
+		reqSw := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/swarms", "")
+		reqSw.AddCookie(bobCookie)
+		if rrSw := srv.do(reqSw); rrSw.Code != http.StatusOK {
+			t.Fatalf("cookie fallback /me/swarms status=%d", rrSw.Code)
+		}
+		srv.hdrMu.Lock()
+		gotBridge := srv.lastBridgeBench
+		srv.hdrMu.Unlock()
+		if gotBridge != "bob" {
+			t.Fatalf("cookie fallback /me/swarms resolved=%q, want bob", gotBridge)
+		}
+	}
+
+	// 5. Raw unverified cookie, forged MAC cookie, wrong-principal cookie, expired cookie, and unauthorized target cookie are NEVER trusted.
+	untrustedCookies := []*http.Cookie{
+		crypto.NewTargetCookie("bob", 3600), // raw string, not hrt1
+		crypto.NewTargetCookie("hrt1.eyJzdWIiOiJodW1hbjphYWFhIn0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 3600), // forged
+		signTargetCookie(testBobPrincipal, "bob", 1, time.Hour),       // wrong principal
+		signTargetCookie(testAlicePrincipal, "bob", 2, time.Hour),     // wrong PG
+		signTargetCookie(testAlicePrincipal, "bob", 1, -time.Minute),  // expired
+		signTargetCookie(testAlicePrincipal, "charlie", 1, time.Hour), // unauthorized target
+	}
+	for i, c := range untrustedCookies {
+		req := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")
+		req.AddCookie(c)
+		rr := hVerified.do(req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("untrusted cookie case %d status=%d", i, rr.Code)
+		}
+		var bResp BenchResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &bResp); err != nil {
+			t.Fatal(err)
+		}
+		if bResp.SandboxID != "alice" {
+			t.Fatalf("untrusted cookie case %d routed to %q instead of ignoring and staying on alice", i, bResp.SandboxID)
+		}
+	}
+
+	// 6. Explicit ?bench_id=alice overrides verified cookie pointing to bob.
+	reqOverride := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench?bench_id=alice", "")
+	reqOverride.AddCookie(bobCookie)
+	rrOverride := hVerified.do(reqOverride)
+	if rrOverride.Code != http.StatusOK {
+		t.Fatalf("override status=%d", rrOverride.Code)
+	}
+	var ovResp BenchResponse
+	if err := json.Unmarshal(rrOverride.Body.Bytes(), &ovResp); err != nil {
+		t.Fatal(err)
+	}
+	if ovResp.SandboxID != "alice" {
+		t.Fatalf("explicit ?bench_id=alice must override cookie, got %q", ovResp.SandboxID)
 	}
 }
 
