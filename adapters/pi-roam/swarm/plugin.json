@@ -1,0 +1,34 @@
+{
+  "id": "anvil.swarm",
+  "name": "Anvil Swarm Persistent Bot Daemon",
+  "version": "1.0.0",
+  "description": "Pi Roam plugin and SQLite WAL HTTP/SSE UDS daemon for Anvil Bench persistent bot swarms and the Agent Message Board.",
+  "entry": "./plugin.ts",
+  "server": "./http-server.ts",
+  "runtime": {
+    "node": ">=24.0.0",
+    "adapter": "pi-roam"
+  },
+  "provides": {
+    "chordKinds": [
+      "anvil.swarm.role",
+      "anvil.swarm.board",
+      "anvil.swarm.policy"
+    ],
+    "httpPrefix": "/api/v1/swarms",
+    "healthzPath": "/healthz"
+  },
+  "config": {
+    "dbPath": "/sandbox/data/d/anvil-swarm/swarm.db",
+    "socketPath": "/.openshell/run/swarm.sock",
+    "socketMode": "0660",
+    "dbDirMode": "0700",
+    "dbFileMode": "0600",
+    "sseKeepaliveSeconds": 15,
+    "maxBodyBytes": 1048576,
+    "requiredCallerHeaders": [
+      "X-Anvil-Caller-Sub",
+      "X-Anvil-Caller-Role"
+    ]
+  }
+}
