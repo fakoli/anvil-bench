@@ -259,10 +259,20 @@ export function createAnvilSwarmPlugin(
   options: AnvilSwarmPluginOptions = {},
 ): AnvilSwarmPlugin {
   const resolved = resolveEnvOptions(options);
+  const userOnPersistenceError = resolved.storeOptions?.onPersistenceError;
   const sqliteStore = new SqliteSwarmStore({
     ...resolved.storeOptions,
     dbPath: resolved.dbPath,
     seedRolesOnInit: resolved.seedRolesOnInit,
+    onPersistenceError: (err, event) => {
+      if (userOnPersistenceError) {
+        userOnPersistenceError(err, event);
+      } else {
+        process.stderr.write(
+          `anvil.swarm: persistence error during ${event.type}: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
+    },
   });
 
   const store = sqliteStore.store;
@@ -280,6 +290,7 @@ export function createAnvilSwarmPlugin(
 
   const httpOpts: SwarmHttpServerOptions = {
     store,
+    sqliteStore,
     socketPath: resolved.socketPath,
     socketMode: resolved.socketMode,
     tcpHost: resolved.tcpHost,
@@ -464,17 +475,14 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 }
 
 async function runHealthcheck(args: ParsedCliArgs): Promise<number> {
-  const socketPath =
-    args.socketPath !== undefined
-      ? args.socketPath
-      : process.env.ANVIL_SWARM_SOCKET?.trim() ||
-        (args.tcpPort !== undefined ? null : DEFAULT_SWARM_SOCKET_PATH);
-  const tcpHost = args.tcpHost ?? process.env.ANVIL_SWARM_HOST?.trim() ?? "127.0.0.1";
-  const tcpPort =
-    args.tcpPort ??
-    (process.env.ANVIL_SWARM_PORT && /^[0-9]+$/.test(process.env.ANVIL_SWARM_PORT)
-      ? Number.parseInt(process.env.ANVIL_SWARM_PORT, 10)
-      : undefined);
+  const resolved = resolveEnvOptions({
+    socketPath: args.socketPath,
+    tcpHost: args.tcpHost,
+    tcpPort: args.tcpPort,
+  });
+  const socketPath = resolved.socketPath ?? null;
+  const tcpHost = resolved.tcpHost ?? "127.0.0.1";
+  const tcpPort = resolved.tcpPort;
 
   if (socketPath === null && tcpPort === undefined) {
     process.stderr.write("anvil.swarm healthcheck: specify --socket or --port\n");

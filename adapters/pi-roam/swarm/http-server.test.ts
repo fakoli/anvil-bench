@@ -19,8 +19,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { createServer as createNetServer } from "node:net";
+import { createConnection, createServer as createNetServer } from "node:net";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -666,6 +667,74 @@ describe("T803 — SSE streaming, Last-Event-ID resumption, keepalives, and scru
     }
   });
 
+  it("resets stale SSE Last-Event-ID cursors ahead of maxSeq via board.snapshot so live posts are never dropped", async () => {
+    const tmp = makeTempDir();
+    const dbPath = join(tmp, "db", "swarm.db");
+    const sockPath = join(tmp, "swarm.sock");
+
+    const sqlite = new SqliteSwarmStore({ dbPath, seedRolesOnInit: true });
+    const srv = new SwarmHttpServer({
+      store: sqlite.store,
+      sqliteStore: sqlite,
+      socketPath: sockPath,
+      sseKeepaliveMs: 100,
+    });
+    await srv.start();
+
+    try {
+      sqlite.store.createBoard({ boardId: "sse-reset", goal: "Reset Test" });
+      sqlite.store.postMessage({
+        boardId: "sse-reset",
+        from: "alice",
+        body: "first post after reset",
+        requestId: "reset-1",
+      });
+
+      const sse = await openUnixSse(
+        sockPath,
+        "/api/v1/swarms/sse-reset/board/events",
+        {
+          ...defaultCallerHeaders(),
+          "Last-Event-ID": "999",
+        },
+      );
+      assert.equal(sse.status, 200);
+      await sse.waitFor(
+        (buf) =>
+          buf.includes("id: 1\nevent: board.snapshot") &&
+          buf.includes("first post after reset"),
+      );
+
+      // Post #2 must now be delivered live instead of being dropped by stale cursor 999
+      const p2 = await sendUnixHttp(
+        sockPath,
+        "POST",
+        "/api/v1/swarms/sse-reset/board/posts",
+        {
+          headers: {
+            ...defaultCallerHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            body: "live post after cursor reset",
+            request_id: "reset-2",
+          }),
+        },
+      );
+      assert.equal(p2.status, 201);
+      await sse.waitFor(
+        (buf) =>
+          buf.includes("id: 2\nevent: board.post") &&
+          buf.includes("live post after cursor reset"),
+      );
+      sse.close();
+    } finally {
+      await srv.close();
+      sqlite.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("exports secret-scrubbed board.jsonl and json replay bundles", async () => {
     const tmp = makeTempDir();
     const dbPath = join(tmp, "db", "swarm.db");
@@ -978,6 +1047,149 @@ describe("T803 — Fail-closed security invariants (symlinks, X-Anvil-Caller-*, 
     }
   });
 
+  it("fails closed with 503 and rolls back in-memory state when SQLite persistence fails, and settles aborted mid-body requests cleanly", async () => {
+    const tmp = makeTempDir();
+    const dbPath = join(tmp, "db", "swarm.db");
+    const sockPath = join(tmp, "swarm.sock");
+
+    const persistenceErrors: unknown[] = [];
+    const plugin = createAnvilSwarmPlugin({
+      dbPath,
+      socketPath: sockPath,
+      sseKeepaliveMs: 100,
+      storeOptions: {
+        onPersistenceError: (err) => {
+          persistenceErrors.push(err);
+        },
+      },
+    });
+    await plugin.start();
+
+    try {
+      plugin.store.createBoard({ boardId: "fail-1", goal: "Fail-closed test" });
+      const okPost = await sendUnixHttp(
+        sockPath,
+        "POST",
+        "/api/v1/swarms/fail-1/board/posts",
+        {
+          headers: {
+            ...defaultCallerHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ body: "committed post", request_id: "ok-1" }),
+        },
+      );
+      assert.equal(okPost.status, 201);
+
+      const sse = await openUnixSse(
+        sockPath,
+        "/api/v1/swarms/fail-1/board/events",
+        defaultCallerHeaders(),
+      );
+      await sse.waitFor((buf) => buf.includes("event: board.snapshot"));
+
+      // Inject a SQLite trigger to force a real write failure on swarm_posts
+      const faultDb = new DatabaseSync(dbPath);
+      faultDb.exec(`
+        CREATE TRIGGER fail_posts_insert
+        BEFORE INSERT ON swarm_posts
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated disk full');
+        END;
+      `);
+
+      const failedPost = await sendUnixHttp(
+        sockPath,
+        "POST",
+        "/api/v1/swarms/fail-1/board/posts",
+        {
+          headers: {
+            ...defaultCallerHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ body: "uncommitted post", request_id: "fail-req" }),
+        },
+      );
+      assert.equal(failedPost.status, 503);
+      assert.equal(JSON.parse(failedPost.body).error, "storage_unavailable");
+      assert.equal(persistenceErrors.length, 1);
+
+      // In-memory state must have rolled back to committed SQLite state (no divergence)
+      assert.equal(plugin.store.getPosts("fail-1").length, 1);
+      assert.equal(sse.getBuffer().includes("uncommitted post"), false);
+
+      // Remove fault trigger and verify subsequent write succeeds with monotonic seq=2
+      faultDb.exec("DROP TRIGGER fail_posts_insert;");
+      faultDb.close();
+
+      const recoveredPost = await sendUnixHttp(
+        sockPath,
+        "POST",
+        "/api/v1/swarms/fail-1/board/posts",
+        {
+          headers: {
+            ...defaultCallerHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ body: "recovered post", request_id: "ok-2" }),
+        },
+      );
+      assert.equal(recoveredPost.status, 201);
+      assert.equal(JSON.parse(recoveredPost.body).seq, 2);
+      await sse.waitFor((buf) => buf.includes("recovered post"));
+      sse.close();
+
+      // Premature client disconnect mid-body must settle readJsonBody cleanly without hanging server shutdown
+      await new Promise<void>((resolve, reject) => {
+        const rawSock = createConnection({ path: sockPath });
+        rawSock.once("error", reject);
+        rawSock.once("connect", () => {
+          rawSock.write(
+            [
+              "POST /api/v1/swarms/fail-1/board/posts HTTP/1.1",
+              "Host: 127.0.0.1",
+              `X-Anvil-Caller-Sub: ${ALICE_SUB}`,
+              "X-Anvil-Caller-Role: member",
+              "Content-Type: application/json",
+              "Content-Length: 128",
+              "",
+              '{"body":"trun',
+            ].join("\r\n"),
+            () => {
+              rawSock.destroy();
+              resolve();
+            },
+          );
+        });
+      });
+
+      // Server remains healthy and serves subsequent requests cleanly
+      const afterAbort = await sendUnixHttp(sockPath, "GET", "/healthz");
+      assert.equal(afterAbort.status, 200);
+
+      // Closing SQLite store while HTTP server is still open causes /healthz and mutations to fail closed 503
+      plugin.sqliteStore.close();
+      const closedHealth = await sendUnixHttp(sockPath, "GET", "/healthz");
+      assert.equal(closedHealth.status, 503);
+      const closedWrite = await sendUnixHttp(
+        sockPath,
+        "POST",
+        "/api/v1/swarms/fail-1/board/posts",
+        {
+          headers: {
+            ...defaultCallerHeaders(),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ body: "after close", request_id: "closed-1" }),
+        },
+      );
+      assert.equal(closedWrite.status, 503);
+    } finally {
+      await plugin.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("enforces loopback-only TCP binds, socket path safety, live-socket rejection, and stale ECONNREFUSED recovery", async () => {
     const tmp = makeTempDir();
     const dbPath = join(tmp, "db", "swarm.db");
@@ -1238,14 +1450,119 @@ describe("T803 — plugin.json manifest, pi-durable plugin registration, and CLI
       if (daemon.exitCode === null) {
         daemon.kill("SIGKILL");
       }
-      // Make sure plugin export works directly too
-      assert.equal(typeof createAnvilSwarmPlugin, "function");
-      // Make sure chmodSync import is exercised (verify DB remains 0600 even if widened before reopen)
-      if (existsSync(dbPath)) {
-        chmodSync(dbPath, 0o644);
-        const reopened = new SqliteSwarmStore({ dbPath });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("tightens pre-existing 0644 swarm.db permissions back to 0600 on reopen", () => {
+    const tmp = makeTempDir();
+    const dbPath = join(tmp, "db", "swarm.db");
+    try {
+      const initial = new SqliteSwarmStore({ dbPath });
+      initial.close();
+
+      chmodSync(dbPath, 0o644);
+      assert.equal(statSync(dbPath).mode & 0o777, 0o644);
+
+      const reopened = new SqliteSwarmStore({ dbPath });
+      try {
         assert.equal(statSync(dbPath).mode & 0o777, 0o600);
+      } finally {
         reopened.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves ANVIL_SWARM_SOCKET=none, ANVIL_SWARM_PORT, and empty ANVIL_SWARM_HOST consistently in --healthcheck", async () => {
+    const tmp = makeTempDir();
+    const dbPath = join(tmp, "db", "swarm.db");
+    const pluginEntry = join(THIS_DIR, "plugin.ts");
+
+    // Pick a free ephemeral loopback port
+    const freePort = await new Promise<number>((resolve, reject) => {
+      const probe = createNetServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const addr = probe.address();
+        const port = typeof addr === "object" && addr ? addr.port : 0;
+        probe.close(() => resolve(port));
+      });
+    });
+
+    const env = {
+      ...process.env,
+      ANVIL_SWARM_DB_PATH: dbPath,
+      ANVIL_SWARM_SOCKET: "none",
+      ANVIL_SWARM_HOST: "",
+      ANVIL_SWARM_PORT: String(freePort),
+    };
+
+    const daemon = spawn(process.execPath, [pluginEntry], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stderrBuf = "";
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`TCP daemon startup timeout; stderr=${stderrBuf}`)),
+          5000,
+        );
+        daemon.stderr.on("data", (chunk: Buffer) => {
+          stderrBuf += chunk.toString("utf8");
+          if (stderrBuf.includes("listening on")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        daemon.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`TCP daemon exited early (${code}); stderr=${stderrBuf}`));
+        });
+      });
+
+      // Healthcheck with ANVIL_SWARM_SOCKET=none + ANVIL_SWARM_HOST="" + ANVIL_SWARM_PORT
+      const hc1 = await new Promise<number>((resolve, reject) => {
+        const hc = spawn(process.execPath, [pluginEntry, "--healthcheck"], {
+          env,
+          stdio: "ignore",
+        });
+        hc.once("exit", (code) => resolve(code ?? 1));
+        hc.once("error", reject);
+      });
+      assert.equal(hc1, 0);
+
+      // Healthcheck with ANVIL_SWARM_PORT alone (ANVIL_SWARM_SOCKET unset -> TCP-only parity)
+      const envPortOnly = { ...env };
+      delete envPortOnly.ANVIL_SWARM_SOCKET;
+      const hc2 = await new Promise<number>((resolve, reject) => {
+        const hc = spawn(process.execPath, [pluginEntry, "--healthcheck"], {
+          env: envPortOnly,
+          stdio: "ignore",
+        });
+        hc.once("exit", (code) => resolve(code ?? 1));
+        hc.once("error", reject);
+      });
+      assert.equal(hc2, 0);
+
+      const termExit = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error("TCP daemon did not exit on SIGTERM")),
+          5000,
+        );
+        daemon.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code ?? 1);
+        });
+        daemon.kill("SIGTERM");
+      });
+      assert.equal(termExit, 0);
+    } finally {
+      if (daemon.exitCode === null) {
+        daemon.kill("SIGKILL");
       }
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -139,6 +139,19 @@ export interface HireIdempotencyRecord {
   payloadKey: string;
 }
 
+export interface BoardAuxiliaryState {
+  boardId: string;
+  goal: string;
+  status: SwarmStatus;
+  stateLink?: AnvilStateLink;
+  members: SwarmMember[];
+  budgetAlertLatches: string[];
+  meteredOptInMembers: string[];
+  hiresByRequestId: Record<string, HireIdempotencyRecord>;
+}
+
+export type SwarmStorePersistenceHook = (event: SwarmStoreEvent) => void;
+
 export interface SwarmBoardSummary {
   boardId: string;
   goal: string;
@@ -494,6 +507,7 @@ export class SwarmStore {
   #listeners = new Set<SwarmStoreListener>();
   #now: () => number;
   #onListenerError?: (error: unknown, event: SwarmStoreEvent) => unknown;
+  #persistenceHook: SwarmStorePersistenceHook | null = null;
 
   constructor(options: SwarmStoreOptions = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -507,6 +521,15 @@ export class SwarmStore {
         this.putRole(role);
       }
     }
+  }
+
+  /**
+   * Registers a synchronous write-through persistence hook invoked before
+   * regular subscribers. Unlike regular listeners, errors thrown by the
+   * persistence hook propagate synchronously to callers so mutations fail closed.
+   */
+  setPersistenceHook(hook: SwarmStorePersistenceHook | null): void {
+    this.#persistenceHook = hook;
   }
 
   subscribe(listener: SwarmStoreListener): () => void {
@@ -533,6 +556,9 @@ export class SwarmStore {
   }
 
   #emit(event: SwarmStoreEvent): void {
+    if (this.#persistenceHook !== null) {
+      this.#persistenceHook(event);
+    }
     for (const listener of [...this.#listeners]) {
       try {
         const result: unknown = listener(event);
@@ -1501,8 +1527,59 @@ export class SwarmStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Deterministic Snapshots
+  // Scoped Auxiliary State & Deterministic Snapshots
   // ---------------------------------------------------------------------------
+
+  listBoardIds(): string[] {
+    return [...this.#boards.keys()].sort((a, b) => a.localeCompare(b));
+  }
+
+  /**
+   * Returns a scoped O(members + latches + optIns + hires) view of a single
+   * board's metadata and auxiliary maps without cloning its post log.
+   */
+  exportBoardAuxiliaryState(boardId: string): BoardAuxiliaryState | undefined {
+    const entry = this.#boards.get(boardId);
+    if (!entry) {
+      return undefined;
+    }
+    const hiresByRequestId = createNullRecord<HireIdempotencyRecord>();
+    for (const reqId of [...entry.hiresByRequestId.keys()].sort()) {
+      const rec = entry.hiresByRequestId.get(reqId)!;
+      hiresByRequestId[reqId] = {
+        memberName: rec.memberName,
+        payloadKey: rec.payloadKey,
+      };
+    }
+    const state: BoardAuxiliaryState = {
+      boardId,
+      goal: entry.board.goal,
+      status: entry.board.status,
+      members: entry.board.members.map(cloneMember),
+      budgetAlertLatches: [...entry.budgetAlertLatches].sort(),
+      meteredOptInMembers: [...entry.meteredOptInMembers].sort(),
+      hiresByRequestId,
+    };
+    if (entry.board.stateLink !== undefined) {
+      state.stateLink = cloneStateLink(entry.board.stateLink);
+    }
+    return state;
+  }
+
+  /**
+   * Atomically replaces this store's in-memory state from a validated snapshot
+   * while preserving registered listeners and persistence hooks (used for
+   * transactional rollback on persistence failure).
+   */
+  restoreFromSnapshot(snapshot: unknown): void {
+    const validated = SwarmStore.fromSnapshot(snapshot, {
+      now: this.#now,
+      onListenerError: this.#onListenerError,
+    });
+    this.#policy = validated.#policy;
+    this.#roles = validated.#roles;
+    this.#boards = validated.#boards;
+  }
 
   exportSnapshot(): SwarmStoreSnapshot {
     const roles = createNullRecord<RoleSpec>();

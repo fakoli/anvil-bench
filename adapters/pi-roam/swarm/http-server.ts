@@ -50,6 +50,7 @@ import { PolicyViolationError } from "./policy.ts";
 import { ReplayError, exportBoardReplayFromStore } from "./replay.ts";
 import { SwarmStore, SwarmStoreError } from "./server.ts";
 import type { SwarmStoreEvent } from "./server.ts";
+import { SqliteSwarmStore, SqliteSwarmStoreError } from "./sqlite-store.ts";
 
 export const DEFAULT_SWARM_SOCKET_PATH = "/.openshell/run/swarm.sock";
 export const DEFAULT_SWARM_SOCKET_MODE = 0o660;
@@ -125,6 +126,8 @@ export interface VerifiedCaller {
 
 export interface SwarmHttpServerOptions {
   readonly store: SwarmStore;
+  /** Optional backing SQLite store checked on `/healthz` and persistence failures. */
+  readonly sqliteStore?: SqliteSwarmStore;
   /** Unix domain socket path. Pass `null` to disable UDS when binding loopback TCP only. */
   readonly socketPath?: string | null;
   /** File mode applied to the bound Unix socket. Default `0o660`. */
@@ -158,7 +161,6 @@ interface ActiveSseClient {
 interface HttpErrorPayload {
   error: string;
   message: string;
-  code?: string;
 }
 
 class HttpRequestError extends Error {
@@ -651,12 +653,9 @@ function writeError(
   status: number,
   error: string,
   message: string,
-  code?: string,
   isHead = false,
 ): void {
-  const payload: HttpErrorPayload = code
-    ? { error, code, message }
-    : { error, message };
+  const payload: HttpErrorPayload = { error, message };
   if (status === 413) {
     res.setHeader("Connection", "close");
   }
@@ -716,17 +715,40 @@ async function readJsonBody(
   let totalBytes = 0;
 
   await new Promise<void>((resolve, reject) => {
-    let failed = false;
-    req.on("data", (chunk: Buffer | string) => {
-      if (failed) {
+    let settled = false;
+    const cleanup = (): void => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("aborted", onAborted);
+      req.removeListener("close", onClose);
+    };
+    const finishResolve = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const finishReject = (err: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) {
         return;
       }
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       totalBytes += buf.length;
       if (totalBytes > maxBodyBytes) {
-        failed = true;
         req.pause();
-        reject(
+        finishReject(
           new HttpRequestError(
             413,
             "request_too_large",
@@ -736,24 +758,37 @@ async function readJsonBody(
         return;
       }
       chunks.push(buf);
-    });
-    req.on("end", () => {
-      if (!failed) {
-        resolve();
-      }
-    });
-    req.on("error", (err) => {
-      if (!failed) {
-        failed = true;
-        reject(
-          new HttpRequestError(
-            400,
-            "invalid_body",
-            `failed to read request body: ${err.message}`,
-          ),
+    };
+    const onEnd = (): void => {
+      finishResolve();
+    };
+    const onError = (err: Error): void => {
+      finishReject(
+        new HttpRequestError(
+          400,
+          "invalid_body",
+          `failed to read request body: ${err.message}`,
+        ),
+      );
+    };
+    const onAborted = (): void => {
+      finishReject(
+        new HttpRequestError(400, "invalid_body", "request aborted"),
+      );
+    };
+    const onClose = (): void => {
+      if (!req.complete) {
+        finishReject(
+          new HttpRequestError(400, "invalid_body", "request aborted"),
         );
       }
-    });
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 
   const rawBuf = Buffer.concat(chunks, totalBytes);
@@ -974,6 +1009,13 @@ function mapDomainError(err: unknown): HttpRequestError {
   if (err instanceof HttpRequestError) {
     return err;
   }
+  if (err instanceof SqliteSwarmStoreError) {
+    return new HttpRequestError(
+      503,
+      "storage_unavailable",
+      "swarm persistence store unavailable; mutation aborted",
+    );
+  }
   if (err instanceof ContractValidationError) {
     return new HttpRequestError(400, "invalid_request", err.message);
   }
@@ -1033,6 +1075,7 @@ function safeDownloadFilenameId(boardId: string): string {
 
 export class SwarmHttpServer {
   readonly #store: SwarmStore;
+  readonly #sqliteStore: SqliteSwarmStore | null;
   readonly #socketPath: string | null;
   readonly #socketMode: number;
   readonly #tcpHost: string | null;
@@ -1057,6 +1100,7 @@ export class SwarmHttpServer {
       );
     }
     this.#store = options.store;
+    this.#sqliteStore = options.sqliteStore ?? null;
 
     if (options.tcpHost !== undefined && options.tcpHost !== "127.0.0.1") {
       throw new SwarmHttpServerError(
@@ -1169,12 +1213,6 @@ export class SwarmHttpServer {
       }
 
       if (this.#tcpPort !== null && this.#tcpHost !== null) {
-        if (this.#tcpHost !== "127.0.0.1") {
-          throw new SwarmHttpServerError(
-            "NON_LOOPBACK_BIND",
-            `Refusing non-loopback TCP bind host "${this.#tcpHost}"`,
-          );
-        }
         const srv = createHttpServer((req, res) => {
           void this.#handleRequest(req, res);
         });
@@ -1313,8 +1351,11 @@ export class SwarmHttpServer {
       // Unauthenticated local health probe on UDS or loopback 127.0.0.1.
       if (pathname === HEALTHZ_PATH) {
         if (method !== "GET" && method !== "HEAD") {
-          writeError(res, 405, "method_not_allowed", "healthz requires GET", undefined, isHead);
+          writeError(res, 405, "method_not_allowed", "healthz requires GET", isHead);
           return;
+        }
+        if (this.#sqliteStore !== null) {
+          this.#sqliteStore.assertHealthy();
         }
         writeJson(res, 200, { status: "ok", service: "anvil.swarm" }, isHead);
         return;
@@ -1329,26 +1370,26 @@ export class SwarmHttpServer {
       }
 
       if (!pathname.startsWith(`${DEFAULT_SWARM_API_PREFIX}/`)) {
-        writeError(res, 404, "not_found", "unknown anvil.swarm route", undefined, isHead);
+        writeError(res, 404, "not_found", "unknown anvil.swarm route", isHead);
         return;
       }
 
       const rel = pathname.slice(DEFAULT_SWARM_API_PREFIX.length + 1);
       if (rel.length === 0 || rel.endsWith("/")) {
-        writeError(res, 404, "not_found", "missing swarm identifier", undefined, isHead);
+        writeError(res, 404, "not_found", "missing swarm identifier", isHead);
         return;
       }
 
       const segments = rel.split("/");
       const swarmId = segments[0];
       if (!SAFE_SEGMENT_RE.test(swarmId)) {
-        writeError(res, 400, "invalid_swarm_id", "invalid swarm identifier", undefined, isHead);
+        writeError(res, 400, "invalid_swarm_id", "invalid swarm identifier", isHead);
         return;
       }
       const rest = segments.slice(1);
       for (const seg of rest) {
         if (!SAFE_SEGMENT_RE.test(seg)) {
-          writeError(res, 400, "invalid_path", "invalid swarm subpath segment", undefined, isHead);
+          writeError(res, 400, "invalid_path", "invalid swarm subpath segment", isHead);
           return;
         }
       }
@@ -1365,7 +1406,7 @@ export class SwarmHttpServer {
         (rest.length === 1 && rest[0] === "events")
       ) {
         if (method !== "GET") {
-          writeError(res, 405, "method_not_allowed", "events requires GET", undefined, isHead);
+          writeError(res, 405, "method_not_allowed", "events requires GET", isHead);
           return;
         }
         this.#handleBoardEvents(req, res, swarmId, query);
@@ -1387,17 +1428,17 @@ export class SwarmHttpServer {
       // /api/v1/swarms/{id}/members/{memberName}[/{action}]
       if (rest.length >= 2 && rest[0] === "members") {
         if (rest.length > 3) {
-          writeError(res, 404, "not_found", "unknown swarm member route", undefined, isHead);
+          writeError(res, 404, "not_found", "unknown swarm member route", isHead);
           return;
         }
         const memberName = rest[1];
         if (!SAFE_MEMBER_NAME_RE.test(memberName)) {
-          writeError(res, 400, "invalid_member_name", "invalid swarm member name", undefined, isHead);
+          writeError(res, 400, "invalid_member_name", "invalid swarm member name", isHead);
           return;
         }
         const action = rest.length === 3 ? rest[2] : null;
         if (action !== null && !ALLOWED_MEMBER_ACTIONS.has(action)) {
-          writeError(res, 400, "invalid_member_action", "unsupported member control action", undefined, isHead);
+          writeError(res, 400, "invalid_member_action", "unsupported member control action", isHead);
           return;
         }
         await this.#handleSingleMember(req, res, method, isHead, swarmId, memberName, action);
@@ -1407,7 +1448,7 @@ export class SwarmHttpServer {
       // /api/v1/swarms/{id}/replay
       if (rest.length === 1 && rest[0] === "replay") {
         if (method !== "GET" && method !== "HEAD") {
-          writeError(res, 405, "method_not_allowed", "replay export requires GET", undefined, isHead);
+          writeError(res, 405, "method_not_allowed", "replay export requires GET", isHead);
           return;
         }
         this.#handleReplayExport(req, res, isHead, swarmId, query);
@@ -1426,7 +1467,7 @@ export class SwarmHttpServer {
         return;
       }
 
-      writeError(res, 404, "not_found", "unknown anvil.swarm route", undefined, isHead);
+      writeError(res, 404, "not_found", "unknown anvil.swarm route", isHead);
     } catch (err) {
       const mapped = mapDomainError(err);
       if (!res.headersSent) {
@@ -1435,7 +1476,6 @@ export class SwarmHttpServer {
           mapped.status,
           mapped.errorCode,
           mapped.message,
-          undefined,
           isHead,
         );
       } else if (!res.writableEnded) {
@@ -1510,7 +1550,6 @@ export class SwarmHttpServer {
       405,
       "method_not_allowed",
       "swarms collection supports GET or POST",
-      undefined,
       isHead,
     );
   }
@@ -1525,7 +1564,7 @@ export class SwarmHttpServer {
     if (method === "GET" || method === "HEAD") {
       const board = this.#store.getBoard(swarmId);
       if (!board) {
-        writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, undefined, isHead);
+        writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, isHead);
         return;
       }
       writeJson(
@@ -1573,7 +1612,6 @@ export class SwarmHttpServer {
       405,
       "method_not_allowed",
       "swarm resource supports GET, PATCH, or DELETE",
-      undefined,
       isHead,
     );
   }
@@ -1681,7 +1719,6 @@ export class SwarmHttpServer {
       405,
       "method_not_allowed",
       "board/posts requires GET or POST",
-      undefined,
       isHead,
     );
   }
@@ -1715,9 +1752,10 @@ export class SwarmHttpServer {
       res.flushHeaders();
     }
 
+    const maxSeq = board.posts.at(-1)?.seq ?? 0;
     let lastSentSeq = resumeFromSeq;
 
-    if (resumeFromSeq === 0) {
+    if (resumeFromSeq === 0 || resumeFromSeq > maxSeq) {
       const policy = this.#store.getPolicy();
       const snapshotPayload = {
         boardId: swarmId,
@@ -1727,7 +1765,6 @@ export class SwarmHttpServer {
         members: board.members,
         posts: board.posts,
       };
-      const maxSeq = board.posts.at(-1)?.seq ?? 0;
       const idLine = maxSeq > 0 ? `id: ${maxSeq}\n` : "";
       res.write(`${idLine}event: board.snapshot\ndata: ${JSON.stringify(snapshotPayload)}\n\n`);
       lastSentSeq = maxSeq;
@@ -1808,7 +1845,6 @@ export class SwarmHttpServer {
       405,
       "method_not_allowed",
       "members endpoint requires GET or POST",
-      undefined,
       isHead,
     );
   }
@@ -1830,7 +1866,6 @@ export class SwarmHttpServer {
           404,
           "not_found",
           `member "${memberName}" not found on swarm "${swarmId}"`,
-          undefined,
           isHead,
         );
         return;
@@ -1853,7 +1888,6 @@ export class SwarmHttpServer {
       405,
       "method_not_allowed",
       "member action requires POST or PATCH",
-      undefined,
       isHead,
     );
   }
@@ -2216,7 +2250,7 @@ export class SwarmHttpServer {
     swarmId: string,
   ): Promise<void> {
     if (!this.#store.getBoardSummary(swarmId)) {
-      writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, undefined, isHead);
+      writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, isHead);
       return;
     }
     if (method === "GET" || method === "HEAD") {
@@ -2234,7 +2268,7 @@ export class SwarmHttpServer {
       writeJson(res, 200, { policy: updated });
       return;
     }
-    writeError(res, 405, "method_not_allowed", "policy requires GET, PATCH, or PUT", undefined, isHead);
+    writeError(res, 405, "method_not_allowed", "policy requires GET, PATCH, or PUT", isHead);
   }
 
   async #handleSwarmRoles(
@@ -2245,7 +2279,7 @@ export class SwarmHttpServer {
     swarmId: string,
   ): Promise<void> {
     if (!this.#store.getBoardSummary(swarmId)) {
-      writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, undefined, isHead);
+      writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, isHead);
       return;
     }
     if (method === "GET" || method === "HEAD") {
@@ -2260,6 +2294,6 @@ export class SwarmHttpServer {
       writeJson(res, 200, { role: saved });
       return;
     }
-    writeError(res, 405, "method_not_allowed", "roles requires GET, POST, or PUT", undefined, isHead);
+    writeError(res, 405, "method_not_allowed", "roles requires GET, POST, or PUT", isHead);
   }
 }

@@ -19,7 +19,6 @@
  */
 
 import {
-  chmodSync,
   closeSync,
   constants as fsConstants,
   fchmodSync,
@@ -45,6 +44,7 @@ import type {
 import { seedStandingRoles } from "./roles.ts";
 import { SwarmStore } from "./server.ts";
 import type {
+  BoardAuxiliaryState,
   HireIdempotencyRecord,
   SwarmStoreEvent,
   SwarmStoreOptions,
@@ -456,15 +456,6 @@ export function ensureSafeSqliteDbPath(dbPath: string): string {
     }
   }
 
-  // Re-confirm leaf dir permissions after file creation.
-  if (parentDir !== "/" && parentDir !== "/tmp") {
-    try {
-      chmodSync(parentDir, DB_DIR_MODE);
-    } catch {
-      // Directory already fchmodSync'd above.
-    }
-  }
-
   return posix.normalize(dbPath);
 }
 
@@ -541,7 +532,7 @@ export class SqliteSwarmStore {
   readonly #db: DatabaseSync;
   readonly #now: () => number;
   readonly #onPersistenceError?: (error: unknown, event: SwarmStoreEvent) => void;
-  #unsubscribe: (() => void) | null = null;
+  #lastPersistenceError: SqliteSwarmStoreError | null = null;
   #closed = false;
 
   constructor(options: SqliteSwarmStoreOptions = {}) {
@@ -577,16 +568,8 @@ export class SqliteSwarmStore {
         this.#writeFullSnapshot(this.store.exportSnapshot());
       }
 
-      this.#unsubscribe = this.store.subscribe((event) => {
-        if (this.#closed) {
-          return;
-        }
-        try {
-          this.#handleStoreEvent(event);
-        } catch (err) {
-          this.#onPersistenceError?.(err, event);
-          throw err;
-        }
+      this.store.setPersistenceHook((event) => {
+        this.#persistEventOrRollback(event);
       });
     } catch (err) {
       try {
@@ -601,6 +584,61 @@ export class SqliteSwarmStore {
 
   get closed(): boolean {
     return this.#closed;
+  }
+
+  get lastPersistenceError(): SqliteSwarmStoreError | null {
+    return this.#lastPersistenceError;
+  }
+
+  /**
+   * Throws `SqliteSwarmStoreError` if the store is closed or encountered an
+   * unrecovered persistence failure.
+   */
+  assertHealthy(): void {
+    this.#assertOpen();
+    if (this.#lastPersistenceError !== null) {
+      throw this.#lastPersistenceError;
+    }
+  }
+
+  #persistEventOrRollback(event: SwarmStoreEvent): void {
+    try {
+      this.assertHealthy();
+      this.#handleStoreEvent(event);
+    } catch (err) {
+      const wrapped =
+        err instanceof SqliteSwarmStoreError
+          ? err
+          : new SqliteSwarmStoreError(
+              "DATABASE_ERROR",
+              `SQLite persistence failed during ${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+
+      // Reconcile in-memory SwarmStore back to the last committed SQLite state
+      // so failed writes never diverge memory from disk.
+      let reconciled = false;
+      if (!this.#closed) {
+        try {
+          const committed = this.#loadSnapshotFromDb();
+          if (committed !== null) {
+            this.store.restoreFromSnapshot(committed);
+            reconciled = true;
+          }
+        } catch {
+          // Database unreadable; retain sticky error below.
+        }
+      }
+      if (!reconciled) {
+        this.#lastPersistenceError = wrapped;
+      }
+
+      try {
+        this.#onPersistenceError?.(wrapped, event);
+      } catch {
+        // Never mask the original persistence error.
+      }
+      throw wrapped;
+    }
   }
 
   #assertOpen(): void {
@@ -835,7 +873,7 @@ export class SqliteSwarmStore {
 
   #upsertBoardAuxiliaryRows(
     boardId: string,
-    board: SwarmBoard,
+    board: Pick<SwarmBoard, "goal" | "status" | "stateLink" | "members"> | BoardAuxiliaryState,
     latches: readonly string[],
     optIns: readonly string[],
     hires: Record<string, HireIdempotencyRecord> | undefined,
@@ -1050,21 +1088,20 @@ export class SqliteSwarmStore {
         return;
 
       case "board.created": {
-        const snapshot = this.store.exportSnapshot();
-        const board = snapshot.boards[event.boardId];
-        if (!board) {
+        const aux = this.store.exportBoardAuxiliaryState(event.boardId);
+        if (!aux) {
           return;
         }
         this.#runTransaction(() => {
           this.#upsertBoardAuxiliaryRows(
             event.boardId,
-            board,
-            snapshot.budgetAlertLatches?.[event.boardId] ?? [],
-            snapshot.meteredOptInMembers?.[event.boardId] ?? [],
-            snapshot.hiresByRequestId?.[event.boardId],
+            aux,
+            aux.budgetAlertLatches,
+            aux.meteredOptInMembers,
+            aux.hiresByRequestId,
             now,
           );
-          for (const post of board.posts) {
+          for (const post of event.board.posts) {
             this.#insertPostRow(event.boardId, post);
           }
         });
@@ -1072,18 +1109,17 @@ export class SqliteSwarmStore {
       }
 
       case "member.updated": {
-        const snapshot = this.store.exportSnapshot();
-        const board = snapshot.boards[event.boardId];
-        if (!board) {
+        const aux = this.store.exportBoardAuxiliaryState(event.boardId);
+        if (!aux) {
           return;
         }
         this.#runTransaction(() => {
           this.#upsertBoardAuxiliaryRows(
             event.boardId,
-            board,
-            snapshot.budgetAlertLatches?.[event.boardId] ?? [],
-            snapshot.meteredOptInMembers?.[event.boardId] ?? [],
-            snapshot.hiresByRequestId?.[event.boardId],
+            aux,
+            aux.budgetAlertLatches,
+            aux.meteredOptInMembers,
+            aux.hiresByRequestId,
             now,
           );
         });
@@ -1095,7 +1131,10 @@ export class SqliteSwarmStore {
         return;
 
       case "policy.updated": {
-        const snapshot = this.store.exportSnapshot();
+        const boardIds = this.store.listBoardIds();
+        const auxByBoard = boardIds
+          .map((boardId) => this.store.exportBoardAuxiliaryState(boardId))
+          .filter((aux): aux is BoardAuxiliaryState => aux !== undefined);
         this.#runTransaction(() => {
           this.#db
             .prepare(
@@ -1105,15 +1144,15 @@ export class SqliteSwarmStore {
                  value_json = excluded.value_json,
                  updated_at = excluded.updated_at`,
             )
-            .run("policy", JSON.stringify(snapshot.policy), now);
+            .run("policy", JSON.stringify(event.policy), now);
 
-          for (const [boardId, board] of Object.entries(snapshot.boards)) {
+          for (const aux of auxByBoard) {
             this.#upsertBoardAuxiliaryRows(
-              boardId,
-              board,
-              snapshot.budgetAlertLatches?.[boardId] ?? [],
-              snapshot.meteredOptInMembers?.[boardId] ?? [],
-              snapshot.hiresByRequestId?.[boardId],
+              aux.boardId,
+              aux,
+              aux.budgetAlertLatches,
+              aux.meteredOptInMembers,
+              aux.hiresByRequestId,
               now,
             );
           }
@@ -1256,10 +1295,6 @@ export class SqliteSwarmStore {
       return;
     }
     this.#closed = true;
-    if (this.#unsubscribe !== null) {
-      this.#unsubscribe();
-      this.#unsubscribe = null;
-    }
     try {
       this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch {
