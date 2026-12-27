@@ -71,7 +71,7 @@ VIEWPORTS: tuple[tuple[str, int, int, bool], ...] = (
 THEMES: tuple[str, ...] = ("light", "dark")
 WORKSPACES: tuple[tuple[str, str], ...] = (
     ("active", "Active Bench"),
-    ("swarm", "State & Swarm Control Room"),
+    ("swarm", "#swarm-qual-ui"),
     ("benches", "Benches & Invites"),
     ("capabilities", "Capabilities"),
     ("admin", "Operator Console"),
@@ -1563,7 +1563,7 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
             )
         elif workspace_id == "swarm":
             self._wait_until(
-                "document.body.innerText.includes('State & Swarm Control Room') && document.body.innerText.includes('prd-lead')",
+                "document.body.innerText.includes('#swarm-qual-ui') && document.body.innerText.includes('prd-lead')",
                 label="swarm workspace ready",
             )
         elif workspace_id == "benches":
@@ -1797,7 +1797,7 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
                         self._verify_dialog_modal(
                             """(() => {
                               const btn = Array.from(document.querySelectorAll('button')).find(
-                                (b) => (b.textContent || '').includes('+ Hire role')
+                                (b) => (b.textContent || '').includes('+ Add agent')
                               );
                               if (!btn) return false;
                               btn.click();
@@ -1805,21 +1805,20 @@ class TestUIViewportsAndStrictCSP(unittest.TestCase):
                             })()""",
                             f"{vp_name} theme={theme} Hire Bot",
                         )
-                        if mobile:
-                            # Switch to the mobile Roster tab so the member's Edit budget button is visible.
-                            self.cdp.eval_js(
-                                """(() => {
-                                  const tab = Array.from(document.querySelectorAll('.swarm-pane-tab[role="tab"]')).find(
-                                    (el) => /roster/i.test(el.textContent || '')
-                                  );
-                                  if (tab) tab.click();
-                                })()"""
-                            )
-                            self.cdp.drain_events(0.05)
+                        self.cdp.eval_js(
+                            """(() => {
+                              const tab = Array.from(document.querySelectorAll('.swarm-pane-tab, .panel-toggle')).find(
+                                (el) => /members/i.test(el.textContent || '') && el.offsetWidth > 0
+                              );
+                              if (!tab) throw new Error('Missing Members control');
+                              tab.click();
+                            })()"""
+                        )
+                        self.cdp.drain_events(0.05)
                         self._verify_dialog_modal(
                             """(() => {
                               const btn = Array.from(document.querySelectorAll('button')).find(
-                                (b) => (b.getAttribute('aria-label') || '').startsWith('Edit budget for @')
+                                (b) => (b.getAttribute('aria-label') || '').startsWith('Agent settings for @')
                               );
                               if (!btn) return false;
                               btn.click();

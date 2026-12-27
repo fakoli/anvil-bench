@@ -9,7 +9,7 @@ Today's working lab UX is split across four disconnected surfaces:
 - Authelia's standalone login and account pages.
 - Anvil Connect's minimal built-in service portal (`/_anvil-connect/home`).
 - A hardcoded `HTTP 202` HTML meta-refresh page emitted by `bench-proxy` during first-visit provisioning.
-- Hidden URL endpoints (`/_anvil/mine`, `/_anvil/switch/<id>`, `/_anvil/join/<id>/<token>`) and CLI-only new-user creation (`users create`).
+- Hidden URL endpoints (`/_anvil/mine`, `/_anvil/switch/<id>`, `/#benches/_anvil/join/<id>/<code>`) and CLI-only new-user creation (`users create`).
 
 The new `web/` application (**React 19 + Vite + TypeScript**, compiled to `web/dist/` and embedded via Go `embed.FS`, styled with **Vellum Drafting** daylight + **Blueprint Night** from [`DESIGN.md`](../../DESIGN.md)) unifies Active Bench, live SSE provisioning, State & Swarm coordination, Benches & Invites, personal Capabilities, and the admin-only Operator Console inside one persistent single-origin shell—framing the swappable agent runtime at `https://bench.example.test/_runtime/`.
 
@@ -42,10 +42,24 @@ flowchart LR
 
 | View | Capabilities | Backend route(s) |
 | --- | --- | --- |
-| **Active Bench** (`#bench`, default landing when ready) | Architectural Title-Block Strip, embedded `/_runtime/` viewport (`frame-ancestors 'self'`, `Service-Worker-Allowed` stripped), toggleable right State & Swarm drawer, inline **6-step SSE provisioning** when cold/upgrading, and Vellum-styled `bench-proxy` HTML interstitials for cross-site invites and `403`/`502`/`503` errors. | `GET /api/v1/me/session`<br>`GET /api/v1/me/bench`<br>`GET /api/v1/me/bench/events`<br>`GET /_anvil/mine` |
-| **State & Swarm Control Room** (`#swarm`) | 3-pane `anvil-rs` PRDs/waves, `#seq` Agent Message Board with 4 primary tabs + `More ▾`, `⌘↵` `@`-autocomplete composer, Persistent Bot Roster with scoped pending, inline model switching, `Open transcript` `postMessage` deep-link, confirm-gated Archive/Restore, `+ Hire role`, and `Export replay`. | `GET /api/v1/me/state/*`<br>`GET /api/v1/me/swarms/{id}/board/events`<br>`POST /api/v1/me/swarms/{id}/board/posts`<br>`GET /api/v1/me/swarms/{id}/replay` |
-| **Benches & Invites** (`#benches`) | Owned and invited bench cards, `16 GiB` storage & `524k`-inode meters, toolchain chips, visual invite link creator/copy/revoke (`/_anvil/join/<id>/<token>`), and 1-click bench switching (`⌘K` switcher or card button). | `GET /api/v1/me/benches`<br>`POST /api/v1/me/invites`<br>`DELETE /api/v1/me/invites/{id}` |
+| **Active Bench** (`#active`) | compact runtime header, embedded `/_runtime/` viewport (`frame-ancestors 'self'`, `Service-Worker-Allowed` stripped), toggleable right State & Swarm drawer, inline **6-step SSE provisioning** when cold/upgrading, and Vellum-styled `bench-proxy` HTML interstitials for cross-site invites and `403`/`502`/`503` errors. | `GET /api/v1/me/session`<br>`GET /api/v1/me/bench`<br>`GET /api/v1/me/bench/events`<br>`GET /_anvil/mine` |
+| **Project chat** (`#swarm`) | Default on ready benches with native boards. Projects and Members open on demand. Agent profiles show channel messages, saved sessions and recorded file changes, including archived work. With `channelProjects`, the owner can keep multiple plans, configure scoring per plan and review waves. The default splits tasks above 5 Fibonacci points. Each split shows the original points and replacement IDs. Every revised draft needs a new owner approval before Start. | `GET /api/v1/me/state/*`, `GET/POST /api/v1/me/swarms`, `GET /api/v1/me/swarms/{id}/board/events`, `POST /api/v1/me/swarms/{id}/board/posts`, `POST /api/v1/me/swarms/{id}/members`, `GET/POST /api/v1/me/swarms/{id}/project`, `GET /api/v1/me/swarms/{id}/replay` |
+| **Benches & Invites** (`#benches`) | Owned and invited bench cards, `16 GiB` storage & `524k`-inode meters, toolchain chips, visual invite link creator/copy/revoke (`/#benches/_anvil/join/<id>/<code>`), and 1-click bench switching (`⌘K` switcher or card button). | `GET /api/v1/me/benches`<br>`POST /api/v1/me/invites`<br>`DELETE /api/v1/me/invites/{id}` |
 | **Capabilities** (`#capabilities`) | Tabbed personal utilities: **Router API Keys** (model search, `Select all / Clear`, one-time reveal, create/update/revoke), **Personal Memory** (idle blur-lock preserving unsaved edits across tab switches, load/save drafts), **CLI & SSH** (device login + dynamic release links), and **Account & Security**. | `GET /api/v1/me/capabilities`<br>`POST /api/v1/me/capabilities/router-keys`<br>`PATCH/DELETE /api/v1/me/capabilities/router-keys/{key_id}`<br>`GET/PUT /api/v1/me/capabilities/memory`<br>`POST /api/v1/me/signout` |
+
+### First visit and bench membership
+
+A member’s first visit provisions their personal bench. While provisioning, the shell checks progress every 1.5 seconds and opens chat on a ready native board. Switching to another bench opens that bench’s chat. Each tab remembers its last channel for each bench and checks that selection against current access.
+
+**Share bench** opens **Benches & Invites**. The creator copies the link once. The app reads the invitation from the URL fragment, clears the fragment and waits for **Join bench** before posting `join_path` to `POST /me/benches/join`. Redeeming a link adds a collaborator. Expiry, the use limit and link revocation prevent future joins. The owner can separately remove an existing collaborator with `DELETE /me/benches/collaborators/{principal}`. The owner’s inventory includes their collaborators by principal and username.
+
+The visible shell refreshes membership on focus and every 15 seconds. When access ends, it returns to an authorized bench or channel. Requests are authorized individually, independent of this refresh.
+
+### Channel invitations
+
+On a guest bench, the owner opens **Invite** in chat and chooses a registered username and duration. The request to `POST /me/invites` includes `channel_id`, `recipient` and optional `ttl_seconds` (60–604800). The provisioner resolves one enabled account, records a grant immediately and returns no link. Reissuing replaces the previous grant for that recipient and channel. The owner can revoke it with `DELETE /me/invites/{invite_id}`. The separate bench link flow still grants bench membership.
+
+The chat switcher reads `channel_invites` from `GET /me/benches`. Choosing a shared channel keeps the visitor's own bench selected for other tools. Chat requests the exact channel using an explicit `bench_id`. The grant includes channel history, events, posts, members, project results and files. Guests can join with a personal coordinator and copy eligible agents from home. The grant excludes runtime access, bench state, channel enumeration, replay export and project mutations. Expiry or revocation denies subsequent requests. The bridge rechecks an open event stream every three seconds and closes it on denied or unavailable access. Existing bench memberships are independent.
 
 ## Operator Console (Admin-Only)
 
@@ -187,3 +201,9 @@ Supported `action` values: `start`, `stop`, `revoke`, `upgrade` (preserving `/sa
 | Built-in portal UI baseline | `fakoli/anvil-serving` | `connect/internal/httpedge/portal/home.html`, `connect/internal/httpedge/portal/home.js` |
 | Portal & admin HTTP handlers | `fakoli/anvil-serving` | `connect/internal/httpedge/portal.go`, `access_administration.go`, `router_keys.go`, `memory.go` |
 | Temporary `202` & switch HTML | Fleet Ops Staging | `modern/services/pi-roam-proxy/proxy.mjs` (`buildProvisioningHtml`, `buildSwitchHtml`) |
+
+### Channel directory picker
+
+The owner opens **Browse** in New channel or Projects. GET `/me/swarms?directory=/` lists the virtual workspace. POST `/me/swarms` with `{"action":"mkdir","directory":"/","name":"Club projects"}` creates and enters a parent. Creating a channel with `{"id":"launch","parentDirectory":"/Club projects"}` places its files in `workspaces/Club projects/launch` under the project root. The same parent selection works through the project directory action until the first draft or upload. Creating a parent is immediate even if the channel form is canceled.
+
+The picker never accepts an arbitrary host or browser path. It excludes links and marked channel roots. Each component starts with an ASCII letter or digit, uses up to 64 letters, digits, spaces, dots, underscores or hyphens, and has no trailing spaces. The full parent path is limited to 1,024 characters. Leave the parent unset to retain the per-channel default.

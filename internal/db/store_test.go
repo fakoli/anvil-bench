@@ -131,6 +131,7 @@ func TestOpenInitializesSchemaPragmasAndPermissions(t *testing.T) {
 		"grants",
 		"invites",
 		"bench_collaborators",
+		"channel_invites",
 		"router_keys",
 		"router_approvals",
 		"memory_drafts",

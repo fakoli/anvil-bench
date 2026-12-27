@@ -64,6 +64,30 @@ func (b *Bridge) proxySSE(
 	streamCtx, cancelStream := context.WithCancel(r.Context())
 	defer cancelStream()
 
+	if !caller.ownsBench {
+		expectedChannel := ""
+		if caller.channelOnly {
+			expectedChannel = caller.ChannelID
+		}
+		go func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-ticker.C:
+					verify, stop := context.WithTimeout(streamCtx, 2*time.Second)
+					current, err := b.resolver.Resolve(verify, caller, sandboxID)
+					stop()
+					if err != nil || current.ChannelOnly != expectedChannel || current.SandboxID != sandboxID {
+						cancelStream()
+						return
+					}
+				}
+			}
+		}()
+	}
 	bridgeStop := context.AfterFunc(b.baseCtx, cancelStream)
 	defer bridgeStop()
 

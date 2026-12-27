@@ -1,3 +1,4 @@
+import { RefreshButton } from "../components/Icon";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -521,9 +522,9 @@ export function AdminHealth({ context }: AdminHealthProps) {
             {getLevelLabel(level)}
           </span>
         </div>
-        <p className="health-probe-summary">
-          {buildSafeProbeSummary(probe, level)}
-        </p>
+        {level !== "healthy" && (
+          <p className="health-probe-summary">{buildSafeProbeSummary(probe, level)}</p>
+        )}
         <div className="health-probe-meta">
           {typeof probe?.latency_ms === "number" && (
             <span>Latency: {probe.latency_ms} ms</span>
@@ -539,28 +540,14 @@ export function AdminHealth({ context }: AdminHealthProps) {
   return (
     <div className="admin-console-view">
       <div className="ws-head">
-        <div>
-          <h1>Edge &amp; Cert Health</h1>
-          <p>
-            Cloudflare Tunnel, Caddy TLS leaf, Connect 24h cert restart window,
-            Authelia, daemon liveness, and latest verified backup drill.
-          </p>
-        </div>
+        <h1>Edge &amp; Cert Health</h1>
         <div className="ws-actions">
           {health && (
             <span className={getLevelStampClass(overallLevel)}>
               Overall: {getLevelLabel(overallLevel)}
             </span>
           )}
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void loadHealth()}
-            disabled={loading}
-            aria-busy={loading ? "true" : undefined}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={loadHealth} />
         </div>
       </div>
 

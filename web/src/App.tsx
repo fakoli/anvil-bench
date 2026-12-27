@@ -181,6 +181,7 @@ function toUserErrorMessage(err: unknown): string {
 }
 
 function parseWorkspaceHash(hash: string): WorkspaceId | null {
+  if (hash.startsWith("#benches/_anvil/join/")) return "benches";
   const cleaned = hash.replace(/^#/, "").trim().toLowerCase();
   switch (cleaned) {
     case "active":
@@ -296,6 +297,8 @@ function formatStorageSummary(
   }
   const gib = 1024 * 1024 * 1024;
   return {
+    volumeFraction: storage.used_bytes / storage.limit_bytes,
+    inodeFraction: storage.limit_inodes > 0 ? storage.used_inodes / storage.limit_inodes : 0,
     usedGiB: (storage.used_bytes / gib).toFixed(1),
     limitGiB: (storage.limit_bytes / gib).toFixed(1),
     usedInodes: `${(storage.used_inodes / 1000).toFixed(1)}k`,
@@ -305,11 +308,11 @@ function formatStorageSummary(
 
 export type OperatorConsoleTabId = "users" | "approvals" | "fleet" | "health";
 
-const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string }> = [
-  { id: "users", label: "Users & Grants" },
-  { id: "approvals", label: "Router Approvals" },
-  { id: "fleet", label: "Fleet & Storage" },
-  { id: "health", label: "Edge & Health" },
+const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string; compact: string }> = [
+  { id: "users", label: "Users & Grants", compact: "Users" },
+  { id: "approvals", label: "Router Approvals", compact: "Approvals" },
+  { id: "fleet", label: "Fleet & Storage", compact: "Fleet" },
+  { id: "health", label: "Edge & Health", compact: "Health" },
 ];
 
 export interface OperatorConsoleProps {
@@ -433,13 +436,15 @@ export function OperatorConsole({
               role="tab"
               id={getTabId(tab.id)}
               aria-selected={isSelected}
+              aria-label={tab.label}
               aria-controls={getPanelId(tab.id)}
               tabIndex={isSelected ? 0 : -1}
               className={`subtab${isSelected ? " active" : ""}`}
               onClick={() => setActiveTab(tab.id)}
               onKeyDown={(event) => handleTabKeyDown(event, index)}
             >
-              <span>{tab.label}</span>
+              <span className="desktop-sm-hide">{tab.label}</span>
+              <span className="mobile-only">{tab.compact}</span>
               {tab.id === "approvals" &&
                 pendingApprovals !== null &&
                 pendingApprovals > 0 && (
@@ -544,9 +549,10 @@ export function App({
   onSignOut,
   signOutUrl,
 }: AppProps) {
-  const [workspace, setWorkspace] = useState<WorkspaceId>(() => {
+  const [requestedWorkspace, setWorkspace] = useState<WorkspaceId | null>(() => {
     if (initialWorkspace) return initialWorkspace;
     if (typeof window !== "undefined") {
+      if (window.location.pathname === "/" && !window.location.hash) return null;
       return resolveWorkspaceFromLocation(window.location);
     }
     return "active";
@@ -554,6 +560,9 @@ export function App({
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
   const [session, setSession] = useState<SessionResponse | null>(initialSession);
   const [bench, setBench] = useState<BenchResponse | null>(initialBench);
+  const workspace = requestedWorkspace ?? (
+    (bench?.status === "ready" || bench?.status === "running") && bench.runtime?.ui?.capabilities?.native_swarm_board ? "swarm" : "active"
+  );
   const [benches, setBenches] = useState<BenchesResponse | null>(initialBenches);
   const [activeBenchId, setActiveBenchId] = useState<string | null>(
     initialBenches?.active_sandbox_id ?? initialBench?.sandbox_id ?? null
@@ -724,6 +733,43 @@ export function App({
   const role: UserRole | null = session?.role ?? bench?.role ?? null;
   const username: string | null = session?.username ?? bench?.username ?? null;
 
+  // A first sign-in can race allocation. There is no sandbox event stream
+  // until we get an ID, and the terminal event may already have passed.
+  useEffect(() => {
+    if (skipBootstrap || signedOut || bench?.status !== "provisioning") return;
+    const timer = setTimeout(() => void refreshBench(bench.sandbox_id || null), 1500);
+    return () => clearTimeout(timer);
+  }, [bench, refreshBench, signedOut, skipBootstrap]);
+
+  // A guest can be invited while already signed in on their own bench.
+  useEffect(() => {
+    if (skipBootstrap || signedOut || !session) return;
+    const controller = new AbortController();
+    let pending = false;
+    const update = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const list = await apiClient.listMyBenches(controller.signal);
+        if (controller.signal.aborted) return;
+        setBenches(list);
+        if (activeBenchId && list.owned.length &&
+            ![...list.owned, ...list.invited].some(item => item.sandbox_id === activeBenchId)) {
+          await refreshBench(list.owned[0].sandbox_id);
+          notify("Bench access ended. Returned to your bench.", "warn");
+        }
+      } catch { /* Keep the last known list. The server checks every grant. */ }
+      finally { pending = false; }
+    };
+    window.addEventListener("focus", update);
+    const timer = window.setInterval(update, 15000);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", update);
+      window.clearInterval(timer);
+    };
+  }, [activeBenchId, apiClient, notify, refreshBench, session, signedOut, skipBootstrap]);
+
   // Background live nav badge polling: pending admin approvals (admin only)
   useEffect(() => {
     if (skipBootstrap || signedOut || role !== "admin") return;
@@ -884,6 +930,7 @@ export function App({
           setBenches((prev) =>
             prev ? { ...prev, active_sandbox_id: sandboxId } : prev
           );
+          navigate("active");
           notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
           return true;
         } catch (err) {
@@ -916,7 +963,7 @@ export function App({
         );
         setBootstrapError(null);
         setLoadState("ready");
-        navigate("active");
+        navigate(workspace !== "active" && nextBench.runtime?.ui?.capabilities?.native_swarm_board ? "swarm" : "active");
         notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
         return true;
       } catch (err) {
@@ -937,6 +984,7 @@ export function App({
       notify,
       onSwitchBench,
       switcherBenches,
+      workspace,
     ]
   );
 

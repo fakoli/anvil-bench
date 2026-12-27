@@ -295,6 +295,17 @@ BEGIN
     SELECT RAISE(ABORT, 'invites.invite_id, sandbox_id, and token_sha256 are immutable');
 END;
 
+CREATE TABLE IF NOT EXISTS channel_invites (
+    invite_id TEXT PRIMARY KEY NOT NULL,
+    sandbox_id TEXT NOT NULL REFERENCES benches(sandbox_id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL CHECK (length(channel_id) BETWEEN 1 AND 64),
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    UNIQUE (sandbox_id, channel_id, principal_id)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_invites_recipient ON channel_invites(principal_id, expires_at);
+
 CREATE TABLE IF NOT EXISTS bench_collaborators (
     sandbox_id TEXT NOT NULL
         REFERENCES benches(sandbox_id) ON UPDATE RESTRICT ON DELETE RESTRICT,

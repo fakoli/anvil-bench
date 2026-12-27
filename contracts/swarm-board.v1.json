@@ -15,6 +15,9 @@
       "required": ["allowedProviders", "maxTokens", "onLimit"],
       "properties": {
         "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "contextTokens": { "type": "integer", "minimum": 1024, "maximum": 131072, "default": 8192 },
+        "memoryMessages": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
+        "lifetimeMinutes": { "type": "integer", "minimum": 0, "maximum": 525600, "default": 0, "description": "Minutes from joining. Zero means no expiry." },
         "maxTokens": { "type": "integer", "minimum": 0 },
         "onLimit": { "$ref": "#/$defs/BudgetLimitAction" }
       }
@@ -91,10 +94,18 @@
       ],
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "owner": {
+          "type": "object", "additionalProperties": false, "required": ["id", "username"],
+          "description": "Server-assigned bench-scoped owner. Missing on shared and legacy bench agents.",
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "username": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
         "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
         "roleTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
         "roleSource": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "conversation": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "conversation": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "description": "The project: prefix identifies a reusable dynamic worker in one project. Each task records the worker handle. Prior assignments remain accessible after archival." },
         "workspaceMode": { "$ref": "#/$defs/WorkspaceMode" },
         "worktreePath": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
         "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },
@@ -115,9 +126,13 @@
         "at": { "type": "integer", "minimum": 0 },
         "from": { "type": "string", "minLength": 1, "maxLength": 64 },
         "kind": { "$ref": "#/$defs/BoardPostKind" },
-        "body": { "type": "string", "minLength": 1, "maxLength": 64000 },
-        "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
-        "requestId": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 }
+        "body": { "type": "string", "minLength": 1, "maxLength": 64000, "description": "With channel projects enabled, [file:0123456789abcdef] references one immutable file in the same channel. At most three distinct references per turn." },
+        "mentions": {
+          "type": "array",
+          "description": "Handles extracted from the post body. In chat mode a coordinator waits for all active specialists named in one assignment to post completed reports before synthesizing a single answer. Mentions in those reports and the final answer do not start further turns.",
+          "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+        },
+        "requestId": { "description": "Server-reserved chat:<parentSeq>:<actor>:<step>[:nonce] links assignments, reports, answers, errors and run progress to a thread. A direct step stays in the channel.", "type": ["string", "null"], "minLength": 1, "maxLength": 128 }
       }
     },
     "AnvilStateLink": {

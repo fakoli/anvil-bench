@@ -582,18 +582,14 @@ describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
   );
 
   it("contains zero external CDNs, zero remote fonts, and zero inline scripts", () => {
-    const htmlWithoutSvgXmlns = indexHtml.replace(
-      /xmlns='http:\/\/www\.w3\.org\/2000\/svg'/g,
-      ""
-    );
-    for (const content of [htmlWithoutSvgXmlns, tokensCss, shellCss]) {
+    for (const content of [indexHtml, tokensCss, shellCss]) {
       expect(content).not.toMatch(/https?:\/\//i);
       expect(content).not.toMatch(/fonts\.googleapis\.com/i);
       expect(content).not.toMatch(/unpkg\.com|jsdelivr\.net|cdnjs\./i);
     }
     expect(indexHtml).not.toContain('name="csp-nonce"');
     expect(indexHtml).not.toContain("__ANVIL_CSP_NONCE__");
-    expect(indexHtml).toContain("data:image/svg+xml");
+    expect(indexHtml).toContain('rel="icon" type="image/png" href="/src/assets/anvil-bench.png"');
     const scriptTags = indexHtml.match(/<script\b[^>]*>/gi) ?? [];
     expect(scriptTags.length).toBeGreaterThan(0);
     for (const tag of scriptTags) {
@@ -764,7 +760,7 @@ describe("Shell and pluggable App workspace slots", () => {
     );
     expect(screen.getByTestId("app-shell").className).toContain("rail-collapsed");
     expect(screen.getByRole("button", { name: "Active Bench" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "State & Swarm" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Project chat" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Operator Console" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Return to my bench" }));
@@ -1108,7 +1104,7 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(screen.getByTestId("slot-active").textContent).toContain("(dark)");
 
-    fireEvent.click(screen.getByRole("button", { name: "State & Swarm" }));
+    fireEvent.click(screen.getByRole("button", { name: "Project chat" }));
     expect(screen.getByTestId("slot-swarm")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Benches & Invites" }));
@@ -1752,7 +1748,7 @@ describe("Shell and pluggable App workspace slots", () => {
       );
       const adminBtn = screen.getByRole("button", { name: "Operator Console" });
       expect(adminBtn.textContent).toContain("2");
-      const swarmBtn = screen.getByRole("button", { name: "State & Swarm" });
+      const swarmBtn = screen.getByRole("button", { name: "Project chat" });
       expect(swarmBtn.textContent).toContain("2");
     });
 
@@ -2091,7 +2087,7 @@ describe("Shell and pluggable App workspace slots", () => {
 
     const getNavSwarmBtn = () =>
       within(document.getElementById("nav-rail")!).getByRole("button", {
-        name: "State & Swarm",
+        name: "Project chat",
       });
 
     await waitFor(() => {

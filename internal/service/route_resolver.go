@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -125,8 +127,9 @@ func (r *RouteResolver) Resolve(ctx context.Context, caller swarmbridge.Caller, 
 
 func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbridge.Caller, benchID string) (swarmbridge.BenchRoute, error) {
 	req := provisioner.AdminRequest{
-		Action: "get_bench",
-		Actor:  caller.Principal,
+		Action:    "get_bench",
+		ChannelID: caller.ChannelID,
+		Actor:     caller.Principal,
 	}
 	if benchID != "" {
 		req.SandboxID = benchID
@@ -153,8 +156,15 @@ func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbrid
 	isOperator := b.Track == provisioner.TrackOperator
 
 	// Enforce authorization BEFORE inspecting bench phase to avoid cross-tenant state oracles.
-	if !isAuthorizedForBench(caller, b.OwnerPrincipal, b.Collaborators, isOperator) {
-		return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
+	limited := !isAuthorizedForBench(caller, b.OwnerPrincipal, b.Collaborators, isOperator)
+	if limited {
+		if isOperator || benchID == "" || caller.ChannelID == "" || len(resp.ChannelInvites) != 1 {
+			return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
+		}
+		grant := resp.ChannelInvites[0]
+		if grant.Outgoing || grant.ChannelID != caller.ChannelID || grant.SandboxID != b.SandboxID {
+			return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
+		}
 	}
 
 	if b.Phase != provisioner.PhaseRunning {
@@ -169,7 +179,22 @@ func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbrid
 		return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
 	}
 
-	return r.buildBenchRoute(routeSandboxID, b.SandboxID, b.OwnerPrincipal, isOperator)
+	route, err := r.buildBenchRoute(routeSandboxID, b.SandboxID, b.OwnerPrincipal, isOperator)
+	if caller.ChannelID != "" && !isOperator {
+		// Match the swarm viewer ID without passing other callers' principals to the guest.
+		owners := []string{"bench"}
+		for _, principal := range resp.ChannelParticipants {
+			raw, _ := json.Marshal([]string{routeSandboxID, principal})
+			sum := sha256.Sum256(raw)
+			owners = append(owners, fmt.Sprintf("%x", sum[:16]))
+		}
+		route.ChannelParticipants = strings.Join(owners, ",")
+	}
+	if limited {
+		route.StateUpstream = ""
+		route.ChannelOnly = caller.ChannelID
+	}
+	return route, err
 }
 
 func (r *RouteResolver) resolveViaRouteReader(ctx context.Context, caller swarmbridge.Caller, benchID string) (swarmbridge.BenchRoute, error) {

@@ -1633,7 +1633,7 @@ describe("T803 — plugin.json manifest, pi-durable plugin registration, and CLI
       assert.equal(hc1, 0);
 
       // Healthcheck with ANVIL_SWARM_PORT alone (ANVIL_SWARM_SOCKET unset -> TCP-only parity)
-      const envPortOnly = { ...env };
+      const envPortOnly: NodeJS.ProcessEnv = { ...env };
       delete envPortOnly.ANVIL_SWARM_SOCKET;
       const hc2 = await new Promise<number>((resolve, reject) => {
         const hc = spawn(process.execPath, [pluginEntry, "--healthcheck"], {
@@ -1664,4 +1664,274 @@ describe("T803 — plugin.json manifest, pi-durable plugin registration, and CLI
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+it("persists channel limits and routes coordinator handoffs through local models and SSE", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "chat.sock");
+  const calls: Array<{ model: string; messages: Array<{ content: string }> }> = [];
+  const replies = ["@lead outline the project", "Start with a draft.", "Draft first.", "Still here."];
+  const open = () => createAnvilSwarmPlugin({
+    dbPath: join(dir, "chat.db"), socketPath, startStallMonitor: false,
+    chatFetch: async (url, init) => {
+      assert.equal(url, "http://127.0.0.1:8000/v1/chat/completions");
+      calls.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        choices: [{ message: { content: replies.shift() } }],
+        usage: { total_tokens: 50 },
+      });
+    },
+  });
+  let plugin = open();
+  const post = (route: string, payload: unknown) =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/" + route, {
+      headers: { ...defaultCallerHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  try {
+    await plugin.start();
+    const budget = { contextTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30 };
+    const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
+    assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);
+    assert.equal((await post("members", hire)).status, 201);
+    const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", defaultCallerHeaders());
+    try {
+      const message = { body: "Plan our release", request_id: "first" };
+      assert.equal((await post("board/posts", message)).status, 201);
+      await stream.waitFor((s) => s.includes("Draft first."));
+      assert.equal((await post("board/posts", message)).status, 200);
+      assert.deepEqual(calls.map((c) => c.model), ["llm.primary", "llm.secondary", "llm.primary"]);
+      assert.equal(calls[1].messages.length, 2);
+      assert.match(calls[2].messages.at(-1)!.content, /lead: @coordinator Start with a draft/);
+    } finally {
+      stream.close();
+    }
+    await plugin.stop();
+    plugin = open();
+    await plugin.start();
+    const lead = plugin.store.getMember("general", "lead")!;
+    assert.deepEqual(lead.budget, { ...lead.budget, ...budget });
+    assert.equal(lead.tokensUsed, 50);
+    assert.equal(plugin.store.getPosts("general").length, 4);
+    await post("board/posts", { body: "@coordinator remind me", request_id: "second" });
+    assert.ok(calls[3].messages.some((m) => m.content.includes("Plan our release")));
+    plugin.store.hireMember({ boardId: "general", name: "expired", roleId: "monitor", joinedAt: 1, budget: { lifetimeMinutes: 1 } });
+    await post("board/posts", { body: "@expired test", request_id: "third" });
+    assert.equal(calls.length, 4);
+    replies.push("Here is the draft.");
+    await post("board/posts", { body: "@lead draft our PRD", request_id: "interview" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(plugin.store.getPosts("general").at(-1)!.body, /ready to review the remaining PRD questions[?]/);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const truncated of [false, true]) {
+  it(truncated ? "holds the plan when one report hits its limit" : "waits for every delegated report, then produces exactly one plan", async () => {
+    const dir = makeTempDir();
+    const delayed = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const summaries: string[] = [];
+    let echoed = false;
+    const plugin = createAnvilSwarmPlugin({
+      dbPath: join(dir, "chat.db"), socketPath: join(dir, "chat.sock"), startStallMonitor: false,
+      chatFetch: async (_, init) => {
+        const { messages } = JSON.parse(String(init?.body));
+        const name = messages[0].content.match(/^You are @(\w+)/)[1];
+        const reply = (content: string, finish_reason = "stop") => Response.json({
+          choices: [{ message: { content }, finish_reason }], usage: { total_tokens: 30 },
+        });
+        if (name === "motion" && !echoed) {
+          echoed = true;
+          return reply("@motion storyboard, @lead write the PRD");
+        }
+        calls.push(name);
+        if (name === "motion") {
+          assert.match(messages.at(-1).content, /previous reply copied/);
+          await delayed.promise;
+          return reply("Storyboard with a dolly shot", truncated ? "length" : "stop");
+        }
+        if (name === "lead") return reply("@coordinator PRD for @motion");
+        if (calls.length === 1) return reply("@motion storyboard, @lead write the PRD");
+        summaries.push(messages.at(-1).content);
+        return reply("Combined plan from @lead and @motion");
+      },
+    });
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      await plugin.start();
+      const boardId = "general";
+      const { store } = plugin;
+      store.hireMember({ boardId, name: "lead", roleId: "prd-lead" });
+      store.hireMember({ boardId, name: "motion", roleId: "specialist" });
+      store.postMessage({ boardId, from: "alice", body: "@coordinator Plan a commercial with @lead and @motion" });
+      await flush();
+      assert.deepEqual(calls, ["coordinator", "lead", "motion"]);
+      assert.deepEqual(store.getPosts(boardId).map((p) => p.from), ["alice", "coordinator", "lead"]);
+      delayed.resolve();
+      await flush();
+      const posts = store.getPosts(boardId);
+      if (truncated) {
+        assert.equal(calls.length, 3);
+        assert.equal(posts.at(-1)?.kind, "system");
+        assert.match(posts.at(-1)!.body, /token limit/);
+      } else {
+        assert.deepEqual(calls, ["coordinator", "lead", "motion", "coordinator"]);
+        assert.deepEqual(posts.map((p) => p.from), ["alice", "coordinator", "lead", "motion", "coordinator"]);
+        assert.match(summaries[0], /Plan a commercial/);
+        assert.match(summaries[0], /PRD for @motion/);
+        assert.match(summaries[0], /Storyboard with a dolly shot/);
+      }
+    } finally {
+      delayed.resolve();
+      await plugin.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+it("keeps guest coordinators personal and routes shared work to the owner's coordinator", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "room.sock");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
+  const localReplies = ["@motion suggest a camera move", "Try a dolly.", "Dolly in."];
+  const open = () => createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "room.db"), startStallMonitor: false,
+    chatFetch: async () => Response.json({
+      choices: [{ message: { content: localReplies.shift() ?? "Ready." } }],
+      usage: { total_tokens: 30 },
+    }),
+  });
+  let plugin = open();
+  const post = (headers: ReturnType<typeof defaultCallerHeaders>, body: unknown, route = "members") =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/" + route, {
+      headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  try {
+    await plugin.start();
+    const limited = { ...guest, "X-Anvil-Channel-Only": "general" };
+    for (const suffix of ["", "/other"]) {
+      assert.equal((await sendUnixHttp(socketPath, "GET", "/api/v1/swarms"+suffix, { headers: limited })).status, 403);
+    }
+    const channel = await sendUnixHttp(socketPath, "GET", "/api/v1/swarms/general", { headers: limited });
+    assert.equal(channel.status,200);
+    assert.equal(JSON.parse(channel.body).agentChat,true);
+    assert.notEqual(JSON.parse(channel.body).viewerId,"bench");
+    for (const [caller, handle] of [[guest, "coord-bob"], [owner, "coordinator"], [guest, "coord-bob"]] as const) {
+      const result = await post(caller, { action: "join" });
+      assert.equal(result.status, 200);
+      assert.equal(JSON.parse(result.body).member.name, handle);
+    }
+    const hire = { action: "hire", name: "motion", roleId: "specialist", specialty: "3D animation" };
+    assert.equal((await post(guest, hire)).status, 201);
+    assert.equal((await post(owner, { action: "pause", name: "motion" })).status, 403);
+    assert.equal((await post(guest, { action: "archive", name: "coordinator" })).status, 403);
+    const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", owner);
+    try {
+      await post(guest, { body: "Plan the shot", request_id: "shared" }, "board/posts");
+      const data = await stream.waitFor((data) => data.includes("Dolly in."));
+      assert.match(data, /event: agent.activity\ndata: {"responders":\["motion"\]}/);
+      assert.deepEqual(plugin.store.getPosts("general").map((p) => p.from),
+        ["bob", "coordinator", "motion", "coordinator"]);
+      await post(guest, { body: "@coord-bob check in", request_id: "personal" }, "board/posts");
+      await stream.waitFor((data) => data.includes("Ready."));
+      assert.equal(plugin.store.getPosts("general").at(-1)?.from, "coord-bob");
+      await post(owner, { body: "@all status", request_id: "broadcast" }, "board/posts");
+      await stream.waitFor((data) => data.includes("id: 10\n"));
+      assert.deepEqual(plugin.store.getPosts("general").slice(7).map((p) => p.from).sort(),
+        ["coord-bob", "coordinator", "motion"]);
+    } finally {
+      stream.close();
+    }
+    await plugin.stop();
+    plugin = open();
+    await plugin.start();
+    const restored = plugin.store.getMember("general", "motion")!;
+    assert.equal(restored.owner?.username, "bob");
+    assert.equal(restored.roleTitle, "3D animation");
+    assert.equal((await post(owner, { action: "pause", name: "motion" })).status, 403);
+    assert.equal((await post(guest, { action: "pause", name: "motion" })).status, 200);
+    const roster = { ...owner, "X-Anvil-Channel-Participants": "bench," + restored.owner!.id };
+    assert.equal((await post(roster, { action: "join" })).status, 200);
+    assert.equal(plugin.store.getMember("general", "motion")?.archived, false);
+    assert.equal((await post({ ...owner, "X-Anvil-Channel-Participants": "bench" }, { action: "join" })).status, 200);
+    assert.deepEqual(plugin.store.listMembers("general", {includeArchived: false}).map(m => m.name), ["coordinator"]);
+    const rejoined = await post(guest, { action: "join" });
+    assert.equal(JSON.parse(rejoined.body).member.name, "coord-bob");
+    assert.equal(plugin.store.getMember("general", "coord-bob")?.archived, false);
+    assert.equal(plugin.store.getMember("general", "motion")?.archived, true);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("restricts project changes to the owner and keeps worker routes and limits channel-local", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "projects.sock");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const plugin = createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "projects.db"), startStallMonitor: false,
+    chatFetch: async () => { throw new Error("No inference for settings"); },
+    projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary", "anvil/llm.secondary"] },
+  });
+  const post = (body: object, headers = owner) =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/project", {
+      headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  try {
+    await plugin.start();
+    const settings = { action: "settings", workerModel: "anvil/llm.primary", parallelism: 1, contextTokens: 4096, lifetimeMinutes: 20 };
+    assert.equal((await post(settings, defaultCallerHeaders())).status, 403);
+    assert.equal((await post({ ...settings, parallelism: 0 })).status, 409);
+    assert.equal((await post({ ...settings, workerModel: "anvil/llm.unknown" })).status, 409);
+    const response = await post(settings);
+    assert.equal(response.status, 200);
+    assert.equal(JSON.parse(response.body).limits.contextTokens, 4096);
+    assert.equal((await post({ action: "start", source: 1 })).status, 409);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("lets the owner choose a parent without exposing other channel directories", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "folders.sock");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const guest = defaultCallerHeaders();
+  const plugin = createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "folders.db"), startStallMonitor: false,
+    chatFetch: async () => { throw new Error("No inference for folders"); },
+    projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"] },
+  });
+  const browse = (path: string, headers = owner) =>
+    sendUnixHttp(socketPath, "GET", "/api/v1/swarms?directory=" + encodeURIComponent(path), { headers });
+  const create = (body: object, headers = owner) =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms", {
+      headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  try {
+    await plugin.start();
+    const folder = { action: "mkdir", directory: "/", name: "Club projects" };
+    assert.equal((await browse("/", guest)).status, 403);
+    assert.equal((await create(folder, guest)).status, 403);
+    assert.equal((await create({ ...folder, name: ".." })).status, 409);
+    assert.equal((await create(folder)).status, 201);
+    const parentDirectory = "/Club projects";
+    symlinkSync(dir, join(dir, "workspaces", "link"));
+    assert.deepEqual(JSON.parse((await browse("/")).body).folders, ["Club projects"]);
+    assert.equal((await browse("/link")).status, 409);
+    assert.equal((await create({ id: "launch", parentDirectory: "/.." })).status, 409);
+    assert.equal(plugin.store.getBoardSummary("launch"), undefined);
+    assert.equal((await create({ id: "launch", parentDirectory })).status, 201);
+    assert.deepEqual(JSON.parse((await browse(parentDirectory)).body).folders, []);
+    assert.equal((await browse(parentDirectory + "/launch")).status, 409);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -282,9 +282,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function cloneBudget(budget: RoleBudget): RoleBudget {
   return {
+    ...budget,
     allowedProviders: [...budget.allowedProviders],
-    maxTokens: budget.maxTokens,
-    onLimit: budget.onLimit,
   };
 }
 
@@ -1131,6 +1130,8 @@ export class RoleInheritanceRegistry {
     });
 
     const effectiveBudget = assertRoleBudget({
+      ...resolved.role.budget,
+      ...input.budget,
       allowedProviders:
         input.budget?.allowedProviders !== undefined
           ? [...input.budget.allowedProviders]

@@ -11,44 +11,6 @@
   max-width: 100%;
 }
 
-/* Accessible Subtabs */
-.cap-subtabs {
-  display: flex;
-  align-items: stretch;
-  gap: 0;
-  background: var(--plate);
-  border-bottom: 1px solid var(--hair-strong);
-  padding: 0 16px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.cap-subtab {
-  min-height: var(--touch-min);
-  padding: 0 14px;
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  color: var(--muted);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.cap-subtab:hover {
-  background: var(--plate-alt);
-  color: var(--ink);
-}
-
-.cap-subtab.active {
-  color: var(--ink);
-  border-bottom-color: var(--mark-red);
-  font-weight: 700;
-}
-
 .cap-panel {
   display: flex;
   flex-direction: column;
@@ -128,7 +90,7 @@
 }
 
 .cap-model-search {
-  flex: 1 1 220px;
+  flex: 1 1 120px;
   min-width: 0;
 }
 
@@ -415,18 +377,6 @@
 }
 
 @media (max-width: 768px) {
-  .cap-subtabs {
-    padding: 0 8px;
-  }
-
-  .cap-subtab {
-    flex: 1 1 auto;
-    justify-content: center;
-    padding: 0 10px;
-    font-size: var(--text-xs);
-    min-height: var(--touch-min);
-  }
-
   .cap-kv-list {
     grid-template-columns: minmax(0, 1fr);
   }

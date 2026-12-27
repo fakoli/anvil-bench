@@ -231,12 +231,12 @@ describe("Capabilities workspace", () => {
     const onUpdateRouterKeyModels = vi.fn().mockResolvedValue(undefined);
     renderCapabilities({ onUpdateRouterKeyModels });
 
-    await screen.findByText(/Allowed \/v1\/models scope/i);
+    await screen.findByText(/Model access/i);
     const saveBtn = screen.getByRole("button", { name: /Save model scope/i });
 
     // Baseline is KEY_ALPHA: ["deepseek/v4.1", "qwen/qwen3-coder"] -> pristine
     expect(saveBtn).toHaveProperty("disabled", true);
-    expect(screen.getByText("Pristine")).toBeTruthy();
+    expect(screen.getByText("No changes")).toBeTruthy();
 
     // Search for "openai" -> only openai/gpt-5.4 matches
     const searchInput = screen.getByLabelText(/Search \/v1\/models/i);
@@ -256,7 +256,7 @@ describe("Capabilities workspace", () => {
     // Clear filtered removes ONLY openai/gpt-5.4 -> returns to pristine baseline!
     fireEvent.click(screen.getByRole("button", { name: /^Clear$/i }));
     expect(screen.getByText("2 of 4 selected")).toBeTruthy();
-    expect(screen.getByText("Pristine")).toBeTruthy();
+    expect(screen.getByText("No changes")).toBeTruthy();
     expect(saveBtn).toHaveProperty("disabled", true);
 
     // Select openai/gpt-5.4 again and save
@@ -276,7 +276,7 @@ describe("Capabilities workspace", () => {
 
     await waitFor(() => {
       expect(saveBtn).toHaveProperty("disabled", true);
-      expect(screen.getByText("Pristine")).toBeTruthy();
+      expect(screen.getByText("No changes")).toBeTruthy();
     });
   });
 
@@ -579,7 +579,7 @@ describe("Capabilities workspace", () => {
     );
 
     renderCapabilities({ onUpdateRouterKeyModels });
-    await screen.findByText(/Allowed \/v1\/models scope/i);
+    await screen.findByText(/Model access/i);
 
     // Toggle openai/gpt-5.4 and click Save
     const checkbox = screen.getByLabelText("openai/gpt-5.4") as HTMLInputElement;
@@ -627,7 +627,7 @@ describe("Capabilities workspace", () => {
         router_keys: [{ ...KEY_ALPHA, status: "revoked" }],
       })
     );
-    await screen.findByText(/Allowed \/v1\/models scope/i);
+    await screen.findByText(/Model access/i);
     expect(
       screen.queryByText(/Editing scope for "Workstation CLI"/i)
     ).toBeNull();
@@ -745,7 +745,7 @@ describe("Capabilities workspace", () => {
       });
     });
 
-    await screen.findByText(/Allowed \/v1\/models scope/i);
+    await screen.findByText(/Model access/i);
     const checkbox = screen.getByLabelText("openai/gpt-5.4") as HTMLInputElement;
     fireEvent.click(checkbox);
     fireEvent.click(screen.getByRole("button", { name: /Save model scope/i }));

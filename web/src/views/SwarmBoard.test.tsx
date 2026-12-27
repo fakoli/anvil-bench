@@ -1,3 +1,4 @@
+import { channelTimeline } from "./channelThreads";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -453,9 +454,7 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
     expect(screen.getByTestId("board-post-5")).toBeTruthy();
     expect(screen.queryByTestId("board-post-3")).toBeNull();
 
-    // Check zero-archived bots empty state inside disclosure
-    fireEvent.click(screen.getByRole("button", { name: /Archived agents \(0\)/i }));
-    expect(screen.getByTestId("archived-empty")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Archived agents/i })).toBeNull();
 
     // Clean abort on unmount
     expect(capturedSignal?.aborted).toBe(false);
@@ -598,7 +597,7 @@ describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, 
 
     // Append XSS payload and submit with Ctrl+Enter (first attempt fails 503)
     const xssPayload =
-      'Please review @verifier <script>window.__xss=1</script><img src=x onerror="alert(1)">';
+      '**Please review** @verifier <script>window.__xss=1</script><img src=x onerror="alert(1)">';
     fireEvent.change(textarea, {
       target: { value: xssPayload, selectionStart: xssPayload.length },
     });
@@ -623,6 +622,7 @@ describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, 
     // Verify XSS payload rendered as escaped text and @verifier highlighted as <mark>
     const posted = screen.getByTestId("board-post-5");
     expect(posted.querySelector("script")).toBeNull();
+    expect(posted.querySelector(".board-body strong")?.textContent).toBe("Please review");
     expect(posted.querySelector("img")).toBeNull();
     expect(posted.textContent).toContain("<script>window.__xss=1</script>");
     const marks = Array.from(posted.querySelectorAll("mark.board-mention")).map(
@@ -794,6 +794,14 @@ describe("SwarmBoard — Scoped per-bot pending state, Archive/Restore, Open tra
       within(screen.getByTestId("bot-card-impl-1")).getByText("anvil.state")
     ).toBeTruthy();
 
+    const card=screen.getByTestId("bot-card-impl-1");
+    fireEvent.click(within(card).getByRole("button",{name:"View profile of @impl-1"}));
+    const profile=screen.getByRole("dialog",{name:"Agent profile"});
+    expect(within(profile).getByText(/@impl-1 claim bench-web-mvp/)).toBeTruthy();
+    fireEvent.click(within(profile).getByText("Files"));
+    expect(within(profile).getByText("No recorded file changes for this agent.")).toBeTruthy();
+    fireEvent.click(within(profile).getByRole("button",{name:"Close profile"}));
+
     // Open transcript callback + postMessage bridge envelope
     fireEvent.click(
       screen.getByRole("button", { name: "Open transcript for @impl-1" })
@@ -844,8 +852,8 @@ describe("SwarmBoard — Scoped per-bot pending state, Archive/Restore, Open tra
       expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
     });
 
-    // + Hire role modal defaults to maxTokens 200000 and submits schema-valid hire
-    fireEvent.click(screen.getByRole("button", { name: "+ Hire role" }));
+    // + Add agent modal defaults to maxTokens 200000 and submits schema-valid hire
+    fireEvent.click(screen.getByRole("button", { name: "+ Add agent" }));
     const hireDialog = screen.getByTestId("hire-dialog");
     expect(hireDialog.hasAttribute("open")).toBe(true);
     const maxTokensInput = within(hireDialog).getByLabelText(
@@ -853,13 +861,13 @@ describe("SwarmBoard — Scoped per-bot pending state, Archive/Restore, Open tra
     ) as HTMLInputElement;
     expect(maxTokensInput.value).toBe("200000");
 
-    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+    fireEvent.change(within(hireDialog).getByLabelText("Agent handle"), {
       target: { value: "impl-2" },
     });
     fireEvent.change(within(hireDialog).getByLabelText("On token limit"), {
       target: { value: "fallback-local" },
     });
-    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Add agent" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-card-impl-2")).toBeTruthy();
@@ -1296,12 +1304,12 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
     });
 
     // F010: Hire modal rejects reserved handle "all" without calling /members
-    fireEvent.click(screen.getByRole("button", { name: "+ Hire role" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add agent" }));
     const hireDialog = screen.getByTestId("hire-dialog");
-    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+    fireEvent.change(within(hireDialog).getByLabelText("Agent handle"), {
       target: { value: "all" },
     });
-    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Add agent" }));
 
     expect(within(hireDialog).getByRole("alert").textContent).toMatch(/reserved/i);
     expect(mutations.filter((m) => m.action === "hire")).toHaveLength(0);
@@ -1668,22 +1676,22 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
       expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ Hire role" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add agent" }));
     const hireDialog = screen.getByTestId("hire-dialog");
 
     // Reserved handle "all" is rejected
-    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+    fireEvent.change(within(hireDialog).getByLabelText("Agent handle"), {
       target: { value: "all" },
     });
-    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Add agent" }));
     expect(within(hireDialog).getByRole("alert").textContent).toMatch(/reserved/i);
     expect(mutations).toHaveLength(0);
 
     // Store-supported handle "coordinator" succeeds
-    fireEvent.change(within(hireDialog).getByLabelText("Bot handle"), {
+    fireEvent.change(within(hireDialog).getByLabelText("Agent handle"), {
       target: { value: "coordinator" },
     });
-    fireEvent.click(within(hireDialog).getByRole("button", { name: "Hire bot" }));
+    fireEvent.click(within(hireDialog).getByRole("button", { name: "Add agent" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-card-coordinator")).toBeTruthy();
@@ -1751,7 +1759,7 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
       expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
     });
 
-    const editBtn = screen.getByRole("button", { name: "Edit budget for @impl-1" });
+    const editBtn = screen.getByRole("button", { name: "Agent settings for @impl-1" });
     fireEvent.click(editBtn);
 
     const dialog = screen.getByTestId("budget-dialog");
@@ -1764,9 +1772,9 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
       target: { value: "fallback-local" },
     });
     fireEvent.click(
-      within(dialog).getByRole("checkbox", { name: /Force resume bot/i })
+      within(dialog).getByRole("checkbox", { name: /Resume agent/i })
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save budget" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-tokens-impl-1").textContent).toContain(
@@ -1976,7 +1984,7 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
       expect(sseCalls.length).toBeGreaterThanOrEqual(2);
       expect(screen.getByText("Updated goal via board.updated")).toBeTruthy();
       expect(screen.getByTestId("board-post-5")).toBeTruthy();
-      expect(screen.getByText("3 / 6 active")).toBeTruthy();
+      expect(screen.getByText("3 / 6 agents")).toBeTruthy();
     });
 
     // Reconnect MUST have Last-Event-ID: 103 while ?since= stays anchored to BoardPost.seq 5 (NOT 103!)
@@ -2188,7 +2196,7 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
     );
 
     await waitFor(() => {
-      expect(screen.getByText("3 / 8 active")).toBeTruthy();
+      expect(screen.getByText("3 / 8 agents")).toBeTruthy();
       expect(sseCalls.length).toBeGreaterThanOrEqual(2);
     });
 
@@ -2200,15 +2208,15 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
     expect(screen.getByTestId("metered-warning-impl-1")).toBeTruthy();
 
     // F003: Edit budget with force resume when update_budget returns { ok: true } without member
-    fireEvent.click(screen.getByRole("button", { name: "Edit budget for @impl-1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Agent settings for @impl-1" }));
     const dialog = screen.getByTestId("budget-dialog");
     fireEvent.change(within(dialog).getByLabelText("Max tokens"), {
       target: { value: "250000" },
     });
     fireEvent.click(
-      within(dialog).getByRole("checkbox", { name: /Force resume bot/i })
+      within(dialog).getByRole("checkbox", { name: /Resume agent/i })
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save budget" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save settings" }));
 
     await waitFor(() => {
       expect(mutations).toHaveLength(2);
@@ -2357,7 +2365,7 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
 
     // Escape closes Edit budget dialog and restores focus to trigger
     const editBudgetBtn = screen.getByRole("button", {
-      name: "Edit budget for @impl-1",
+      name: "Agent settings for @impl-1",
     });
     fireEvent.click(editBudgetBtn);
     const budgetDialog = screen.getByTestId("budget-dialog");
@@ -2398,4 +2406,91 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
     );
     expect(marks).toEqual(["@verifier", "@impl-1"]);
   });
+});
+
+it("groups specialists under their owner and sends a single broadcast with Enter", async () => {
+  const [lead] = makeSampleMembers();
+  const coordinator = { ...lead, name: "coordinator", roleId: "coordinator", roleTitle: "Coordinator" };
+  const artist = { ...lead, name: "motion", roleId: "specialist", roleTitle: "3D animation",
+    owner: { id: "guest", username: "bob" } };
+  const posted = vi.fn((body: Record<string, unknown>) => Response.json({ seq: 1, from: "alice", ...body }));
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ viewerId: "bench", agentChat: true,
+      swarms: [{ id: "design", members: [coordinator, artist], posts: [] }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+    onPostMessage: posted,
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const card = await screen.findByTestId("bot-card-motion");
+  expect(card.closest(".member-group")?.textContent).toContain("@bob");
+  expect(card.querySelector("details")?.open).toBe(false);
+  expect(within(card).queryByRole("button", { name: /Agent settings/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Agent settings for @coordinator" })).toBeTruthy();
+  const input = screen.getByLabelText("Board message") as HTMLTextAreaElement;
+  fireEvent.click(screen.getByRole("button", { name: "All agents" }));
+  expect(input.value).toBe("@all ");
+  fireEvent.change(input, { target: { value: "@all progress?" } });
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(posted).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(posted).toHaveBeenCalledTimes(1));
+  expect(posted.mock.calls[0][0].body).toBe("@all progress?");
+});
+
+it("opens a channel invitation without listing the other bench's channels or state", async () => {
+  const requests: string[] = [];
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.includes("/members?")) return Response.json({ member: makeSampleMembers()[0] });
+    if (url.includes("/board/events")) return new Response(createSseStream().stream, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+    if (url.includes("/swarms/design?bench_id=sb-alice"))
+      return Response.json({id: "design", agentChat:true, viewerId:"guest", goal:"Design a new map", members:[],posts:[]});
+    if (url.includes("/swarms?bench_id=sb-bob"))
+      return Response.json({swarms:[{id:"general",members:[],posts:[]}],agentChat:true,viewerId:"bench"});
+    return Response.json({});
+  };
+  const api = new AnvilApiClient({ fetchImpl });
+  api.setCsrfToken("csrf1.valid.sig");
+  const context: WorkspaceSlotContext = {
+    api,session:null,bench:null,activeBenchId:"sb-bob",theme:"light",
+    benches:{owned:[{sandbox_id:"sb-bob",owner_principal:"bob",owner_username:"bob",track:"guest",relationship:"owner",switch_path:"/",status:"running"}],
+      invited:[],invites:[],channel_invites:[{invite_id:"one",sandbox_id:"sb-alice",owner_username:"alice",recipient:"bob",channel_id:"design",expires_at:"2099-01-01T00:00:00Z"}]},
+    navigate:vi.fn(),selectBench:vi.fn(async()=>true),refreshBench:vi.fn(async()=>{}),notify:vi.fn(),
+  };
+  render(<SwarmBoard context={context} fetchImpl={fetchImpl}/>);
+  await screen.findByText("#general");
+  fireEvent.click(screen.getByRole("button",{name:"Invite"}));
+  expect(screen.getByLabelText("Registered username")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("dialog",{name:"Invite to channel"})).getByText("Close"));
+  const switcher = screen.getByLabelText("Switch bench or shared channel");
+  fireEvent.change(switcher, {target:{value:"channel:one"}});
+  await screen.findByText("#design");
+  await waitFor(()=>expect(requests.some(url=>url.includes("/design/board/events?bench_id=sb-alice"))).toBe(true));
+  expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/design"))).toBe(true);
+  expect(screen.queryByRole("button",{name:"Invite"})).toBeNull();
+  fireEvent.change(switcher, {target:{value:"bench:sb-bob"}});
+  await screen.findByText("#general");
+});
+
+it("threads both reports and worker progress without swallowing direct answers", () => {
+  const members = new Map(makeSampleMembers().map(member => [member.name, member]));
+  const post = (seq: number, from: string, requestId: string): BoardPost =>
+    ({ ...makeSamplePosts()[0], seq, from, requestId, body: String(seq) });
+  const posts = [
+    post(2, "coordinator", "chat:1:coordinator:assignment"),
+    post(3, "prd-lead", "chat:2:prd-lead:report"),
+    post(4, "prd-lead", "chat:1:prd-lead:direct"),
+    post(5, "impl-1", "chat:2:impl-1:report"),
+    post(6, "coordinator", "chat:5:coordinator:answer"),
+    post(7, "coordinator", "chat:6:coordinator:run:abc"),
+    post(8, "system", "chat:7:T001:progress:def"),
+    post(9, "coordinator", "chat:7:coordinator:outcome"),
+  ];
+  const timeline = channelTimeline(posts, members);
+  expect(timeline.map(item => item.seq)).toEqual([4, 6, 9]);
+  expect(timeline[1].thread?.map(item => item.seq)).toEqual([2, 3, 5]);
+  expect(timeline[2].thread?.map(item => item.seq)).toEqual([7, 8]);
 });

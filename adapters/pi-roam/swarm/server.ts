@@ -120,6 +120,8 @@ export interface PostMessageInput {
 }
 
 export interface HireMemberInput {
+  owner?: SwarmMember["owner"];
+  specialty?: string;
   boardId: string;
   name: string;
   roleId: string;
@@ -182,6 +184,7 @@ export interface RestoreMemberInput extends MemberTargetInput {
 
 export interface UpdateMemberBudgetInput extends MemberTargetInput {
   budget: Partial<RoleBudget>;
+  projectRole?: string;
   meteredOptIn?: boolean;
   at?: number;
 }
@@ -285,9 +288,8 @@ function createNullRecord<T>(): Record<string, T> {
 
 function cloneBudget(budget: RoleBudget): RoleBudget {
   return {
+    ...budget,
     allowedProviders: [...budget.allowedProviders],
-    maxTokens: budget.maxTokens,
-    onLimit: budget.onLimit,
   };
 }
 
@@ -323,6 +325,7 @@ function clonePolicy(policy: ResolvedPolicyConfig): ResolvedPolicyConfig {
 function cloneMember(member: SwarmMember): SwarmMember {
   return {
     name: member.name,
+    ...(member.owner && { owner: { ...member.owner } }),
     roleId: member.roleId,
     roleTitle: member.roleTitle,
     roleSource: member.roleSource,
@@ -444,6 +447,9 @@ function buildHirePayloadKey(input: HireMemberInput): string {
                     : input.roleSpec.budget.allowedProviders,
                   maxTokens: input.roleSpec.budget.maxTokens,
                   onLimit: input.roleSpec.budget.onLimit,
+                  contextTokens: input.roleSpec.budget.contextTokens,
+                  memoryMessages: input.roleSpec.budget.memoryMessages,
+                  lifetimeMinutes: input.roleSpec.budget.lifetimeMinutes,
                 }
               : input.roleSpec.budget,
           wakeOn: Array.isArray(input.roleSpec.wakeOn)
@@ -464,11 +470,16 @@ function buildHirePayloadKey(input: HireMemberInput): string {
           maxTokens: input.budget.maxTokens ?? null,
           hasOnLimit: input.budget.onLimit !== undefined,
           onLimit: input.budget.onLimit ?? null,
+          contextTokens: input.budget.contextTokens,
+          memoryMessages: input.budget.memoryMessages,
+          lifetimeMinutes: input.budget.lifetimeMinutes,
         }
       : null;
 
   return JSON.stringify({
     name: input.name,
+    ownerId: input.owner?.id,
+    specialty: input.specialty,
     roleId: input.roleId,
     roleSpec: canonicalRoleSpec,
     conversation: input.conversation ?? null,
@@ -1136,6 +1147,8 @@ export class SwarmStore {
     }
 
     const budget: RoleBudget = assertRoleBudget({
+      ...role.budget,
+      ...input.budget,
       allowedProviders:
         input.budget?.allowedProviders !== undefined
           ? [...input.budget.allowedProviders]
@@ -1161,7 +1174,8 @@ export class SwarmStore {
     const member: SwarmMember = assertSwarmMember({
       name: input.name,
       roleId: role.roleId,
-      roleTitle: role.title,
+      ...(input.owner && { owner: { ...input.owner } }),
+      roleTitle: input.specialty ?? role.title,
       roleSource: role.source,
       conversation: input.conversation ?? null,
       workspaceMode: input.workspaceMode ?? role.workspaceMode,
@@ -1302,6 +1316,8 @@ export class SwarmStore {
   updateMemberBudget(input: UpdateMemberBudgetInput): SwarmMember {
     const { entry, member } = this.#requireMember(input.boardId, input.memberName);
     const nextBudget = assertRoleBudget({
+      ...member.budget,
+      ...input.budget,
       allowedProviders:
         input.budget.allowedProviders !== undefined
           ? [...input.budget.allowedProviders]
@@ -1325,6 +1341,7 @@ export class SwarmStore {
     const stagedMember: SwarmMember = {
       ...cloneMember(member),
       budget: nextBudget,
+      ...(input.projectRole && member.conversation?.startsWith("project:") && { roleTitle: "Dynamic · " + input.projectRole }),
     };
     const staged = this.#stageBudgetGuardrail(entry, stagedMember, input.at);
 
@@ -1467,6 +1484,7 @@ export class SwarmStore {
     staged: StagedBudgetResult,
   ): void {
     member.budget = cloneBudget(staged.member.budget);
+    member.roleTitle = staged.member.roleTitle;
     member.tokensUsed = staged.member.tokensUsed;
     member.paused = staged.member.paused;
     member.fallbackActive = staged.member.fallbackActive;

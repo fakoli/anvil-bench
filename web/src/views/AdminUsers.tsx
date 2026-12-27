@@ -1,3 +1,4 @@
+import { Icon, RefreshButton } from "../components/Icon";
 import {
   Fragment,
   useCallback,
@@ -1002,23 +1003,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
   return (
     <section className="admin-view" aria-label="Users and Grants">
       <div className="ws-head">
-        <div>
-          <h1>Users &amp; Grants</h1>
-          <p>
-            Create accounts, manage service grants, disable access, or remove
-            retired tenants.
-          </p>
-        </div>
+        <h1>Users &amp; Grants</h1>
         <div className="ws-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void loadUsers()}
-            disabled={loading}
-            aria-busy={loading}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={loadUsers} />
           <button
             type="button"
             className="btn btn-primary"
@@ -1239,7 +1226,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                               }
                               onClick={() => toggleDrawer(user)}
                             >
-                              {isExpanded ? "Close" : "Edit"}
+                              <Icon name={isExpanded ? "close" : "edit"} /> {isExpanded ? "Close" : "Edit"}
                             </button>
                           </div>
                         </td>

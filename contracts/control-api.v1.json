@@ -10,9 +10,11 @@
     { "method": "POST", "path": "/me/signout", "scope": "member", "csrf": true, "description": "Expire CSRF cookie, record sign-out audit event, and return optional logout URL." },
     { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User or authorized collaborator bench state (supports ?bench_id= or verified __Host-roam-target), storage/inodes, runtime toolchains, and capability flags." },
     { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream (supports ?bench_id= or verified __Host-roam-target)." },
-    { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches for the switcher hub." },
-    { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create an expiring single-origin invite link." },
-    { "method": "DELETE", "path": "/me/invites/{invite_id}", "scope": "member", "csrf": true, "description": "Revoke an existing single-origin invite link." },
+    { "method": "DELETE", "path": "/me/benches/collaborators/{principal}", "scope": "member", "csrf": true, "description": "Remove full access to the caller’s own guest bench. Separate channel grants stay in effect." },
+    { "method": "POST", "path": "/me/benches/join", "scope": "member", "csrf": true, "description": "Accept a full bench invitation by posting its join_path after confirmation. Returns sandbox_id. Expiry and revocation govern new redemptions." },
+    { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches, an optional collaborators map from principal to username for the owner, plus separate channel_invites for the chat switcher. Channel access requires explicit bench_id and the exact channel." },
+    { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create a bench invite link, or grant one channel to an existing username using channel_id and recipient. The latter returns a ChannelInvite with no join link." },
+    { "method": "DELETE", "path": "/me/invites/{invite_id}", "scope": "member", "csrf": true, "description": "Revoke a bench link or named channel grant. Channel streams recheck access every three seconds." },
     { "method": "GET", "path": "/me/capabilities", "scope": "member", "description": "Personal memory enrollment, scoped router keys, and device-login status." },
     { "method": "POST", "path": "/me/capabilities/router-keys", "scope": "member", "csrf": true, "description": "Create a new scoped router API key and return its one-time plaintext value." },
     { "method": "PATCH", "path": "/me/capabilities/router-keys/{key_id}", "scope": "member", "csrf": true, "description": "Update allowed_models for an active scoped router API key." },
@@ -21,10 +23,13 @@
     { "method": "PUT", "path": "/me/capabilities/memory", "scope": "member", "csrf": true, "description": "Save personal memory profile notes." },
     { "method": "GET", "path": "/me/state/prds", "scope": "member", "description": "List Anvil State RS PRDs, revisions, and open decisions in the target bench (supports ?bench_id= or verified __Host-roam-target)." },
     { "method": "GET", "path": "/me/state/tasks", "scope": "member", "description": "List task waves, holders, dependencies, and status counts for a PRD in the target bench." },
-    { "method": "GET", "path": "/me/swarms", "scope": "member", "description": "List persistent bot swarm boards in the target bench." },
-    { "method": "GET", "path": "/me/swarms/{swarm_id}/board/events", "scope": "member", "transport": "sse", "description": "Stream Agent Message Board posts, @mentions, member state, and budgets." },
+    { "method": "GET", "path": "/me/swarms", "scope": "member", "description": "List persistent bot swarm boards in the target bench. With channel projects, the owner can pass ?directory=/ or another workspace-relative path to get {directory, folders} instead. Excludes channel roots and links." },
+    { "method": "POST", "path": "/me/swarms", "scope": "member", "csrf": true, "description": "Create a channel with id, goal and optional parentDirectory (or legacy folder). To create just a parent folder send action=mkdir, directory and name. Returns 201 with directory and folders. Agent chat requires the bench owner and initializes the shared coordinator." },
+    { "method": "GET", "path": "/me/swarms/{swarm_id}/board/events", "scope": "member", "transport": "sse", "description": "Stream Agent Message Board posts, @mentions, member state, budgets and non-replayed agent.activity events containing the current responders array. project.changed invalidates the open channel project panel." },
     { "method": "POST", "path": "/me/swarms/{swarm_id}/board/posts", "scope": "member", "csrf": true, "description": "Post an idempotent message onto the Agent Message Board." },
-    { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Hire, pause, resume, archive, restore, update, or update budget caps for a persistent bot." },
+    { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Join a channel or add and manage a persistent agent. Agent ownership comes from the verified caller. The join action returns ChannelJoinResponse." },
+    { "method": "GET", "path": "/me/swarms/{swarm_id}/project", "scope": "member", "description": "Channel workspace, availableWorkers (free or reusable slots), files and project list. A file query with a 16-hex ID returns name, type, size, digest and base64 data. New plans expose author, questions, decisions, branch, base, draftPath and mode. Tasks may include fileIds, branch and a local diff. Each plan carries its own scoring options, revision, tasks, attempts and Anvil scores. score.points maps complexity levels 1–5 to Fibonacci points 2, 3, 5, 8, 13. scoring.scale is fibonacci. Split revisions include replacements with the original id, title, points and child IDs in children. Task sessions expose the brief, result, worker, relative changedFiles and commit when recorded." },
+    { "method": "POST", "path": "/me/swarms/{swarm_id}/project", "scope": "member", "csrf": true, "description": "Channel owner only. Assign a managed folder before the first draft or upload, edit a draft task, upload channel files, draft from a coordinator or PRD Lead reply, save answers as a new draft, select a worker mode, approve a specific revision without open questions, configure scoring, score, split into a draft requiring fresh owner approval, start the reviewed revision, pause or configure workers. See ChannelProjectAction." },
     { "method": "GET", "path": "/me/swarms/{swarm_id}/replay", "scope": "member", "description": "Export deterministic board.jsonl and members.json replay snapshot." },
     { "method": "GET", "path": "/admin/users", "scope": "admin", "description": "List users, opaque principals, and bench grants." },
     { "method": "POST", "path": "/admin/users", "scope": "admin", "csrf": true, "description": "Create a user account, assign initial grants, and request password setup." },
@@ -156,6 +161,23 @@
         "uses": { "type": "integer", "minimum": 0 }
       }
     },
+    "ChannelInvite": {
+      "type": "object",
+      "required": ["invite_id", "sandbox_id", "channel_id", "recipient", "created_at", "expires_at"],
+      "properties": {
+        "invite_id": { "type": "string", "pattern": "^channel-[0-9a-f]+$" },
+        "sandbox_id": { "type": "string" },
+        "channel_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "recipient": { "type": "string" },
+        "owner_username": { "type": "string" },
+        "outgoing": { "type": "boolean", "default": false },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "join_path": { "const": "" },
+        "max_uses": { "const": 0 },
+        "uses": { "const": 0 }
+      }
+    },
     "BenchesResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -164,13 +186,19 @@
         "active_sandbox_id": { "type": "string", "maxLength": 48 },
         "owned": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },
         "invited": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },
+        "collaborators": { "type": "object", "description": "Full bench collaborators visible to the owner, keyed by principal.", "additionalProperties": { "type": "string" } },
+        "channel_invites": { "type": "array", "items": { "$ref": "#/$defs/ChannelInvite" } },
         "invites": { "type": "array", "items": { "$ref": "#/$defs/InviteRecord" } }
       }
     },
     "CreateInviteRequest": {
       "type": "object",
       "additionalProperties": false,
+      "dependentRequired": { "recipient": ["channel_id"], "channel_id": ["recipient"] },
+      "not": { "required": ["channel_id", "max_uses"] },
       "properties": {
+        "channel_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "recipient": { "type": "string", "minLength": 1, "maxLength": 64 },
         "label": { "type": "string", "maxLength": 120 },
         "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
         "max_uses": { "type": "integer", "minimum": 1, "maximum": 100 }
@@ -290,11 +318,53 @@
       "type": "object",
       "required": ["swarms"],
       "properties": {
+        "agentChat": { "type": "boolean", "default": false },
+        "channelProjects": { "type": "boolean", "default": false },
+        "viewerId": { "type": "string", "description": "Bench-scoped caller ID used to display agent controls. The bench owner is identified as bench." },
         "swarms": {
           "type": "array",
           "items": { "type": "object" }
         }
       }
+    },
+    "ChannelProjectAction": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": { "enum": ["draft", "answer", "edit-task", "mode", "upload", "directory", "approve", "start", "pause", "settings", "scoring", "score", "split"] },
+        "source": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "task": { "type": "string", "pattern": "^T[0-9]{3}$" },
+        "instruction": { "type": "string", "minLength": 1, "maxLength": 2400 },
+        "acceptance": { "type": "string", "minLength": 1, "maxLength": 420 },
+        "parentDirectory": { "type": "string", "maxLength": 1024, "pattern": "^/(?:[A-Za-z0-9][A-Za-z0-9._ -]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._ -]{0,63})*)?$", "description": "Virtual path under the bench workspace. No trailing spaces in components. The channel id becomes the leaf directory." },
+        "folder": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+        "mode": { "enum": ["isolated", "shared"], "default": "isolated" },
+        "answers": { "type": "array", "minItems": 1, "maxItems": 6, "items": { "type": "string", "minLength": 1, "maxLength": 320 } },
+        "name": { "type": "string", "maxLength": 96 },
+        "data": { "type": "string", "contentEncoding": "base64", "description": "PNG or JPEG up to 320 KiB, UTF-8 .txt or .md up to 4 KiB. Up to 64 immutable files per channel." },
+        "workerModel": { "type": "string", "pattern": "^anvil/llm[.][a-z0-9._-]+$" },
+        "parallelism": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "contextTokens": { "type": "integer", "minimum": 2048, "maximum": 65536 },
+        "lifetimeMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "idleMinutes": { "type": "integer", "minimum": 1, "maximum": 60, "default": 5 },
+        "autoScore": { "type": "boolean", "default": true },
+        "autoSplit": { "type": "boolean", "default": true },
+        "splitAbove": { "type": "integer", "enum": [3, 5, 8], "default": 5, "description": "Split only tasks with Fibonacci points strictly above this threshold. The default splits 8 and 13." }
+      },
+      "oneOf": [
+        { "properties": { "action": { "const": "directory" } }, "oneOf": [{ "required": ["folder"] }, { "required": ["parentDirectory"] }] },
+        { "properties": { "action": { "const": "upload" } }, "required": ["name", "data"] },
+        { "properties": { "action": { "const": "mode" } }, "required": ["source", "digest", "mode"] },
+        { "properties": { "action": { "const": "edit-task" } }, "required": ["source", "digest", "revision", "task", "instruction", "acceptance"] },
+        { "properties": { "action": { "const": "answer" } }, "required": ["source", "digest", "revision", "answers"] },
+        { "properties": { "action": { "const": "draft" } }, "required": ["source"] },
+        { "properties": { "action": { "enum": ["approve", "start"] } }, "required": ["source", "digest", "revision"] },
+        { "properties": { "action": { "enum": ["pause", "score", "split"] } }, "required": ["source", "digest"] },
+        { "properties": { "action": { "const": "scoring" } }, "required": ["source", "digest", "autoScore", "autoSplit", "splitAbove"] },
+        { "properties": { "action": { "const": "settings" } }, "required": ["workerModel", "parallelism", "contextTokens", "lifetimeMinutes"] }
+      ]
     },
     "SwarmReplayResponse": {
       "type": "object",
@@ -327,10 +397,21 @@
       "properties": {
         "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
         "allowed_providers": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "contextTokens": { "type": "integer", "minimum": 1024, "maximum": 131072, "default": 8192 },
+        "memoryMessages": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
+        "lifetimeMinutes": { "type": "integer", "minimum": 0, "maximum": 525600, "default": 0, "description": "Minutes from joining. Zero means no expiry." },
         "maxTokens": { "type": "integer", "minimum": 0 },
         "max_tokens": { "type": "integer", "minimum": 0 },
         "onLimit": { "enum": ["pause", "fallback-local"] },
         "on_limit": { "enum": ["pause", "fallback-local"] }
+      }
+    },
+    "ChannelJoinResponse": {
+      "type": "object",
+      "required": ["member", "members"],
+      "properties": {
+        "member": { "$ref": "swarm-board.v1.json#/$defs/SwarmMember" },
+        "members": { "type": "array", "description": "Channel roster after archiving agents whose owners lost access. Includes archived history.", "items": { "$ref": "swarm-board.v1.json#/$defs/SwarmMember" } }
       }
     },
     "MutateSwarmMemberRequest": {
@@ -338,10 +419,11 @@
       "additionalProperties": false,
       "required": ["action"],
       "properties": {
-        "action": { "enum": ["hire", "pause", "resume", "archive", "restore", "set_model", "update", "update_budget"] },
+        "action": { "enum": ["join", "hire", "pause", "resume", "archive", "restore", "set_model", "update", "update_budget"] },
         "name": { "type": "string", "minLength": 1, "maxLength": 32 },
         "member": { "type": "string", "minLength": 1, "maxLength": 32 },
         "memberName": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "specialty": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Short domain label for the specialist role." },
         "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
         "role_id": { "type": "string", "minLength": 1, "maxLength": 48 },
         "workspaceMode": { "enum": ["inherit", "branch", "share"] },

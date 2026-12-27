@@ -1,3 +1,4 @@
+import { Icon } from "../components/Icon";
 import {
   useCallback,
   useEffect,
@@ -1231,88 +1232,67 @@ export function ActiveBench({
         className="title-block ab-title-block"
         aria-label="Active Bench title block"
       >
-        <div className="tb-cell">
-          <span className="tb-k">Bench / Owner</span>
-          <span className="tb-v" data-testid="tb-bench-owner">
-            <span>{activeBenchOwner}</span>
-            {bench?.sandbox_id && (
-              <span className="mono-muted">{bench.sandbox_id}</span>
-            )}
-          </span>
+        <div className="ab-heading">
+          <div className="ab-session" data-testid="tb-viewport-state">
+            <h1 data-testid={activeContext?.title ? "tb-active-context" : undefined}>
+              {activeContext?.title || "Active Bench"}
+            </h1>
+            <span className={viewportStampClass}>{viewportStateLabel}</span>
+          </div>
+          <div className="ab-metadata">
+            <span data-testid="tb-bench-owner">
+              {activeBenchOwner} {bench?.sandbox_id}
+            </span>
+            <span data-testid="tb-runtime-adapter">
+              {runtimeDisplayName} {runtimeVersion}
+            </span>
+          </div>
         </div>
 
-        <div className="tb-cell">
-          <span className="tb-k">Runtime Adapter</span>
-          <span className="tb-v" data-testid="tb-runtime-adapter">
-            <span>{runtimeDisplayName}</span>
-            {runtimeVersion && (
-              <span className="mono-muted tabular">{runtimeVersion}</span>
-            )}
-          </span>
+        <div className="ab-pulse-wrap">
+          <svg
+            className="ab-pulse-svg"
+            viewBox="0 0 64 22"
+            role="img"
+            data-testid="activity-pulse-svg"
+            data-pulse-events={pulseEventCount}
+            aria-label={`Activity pulse: ${viewportStateLabel} (${pulseEventCount} live events)`}
+          >
+            <line
+              className="ab-pulse-track"
+              x1="0"
+              y1="11"
+              x2="64"
+              y2="11"
+            />
+            <polyline
+              className={`ab-pulse-line ${pulseTone}`}
+              points={pulsePolylinePoints}
+            />
+          </svg>
+          <span>{pulseEventCount} {pulseEventCount === 1 ? "event" : "events"}</span>
         </div>
 
-        <div className="tb-cell">
-          <span className="tb-k">Linked PRD</span>
-          <span className="tb-v" data-testid="tb-linked-prd">
-            <span className="tb-v-mono">{linkedPrd ?? "None"}</span>
+        <div className="ab-tools">
+          <div data-testid="tb-linked-prd" className="ab-project">
             {effectiveCapabilities.native_swarm_board ? (
               <button
                 type="button"
-                className="ab-link-btn"
+                className="btn"
+                title={linkedPrd ? `Open ${linkedPrd} in State & Swarm` : "Open State & Swarm"}
                 onClick={() => navigate("swarm")}
               >
-                Swarm
+                <Icon name="swarm" />
+                <span>{linkedPrd ?? "No PRD"}</span>
+                <Icon name="arrow" />
               </button>
             ) : (
-              <span
-                className="mono-muted"
-                data-testid="cap-notice-swarm-board"
-              >
-                Swarm unavailable
-              </span>
+              <>
+                {linkedPrd ?? "None"}
+                <span className="muted" data-testid="cap-notice-swarm-board"> · Swarm unavailable</span>
+              </>
             )}
-          </span>
-        </div>
-
-        <div className="tb-cell">
-          <span className="tb-k">Viewport State</span>
-          <span className="tb-v" data-testid="tb-viewport-state">
-            <span className={viewportStampClass}>{viewportStateLabel}</span>
-            {activeContext?.title && (
-              <span className="mono-muted" data-testid="tb-active-context">
-                {activeContext.title}
-              </span>
-            )}
-          </span>
-        </div>
-
-        <div className="tb-cell ab-pulse-cell">
-          <div className="ab-pulse-wrap">
-            <div>
-              <span className="tb-k">Activity Pulse</span>
-              <svg
-                className="ab-pulse-svg"
-                viewBox="0 0 64 22"
-                role="img"
-                data-testid="activity-pulse-svg"
-                data-pulse-events={pulseEventCount}
-                aria-label={`Activity pulse: ${viewportStateLabel} (${pulseEventCount} live events)`}
-              >
-                <line
-                  className="ab-pulse-track"
-                  x1="0"
-                  y1="11"
-                  x2="64"
-                  y2="11"
-                />
-                <polyline
-                  className={`ab-pulse-line ${pulseTone}`}
-                  points={pulsePolylinePoints}
-                />
-              </svg>
-            </div>
           </div>
-
           <button
             ref={drawerToggleRef}
             type="button"
@@ -1321,7 +1301,8 @@ export function ActiveBench({
             aria-controls="active-bench-drawer"
             onClick={() => setDrawerOpen((prev) => !prev)}
           >
-            {drawerOpen ? "Hide Drawer" : "State & Swarm"}
+            <Icon name="drawer" />
+            {drawerOpen ? "Hide panel" : "State & Swarm"}
           </button>
         </div>
       </header>
@@ -1663,7 +1644,7 @@ export function ActiveBench({
                     drawerToggleRef.current?.focus();
                   }}
                 >
-                  Close
+                  <Icon name="close" />
                 </button>
               </div>
               <div className="ab-drawer-body">

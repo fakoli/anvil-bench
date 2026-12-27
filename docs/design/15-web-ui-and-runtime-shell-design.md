@@ -10,7 +10,7 @@ The canonical visual language (**Vellum Drafting** daylight + paired **Blueprint
 flowchart TB
     subgraph Shell["Anvil Bench Operate Shell (https://bench.example.test — web/dist/ via Go embed.FS)"]
         TopBar["48px Prussian Top Bar: Bench Switcher (Cmd+K) · Share · Theme · Identity"]
-        Rail["Collapsible Rail (224px / 56px / mobile bottom tabs): 5 Workspaces"]
+        Rail["Collapsible Rail (240px / 56px / mobile bottom tabs): 5 Workspaces"]
         Main["Active Workspace (Active Bench · State & Swarm · Benches · Capabilities · Operator)"]
         TopBar --- Main
         Rail --- Main
@@ -72,7 +72,7 @@ Both sides validate `event.origin` strictly against the configured deployment or
 | Shell → Runtime | `anvil:open-conversation` | `{ "conversationKey": "<key>" }` | Jumps directly to a persistent bot's transcript when clicking **Transcript** on a roster card. |
 | Shell → Runtime | `anvil:focus-worktree` | `{ "path": "<rel-path>", "branch": "<ref>" }` | Opens the active git worktree context linked to an `anvil-rs` task. |
 | Runtime → Shell | `runtime:ready` | `{ "adapter": "<id>", "version": "<ver>", "capabilities": { ... } }` | Confirms handshake and lets the shell send initial theme state. |
-| Runtime → Shell | `runtime:active-context` | `{ "title": "<str>", "conversationKey": "<key>" }` | Updates the Architectural Title-Block Strip without polling. |
+| Runtime → Shell | `runtime:active-context` | `{ "title": "<str>", "conversationKey": "<key>" }` | Updates the compact runtime header without polling. |
 | Runtime → Shell | `runtime:connection` | `{ "state": "connected" \| "reconnecting" \| "offline" }` | Drives the top-bar connection status indicator. |
 
 ### 3. Zero-Fork Pi Roam `1.11.0` Plugin (`anvil.bench-shell`)
@@ -97,22 +97,22 @@ Any future persistent-agent runtime (such as Hermes) plugs straight into the unc
 
 ## Persistent Outer Chrome
 
-- **Top Bar (`48px` sticky Prussian frame `#0e1b2a`):**
-  - Brand mark (`AB Anvil Bench`) and desktop rail collapse toggle (`224px` ↔ `56px`).
+- **Top Bar (`56px` sticky Prussian frame `#0e1b2a`):**
+  - Brand mark (`Anvil Bench`) and desktop rail collapse toggle (`240px` ↔ `56px`).
   - **Active Bench Switcher (`⌘K`):** Displays active owner, live status dot, and runtime badge (`@alice · Ready · Pi Roam 1.11.0`). Clicking or pressing `⌘/Ctrl+K` opens a keyboard-searchable `<dialog>` to switch benches, swap runtime adapter views, jump to workspaces, or launch `+ Create user`.
   - **Share Bench**, **Vellum / Night theme toggle**, and **Identity Menu** (`Admin`/`Member` role pill, Authelia password/passkeys `↗`, router keys, memory, **Sign out** transitioning to a clean recovery card with **Sign in again**).
-- **Amber Guest-Session Banner:** Pins immediately beneath the top bar whenever viewing a collaborator's bench (`Viewing @bob's bench · Isolated collaborator access · [Return to my bench]`).
+- **Amber Guest-Session Banner:** Pins immediately beneath the top bar whenever viewing a collaborator's bench (`Viewing @bob's bench · [Return to my bench]`).
 - **Collapsible Navigation Rail:** Houses the five Operate workspaces with live tabular badges (`State & Swarm`, `Operator Console` gated to `admin`), volume/inode summary, and mobile slide-over drawer + `56px` 5-tab bottom bar (`<= 768px`).
 
 ## Five Operate-Mode Workspaces
 
 | # | Workspace | Layout & Core Workflows |
 | --- | --- | --- |
-| **1** | **Active Bench** (`#bench`) | Default post-login landing. **Ready:** Architectural Title-Block Strip (`Bench / Owner`, `Runtime Adapter`, `Linked PRD`, `Viewport State`, live SVG `Activity Pulse`), origin-isolated embedded viewport, and toggleable `368px` right **State & Swarm** drawer. **Cold / Upgrading:** Inline 6-step **SSE provisioning card** (`GET /api/v1/me/bench/events`) with elapsed timer, `aria-live="polite"`, retry, and `Back to Benches`. **Cold edge links:** `bench-proxy` content-negotiates `Accept: text/html` to render Vellum-styled cross-site invite confirmations (`Continue to @bob's bench?`) and plain-language `403`/`503` recovery pages—never raw JSON or unstyled white flashes. |
-| **2** | **State & Swarm Control Room** (`#swarm`) | 3-pane Operate workbench (`272px` PRDs & Task Waves / `1fr` Agent Message Board / `328px` Persistent Bot Roster; tabbed single-pane below `960px`). Displays `anvil-rs` PRDs, revisions, conflict warnings, monotonic `#seq` board margin, 4 primary filter tabs (`All`, `Messages`, `Decisions`, `Reviews`) + `More ▾` (`Briefs`, `Budget`, `System`), `<form>` auto-expanding `<textarea>` composer with `⌘/Ctrl+Enter` and inline `@` autocomplete, `+ Hire role`, `Export replay` (`board.jsonl`), and role-colored bot cards with scoped per-bot pending state, inline model switching, `Open transcript` (`postMessage` deep-link), and `<dialog>`-confirmed `Archive` + `Archived agents` Restore disclosure. |
+| **1** | **Active Bench** (`#active`) | **Ready** benches have a compact runtime header, linked PRD, origin-isolated embedded viewport, and toggleable `368px` right **State & Swarm** drawer. **Cold / Upgrading:** Inline 6-step **SSE provisioning card** (`GET /api/v1/me/bench/events`) with elapsed timer, `aria-live="polite"`, retry, and `Back to Benches`. **Cold edge links:** `bench-proxy` content-negotiates `Accept: text/html` to render Vellum-styled cross-site invite confirmations (`Continue to @bob's bench?`) and plain-language `403`/`503` recovery pages—never raw JSON or unstyled white flashes. |
+| **2** | **Project chat** (`#swarm`) | The root opens here on a ready bench with native board support. Select a channel from the rail. **Project** opens the PRD selector and expandable task waves. **Members** groups agents by person, with disclosure rows for usage and a settings gear for owned agents. Below 961px use Project, Chat and Members tabs. Enter sends, Shift+Enter inserts a line break, and @ completes a handle. **All agents** inserts `@all`. **My coordinator** selects the caller’s coordinator. The board shows live replies, activity, filters and replay export. See [channel execution](11-anvil-state-and-swarm-integration.md#channel-chat-in-the-guest-daemon). |
 | **3** | **Benches & Invites** (`#benches`) | **My Bench** card (`16 GiB` volume & `524k`-inode meters, toolchain chips, `Open bench`, `Restart`, `Share bench`), **Shared with me** collaborator bench grid with 1-click switching, and **Active invite links** table with visual link generation, copy button, and `<dialog>`-confirmed revoke. |
 | **4** | **Capabilities** (`#capabilities`) | Horizontal sub-tabs (never stacked): **Router API Keys** (model search + `Select all / Clear`, one-time masked reveal, `<dialog>` revoke, consistent `/v1/models` dirty tracking), **Personal Memory** (idle blur-lock replacing instant `visibilitychange` wipes so unsaved edits survive tab switches), **CLI & SSH** (device login commands + dynamic config-driven release links), and **Account & Security** (Authelia password/passkey links `↗`). |
-| **5** | **Operator Console** (`#operator`, `admin` only) | Strictly separated from personal tools (every `/api/v1/admin/*` route enforces `role === "admin"` server-side with `HTTP 403`). Sub-tabs: **Users & Grants** (search, `+ Create user` modal with initial grants & password-setup email dispatch, collapsed row drawers, dirty-checked inline Save, 0-service allowed when disabled, typed-username `<dialog>` Delete), **Router Approvals** (dedicated queue with live nav badge count), **Fleet & Storage** (global `max_sandboxes` & `/data` gauges, confirmed `Start / Stop / Revoke / Upgrade`), and **Edge & Health** (Cloudflare Tunnel, Caddy TLS leaf, Connect 24h cert restart window, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, latest verified backup drill). |
+| **5** | **Operator Console** (`#admin`, `admin` only) | Strictly separated from personal tools (every `/api/v1/admin/*` route enforces `role === "admin"` server-side with `HTTP 403`). Sub-tabs: **Users & Grants** (search, `+ Create user` modal with initial grants & password-setup email dispatch, collapsed row drawers, dirty-checked inline Save, 0-service allowed when disabled, typed-username `<dialog>` Delete), **Router Approvals** (dedicated queue with live nav badge count), **Fleet & Storage** (global `max_sandboxes` & `/data` gauges, confirmed `Start / Stop / Revoke / Upgrade`), and **Edge & Health** (Cloudflare Tunnel, Caddy TLS leaf, Connect 24h cert restart window, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, latest verified backup drill). |
 
 ## Visual System, Accessibility & Security Requirements
 

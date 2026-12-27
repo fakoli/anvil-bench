@@ -177,7 +177,7 @@ CREATE INDEX IF NOT EXISTS idx_swarm_wake_keys_board
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const O_DIRECTORY = fsConstants.O_DIRECTORY ?? 0;
 
-function tryLstat(targetPath: string): ReturnType<typeof lstatSync> | null {
+function tryLstat(targetPath: string) {
   try {
     return lstatSync(targetPath);
   } catch (err) {
@@ -496,6 +496,7 @@ interface MemberRow {
   fallback_active: number;
   archived: number;
   joined_at: number;
+  owner_json: string | null;
 }
 
 interface PostRow {
@@ -547,6 +548,9 @@ export class SqliteSwarmStore {
       this.#db.exec(`PRAGMA synchronous = NORMAL;`);
       this.#db.exec(`PRAGMA foreign_keys = ON;`);
       this.#db.exec(SCHEMA_SQL);
+      if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('swarm_members') WHERE name='owner_json'").get()) {
+        this.#db.exec("ALTER TABLE swarm_members ADD COLUMN owner_json TEXT");
+      }
       tightenSidecarPermissions(this.dbPath);
 
       const loaded = this.#loadSnapshotFromDb();
@@ -736,7 +740,7 @@ export class SqliteSwarmStore {
       .prepare(
         `SELECT board_id, name, position, role_id, role_title, role_source,
                 conversation, workspace_mode, worktree_path, model, budget_json,
-                tokens_used, paused, fallback_active, archived, joined_at
+                tokens_used, paused, fallback_active, archived, joined_at, owner_json
            FROM swarm_members
           ORDER BY board_id ASC, position ASC, name ASC`,
       )
@@ -762,6 +766,7 @@ export class SqliteSwarmStore {
         fallbackActive: row.fallback_active !== 0,
         archived: row.archived !== 0,
         joinedAt: Number(row.joined_at),
+        ...(row.owner_json && { owner: JSON.parse(row.owner_json) }),
       };
       board.members.push(member);
     }
@@ -912,8 +917,8 @@ export class SqliteSwarmStore {
       `INSERT INTO swarm_members (
          board_id, name, position, role_id, role_title, role_source,
          conversation, workspace_mode, worktree_path, model, budget_json,
-         tokens_used, paused, fallback_active, archived, joined_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         tokens_used, paused, fallback_active, archived, joined_at, owner_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (let i = 0; i < board.members.length; i += 1) {
       const m = board.members[i];
@@ -934,6 +939,7 @@ export class SqliteSwarmStore {
         m.fallbackActive ? 1 : 0,
         m.archived ? 1 : 0,
         m.joinedAt,
+        m.owner ? JSON.stringify(m.owner) : null,
       );
     }
 

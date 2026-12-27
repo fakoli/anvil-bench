@@ -12,7 +12,7 @@
  *
  * Can be loaded as a Pi Roam plugin (`createAnvilSwarmPlugin` / `register`) OR
  * executed directly under `entrypoint.sh` supervision:
- *   `node plugin.ts [--db <path>] [--socket <path> | --no-socket] [--host 127.0.0.1 --port <port>]`
+ *   `node plugin.ts [--chat] [--db <path>] [--socket <path> | --no-socket] [--host 127.0.0.1 --port <port>]`
  *   `node plugin.ts --healthcheck [--socket <path> | --host 127.0.0.1 --port <port>]`
  *
  * Designed for Node 24 native type-stripping (zero external dependencies,
@@ -44,6 +44,8 @@ import type {
   SwarmHttpServerOptions,
   SwarmServerAddresses,
 } from "./http-server.ts";
+import { createProjects, type ProjectOptions } from "./projects.ts";
+import { createChannelChat } from "./chat.ts";
 import { RoleInheritanceRegistry } from "./roles.ts";
 import type { SwarmStore } from "./server.ts";
 import {
@@ -115,6 +117,8 @@ export interface AnvilSwarmPluginOptions {
     SqliteSwarmStoreOptions,
     "dbPath" | "seedRolesOnInit"
   >;
+  readonly chatFetch?: typeof fetch;
+  readonly projects?: ProjectOptions;
   readonly wakeOptions?: Omit<
     SwarmWakeCarrierOptions,
     "store" | "initialDeliveredKeys"
@@ -276,7 +280,19 @@ export function createAnvilSwarmPlugin(
   });
 
   const store = sqliteStore.store;
-  const wakeCarrier = sqliteStore.createWakeCarrier(resolved.wakeOptions);
+  const chat = resolved.chatFetch ? createChannelChat(
+    store, resolved.chatFetch,
+    (boardId, name, replying) => {
+      projects?.chatActivity(boardId, name, replying);
+      httpServer.setAgentActivity(boardId, name, replying);
+    },
+    (boardId, name) => projects?.assignment(boardId, name),
+    (boardId, ids) => projects?.attachments(boardId,ids),
+    boardId => projects?.status(boardId),
+  ) : null;
+  const wakeCarrier = sqliteStore.createWakeCarrier(chat
+    ? { ...resolved.wakeOptions, onWake: chat.onWake, routeToCoordinator: true }
+    : resolved.wakeOptions);
   const stallMonitor = new SwarmStallMonitor({
     ...resolved.monitorOptions,
     store,
@@ -288,7 +304,10 @@ export function createAnvilSwarmPlugin(
     worktreeManager: resolved.worktreeManager,
   });
 
+  const projects = resolved.projects && resolved.chatFetch
+    ? createProjects(resolved.projects, store, resolved.chatFetch) : undefined;
   const httpOpts: SwarmHttpServerOptions = {
+    projects,
     store,
     sqliteStore,
     socketPath: resolved.socketPath,
@@ -298,6 +317,7 @@ export function createAnvilSwarmPlugin(
     maxBodyBytes: resolved.maxBodyBytes,
     sseKeepaliveMs: resolved.sseKeepaliveMs,
     allowedCallerRoles: resolved.allowedCallerRoles,
+    agentChat: chat !== null,
   };
   const httpServer = new SwarmHttpServer(httpOpts);
 
@@ -364,6 +384,8 @@ export function createAnvilSwarmPlugin(
       stopped = true;
       stallMonitor.stop();
       wakeCarrier.stop();
+      projects?.stop();
+      chat?.stop();
       workerExtension.dispose();
       try {
         await httpServer.close();
@@ -391,6 +413,7 @@ export default createAnvilSwarmPlugin;
 
 interface ParsedCliArgs {
   healthcheck: boolean;
+  chat?: boolean;
   dbPath?: string;
   socketPath?: string | null;
   tcpHost?: string;
@@ -418,6 +441,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     };
 
     switch (arg) {
+      case "--chat":
+        parsed.chat = true;
+        break;
       case "--healthcheck":
         parsed.healthcheck = true;
         break;
@@ -539,6 +565,14 @@ async function runCli(argv: readonly string[]): Promise<void> {
   }
 
   const plugin = createAnvilSwarmPlugin({
+    chatFetch: args.chat ? fetch : undefined,
+    projects: args.chat && process.env.ANVIL_CHANNEL_PROJECTS ? {
+      root: resolve(process.env.ANVIL_CHANNEL_PROJECTS),
+      binary: process.env.ANVIL_RS_BIN ?? "/opt/anvil-rs/bin/anvil-rs",
+      scorePython: process.env.ANVIL_SCORE_PYTHON,
+      repositories: JSON.parse(process.env.ANVIL_CHANNEL_REPOSITORIES ?? "{}"),
+      models: ["anvil/llm.primary", "anvil/llm.secondary"],
+    } : undefined,
     dbPath: args.dbPath,
     socketPath: args.socketPath,
     tcpHost: args.tcpHost,

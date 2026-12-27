@@ -288,8 +288,8 @@ describe("Benches & Invites workspace (T504)", () => {
     });
 
     const origin = window.location.origin;
-    const expectedFreshUrl = `${origin}/_anvil/join/sbx-alice/tok-fresh-42`;
-    const expectedExistingUrl = `${origin}/_anvil/join/sbx-alice/tok-existing-1`;
+    const expectedFreshUrl = `${origin}/#benches/_anvil/join/sbx-alice/tok-fresh-42`;
+    const expectedExistingUrl = `${origin}/#benches/_anvil/join/sbx-alice/tok-existing-1`;
 
     // Newly created copyable single-origin invite URL shown inside dialog
     expect(within(createDialog).getByText(expectedFreshUrl)).toBeTruthy();
@@ -616,7 +616,8 @@ describe("Benches & Invites workspace (T504)", () => {
     // Now finish @carol cleanly
     resolveCarol(true);
     await waitFor(() => {
-      expect(navigate).toHaveBeenCalledWith("active");
+      expect(carolSwitchBtn.disabled).toBe(false);
+      expect(navigate).not.toHaveBeenCalled();
     });
   });
 
@@ -666,7 +667,7 @@ describe("Benches & Invites workspace (T504)", () => {
     await waitFor(() => {
       expect(
         within(createDialog).getByText(
-          `${window.location.origin}/_anvil/join/sbx-alice/tok-seq-1`
+          `${window.location.origin}/#benches/_anvil/join/sbx-alice/tok-seq-1`
         )
       ).toBeTruthy();
     });

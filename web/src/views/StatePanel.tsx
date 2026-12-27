@@ -1,3 +1,4 @@
+import { Icon } from "../components/Icon";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnvilApiClient, ApiError, api as defaultApi } from "../api";
 import "./SwarmBoard.css";
@@ -551,10 +552,17 @@ export function StatePanel({
     return Array.from(byWave.entries()).sort((a, b) => a[0] - b[0]);
   }, [activeTasks]);
 
+  const prdPicker = useRef<HTMLDetailsElement>(null);
   const handleSelectPrd = (prdId: string) => {
+    if (prdPicker.current) {
+      prdPicker.current.open = false;
+      prdPicker.current.querySelector("summary")?.focus();
+    }
     setInternalPrdId(prdId);
     onSelectPrd?.(prdId);
   };
+
+  const totalTasks = counts.ready + counts.active + counts.inReview + counts.done + counts.blocked;
 
   return (
     <section
@@ -563,16 +571,17 @@ export function StatePanel({
       data-testid="state-panel"
     >
       <div className="pane-head">
-        <h2 className="pane-head-title">anvil-rs PRDs &amp; Waves</h2>
+        <h2 className="pane-head-title">PRDs &amp; waves</h2>
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm btn-icon"
+          title="Refresh PRDs and task waves"
           disabled={loadingPrds || loadingTasks}
           aria-busy={loadingPrds || loadingTasks}
           aria-label="Refresh PRDs and task waves"
           onClick={() => setRefreshTick((t) => t + 1)}
         >
-          Refresh
+          <Icon name="refresh" />
         </button>
       </div>
 
@@ -615,6 +624,60 @@ export function StatePanel({
           </div>
         ) : (
           <>
+            <details className="project-selector" ref={prdPicker}>
+              <summary className="wave-head">
+                <span>{activePrdId ? "Project · " + activePrdId : "Choose a PRD"}</span>
+                <span className="tabular">{prds.length} PRDs</span>
+              </summary>
+              <div className="prd-list" role="group" aria-label="PRD list">
+                {prds.map((prd) => {
+                  const isSelected = prd.id === activePrdId;
+                  return (
+                    <button
+                      key={prd.id}
+                      type="button"
+                      title={prd.title || prd.id}
+                      className={`prd-item${isSelected ? " selected" : ""}`}
+                      aria-pressed={isSelected}
+                      onClick={() => handleSelectPrd(prd.id)}
+                    >
+                      <div className="prd-item-top">
+                        <span className="prd-id">{prd.id}</span>
+                        <span className="stamp stamp-muted tabular">
+                          rev {prd.revision}
+                        </span>
+                      </div>
+                      {isSelected && prd.title && <span className="prd-title">{prd.title}</span>}
+                      <div className="prd-meta">
+                        {isSelected && prd.status && <span>{prd.status}</span>}
+                        {prd.openDecisions > 0 && (
+                          <span className="stamp stamp-amber tabular">
+                            {prd.openDecisions} open{" "}
+                            {prd.openDecisions === 1 ? "decision" : "decisions"}
+                          </span>
+                        )}
+                        {prd.conflictCount > 0 && (
+                          <span className="stamp stamp-red tabular">
+                            {prd.conflictCount} conflict
+                            {prd.conflictCount === 1 ? "" : "s"}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+            </details>
+            <strong className="project-name">{prds.find((prd) => prd.id === activePrdId)?.title}</strong>
+            {totalTasks > 0 && (
+              <progress
+                className="task-progress"
+                aria-label="Tasks completed"
+                max={totalTasks}
+                value={counts.done}
+              />
+            )}
             <div className="state-counts" aria-label="Task status counts">
               <div className="state-count-cell">
                 <span className="state-count-label">Ready</span>
@@ -646,52 +709,6 @@ export function StatePanel({
               )}
             </div>
 
-            <div className="state-section-label">PRDs ({prds.length})</div>
-            <div className="prd-list" role="list" aria-label="PRD list">
-              {prds.map((prd) => {
-                const isSelected = prd.id === activePrdId;
-                return (
-                  <button
-                    key={prd.id}
-                    type="button"
-                    role="listitem"
-                    className={`prd-item${isSelected ? " selected" : ""}`}
-                    aria-pressed={isSelected}
-                    onClick={() => handleSelectPrd(prd.id)}
-                  >
-                    <div className="prd-item-top">
-                      <span className="prd-id">{prd.id}</span>
-                      <span className="stamp stamp-muted tabular">
-                        rev {prd.revision}
-                      </span>
-                    </div>
-                    {prd.title && <span className="prd-title">{prd.title}</span>}
-                    <div className="prd-meta">
-                      {prd.status && <span>{prd.status}</span>}
-                      {prd.openDecisions > 0 ? (
-                        <span className="stamp stamp-amber tabular">
-                          {prd.openDecisions} open{" "}
-                          {prd.openDecisions === 1 ? "decision" : "decisions"}
-                        </span>
-                      ) : (
-                        <span>0 open decisions</span>
-                      )}
-                      {prd.conflictCount > 0 && (
-                        <span className="stamp stamp-red tabular">
-                          {prd.conflictCount} conflict
-                          {prd.conflictCount === 1 ? "" : "s"}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="state-section-label">
-              Task Waves {activePrdId ? `· ${activePrdId}` : ""}
-            </div>
-
             {taskError ? (
               <div className="inline-alert error" role="alert">
                 {taskError.message}
@@ -706,15 +723,16 @@ export function StatePanel({
               </div>
             ) : (
               waves.map(([waveNum, waveTasks]) => (
-                <div
-                  key={waveNum}
+                <details
+                  open={waveNum === waves[0][0]}
+                  key={`${activePrdId}-${waveNum}`}
                   className="wave-group"
                   data-testid={`state-wave-${waveNum}`}
                 >
-                  <div className="wave-head">
+                  <summary className="wave-head">
                     <span>Wave {waveNum}</span>
-                    <span className="tabular">{waveTasks.length} tasks</span>
-                  </div>
+                    <span className="tabular">{waveTasks.length} {waveTasks.length === 1 ? "task" : "tasks"}</span>
+                  </summary>
                   <div className="wave-tasks">
                     {waveTasks.map((task) => {
                       const stamp = taskStatusStamp(task.status);
@@ -744,9 +762,7 @@ export function StatePanel({
                           <div className="task-meta">
                             {task.holder ? (
                               <span>holder: @{task.holder}</span>
-                            ) : (
-                              <span>unclaimed</span>
-                            )}
+                            ) : null}
                             {task.dependencies.length > 0 && (
                               <span>deps: {task.dependencies.join(", ")}</span>
                             )}
@@ -780,7 +796,7 @@ export function StatePanel({
                       );
                     })}
                   </div>
-                </div>
+                </details>
               ))
             )}
           </>

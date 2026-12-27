@@ -7,6 +7,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -522,6 +524,9 @@ func (s *BenchService) ListMyBenches(ctx context.Context, caller api.Caller) (ap
 		Invites: make([]api.InviteRecord, 0),
 	}
 
+	for _, grant := range resp.ChannelInvites {
+		out.ChannelInvites = append(out.ChannelInvites, toAPIInviteRecord(grant))
+	}
 	var ownedGuestSandboxID string
 	for i := range resp.Benches {
 		b := &resp.Benches[i]
@@ -532,6 +537,12 @@ func (s *BenchService) ListMyBenches(ctx context.Context, caller api.Caller) (ap
 			out.ActiveSandboxID = sid
 			if b.Track != provisioner.TrackOperator {
 				ownedGuestSandboxID = b.SandboxID
+				if len(b.Collaborators) > 0 {
+					out.Collaborators = make(map[string]string, len(b.Collaborators))
+					for _, principal := range b.Collaborators {
+						out.Collaborators[principal] = s.LookupUsername(ctx, principal)
+					}
+				}
 			}
 			out.Owned = append(out.Owned, api.BenchSummary{
 				SandboxID:      sid,
@@ -619,7 +630,8 @@ func (s *BenchService) CreateInvite(ctx context.Context, caller api.Caller, req 
 	}
 
 	createResp, err := s.client.Call(ctx, provisioner.AdminRequest{
-		Action:     "create_invite",
+		Action:    "create_invite",
+		ChannelID: req.ChannelID, Username: req.Recipient,
 		Actor:      caller.Principal,
 		SandboxID:  benchResp.Bench.SandboxID,
 		Label:      strings.TrimSpace(req.Label),
@@ -1125,6 +1137,7 @@ func computeStorageMetrics(b *provisioner.AdminBenchRecord, defaultBytes, defaul
 
 func toAPIInviteRecord(inv provisioner.AdminInviteRecord) api.InviteRecord {
 	return api.InviteRecord{
+		ChannelID: inv.ChannelID, Recipient: inv.Recipient, OwnerUsername: inv.OwnerUsername, Outgoing: inv.Outgoing,
 		InviteID:  inv.InviteID,
 		SandboxID: inv.SandboxID,
 		JoinPath:  inv.JoinPath,
@@ -1384,4 +1397,48 @@ func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
+}
+
+// JoinBench sends only a digest to the provisioner. Access requires a valid
+// invitation for this sandbox and an enabled, authenticated recipient.
+func (s *BenchService) JoinBench(ctx context.Context, caller api.Caller, sandboxID, code string) error {
+	if !db.IsValidPrincipalID(caller.Principal) || !db.IsValidSandboxID(sandboxID) || len(code) != 32 {
+		return api.ErrInvalidInput
+	}
+	digest := sha256.Sum256([]byte(code))
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{Action: "join_bench", Actor: caller.Principal, SandboxID: sandboxID, InviteDigest: hex.EncodeToString(digest[:])})
+	if err != nil {
+		return api.ErrBackendUnavailable
+	}
+	if !resp.OK {
+		return mapAdminRPCError(resp)
+	}
+	return nil
+}
+
+// RemoveCollaborator always resolves the caller's own guest bench. A selected
+// collaborator bench or a separate channel invitation cannot grant this right.
+func (s *BenchService) RemoveCollaborator(ctx context.Context, caller api.Caller, principal string) error {
+	if !db.IsValidPrincipalID(caller.Principal) || !db.IsValidPrincipalID(principal) {
+		return api.ErrInvalidInput
+	}
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{Action: "get_bench", Actor: caller.Principal, PrincipalID: caller.Principal})
+	if err != nil {
+		return api.ErrBackendUnavailable
+	}
+	if !resp.OK {
+		return mapAdminRPCError(resp)
+	}
+	b := resp.Bench
+	if b == nil || b.OwnerPrincipal != caller.Principal || b.Track != provisioner.TrackGuest || !containsString(b.Collaborators, principal) {
+		return api.ErrForbidden
+	}
+	resp, err = s.client.Call(ctx, provisioner.AdminRequest{Action: "revoke_collaborator", Actor: caller.Principal, SandboxID: b.SandboxID, CollaboratorID: principal})
+	if err != nil {
+		return api.ErrBackendUnavailable
+	}
+	if !resp.OK {
+		return mapAdminRPCError(resp)
+	}
+	return nil
 }

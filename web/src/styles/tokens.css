@@ -11,15 +11,15 @@
 
   /* Core Vellum Drafting palette */
   --frame: #0e1b2a;
-  --frame-2: #152538;
+  --frame-2: #1e344d;
   --frame-line: #273e59;
   --frame-ink: #e8eef5;
-  --frame-muted: #93a7be;
-  --vellum: #f0f4f8;
-  --plate: #fafcfe;
-  --plate-alt: #e8eff6;
-  --hair: #c2d2e2;
-  --hair-strong: #94aec7;
+  --frame-muted: #a8bad0;
+  --vellum: #f4f7fa;
+  --plate: #ffffff;
+  --plate-alt: #edf2f7;
+  --hair: #dce4ed;
+  --hair-strong: #b6c5d5;
   --ink: #112031;
   --muted: #4b6178;
 
@@ -37,7 +37,7 @@
 
   /* Primary interactive surfaces */
   --primary-bg: #0e1b2a;
-  --primary-hover-bg: #152538;
+  --primary-hover-bg: #1e344d;
   --primary-border: #0e1b2a;
   --primary-ink: #ffffff;
   --danger-bg: #b83226;
@@ -75,9 +75,9 @@
 
   /* Type scale (12px absolute floor) */
   --text-xs: 12px;
-  --text-sm: 13px;
-  --text-md: 14px;
-  --text-lg: 20px;
+  --text-sm: 14px;
+  --text-md: 16px;
+  --text-lg: 22px;
 
   /* Spacing rhythm */
   --space-xs: 4px;
@@ -92,8 +92,8 @@
   --radius-pill: 9999px;
 
   /* Persistent shell dimensions */
-  --topbar-h: 48px;
-  --rail-w: 224px;
+  --topbar-h: 56px;
+  --rail-w: 240px;
   --rail-w-collapsed: 56px;
   --touch-min: 44px;
 }
@@ -114,7 +114,7 @@
   --hair: #233b56;
   --hair-strong: #36577c;
   --ink: #e8eef5;
-  --muted: #93a7be;
+  --muted: #a8bad0;
 
   /* Semantic signals (night contrast-tuned >= 4.5:1 on vellum, plate, and plate-alt) */
   --mark-red: #ff8075;
@@ -176,6 +176,19 @@ textarea {
 
 button {
   cursor: pointer;
+}
+
+button svg {
+  flex: none;
+}
+
+input[type="checkbox"] {
+  accent-color: var(--teal);
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 code,
