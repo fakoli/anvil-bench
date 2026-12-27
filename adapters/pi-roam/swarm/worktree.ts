@@ -908,6 +908,7 @@ export class WorktreeManager {
       input.branchName !== undefined
         ? assertSafeGitRef(input.branchName, "branchName")
         : null;
+    const hasManagedTracking = this.#managedBranches.has(validatedPath);
     const trackedBranch =
       explicitBranch ?? this.#managedBranches.get(validatedPath) ?? null;
 
@@ -917,7 +918,7 @@ export class WorktreeManager {
     const branchToDelete = status.branch ?? trackedBranch;
 
     if (!status.exists) {
-      if (!status.registered && trackedBranch === null) {
+      if (!status.registered && !hasManagedTracking) {
         throw new WorktreeError(
           "WORKTREE_NOT_FOUND",
           `Path "${validatedPath}" is not a registered git worktree of "${this.#repoRoot}"`,

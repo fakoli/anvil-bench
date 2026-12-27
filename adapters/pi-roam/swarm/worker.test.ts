@@ -1149,4 +1149,146 @@ describe("T802 — model sync, FIFO turn lock, RoleInheritanceRegistry, archived
       env.cleanup();
     }
   });
+
+  it("R1-F1..F3 regressions: token-bound afterTurn under 3 waiters, unregistered missing path branchName rejection, and policy.updated defaultModel sync", async () => {
+    // F1: pre.releaseTurn() + afterTurn(turnToken), duplicate afterTurn(turnToken),
+    // and CONVERSATION_MISMATCH / WORKER_NOT_BOUND errors never unlock another waiter.
+    const store = new SwarmStore();
+    store.putRole(makeRole({ roleId: "implementer", workspaceMode: "inherit" }));
+    store.createBoard({ boardId: "board-r1-f1" });
+    const ext = createSwarmWorkerExtension({ store });
+    const agent = new FakeAgentKind("conv-r1-f1");
+    await ext.spawnWorker({
+      boardId: "board-r1-f1",
+      memberName: "impl-1",
+      roleId: "implementer",
+      conversationId: "conv-r1-f1",
+      agent,
+    });
+
+    const pre1 = await ext.beforeTurn({ conversationId: "conv-r1-f1" });
+    assert.equal(pre1.allowed, true);
+    assert.equal(typeof pre1.turnToken, "number");
+
+    let w2Acquired = false;
+    let w3Acquired = false;
+    const w2Promise = ext.beforeTurn({ conversationId: "conv-r1-f1" }).then((res) => {
+      w2Acquired = true;
+      return res;
+    });
+    const w3Promise = ext.beforeTurn({ conversationId: "conv-r1-f1" }).then((res) => {
+      w3Acquired = true;
+      return res;
+    });
+
+    // Turn 1 releases via pre1.releaseTurn(), handing the lock to Turn 2.
+    pre1.releaseTurn?.();
+    const pre2 = await w2Promise;
+    assert.equal(w2Acquired, true);
+    assert.equal(w3Acquired, false);
+
+    // Late afterTurn with pre1's already-released turnToken MUST NOT unlock Turn 2 for Turn 3.
+    await ext.afterTurn({
+      conversationId: "conv-r1-f1",
+      deltaTokens: 10,
+      turnToken: pre1.turnToken,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(w3Acquired, false);
+
+    // CONVERSATION_MISMATCH and WORKER_NOT_BOUND errors MUST NOT unlock Turn 2 for Turn 3.
+    const wrongAgent = new FakeAgentKind("conv-other");
+    await assert.rejects(
+      () =>
+        ext.afterTurn({
+          conversationId: "conv-r1-f1",
+          deltaTokens: 0,
+          agent: wrongAgent,
+        }),
+      (err: unknown) =>
+        err instanceof WorkerExtensionError && err.code === "CONVERSATION_MISMATCH",
+    );
+    await assert.rejects(
+      () =>
+        ext.afterTurn({
+          conversationId: "conv-unbound",
+          deltaTokens: 0,
+        }),
+      (err: unknown) =>
+        err instanceof WorkerExtensionError && err.code === "WORKER_NOT_BOUND",
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(w3Acquired, false);
+
+    // Turn 2 finishes and hands lock to Turn 3; duplicate afterTurn with pre2.turnToken MUST NOT unlock Turn 3.
+    await ext.afterTurn({
+      conversationId: "conv-r1-f1",
+      deltaTokens: 20,
+      turnToken: pre2.turnToken,
+    });
+    const pre3 = await w3Promise;
+    assert.equal(w3Acquired, true);
+
+    let w4Acquired = false;
+    const w4Promise = ext.beforeTurn({ conversationId: "conv-r1-f1" }).then((res) => {
+      w4Acquired = true;
+      return res;
+    });
+    await ext.afterTurn({
+      conversationId: "conv-r1-f1",
+      deltaTokens: 0,
+      turnToken: pre2.turnToken,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(w4Acquired, false);
+
+    await ext.afterTurn({
+      conversationId: "conv-r1-f1",
+      deltaTokens: 30,
+      turnToken: pre3.turnToken,
+    });
+    const pre4 = await w4Promise;
+    assert.equal(w4Acquired, true);
+    pre4.releaseTurn?.();
+
+    // F3: policy.updated syncs agent.setModel(defaultModel) for bound non-archived members with model === null.
+    store.setMemberModel({
+      boardId: "board-r1-f1",
+      memberName: "impl-1",
+      model: null,
+    });
+    assert.equal(agent.getModel(), "anvil/llm.primary");
+    store.updatePolicy({ defaultModel: "anvil/llm.fast" });
+    assert.equal(agent.getModel(), "anvil/llm.fast");
+    ext.dispose();
+
+    // F2: unregistered missing path with caller-supplied branchName fails closed with WORKTREE_NOT_FOUND
+    // and never deletes an arbitrary repository branch.
+    const env = createTempGitRepo();
+    try {
+      runGit(env.repoRoot, ["branch", "feature-keep"]);
+      const mgr = new WorktreeManager({
+        repoRoot: env.repoRoot,
+        worktreesDir: env.worktreesDir,
+        defaultBaseRef: "main",
+      });
+      assert.throws(
+        () =>
+          mgr.removeWorktree({
+            worktreePath: join(env.worktreesDir, "unregistered-missing"),
+            branchName: "feature-keep",
+            deleteBranch: true,
+            force: true,
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "WORKTREE_NOT_FOUND",
+      );
+      assert.equal(
+        runGit(env.repoRoot, ["branch", "--list", "feature-keep"]).trim(),
+        "feature-keep",
+      );
+    } finally {
+      env.cleanup();
+    }
+  });
 });

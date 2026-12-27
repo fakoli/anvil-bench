@@ -142,6 +142,11 @@ export interface PreTurnHookResult {
    * or `finally` block if the turn aborts before `afterTurn` runs.
    */
   readonly releaseTurn?: () => void;
+  /**
+   * Ownership token for this turn's FIFO lock. Pass to `afterTurn({ turnToken })`
+   * so `afterTurn` releases strictly this turn's lock.
+   */
+  readonly turnToken?: number;
 }
 
 export interface PostTurnHookInput {
@@ -149,6 +154,7 @@ export interface PostTurnHookInput {
   readonly deltaTokens: number;
   readonly agent?: AgentKindHandle;
   readonly at?: number;
+  readonly turnToken?: number;
 }
 
 export interface PostTurnHookResult {
@@ -362,7 +368,42 @@ export class SwarmWorkerExtension {
     this.#unsubscribeStore();
   }
 
+  #syncAgentModel(record: InternalWorkerRecord, targetModel: string): void {
+    if (targetModel === record.lastSyncedModel) {
+      return;
+    }
+    record.lastSyncedModel = targetModel;
+    try {
+      const result = record.agent.setModel(targetModel);
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).catch(() => {
+          if (record.lastSyncedModel === targetModel) {
+            record.lastSyncedModel = null;
+          }
+        });
+      }
+    } catch {
+      if (record.lastSyncedModel === targetModel) {
+        record.lastSyncedModel = null;
+      }
+    }
+  }
+
   #handleStoreEvent(event: SwarmStoreEvent): void {
+    if (event.type === "policy.updated") {
+      const nextDefaultModel = event.policy.defaultModel;
+      for (const record of this.#workersByConversation.values()) {
+        const member = this.#store.getMember(record.boardId, record.memberName);
+        if (!member || member.archived) {
+          continue;
+        }
+        if (member.model === null || member.fallbackActive) {
+          this.#syncAgentModel(record, nextDefaultModel);
+        }
+      }
+      return;
+    }
+
     if (event.type !== "member.updated") {
       return;
     }
@@ -411,23 +452,15 @@ export class SwarmWorkerExtension {
       ? policy.defaultModel
       : (event.member.model ?? policy.defaultModel);
 
-    if (targetModel !== record.lastSyncedModel) {
-      record.lastSyncedModel = targetModel;
-      try {
-        const result = record.agent.setModel(targetModel);
-        if (isPromiseLike(result)) {
-          void Promise.resolve(result).catch(() => {
-            if (record.lastSyncedModel === targetModel) {
-              record.lastSyncedModel = null;
-            }
-          });
-        }
-      } catch {
-        if (record.lastSyncedModel === targetModel) {
-          record.lastSyncedModel = null;
-        }
-      }
+    this.#syncAgentModel(record, targetModel);
+  }
+
+  #getActiveLockToken(conversationId: string): number {
+    const state = this.#turnLocks.get(conversationId);
+    if (!state || !state.locked) {
+      return 0;
     }
+    return state.ownerToken;
   }
 
   async #acquireTurnLock(conversationId: string): Promise<number> {
@@ -893,6 +926,7 @@ export class SwarmWorkerExtension {
         fallbackApplied,
         alertPost,
         promptInjected,
+        turnToken: lockToken,
         releaseTurn: () => {
           this.#releaseTurnLockByToken(input.conversationId, lockToken);
         },
@@ -907,26 +941,31 @@ export class SwarmWorkerExtension {
   /**
    * Post-turn usage hook: records completed turn tokens via `SwarmStore.recordUsage`,
    * immediately switches `AgentKind.setModel` if `fallback-local` triggers, and
-   * releases the per-`conversationId` FIFO turn lock.
+   * releases strictly the owning turn's FIFO lock token.
    */
   async afterTurn(input: PostTurnHookInput): Promise<PostTurnHookResult> {
+    const record = this.#workersByConversation.get(input.conversationId);
+    if (!record) {
+      throw new WorkerExtensionError(
+        "WORKER_NOT_BOUND",
+        `Conversation "${input.conversationId}" is not bound to a swarm worker`,
+      );
+    }
+
+    const agent = input.agent ?? record.agent;
+    if (agent.conversationId !== record.conversationId) {
+      throw new WorkerExtensionError(
+        "CONVERSATION_MISMATCH",
+        `AgentKind handle conversation "${agent.conversationId}" does not match "${record.conversationId}"`,
+      );
+    }
+
+    const tokenToRelease =
+      input.turnToken !== undefined
+        ? input.turnToken
+        : this.#getActiveLockToken(input.conversationId);
+
     try {
-      const record = this.#workersByConversation.get(input.conversationId);
-      if (!record) {
-        throw new WorkerExtensionError(
-          "WORKER_NOT_BOUND",
-          `Conversation "${input.conversationId}" is not bound to a swarm worker`,
-        );
-      }
-
-      const agent = input.agent ?? record.agent;
-      if (agent.conversationId !== record.conversationId) {
-        throw new WorkerExtensionError(
-          "CONVERSATION_MISMATCH",
-          `AgentKind handle conversation "${agent.conversationId}" does not match "${record.conversationId}"`,
-        );
-      }
-
       const usage = this.#store.recordUsage({
         boardId: record.boardId,
         memberName: record.memberName,
@@ -944,7 +983,9 @@ export class SwarmWorkerExtension {
 
       return { usage, modelSwitchedTo };
     } finally {
-      this.releaseTurnLock(input.conversationId);
+      if (tokenToRelease > 0) {
+        this.#releaseTurnLockByToken(input.conversationId, tokenToRelease);
+      }
     }
   }
 
