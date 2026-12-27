@@ -46,7 +46,7 @@ const SAMPLE_BENCH: BenchResponse = {
   track: "guest",
   sandbox_id: "sbx-alice-01",
   status: "ready",
-  open_url: "https://runtime.bench.example.test/",
+  open_url: "https://bench.example.test/_runtime/",
   storage: {
     used_bytes: 1_500_000_000,
     limit_bytes: 17_179_869_184,
@@ -62,7 +62,7 @@ const SAMPLE_BENCH: BenchResponse = {
       adapter: "pi-roam",
       display_name: "Pi Roam",
       version: "1.11.0",
-      embed_url: "https://runtime.bench.example.test/",
+      embed_url: "https://bench.example.test/_runtime/",
       capabilities: {
         embedded_viewport: true,
         deep_link_conversation: true,
@@ -487,6 +487,8 @@ describe("Capabilities workspace", () => {
 
     const fullText = container.textContent ?? "";
     expect(fullText).toContain("https://bench.example.test");
+    expect(fullText).toContain("anvil-bench init");
+    expect(fullText).toContain("anvil-bench doctor");
     expect(fullText).toContain("127.0.0.1:18468");
     expect(fullText.toLowerCase()).not.toContain("localhost");
   });
@@ -787,5 +789,120 @@ describe("Capabilities workspace", () => {
       })
     ).toBeNull();
     expect(screen.getByText(/Editing scope for "CI Runner"/i)).toBeTruthy();
+  });
+
+  it("T904: wires all 4 mutations and initial getMyMemory load directly to context.api with zero override props", async () => {
+    const ctx = createContext(() => Promise.resolve(SAMPLE_CAPABILITIES));
+
+    const getMyMemorySpy = vi
+      .spyOn(ctx.context.api, "getMyMemory")
+      .mockResolvedValue({
+        bank_id: "bank-alice-01",
+        enrolled: true,
+        content: "Initial server memory profile.",
+        updated_at: "2026-12-26T10:00:00Z",
+      });
+
+    const createKeySpy = vi
+      .spyOn(ctx.context.api, "createRouterKey")
+      .mockResolvedValue({
+        key: {
+          key_id: "rk-live-01",
+          label: "Live CLI Key",
+          allowed_models: ["deepseek/v4.1", "qwen/qwen3-coder"],
+          status: "active",
+          created_at: "2026-12-26T13:00:00Z",
+        },
+        plaintext_key: "anv_synth_live_secret_12345678",
+      });
+
+    const updateModelsSpy = vi
+      .spyOn(ctx.context.api, "updateRouterKeyModels")
+      .mockResolvedValue({
+        key_id: "rk-live-01",
+        label: "Live CLI Key",
+        allowed_models: [
+          "deepseek/v4.1",
+          "openai/gpt-5.4",
+          "qwen/qwen3-coder",
+        ],
+        status: "active",
+        created_at: "2026-12-26T13:00:00Z",
+      });
+
+    const revokeKeySpy = vi
+      .spyOn(ctx.context.api, "revokeRouterKey")
+      .mockResolvedValue({ key_id: "rk-live-01", status: "revoked" });
+
+    const updateMemorySpy = vi
+      .spyOn(ctx.context.api, "updateMyMemory")
+      .mockResolvedValue({
+        bank_id: "bank-alice-01",
+        enrolled: true,
+        content: "Updated server memory profile.",
+        updated_at: "2026-12-26T13:05:00Z",
+      });
+
+    // Render with ZERO override props (matching production <App />)
+    render(<Capabilities context={ctx.context} />);
+
+    // 1. getMyMemory called automatically on load
+    await waitFor(() => {
+      expect(getMyMemorySpy).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. createRouterKey via context.api
+    fireEvent.change(screen.getByLabelText(/New key label/i), {
+      target: { value: "Live CLI Key" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create API key/i }));
+
+    await waitFor(() => {
+      expect(createKeySpy).toHaveBeenCalledWith({
+        label: "Live CLI Key",
+        allowed_models: ["deepseek/v4.1", "qwen/qwen3-coder"],
+      });
+    });
+    expect(await screen.findByTestId("one-time-key-value")).toBeTruthy();
+
+    // 3. updateRouterKeyModels via context.api
+    fireEvent.click(screen.getByLabelText("openai/gpt-5.4"));
+    fireEvent.click(screen.getByRole("button", { name: /Save model scope/i }));
+    await waitFor(() => {
+      expect(updateModelsSpy).toHaveBeenCalledWith("rk-live-01", {
+        allowed_models: [
+          "deepseek/v4.1",
+          "openai/gpt-5.4",
+          "qwen/qwen3-coder",
+        ],
+      });
+    });
+
+    // 4. revokeRouterKey via context.api
+    fireEvent.click(
+      screen.getByRole("button", { name: /Revoke router key Live CLI Key/i })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke key$/i }));
+    await waitFor(() => {
+      expect(revokeKeySpy).toHaveBeenCalledWith("rk-live-01");
+    });
+
+    // 5. Personal Memory tab shows server-loaded draft & saves via context.api.updateMyMemory
+    fireEvent.click(screen.getByRole("tab", { name: /Personal Memory/i }));
+    const textarea = (await screen.findByLabelText(
+      /Memory review draft/i
+    )) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("Initial server memory profile.");
+
+    fireEvent.change(textarea, {
+      target: { value: "Updated server memory profile." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save draft/i }));
+    await waitFor(() => {
+      expect(updateMemorySpy).toHaveBeenCalledWith({
+        bank_id: "bank-alice-01",
+        content: "Updated server memory profile.",
+      });
+    });
   });
 });

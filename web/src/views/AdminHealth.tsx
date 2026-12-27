@@ -6,18 +6,11 @@ import {
   type HealthProbeResult,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
+import { isAccessDeniedError } from "./AdminFleet";
 import "./AdminFleet.css";
 
 export interface AdminHealthProps {
   context: WorkspaceSlotContext;
-}
-
-interface ExtendedHealthProbe extends HealthProbeResult {
-  latency_ms?: number;
-  seconds_to_expiry?: number;
-  active_connectors?: number;
-  restart_window?: boolean;
-  error_code?: string;
 }
 
 type NormalizedHealthLevel = "healthy" | "degraded" | "unavailable";
@@ -182,30 +175,16 @@ function formatRelativeAge(date: Date, nowMs: number): string {
   return `${Math.floor(diffHr / 24)}d ago`;
 }
 
-function formatDurationSeconds(seconds: number): string {
-  if (!Number.isFinite(seconds)) return "Unknown";
-  if (seconds <= 0) return "Expired";
-  const days = Math.floor(seconds / 86_400);
-  const hours = Math.floor((seconds % 86_400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${Math.max(1, minutes)}m`;
-}
-
 function buildSafeProbeSummary(
-  probe: ExtendedHealthProbe | null,
+  probe: HealthProbeResult | null,
   level: NormalizedHealthLevel
 ): string {
   if (!probe) {
     return "Probe telemetry was not reported by the control API.";
   }
-  const code = (probe.error_code ?? "").trim().toLowerCase();
-  if (code && SAFE_ERROR_CODE_MESSAGES[code]) {
-    return SAFE_ERROR_CODE_MESSAGES[code];
-  }
-  if (probe.restart_window) {
-    return "Certificate is inside the Connect 24h restart window; schedule a clean restart.";
+  const msgKey = (probe.message ?? "").trim().toLowerCase();
+  if (msgKey && SAFE_ERROR_CODE_MESSAGES[msgKey]) {
+    return SAFE_ERROR_CODE_MESSAGES[msgKey];
   }
   if (level === "healthy") {
     return "Operational and responding within configured thresholds.";
@@ -216,7 +195,7 @@ function buildSafeProbeSummary(
   return "Service probe is currently unavailable. Inspect host service logs for details.";
 }
 
-function isValidHealthProbe(value: unknown): value is ExtendedHealthProbe {
+function isValidHealthProbe(value: unknown): value is HealthProbeResult {
   if (!value || typeof value !== "object") return false;
   const p = value as Record<string, unknown>;
   if (
@@ -226,7 +205,7 @@ function isValidHealthProbe(value: unknown): value is ExtendedHealthProbe {
   ) {
     return false;
   }
-  if (p.error_code !== undefined && typeof p.error_code !== "string") {
+  if (p.message !== undefined && typeof p.message !== "string") {
     return false;
   }
   if (p.checked_at !== undefined && typeof p.checked_at !== "string") {
@@ -238,26 +217,6 @@ function isValidHealthProbe(value: unknown): value is ExtendedHealthProbe {
   ) {
     return false;
   }
-  if (
-    p.seconds_to_expiry !== undefined &&
-    (typeof p.seconds_to_expiry !== "number" ||
-      !Number.isFinite(p.seconds_to_expiry))
-  ) {
-    return false;
-  }
-  if (
-    p.active_connectors !== undefined &&
-    (typeof p.active_connectors !== "number" ||
-      !Number.isFinite(p.active_connectors))
-  ) {
-    return false;
-  }
-  if (
-    p.restart_window !== undefined &&
-    typeof p.restart_window !== "boolean"
-  ) {
-    return false;
-  }
   return true;
 }
 
@@ -266,7 +225,7 @@ function validateHealthResponse(raw: unknown): AdminHealthResponse | null {
   const obj = raw as Record<string, unknown>;
   if (typeof obj.status !== "string") return null;
 
-  let probes: ExtendedHealthProbe[] = [];
+  let probes: HealthProbeResult[] = [];
   if (obj.probes !== undefined && obj.probes !== null) {
     if (!Array.isArray(obj.probes)) return null;
     if (!obj.probes.every(isValidHealthProbe)) return null;
@@ -332,8 +291,8 @@ function validateHealthResponse(raw: unknown): AdminHealthResponse | null {
 
 function matchProbe(
   spec: ProbeSpec,
-  probes: ExtendedHealthProbe[]
-): ExtendedHealthProbe | null {
+  probes: HealthProbeResult[]
+): HealthProbeResult | null {
   const aliasSet = new Set(spec.aliases.map((a) => a.toLowerCase()));
   for (const probe of probes) {
     const normalized = (probe.name ?? "").trim().toLowerCase();
@@ -424,7 +383,7 @@ export function AdminHealth({ context }: AdminHealthProps) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
       }
-      if (err instanceof ApiError && err.status === 403) {
+      if (isAccessDeniedError(err)) {
         latchAccessDenied(err.userMessage);
         return;
       }
@@ -498,7 +457,7 @@ export function AdminHealth({ context }: AdminHealthProps) {
     );
   }
 
-  const probes = (health?.probes ?? []) as ExtendedHealthProbe[];
+  const probes: HealthProbeResult[] = health?.probes ?? [];
   const overallLevel: NormalizedHealthLevel = health
     ? normalizeHealthLevel(health.status)
     : "unavailable";
@@ -533,7 +492,7 @@ export function AdminHealth({ context }: AdminHealthProps) {
     key: string,
     title: string,
     probeKey: string,
-    probe: ExtendedHealthProbe | null
+    probe: HealthProbeResult | null
   ) => {
     const level: NormalizedHealthLevel = probe
       ? normalizeHealthLevel(probe.status)
@@ -566,20 +525,6 @@ export function AdminHealth({ context }: AdminHealthProps) {
           {buildSafeProbeSummary(probe, level)}
         </p>
         <div className="health-probe-meta">
-          {typeof probe?.active_connectors === "number" && (
-            <span>Connectors: {probe.active_connectors}</span>
-          )}
-          {typeof probe?.seconds_to_expiry === "number" && (
-            <span>
-              Expires in: {formatDurationSeconds(probe.seconds_to_expiry)}
-            </span>
-          )}
-          {typeof probe?.restart_window === "boolean" && (
-            <span>
-              Restart window:{" "}
-              {probe.restart_window ? "Active (action needed)" : "Clear"}
-            </span>
-          )}
           {typeof probe?.latency_ms === "number" && (
             <span>Latency: {probe.latency_ms} ms</span>
           )}

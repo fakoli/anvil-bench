@@ -49,7 +49,7 @@ function makeBench(overrides: Partial<BenchResponse> = {}): BenchResponse {
         adapter: "hermes",
         display_name: "Hermes Runtime",
         version: "2.0.0",
-        embed_url: "https://runtime.bench.example.test/",
+        embed_url: "https://bench.example.test/_runtime/",
         capabilities: {
           embedded_viewport: true,
           deep_link_conversation: true,
@@ -93,23 +93,28 @@ function makeContext(
   };
 }
 
-describe("validateEmbedUrl strict HTTPS origin validation", () => {
-  it("accepts exact allowed HTTPS runtime origin", () => {
-    const res = validateEmbedUrl("https://runtime.bench.example.test/session/1");
+describe("validateEmbedUrl strict single-origin /_runtime/ validation", () => {
+  it("accepts exact allowed HTTPS single-origin /_runtime/ URL", () => {
+    const res = validateEmbedUrl("https://bench.example.test/_runtime/session/1");
     expect(res).toEqual({
       valid: true,
-      url: "https://runtime.bench.example.test/session/1",
+      url: "https://bench.example.test/_runtime/session/1",
       origin: DEFAULT_RUNTIME_ORIGIN,
     });
   });
 
-  it("rejects http://, javascript:, wildcards, userinfo, and foreign origins", () => {
+  it("rejects http://, javascript:, wildcards, userinfo, cross-origin, and non-/_runtime/ paths", () => {
     const unsafeUrls = [
-      "http://runtime.bench.example.test/",
+      "http://bench.example.test/_runtime/",
       "javascript:alert(1)",
-      "https://*.bench.example.test/",
-      "https://alice:secret@runtime.bench.example.test/",
-      "https://evil.example.test/",
+      "https://*.bench.example.test/_runtime/",
+      "https://alice:secret@bench.example.test/_runtime/",
+      "https://runtime.bench.example.test/_runtime/",
+      "https://evil.example.test/_runtime/",
+      "https://bench.example.test/",
+      "https://bench.example.test/api/v1/me/bench",
+      "https://bench.example.test/_runtime/../admin",
+      "https://bench.example.test/_runtime-evil/",
       "data:text/html,<h1>x</h1>",
       "",
     ];
@@ -121,12 +126,12 @@ describe("validateEmbedUrl strict HTTPS origin validation", () => {
   });
 
   it("fails closed when caller passes empty or all-invalid allowlist (F1)", () => {
-    expect(validateEmbedUrl("https://runtime.bench.example.test/", []).valid).toBe(
+    expect(validateEmbedUrl("https://bench.example.test/_runtime/", []).valid).toBe(
       false
     );
     expect(
-      validateEmbedUrl("https://runtime.bench.example.test/", [
-        "http://runtime.bench.example.test",
+      validateEmbedUrl("https://bench.example.test/_runtime/", [
+        "http://bench.example.test",
         "https://*.bench.example.test",
       ]).valid
     ).toBe(false);
@@ -193,7 +198,11 @@ describe("ActiveBench live 6-step SSE provisioning", () => {
     // Smoothly transitioned to embedded iframe without reload + triggered refreshBench
     const iframe = screen.getByTitle("Hermes Runtime runtime viewport") as HTMLIFrameElement;
     expect(iframe).toBeTruthy();
-    expect(iframe.src).toBe("https://runtime.bench.example.test/");
+    expect(iframe.src).toBe("https://bench.example.test/_runtime/");
+    expect(iframe.getAttribute("data-anvil-runtime")).toBe("true");
+    expect(iframe.getAttribute("sandbox")).toContain("allow-modals");
+    expect(iframe.getAttribute("sandbox")).toContain("allow-popups-to-escape-sandbox");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-top-navigation");
     expect(refreshBench).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalled();
   });
@@ -803,7 +812,7 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
             adapter: "custom-agent",
             display_name: "Atelier Agent",
             version: "3.4.0",
-            embed_url: "https://runtime.bench.example.test/",
+            embed_url: "https://bench.example.test/_runtime/",
             capabilities: {
               embedded_viewport: true,
               deep_link_conversation: true,
@@ -891,7 +900,7 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
             adapter: "hermes",
             display_name: "Hermes Next",
             version: "4.1.0",
-            embed_url: "https://runtime.bench.example.test/",
+            embed_url: "https://bench.example.test/_runtime/",
             capabilities: {
               embedded_viewport: true,
               deep_link_conversation: true,
@@ -989,7 +998,7 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
             adapter: "adapter-a",
             display_name: "Adapter A",
             version: "1.0.0",
-            embed_url: "https://runtime.bench.example.test/a",
+            embed_url: "https://bench.example.test/_runtime/a",
             capabilities: {
               embedded_viewport: true,
               deep_link_conversation: true,
@@ -1044,7 +1053,7 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
             adapter: "adapter-b",
             display_name: "Adapter B",
             version: "2.0.0",
-            embed_url: "https://runtime.bench.example.test/b",
+            embed_url: "https://bench.example.test/_runtime/b",
             capabilities: {
               embedded_viewport: true,
               deep_link_conversation: true,
@@ -1407,5 +1416,149 @@ describe("ActiveBench toggleable right State & Swarm drawer", () => {
       screen.getByRole("button", { name: "Close State and Swarm drawer" })
     );
     expect(screen.queryByTestId("custom-drawer")).toBeNull();
+  });
+});
+
+describe("ActiveBench RuntimeCapabilityFlags, iframe contract, scoped SSE, and live activity pulse (T904)", () => {
+  it("sets data-anvil-runtime='true' and required sandbox flags without allow-top-navigation", () => {
+    render(<ActiveBench context={makeContext()} />);
+    const iframe = screen.getByTitle(
+      "Hermes Runtime runtime viewport"
+    ) as HTMLIFrameElement;
+    expect(iframe.getAttribute("data-anvil-runtime")).toBe("true");
+    const sandbox = iframe.getAttribute("sandbox") ?? "";
+    expect(sandbox).toContain("allow-scripts");
+    expect(sandbox).toContain("allow-same-origin");
+    expect(sandbox).toContain("allow-modals");
+    expect(sandbox).toContain("allow-popups-to-escape-sandbox");
+    expect(sandbox).not.toContain("allow-top-navigation");
+  });
+
+  it("enforces all 5 RuntimeCapabilityFlags cleanly when disabled", () => {
+    // 1. embedded_viewport: false -> clean headless fallback card, zero iframe
+    const headlessBench = makeBench();
+    headlessBench.runtime.ui.capabilities.embedded_viewport = false;
+    const { unmount } = render(
+      <ActiveBench context={makeContext({ bench: headlessBench })} />
+    );
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(screen.getByText("Embedded viewport disabled by runtime")).toBeTruthy();
+    unmount();
+
+    // 2. deep_link_conversation: false, theme_sync: false, guest_invites: false, native_swarm_board: false
+    const restrictedBench = makeBench();
+    restrictedBench.runtime.ui.capabilities = {
+      embedded_viewport: true,
+      deep_link_conversation: false,
+      native_swarm_board: false,
+      guest_invites: false,
+      theme_sync: false,
+    };
+    const onOpenConversation = vi.fn();
+    render(
+      <ActiveBench
+        context={makeContext({ bench: restrictedBench })}
+        initialDrawerOpen={true}
+        pendingConversationKey="conv-blocked"
+        onOpenConversation={onOpenConversation}
+      />
+    );
+
+    const iframe = screen.getByTitle(
+      "Hermes Runtime runtime viewport"
+    ) as HTMLIFrameElement;
+    const postMessageSpy = vi.fn();
+    const mockWindow = { postMessage: postMessageSpy } as unknown as Window;
+    Object.defineProperty(iframe, "contentWindow", {
+      value: mockWindow,
+      configurable: true,
+    });
+
+    // Emit runtime:ready and runtime:active-context
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: mockWindow,
+          data: {
+            type: "runtime:ready",
+            payload: {
+              adapter: "hermes",
+              version: "2.0.0",
+              capabilities: {},
+            },
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: DEFAULT_RUNTIME_ORIGIN,
+          source: mockWindow,
+          data: {
+            type: "runtime:active-context",
+            payload: { title: "Review thread", conversationKey: "conv-1" },
+          },
+        })
+      );
+    });
+
+    // theme_sync: false -> no anvil:theme sent; deep_link_conversation: false -> no anvil:open-conversation sent
+    expect(postMessageSpy).not.toHaveBeenCalled();
+    expect(onOpenConversation).not.toHaveBeenCalled();
+    expect(screen.getByTestId("cap-notice-deep-link")).toBeTruthy();
+    expect(screen.getByTestId("cap-notice-drawer-deep-link")).toBeTruthy();
+    expect(screen.getByTestId("cap-notice-swarm-board")).toBeTruthy();
+    expect(screen.getByTestId("cap-notice-drawer-swarm")).toBeTruthy();
+    expect(screen.getByTestId("cap-notice-guest-invites")).toBeTruthy();
+    expect(screen.getByText(/sync disabled/i)).toBeTruthy();
+  });
+
+  it("drives activity pulse polyline dynamically from live SSE and runtime bridge events and scopes benchEventsUrl", () => {
+    let activeHandlers: BenchEventStreamHandlers | null = null;
+    const requestedUrls: string[] = [];
+    const factory: BenchEventsStreamFactory = vi.fn(({ url, handlers }) => {
+      requestedUrls.push(url);
+      activeHandlers = handlers;
+      return { close: vi.fn() };
+    });
+
+    render(
+      <ActiveBench
+        context={makeContext({
+          activeBenchId: "sbx-bob",
+          bench: makeBench({
+            sandbox_id: "sbx-bob",
+            status: "provisioning",
+          }),
+        })}
+        sseFactory={factory}
+      />
+    );
+
+    // benchEventsUrl scoped with activeBenchId
+    expect(requestedUrls[0]).toBe("/api/v1/me/bench/events?bench_id=sbx-bob");
+
+    const pulseSvg = screen.getByTestId("activity-pulse-svg");
+    const polyline = pulseSvg.querySelector("polyline")!;
+    const initialPoints = polyline.getAttribute("points");
+    expect(pulseSvg.getAttribute("data-pulse-events")).toBe("0");
+
+    // Emit live SSE event -> pulse event count increments and polyline geometry updates
+    act(() => {
+      activeHandlers?.onEvent(
+        {
+          event: "provisioning_progress",
+          sandbox_id: "sbx-bob",
+          stage: "creating_volume",
+          step: 2,
+          total_steps: 6,
+          message: "Preparing volume",
+        },
+        "evt-2"
+      );
+    });
+
+    expect(pulseSvg.getAttribute("data-pulse-events")).toBe("1");
+    expect(polyline.getAttribute("points")).not.toBe(initialPoints);
   });
 });

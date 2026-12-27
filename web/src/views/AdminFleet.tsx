@@ -31,6 +31,25 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+export function isAccessDeniedError(err: unknown): err is ApiError {
+  if (!(err instanceof ApiError) || err.status !== 403) {
+    return false;
+  }
+  const code = (err.code ?? "").trim().toLowerCase();
+  return code === "admin_required" || code === "revoked";
+}
+
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds)) return "Unknown";
+  if (seconds <= 0) return "Expired";
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${Math.max(1, minutes)}m`;
+}
+
 function syncDialogOpen(dialog: HTMLDialogElement | null, open: boolean): void {
   if (!dialog) return;
   if (open) {
@@ -225,6 +244,24 @@ function isValidFleetSandbox(value: unknown): value is FleetSandbox {
   );
 }
 
+function isValidFleetEdge(value: unknown): value is FleetResponse["edge"] {
+  if (!value || typeof value !== "object") return false;
+  const e = value as Record<string, unknown>;
+  return (
+    typeof e.tunnel_healthy === "boolean" &&
+    typeof e.authelia_healthy === "boolean" &&
+    typeof e.proxy_healthy === "boolean" &&
+    typeof e.provisioner_healthy === "boolean" &&
+    typeof e.egress_proxy_healthy === "boolean" &&
+    typeof e.active_connectors === "number" &&
+    Number.isFinite(e.active_connectors) &&
+    typeof e.caddy_leaf_expires_in_seconds === "number" &&
+    Number.isFinite(e.caddy_leaf_expires_in_seconds) &&
+    typeof e.connect_gateway_cert_expires_in_seconds === "number" &&
+    Number.isFinite(e.connect_gateway_cert_expires_in_seconds)
+  );
+}
+
 function validateFleetResponse(raw: unknown): FleetResponse | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -244,6 +281,10 @@ function validateFleetResponse(raw: unknown): FleetResponse | null {
     return null;
   }
 
+  if (!isValidFleetEdge(obj.edge)) {
+    return null;
+  }
+
   let sandboxes: FleetSandbox[] = [];
   if (obj.sandboxes !== undefined && obj.sandboxes !== null) {
     if (!Array.isArray(obj.sandboxes)) return null;
@@ -253,7 +294,7 @@ function validateFleetResponse(raw: unknown): FleetResponse | null {
 
   return {
     capacity: obj.capacity as FleetResponse["capacity"],
-    edge: obj.edge as FleetResponse["edge"],
+    edge: obj.edge,
     sandboxes,
   };
 }
@@ -379,7 +420,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
       if (isAbortError(err) || controller.signal.aborted) {
         return;
       }
-      if (err instanceof ApiError && err.status === 403) {
+      if (isAccessDeniedError(err)) {
         latchAccessDenied(err.userMessage);
         return;
       }
@@ -504,7 +545,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
       });
       context.notify(outcomeMessage, "ok");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
+      if (isAccessDeniedError(err)) {
         latchAccessDenied(err.userMessage);
         return;
       }
@@ -570,7 +611,16 @@ export function AdminFleet({ context }: AdminFleetProps) {
   }
 
   const capacity = fleet?.capacity;
+  const edge = fleet?.edge;
   const sandboxes = fleet?.sandboxes ?? [];
+  const allEdgeServicesHealthy = Boolean(
+    edge &&
+      edge.tunnel_healthy &&
+      edge.authelia_healthy &&
+      edge.proxy_healthy &&
+      edge.provisioner_healthy &&
+      edge.egress_proxy_healthy
+  );
 
   const activeGuests = capacity?.active_guests ?? 0;
   const maxSandboxes = capacity?.max_sandboxes ?? 0;
@@ -746,6 +796,102 @@ export function AdminFleet({ context }: AdminFleetProps) {
                 Minimum safety floor: {formatBytes(dataMinFreeBytes)}
               </p>
             </article>
+          </section>
+        )}
+
+        {edge && (
+          <section
+            className="fleet-edge-card"
+            data-testid="fleet-edge-card"
+            aria-label="Edge and control-plane readiness"
+          >
+            <div className="fleet-table-head">
+              <h2>Edge &amp; Daemon Readiness</h2>
+              <span
+                className={
+                  allEdgeServicesHealthy ? "stamp" : "stamp stamp-amber"
+                }
+              >
+                {allEdgeServicesHealthy
+                  ? "All Healthy"
+                  : !edge.tunnel_healthy
+                    ? "Ingress Degraded"
+                    : "Daemons Degraded"}
+              </span>
+            </div>
+            <div className="fleet-edge-grid">
+              <div className="fleet-edge-kv">
+                <span className="fleet-edge-k">Cloudflare Tunnel</span>
+                <span className="fleet-edge-v">
+                  <span
+                    className={
+                      edge.tunnel_healthy ? "stamp" : "stamp stamp-red"
+                    }
+                  >
+                    {edge.tunnel_healthy ? "Healthy" : "Degraded"}
+                  </span>
+                  <span className="mono-muted tabular">
+                    {edge.active_connectors} connectors
+                  </span>
+                </span>
+              </div>
+              <div className="fleet-edge-kv">
+                <span className="fleet-edge-k">Caddy TLS Leaf</span>
+                <span className="fleet-edge-v tabular">
+                  Expires in{" "}
+                  {formatDurationSeconds(edge.caddy_leaf_expires_in_seconds)}
+                </span>
+              </div>
+              <div className="fleet-edge-kv">
+                <span className="fleet-edge-k">Connect Gateway Cert</span>
+                <span className="fleet-edge-v tabular">
+                  <span
+                    className={
+                      edge.connect_gateway_cert_expires_in_seconds <= 0
+                        ? "stamp stamp-red"
+                        : edge.connect_gateway_cert_expires_in_seconds <= 86_400
+                          ? "stamp stamp-amber"
+                          : "stamp"
+                    }
+                  >
+                    {formatDurationSeconds(
+                      edge.connect_gateway_cert_expires_in_seconds
+                    )}
+                  </span>
+                </span>
+              </div>
+              <div className="fleet-edge-kv">
+                <span className="fleet-edge-k">Core Services</span>
+                <span className="fleet-edge-services">
+                  <span
+                    className={
+                      edge.authelia_healthy ? "stamp" : "stamp stamp-red"
+                    }
+                  >
+                    Authelia
+                  </span>
+                  <span
+                    className={edge.proxy_healthy ? "stamp" : "stamp stamp-red"}
+                  >
+                    bench-proxy
+                  </span>
+                  <span
+                    className={
+                      edge.provisioner_healthy ? "stamp" : "stamp stamp-red"
+                    }
+                  >
+                    bench-provisioner
+                  </span>
+                  <span
+                    className={
+                      edge.egress_proxy_healthy ? "stamp" : "stamp stamp-red"
+                    }
+                  >
+                    bench-egress
+                  </span>
+                </span>
+              </div>
+            </div>
           </section>
         )}
 

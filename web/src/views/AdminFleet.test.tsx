@@ -101,52 +101,50 @@ function makeHealthResponse(
         name: "cloudflare_tunnel",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
-        active_connectors: 4,
         latency_ms: 18,
-      } as AdminHealthResponse["probes"][number],
+      },
       {
         name: "caddy_leaf_cert",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
-        seconds_to_expiry: 42 * 86400,
-      } as AdminHealthResponse["probes"][number],
+        latency_ms: 9,
+      },
       {
         name: "connect_gateway_cert",
         status: "expiring",
         checked_at: "2026-12-26T12:40:00Z",
-        seconds_to_expiry: 3 * 3600,
-        restart_window: true,
-        error_code: "cert_expiring",
-      } as AdminHealthResponse["probes"][number],
+        message: "cert_expiring",
+        latency_ms: 5,
+      },
       {
         name: "authelia",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
         latency_ms: 12,
-      } as AdminHealthResponse["probes"][number],
+      },
       {
         name: "bench-proxy",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
         latency_ms: 4,
-      } as AdminHealthResponse["probes"][number],
+      },
       {
         name: "bench-egress",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
         latency_ms: 6,
-      } as AdminHealthResponse["probes"][number],
+      },
       {
         name: "bench-api",
         status: "healthy",
         checked_at: "2026-12-26T12:40:00Z",
         latency_ms: 2,
-      } as AdminHealthResponse["probes"][number],
+      },
       {
         name: "bench-provisioner",
         status: "unhealthy",
         checked_at: "2026-12-26T12:40:00Z",
-        error_code: "dial_failed",
+        message: "dial_failed",
         error:
           "panic: dial unix /run/bench-provisioner.sock failed for tenant @alice stack: goroutine 42 [running]",
       } as AdminHealthResponse["probes"][number],
@@ -622,6 +620,135 @@ describe("AdminFleet", () => {
     expect(screen.queryByText("sbx-alice")).toBeNull();
     expect(screen.queryByText("@bob")).toBeNull();
   });
+
+  it("T904: renders fleet.edge telemetry and keeps fleet interactive on non-auth 403s while latching on revoked", async () => {
+    const api = new AnvilApiClient();
+    vi.spyOn(api, "getAdminFleet").mockResolvedValue(makeFleetResponse());
+    const actionSpy = vi
+      .spyOn(api, "runSandboxAction")
+      .mockRejectedValueOnce(
+        new ApiError(
+          403,
+          "csrf_invalid",
+          "Your security token expired or did not match this session. Refresh the page and try again."
+        )
+      )
+      .mockRejectedValueOnce(
+        new ApiError(
+          403,
+          "protected_principal",
+          "This protected operator account cannot be modified, disabled, or deleted from the console."
+        )
+      )
+      .mockRejectedValueOnce(
+        new ApiError(
+          403,
+          "revoked",
+          "Your session has been revoked by an operator. Sign in again to start a new session."
+        )
+      );
+
+    render(<AdminFleet context={makeContext(api)} />);
+
+    // fleet.edge telemetry card renders cleanly
+    const edgeCard = await screen.findByTestId("fleet-edge-card");
+    expect(within(edgeCard).getByText("4 connectors")).toBeTruthy();
+    expect(within(edgeCard).getByText(/Expires in 30d 0h/i)).toBeTruthy();
+    expect(within(edgeCard).getByText("18h 0m")).toBeTruthy();
+    expect(within(edgeCard).getByText("Authelia")).toBeTruthy();
+    expect(within(edgeCard).getByText("bench-proxy")).toBeTruthy();
+    expect(within(edgeCard).getByText("bench-provisioner")).toBeTruthy();
+    expect(within(edgeCard).getByText("bench-egress")).toBeTruthy();
+
+    // 1. 403 csrf_invalid shows inline error and keeps fleet table interactive (NO Access denied latch)
+    const aliceRow = screen.getByText("sbx-alice").closest("tr")!;
+    fireEvent.click(
+      within(aliceRow).getByRole("button", {
+        name: /Stop @alice's sandbox sbx-alice/i,
+      })
+    );
+    fireEvent.click(
+      within(screen.getByRole("dialog", { hidden: true })).getByRole("button", {
+        name: "Confirm stop",
+      })
+    );
+    expect(
+      await screen.findByText(/security token expired/i)
+    ).toBeTruthy();
+    expect(screen.queryByText("Access denied")).toBeNull();
+    expect(screen.getByText("sbx-alice")).toBeTruthy();
+
+    // 2. 403 protected_principal shows inline error and keeps fleet table interactive
+    fireEvent.click(
+      within(aliceRow).getByRole("button", {
+        name: /Revoke @alice's sandbox sbx-alice/i,
+      })
+    );
+    fireEvent.click(
+      within(screen.getByRole("dialog", { hidden: true })).getByRole("button", {
+        name: "Confirm revoke",
+      })
+    );
+    expect(
+      await screen.findByText(/protected operator account/i)
+    ).toBeTruthy();
+    expect(screen.queryByText("Access denied")).toBeNull();
+    expect(screen.getByText("sbx-alice")).toBeTruthy();
+
+    // 3. 403 revoked DOES latch Access denied
+    fireEvent.click(
+      within(aliceRow).getByRole("button", {
+        name: /Stop @alice's sandbox sbx-alice/i,
+      })
+    );
+    fireEvent.click(
+      within(screen.getByRole("dialog", { hidden: true })).getByRole("button", {
+        name: "Confirm stop",
+      })
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Access denied")).toBeTruthy();
+    });
+    expect(screen.queryByText("sbx-alice")).toBeNull();
+    expect(actionSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("T904 F1 & F2: shows Daemons Degraded when tunnel is healthy but a daemon is down, and rejects malformed fleet.edge", async () => {
+    // F1: tunnel_healthy: true + proxy_healthy: false -> "Daemons Degraded" (never "Ingress Healthy")
+    const api = new AnvilApiClient();
+    const baseFleet = makeFleetResponse();
+    vi.spyOn(api, "getAdminFleet").mockResolvedValueOnce({
+      ...baseFleet,
+      edge: {
+        ...baseFleet.edge,
+        tunnel_healthy: true,
+        proxy_healthy: false,
+      },
+    });
+
+    render(<AdminFleet context={makeContext(api)} />);
+    const edgeCard = await screen.findByTestId("fleet-edge-card");
+    expect(within(edgeCard).getByText("Daemons Degraded")).toBeTruthy();
+    expect(within(edgeCard).queryByText("Ingress Healthy")).toBeNull();
+    expect(within(edgeCard).queryByText("All Healthy")).toBeNull();
+
+    cleanup();
+
+    // F2: malformed edge payload rejected safely as controlled error
+    const badApi = new AnvilApiClient();
+    vi.spyOn(badApi, "getAdminFleet").mockResolvedValueOnce({
+      ...baseFleet,
+      edge: {
+        ...baseFleet.edge,
+        active_connectors: "four" as unknown as number,
+      },
+    });
+
+    render(<AdminFleet context={makeContext(badApi)} />);
+    expect(
+      await screen.findByText(/Fleet telemetry payload was malformed/i)
+    ).toBeTruthy();
+  });
 });
 
 describe("AdminHealth", () => {
@@ -640,14 +767,13 @@ describe("AdminHealth", () => {
 
     // Edge & cert probes
     expect(screen.getByText("Cloudflare Tunnel")).toBeTruthy();
-    expect(screen.getByText("Connectors: 4")).toBeTruthy();
+    expect(screen.getByText("Latency: 18 ms")).toBeTruthy();
     expect(screen.getByText("Caddy TLS Leaf")).toBeTruthy();
-    expect(screen.getByText("Expires in: 42d 0h")).toBeTruthy();
     expect(
       screen.getByText("Connect 24h Cert Restart Window")
     ).toBeTruthy();
     expect(
-      screen.getByText("Restart window: Active (action needed)")
+      screen.getByText(/TLS certificate is approaching expiration/i)
     ).toBeTruthy();
     expect(screen.getByText("Authelia")).toBeTruthy();
 

@@ -40,7 +40,7 @@ function makeBench(overrides: Partial<BenchResponse> = {}): BenchResponse {
     track: "guest",
     sandbox_id: "sbx-alice",
     status: "ready",
-    open_url: "https://runtime.bench.example.test/",
+    open_url: "https://bench.example.test/_runtime/",
     storage: {
       used_bytes: Math.round(4.2 * GIB),
       limit_bytes: 16 * GIB,
@@ -56,7 +56,7 @@ function makeBench(overrides: Partial<BenchResponse> = {}): BenchResponse {
         adapter: "hermes",
         display_name: "Hermes Runtime",
         version: "2.0.0",
-        embed_url: "https://runtime.bench.example.test/",
+        embed_url: "https://bench.example.test/_runtime/",
         capabilities: {
           embedded_viewport: true,
           deep_link_conversation: true,
@@ -287,28 +287,35 @@ describe("Benches & Invites workspace (T504)", () => {
       });
     });
 
-    // Newly created copyable /_anvil/join/... path shown inside dialog
-    expect(
-      within(createDialog).getByText("/_anvil/join/sbx-alice/tok-fresh-42")
-    ).toBeTruthy();
+    const origin = window.location.origin;
+    const expectedFreshUrl = `${origin}/_anvil/join/sbx-alice/tok-fresh-42`;
+    const expectedExistingUrl = `${origin}/_anvil/join/sbx-alice/tok-existing-1`;
+
+    // Newly created copyable single-origin invite URL shown inside dialog
+    expect(within(createDialog).getByText(expectedFreshUrl)).toBeTruthy();
 
     fireEvent.click(
-      within(createDialog).getByRole("button", { name: /copy path/i })
+      within(createDialog).getByRole("button", { name: /copy invite url/i })
     );
     await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith(
-        "/_anvil/join/sbx-alice/tok-fresh-42"
-      );
+      expect(writeText).toHaveBeenCalledWith(expectedFreshUrl);
     });
 
     fireEvent.click(within(createDialog).getByRole("button", { name: /done/i }));
     expect(createDialog.hasAttribute("open")).toBe(false);
 
-    // Table shows both new and existing invites
-    expect(screen.getByText("/_anvil/join/sbx-alice/tok-fresh-42")).toBeTruthy();
-    expect(
-      screen.getByText("/_anvil/join/sbx-alice/tok-existing-1")
-    ).toBeTruthy();
+    // Table shows both new and existing invites and copies full URL
+    expect(screen.getByText(expectedFreshUrl)).toBeTruthy();
+    expect(screen.getByText(expectedExistingUrl)).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /copy invite url for existing pairing/i,
+      })
+    );
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(expectedExistingUrl);
+    });
 
     // Revoke requires <dialog> confirmation before calling DELETE
     fireEvent.click(
@@ -335,13 +342,9 @@ describe("Benches & Invites workspace (T504)", () => {
     });
 
     await waitFor(() => {
-      expect(
-        screen.queryByText("/_anvil/join/sbx-alice/tok-fresh-42")
-      ).toBeNull();
+      expect(screen.queryByText(expectedFreshUrl)).toBeNull();
     });
-    expect(
-      screen.getByText("/_anvil/join/sbx-alice/tok-existing-1")
-    ).toBeTruthy();
+    expect(screen.getByText(expectedExistingUrl)).toBeTruthy();
   });
 
   it("keeps live server-side invite visible and revocable when join_path fails validation (F7)", async () => {
@@ -388,7 +391,7 @@ describe("Benches & Invites workspace (T504)", () => {
     expect(screen.getByText("Malformed link")).toBeTruthy();
     expect(screen.getByText("Invalid invite path")).toBeTruthy();
     const copyBtn = screen.getByRole("button", {
-      name: /copy invite link for malformed link/i,
+      name: /copy invite url for malformed link/i,
     }) as HTMLButtonElement;
     expect(copyBtn.disabled).toBe(true);
 
@@ -439,7 +442,7 @@ describe("Benches & Invites workspace (T504)", () => {
 
     fireEvent.click(
       screen.getByRole("button", {
-        name: /copy invite link for collision test/i,
+        name: /copy invite url for collision test/i,
       })
     );
 
@@ -662,7 +665,9 @@ describe("Benches & Invites workspace (T504)", () => {
 
     await waitFor(() => {
       expect(
-        within(createDialog).getByText("/_anvil/join/sbx-alice/tok-seq-1")
+        within(createDialog).getByText(
+          `${window.location.origin}/_anvil/join/sbx-alice/tok-seq-1`
+        )
       ).toBeTruthy();
     });
     expect(firstAborted).toBe(true);
@@ -701,6 +706,31 @@ describe("Benches & Invites workspace (T504)", () => {
       screen.getByText(/your workspace volume is safe; retry in a moment/i)
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: /^retry$/i })).toBeTruthy();
+  });
+
+  it("gates invite creation and renders a clean notice when guest_invites capability is false (T904)", () => {
+    const restrictedBench = makeBench();
+    restrictedBench.runtime.ui.capabilities.guest_invites = false;
+    const context = makeContext({ bench: restrictedBench });
+
+    render(<Benches context={context} />);
+
+    expect(
+      (
+        screen.getByRole("button", {
+          name: /^create invite link$/i,
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole("button", {
+          name: /^share bench$/i,
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+    expect(screen.getByTestId("guest-invites-disabled-notice")).toBeTruthy();
+    expect(screen.getByText(/guest invites disabled by runtime/i)).toBeTruthy();
   });
 
   it("uses Vellum Drafting tokens and zero external CDNs in Benches.css", () => {
