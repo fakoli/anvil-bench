@@ -1,26 +1,37 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"github.com/fakoli/anvil-bench/internal/api"
+	"github.com/fakoli/anvil-bench/internal/config"
+	"github.com/fakoli/anvil-bench/internal/initcli"
+	"github.com/fakoli/anvil-bench/internal/provisioner"
+	"github.com/fakoli/anvil-bench/internal/proxy"
+	"github.com/fakoli/anvil-bench/internal/service"
 )
 
 const (
-	exitOK             = 0
-	exitNotImplemented = 1
-	exitUsageError     = 2
+	exitOK         = 0
+	exitFailure    = 1
+	exitUsageError = 2
 )
 
 type cliError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Hint    string `json:"hint,omitempty"`
+	Code    string                   `json:"code"`
+	Message string                   `json:"message"`
+	Hint    string                   `json:"hint,omitempty"`
+	Issues  []config.ValidationIssue `json:"issues,omitempty"`
 }
 
 func (e *cliError) Error() string {
@@ -60,26 +71,63 @@ type subcommand struct {
 	Description string
 	Flags       func(fs *flag.FlagSet, opts *cmdOptions)
 	Validate    func(opts *cmdOptions, positional []string) *cliError
-	Run         func(opts *cmdOptions, stdout, stderr io.Writer) int
+	Run         func(ctx context.Context, opts *cmdOptions, stdin io.Reader, stdout, stderr io.Writer) int
 }
 
 type cmdOptions struct {
-	jsonOutput      bool
-	configPath      string
-	outputDir       string
-	outputPath      string
-	inputPath       string
-	passwordFile    string
+	jsonOutput bool
+	configPath string
+
+	// init / validate flags
+	outputDir           string
+	systemdDir          string
+	binaryPath          string
+	edgeMode            string
+	identityMode        string
+	publicOrigin        string
+	authOrigin          string
+	cloudflareZone      string
+	cloudflareAccountID string
+	cloudflareTunnelID  string
+	dataRoot            string
+	routerURL           string
+	defaultModel        string
+	backupTarget        string
+	yes                 bool
+	dryRun              bool
+	force               bool
+	strict              bool
+
+	// daemon flags
 	listenAddr      string
 	socketPath      string
-	edgeMode        string
-	identityMode    string
-	yes             bool
-	dryRun          bool
-	force           bool
-	strict          bool
-	verify          bool
+	adminSocket     string
+	controlSocket   string
+	provisionSocket string
+	routesPath      string
+	stateDir        string
+	keyDir          string
+	identityKeyFile string
+	socketRoot      string
+	socketGroup     string
+	runtimeOrigin   string
+	acaiKID         string
+	dbPath          string
+	ownersPath      string
+	publicKeyPath   string
+	egressSocket    string
+	sandboxesDir    string
 	upgradeExisting bool
+
+	// backup / restore flags
+	outputPath   string
+	inputPath    string
+	targetPath   string
+	passwordFile string
+	sandboxID    string
+	snapshotID   string
+	backupMethod string
+	verify       bool
 }
 
 type boolFlag interface {
@@ -87,7 +135,10 @@ type boolFlag interface {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 func allSubcommands() []subcommand {
@@ -98,10 +149,21 @@ func allSubcommands() []subcommand {
 			Usage:       "anvil-bench init [flags]",
 			Description: "Bootstrap an Anvil Bench deployment manifest and four-UID systemd unit set without printing secret values.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
-				fs.StringVar(&opts.configPath, "config", "/etc/anvil-bench/manifest.json", "Path to write the deployment manifest")
+				fs.StringVar(&opts.configPath, "config", "", "Path to write the deployment manifest (defaults to <output-dir>/manifest.json or /etc/anvil-bench/manifest.json)")
 				fs.StringVar(&opts.outputDir, "output-dir", "", "Directory for rendered deployment artifacts")
-				fs.StringVar(&opts.edgeMode, "edge-mode", "cloudflare", "Edge ingress mode: cloudflare or direct-acme")
-				fs.StringVar(&opts.identityMode, "identity-mode", "bundled-connect", "Identity mode: bundled-connect or shared-connect")
+				fs.StringVar(&opts.systemdDir, "systemd-dir", "", "Directory for rendered systemd unit files")
+				fs.StringVar(&opts.binaryPath, "binary-path", initcli.DefaultBinaryPath, "Path to the anvil-bench binary for rendered systemd units")
+				fs.StringVar(&opts.edgeMode, "edge-mode", config.DefaultEdgeMode, "Edge ingress mode: cloudflare or direct-acme")
+				fs.StringVar(&opts.identityMode, "identity-mode", config.DefaultIdentityMode, "Identity mode: bundled-connect or shared-connect")
+				fs.StringVar(&opts.publicOrigin, "public-origin", "", "Override public HTTPS origin (useful with --yes)")
+				fs.StringVar(&opts.authOrigin, "auth-origin", "", "Override authentication HTTPS origin (useful with --yes)")
+				fs.StringVar(&opts.cloudflareZone, "cloudflare-zone", "", "Override Cloudflare DNS zone name (useful with --yes)")
+				fs.StringVar(&opts.cloudflareAccountID, "cloudflare-account-id", "", "Override Cloudflare account ID (useful with --yes)")
+				fs.StringVar(&opts.cloudflareTunnelID, "cloudflare-tunnel-id", "", "Override Cloudflare tunnel UUID (useful with --yes)")
+				fs.StringVar(&opts.dataRoot, "data-root", "", "Override storage data root path (useful with --yes)")
+				fs.StringVar(&opts.routerURL, "router-url", "", "Override AI router URL (useful with --yes)")
+				fs.StringVar(&opts.defaultModel, "default-model", "", "Override default AI model identifier (useful with --yes)")
+				fs.StringVar(&opts.backupTarget, "backup-target", "", "Override crash-consistent backup target directory (useful with --yes)")
 				fs.BoolVar(&opts.yes, "yes", false, "Accept defaults non-interactively")
 				fs.BoolVar(&opts.dryRun, "dry-run", false, "Validate and render without writing files")
 				fs.BoolVar(&opts.force, "force", false, "Allow overwriting an existing manifest")
@@ -114,15 +176,8 @@ func allSubcommands() []subcommand {
 						Hint:    `run "anvil-bench init --help" for usage`,
 					}
 				}
-				if strings.TrimSpace(opts.configPath) == "" {
-					return &cliError{
-						Code:    "missing_argument",
-						Message: "flag --config must not be empty",
-						Hint:    `run "anvil-bench init --help" for usage`,
-					}
-				}
 				switch opts.edgeMode {
-				case "cloudflare", "direct-acme":
+				case config.EdgeModeCloudflare, config.EdgeModeDirectACME:
 				default:
 					return &cliError{
 						Code:    "invalid_flag",
@@ -131,7 +186,7 @@ func allSubcommands() []subcommand {
 					}
 				}
 				switch opts.identityMode {
-				case "bundled-connect", "shared-connect":
+				case config.IdentityModeBundledConnect, config.IdentityModeSharedConnect:
 				default:
 					return &cliError{
 						Code:    "invalid_flag",
@@ -141,7 +196,7 @@ func allSubcommands() []subcommand {
 				}
 				return nil
 			},
-			Run: unimplementedHandler("init"),
+			Run: runInit,
 		},
 		{
 			Name:        "validate",
@@ -150,6 +205,7 @@ func allSubcommands() []subcommand {
 			Description: "Validate an Anvil Bench deployment manifest strictly against contracts/bench-manifest.schema.json.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file")
+				fs.StringVar(&opts.systemdDir, "systemd-dir", "", "Optional directory containing rendered systemd unit files to validate")
 				fs.BoolVar(&opts.strict, "strict", true, "Fail closed on unknown fields and insecure combinations")
 			},
 			Validate: func(opts *cmdOptions, positional []string) *cliError {
@@ -181,7 +237,7 @@ func allSubcommands() []subcommand {
 				}
 				return nil
 			},
-			Run: unimplementedHandler("validate"),
+			Run: runValidate,
 		},
 		{
 			Name:        "proxy",
@@ -190,10 +246,16 @@ func allSubcommands() []subcommand {
 			Description: "Run the isolated bench-proxy service handling acai1 verification, ari1 signing, and /chord WebSocket revocation.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
-				fs.StringVar(&opts.listenAddr, "listen", "", "Override loopback listen address (e.g. 127.0.0.1:18470)")
+				fs.StringVar(&opts.listenAddr, "listen", proxy.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18470)")
+				fs.StringVar(&opts.controlSocket, "control-socket", proxy.DefaultControlSocketPath, "Private 0600 Unix control socket path")
+				fs.StringVar(&opts.provisionSocket, "provision-socket", provisioner.DefaultProvisionSocketPath, "Provisioner Unix socket path for on-demand bench creation")
+				fs.StringVar(&opts.routesPath, "routes", defaultProxyRoutesPath, "Path to routes.json written by bench-provisioner")
+				fs.StringVar(&opts.stateDir, "state-dir", defaultProxyStateDir, "Private 0700 state directory for standalone revocations.db")
+				fs.StringVar(&opts.keyDir, "key-dir", defaultProxyKeyDir, "Directory containing connect-identity.key, ed25519.key, and cookie.key")
+				fs.StringVar(&opts.acaiKID, "acai-kid", defaultACAIKID, "Expected acai1 key identifier (kid)")
 			},
 			Validate: requireConfigOnly("proxy"),
-			Run:      unimplementedHandler("proxy"),
+			Run:      runProxy,
 		},
 		{
 			Name:        "egress",
@@ -203,9 +265,10 @@ func allSubcommands() []subcommand {
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
 				fs.StringVar(&opts.listenAddr, "listen", "", "Override listen address or Unix socket path")
+				fs.StringVar(&opts.socketGroup, "socket-group", "", "Optional Unix group applied to 0660 egress socket")
 			},
 			Validate: requireConfigOnly("egress"),
-			Run:      unimplementedHandler("egress"),
+			Run:      runEgress,
 		},
 		{
 			Name:        "api",
@@ -214,10 +277,15 @@ func allSubcommands() []subcommand {
 			Description: "Run the unprivileged bench-api service serving /api/v1/*, SSE streams, and embedded web assets on loopback.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
-				fs.StringVar(&opts.listenAddr, "listen", "", "Override loopback listen address (e.g. 127.0.0.1:18468)")
+				fs.StringVar(&opts.listenAddr, "listen", api.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18468)")
+				fs.StringVar(&opts.adminSocket, "admin-socket", provisioner.DefaultAdminSocketPath, "Scoped Unix admin.sock path served by bench-provisioner")
+				fs.StringVar(&opts.identityKeyFile, "identity-key-file", "", "Optional 0600 per-resource acai1 HMAC key file (defaults to env or /etc/anvil-bench/api/bench-api-identity.env)")
+				fs.StringVar(&opts.socketRoot, "socket-root", service.DefaultSocketRoot, "Host runtime root directory for per-sandbox state.sock/swarm.sock UDS endpoints")
+				fs.StringVar(&opts.runtimeOrigin, "runtime-origin", "", "Override runtime viewport origin for CSP frame-src (defaults to manifest public_origin)")
+				fs.StringVar(&opts.acaiKID, "acai-kid", defaultACAIKID, "Expected acai1 key identifier (kid)")
 			},
 			Validate: requireConfigOnly("api"),
-			Run:      unimplementedHandler("api"),
+			Run:      runAPI,
 		},
 		{
 			Name:        "provisioner",
@@ -226,11 +294,20 @@ func allSubcommands() []subcommand {
 			Description: "Run the bench-provisioner service managing tenant volumes, Connect grant reconciliation, and runtime privilege drops.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
-				fs.StringVar(&opts.socketPath, "socket", "", "Override Unix control socket path (e.g. /run/anvil-bench/provisioner.sock)")
+				fs.StringVar(&opts.socketPath, "socket", provisioner.DefaultProvisionSocketPath, "Unix provision.sock path for on-demand bench requests")
+				fs.StringVar(&opts.adminSocket, "admin-socket", provisioner.DefaultAdminSocketPath, "Scoped 0660 root:bench-api admin.sock path")
+				fs.StringVar(&opts.controlSocket, "control-socket", proxy.DefaultControlSocketPath, "bench-proxy control.sock path for revoke/reload commands")
+				fs.StringVar(&opts.routesPath, "routes", "", "Path to write atomic routes.json (defaults alongside --socket)")
+				fs.StringVar(&opts.dbPath, "db", "", "Path to SQLite control.db (defaults to <data_root>/provisioner/control.db)")
+				fs.StringVar(&opts.ownersPath, "owners", "", "Path to 0600 owners.json custody mirror")
+				fs.StringVar(&opts.keyDir, "key-dir", "", "Directory for root-owned per-sandbox router/memory key files")
+				fs.StringVar(&opts.publicKeyPath, "public-key", "", "Optional Ed25519 SPKI public key PEM path for offline identity layers")
+				fs.StringVar(&opts.egressSocket, "egress-socket", "", "Override host egress UDS bind source")
+				fs.StringVar(&opts.sandboxesDir, "sandboxes-dir", "", "Override parent directory for per-sandbox UDS run dirs")
 				fs.BoolVar(&opts.upgradeExisting, "upgrade-existing", false, "Upgrade existing managed runtimes during reconciliation")
 			},
 			Validate: requireConfigOnly("provisioner"),
-			Run:      unimplementedHandler("provisioner"),
+			Run:      runProvisioner,
 		},
 		{
 			Name:        "backup",
@@ -239,8 +316,14 @@ func allSubcommands() []subcommand {
 			Description: "Create a crash-consistent backup of control-plane state, ownership receipts, and mounted tenant volumes.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
-				fs.StringVar(&opts.outputPath, "output", "", "Destination path for the backup snapshot (required)")
+				fs.StringVar(&opts.outputPath, "output", "", "Destination directory or repository for backup snapshots (required)")
 				fs.StringVar(&opts.passwordFile, "password-file", "", "Path to backup repository password file (e.g. systemd LoadCredential %d/backup.key)")
+				fs.StringVar(&opts.sandboxID, "sandbox", "", "Optional single sandbox_id to back up (defaults to control plane + all recorded volumes)")
+				fs.StringVar(&opts.snapshotID, "snapshot", "", "Optional explicit snapshot identifier for non-restic methods")
+				fs.StringVar(&opts.targetPath, "target", "", "Optional isolated staging/verification directory off /tmp")
+				fs.StringVar(&opts.backupMethod, "method", "", "Override backup method (restic, xfs-reflink, borg)")
+				fs.StringVar(&opts.dbPath, "db", "", "Override SQLite control.db path")
+				fs.StringVar(&opts.ownersPath, "owners", "", "Override owners.json custody mirror path")
 				fs.BoolVar(&opts.verify, "verify", false, "Verify snapshot integrity after creation")
 			},
 			Validate: func(opts *cmdOptions, positional []string) *cliError {
@@ -256,17 +339,23 @@ func allSubcommands() []subcommand {
 				}
 				return nil
 			},
-			Run: unimplementedHandler("backup"),
+			Run: runBackup,
 		},
 		{
 			Name:        "restore",
 			Summary:     "Restore and verify an Anvil Bench backup snapshot",
 			Usage:       "anvil-bench restore --config <path> --input <path> [flags]",
-			Description: "Verify or restore an Anvil Bench backup snapshot with ownership and epoch checks.",
+			Description: "Verify or restore an Anvil Bench backup snapshot with ownership and checksum verification.",
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
-				fs.StringVar(&opts.inputPath, "input", "", "Source path of the backup snapshot (required)")
-				fs.BoolVar(&opts.verify, "verify", false, "Verify snapshot integrity without applying changes")
+				fs.StringVar(&opts.inputPath, "input", "", "Source directory or repository containing the backup snapshot (required)")
+				fs.StringVar(&opts.targetPath, "target", "", "Isolated destination directory for restored files")
+				fs.StringVar(&opts.passwordFile, "password-file", "", "Path to backup repository password file")
+				fs.StringVar(&opts.sandboxID, "sandbox", "", "Sandbox ID of the volume snapshot to restore/verify")
+				fs.StringVar(&opts.snapshotID, "snapshot", "", "Snapshot ID to restore/verify (defaults to latest recorded snapshot for --sandbox)")
+				fs.StringVar(&opts.backupMethod, "method", "", "Override backup method (restic, xfs-reflink, borg)")
+				fs.StringVar(&opts.dbPath, "db", "", "Override SQLite control.db path")
+				fs.BoolVar(&opts.verify, "verify", false, "Verify snapshot integrity without retaining temporary target files")
 			},
 			Validate: func(opts *cmdOptions, positional []string) *cliError {
 				if err := requireConfigOnly("restore")(opts, positional); err != nil {
@@ -281,7 +370,7 @@ func allSubcommands() []subcommand {
 				}
 				return nil
 			},
-			Run: unimplementedHandler("restore"),
+			Run: runRestore,
 		},
 	}
 }
@@ -306,18 +395,17 @@ func requireConfigOnly(name string) func(opts *cmdOptions, positional []string) 
 	}
 }
 
-func unimplementedHandler(name string) func(opts *cmdOptions, stdout, stderr io.Writer) int {
-	return func(opts *cmdOptions, _ io.Writer, stderr io.Writer) int {
-		writeError(stderr, opts.jsonOutput, name, &cliError{
-			Code:    "not_implemented",
-			Message: fmt.Sprintf("subcommand %q is not yet implemented in this scaffold", name),
-			Hint:    "this subcommand is wired in the CLI dispatcher and implemented by a downstream task",
-		})
-		return exitNotImplemented
-	}
+func run(args []string, stdout, stderr io.Writer) int {
+	return runContext(context.Background(), args, strings.NewReader(""), stdout, stderr)
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -407,7 +495,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsageError
 	}
 
-	return dispatchSubcommand(cmd, cmdArgs, jsonMode, stdout, stderr)
+	return dispatchSubcommand(ctx, cmd, cmdArgs, jsonMode, stdin, stdout, stderr)
 }
 
 func runHelpCommand(args []string, jsonMode bool, commands []subcommand, byName map[string]subcommand, stdout, stderr io.Writer) int {
@@ -470,7 +558,7 @@ func runHelpCommand(args []string, jsonMode bool, commands []subcommand, byName 
 	return exitOK
 }
 
-func dispatchSubcommand(cmd subcommand, rawArgs []string, inheritedJSON bool, stdout, stderr io.Writer) int {
+func dispatchSubcommand(ctx context.Context, cmd subcommand, rawArgs []string, inheritedJSON bool, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts := cmdOptions{
 		jsonOutput: inheritedJSON,
 	}
@@ -507,7 +595,7 @@ func dispatchSubcommand(cmd subcommand, rawArgs []string, inheritedJSON bool, st
 		}
 	}
 
-	return cmd.Run(&opts, stdout, stderr)
+	return cmd.Run(ctx, &opts, stdin, stdout, stderr)
 }
 
 func newSubcommandFlagSet(cmd subcommand, opts *cmdOptions) *flag.FlagSet {
@@ -522,8 +610,8 @@ func newSubcommandFlagSet(cmd subcommand, opts *cmdOptions) *flag.FlagSet {
 
 // normalizeSubcommandArgs reorders flags before positional arguments so flags like
 // --json or --help work both before and after positional arguments, while preserving
-// "--" termination and preventing reserved global flags (--json, --help) from being
-// silently swallowed as missing values for value-taking flags.
+// "--" termination and refusing to swallow any sibling flag token as a missing value
+// for a value-taking flag (for example `backup --output --verify --json`).
 func normalizeSubcommandArgs(fs *flag.FlagSet, args []string) ([]string, string) {
 	var (
 		flagArgs       []string
@@ -569,9 +657,9 @@ func normalizeSubcommandArgs(fs *flag.FlagSet, args []string) ([]string, string)
 			continue
 		}
 
-		// Value-taking flag: consume the next argument unless it is missing,
-		// "--", or a reserved global flag (--json / --help / -h).
-		if i+1 < len(args) && args[i+1] != "--" && !isReservedGlobalFlag(args[i+1]) {
+		// Value-taking flag: consume the next argument ONLY when it is present and
+		// is not "--" or any flag-like token (reserved global flag or sibling flag).
+		if i+1 < len(args) && !isFlagSeparatorOrToken(args[i+1]) {
 			flagArgs = append(flagArgs, arg, args[i+1])
 			i++
 			continue
@@ -605,6 +693,13 @@ func normalizeSubcommandArgs(fs *flag.FlagSet, args []string) ([]string, string)
 	return out, missingValFlag
 }
 
+func isFlagSeparatorOrToken(arg string) bool {
+	if arg == "--" {
+		return true
+	}
+	return strings.HasPrefix(arg, "-") && arg != "-"
+}
+
 func detectJSONPreference(args []string) bool {
 	jsonMode := false
 	for _, arg := range args {
@@ -631,14 +726,6 @@ func parseJSONFlagToken(arg string) (bool, bool) {
 	default:
 		return false, false
 	}
-}
-
-func isReservedGlobalFlag(arg string) bool {
-	if arg == "-h" || arg == "--help" || arg == "-help" {
-		return true
-	}
-	_, isJSON := parseJSONFlagToken(arg)
-	return isJSON
 }
 
 func flagTokenName(arg string) string {
