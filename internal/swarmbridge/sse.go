@@ -8,29 +8,48 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	// DefaultSSEKeepaliveInterval emits ": keepalive\n\n" on quiet SSE streams.
+	DefaultSSEKeepaliveInterval = 15 * time.Second
+
+	// DefaultSSEWriteTimeout bounds each downstream SSE write/flush via ResponseController.SetWriteDeadline.
+	DefaultSSEWriteTimeout = 10 * time.Second
 )
 
 var (
 	errSSELineTooLarge  = errors.New("swarmbridge: SSE line exceeds maximum size")
 	errSSEEventTooLarge = errors.New("swarmbridge: SSE event exceeds maximum size")
+
+	sseKeepaliveFrame = []byte(": keepalive\n\n")
 )
 
-// proxySSE relays a Server-Sent Events stream from a validated loopback bench
+type sseFrameChunk struct {
+	data []byte
+	err  error
+}
+
+// proxySSE relays a Server-Sent Events stream from a validated loopback/UDS bench
 // upstream with strict header hygiene, Last-Event-ID / since resumption,
-// bounded line/event buffering, zero goroutine leaks on client disconnect, and
-// structured 503 JSON responses if the upstream fails before stream headers are written.
+// bounded line/event buffering, periodic keepalive comments on quiet streams,
+// downstream SetWriteDeadline enforcement, zero goroutine leaks on client
+// disconnect or stalled writes, and structured 503 JSON responses if the
+// upstream fails before stream headers are written.
 func (b *Bridge) proxySSE(
 	w http.ResponseWriter,
 	r *http.Request,
-	targetURL *url.URL,
+	upstream resolvedUpstream,
 	caller Caller,
 	sandboxID string,
-	service backendService,
+	route matchedRoute,
+	sanitizedQuery string,
 	lastEventID string,
 ) {
+	service := route.service
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSONError(w, http.StatusInternalServerError, ErrorResponse{
@@ -48,7 +67,7 @@ func (b *Bridge) proxySSE(
 	bridgeStop := context.AfterFunc(b.baseCtx, cancelStream)
 	defer bridgeStop()
 
-	outReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, targetURL.String(), nil)
+	outReq, err := upstream.buildRequest(streamCtx, http.MethodGet, route.upstreamPath, sanitizedQuery, nil)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, ErrorResponse{
 			Error:   "invalid_request",
@@ -56,8 +75,6 @@ func (b *Bridge) proxySSE(
 		})
 		return
 	}
-	outReq.Host = targetURL.Host
-	outReq.ContentLength = 0
 
 	populateSafeRequestHeaders(outReq.Header, r.Header, caller, sandboxID, false, "")
 	outReq.Header.Set("Accept", "text/event-stream")
@@ -70,6 +87,14 @@ func (b *Bridge) proxySSE(
 	resp, err := b.sseTransport.RoundTrip(outReq)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrForbiddenSocketPath) {
+			writeJSONError(w, http.StatusForbidden, ErrorResponse{
+				Error:   "forbidden_upstream",
+				Message: "bench upstream socket failed security validation",
+				Service: string(service),
+			})
 			return
 		}
 		if errors.Is(err, ErrInvalidUpstream) {
@@ -103,7 +128,7 @@ func (b *Bridge) proxySSE(
 	}
 
 	// Track active stream and guarantee resp.Body closes immediately on client
-	// cancel even if a custom transport does not interrupt blocking reads.
+	// cancel or write timeout even if a custom transport does not interrupt blocking reads.
 	b.activeStreams.Add(1)
 	defer b.activeStreams.Add(-1)
 
@@ -119,10 +144,13 @@ func (b *Bridge) proxySSE(
 		}
 	}()
 	defer func() {
+		cancelStream()
 		close(watchDone)
 		_ = resp.Body.Close()
 		watchWG.Wait()
 	}()
+
+	rc := http.NewResponseController(w)
 
 	// Write strict SSE response headers and flush immediately so EventSource opens promptly.
 	hdr := w.Header()
@@ -131,10 +159,30 @@ func (b *Bridge) proxySSE(
 	hdr.Set("X-Accel-Buffering", "no")
 	hdr.Set("X-Content-Type-Options", "nosniff")
 	hdr.Set("Content-Security-Policy", "default-src 'none'")
+	if err := setSSEWriteDeadline(rc, b.sseWriteTimeout); err != nil {
+		b.logger.Warn("swarmbridge SSE initial write deadline failed", "service", service, "error", err)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	if flushErr := flushSSE(rc, flusher); flushErr != nil {
+		b.logger.Warn("swarmbridge SSE initial flush failed", "service", service, "error", flushErr)
+		return
+	}
+	clearSSEWriteDeadline(rc, b.sseWriteTimeout)
 
-	if relayErr := relaySSEStream(streamCtx, w, flusher, resp.Body, b.maxSSELineBytes, b.maxSSEEventBytes); relayErr != nil {
+	relayErr := relaySSEStream(
+		streamCtx,
+		cancelStream,
+		w,
+		flusher,
+		rc,
+		resp.Body,
+		b.maxSSELineBytes,
+		b.maxSSEEventBytes,
+		b.sseKeepaliveInterval,
+		b.sseWriteTimeout,
+	)
+	if relayErr != nil {
 		if !errors.Is(relayErr, io.EOF) && !errors.Is(relayErr, context.Canceled) && streamCtx.Err() == nil {
 			b.logger.Warn("swarmbridge SSE stream closed", "service", service, "error", relayErr)
 		}
@@ -171,17 +219,79 @@ func (b *Bridge) writeSSEUpstreamStatusError(w http.ResponseWriter, service back
 	}
 }
 
-// relaySSEStream reads SSE lines from src using a strictly bounded buffer,
-// groups event fields up to maxEventBytes, writes complete events/comments to
-// dst, and flushes immediately after each dispatched event or heartbeat comment.
+// relaySSEStream reads SSE frames from src using a strictly bounded reader
+// goroutine, forwards complete events and comment lines to dst with enforced
+// downstream SetWriteDeadline, and emits ": keepalive\n\n" periodically when
+// the upstream stream is quiet.
 func relaySSEStream(
 	ctx context.Context,
-	dst io.Writer,
+	cancel context.CancelFunc,
+	dst http.ResponseWriter,
 	flusher http.Flusher,
+	rc *http.ResponseController,
+	src io.ReadCloser,
+	maxLineBytes int,
+	maxEventBytes int,
+	keepaliveInterval time.Duration,
+	writeTimeout time.Duration,
+) error {
+	chunks := make(chan sseFrameChunk, 1)
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		defer close(chunks)
+		readSSEFrames(ctx, src, maxLineBytes, maxEventBytes, chunks)
+	}()
+
+	defer func() {
+		cancel()
+		_ = src.Close()
+		readerWG.Wait()
+	}()
+
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if keepaliveInterval > 0 {
+		ticker = time.NewTicker(keepaliveInterval)
+		tickCh = ticker.C
+		defer ticker.Stop()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case chunk, ok := <-chunks:
+			if !ok {
+				return io.EOF
+			}
+			if chunk.err != nil {
+				return chunk.err
+			}
+			if err := writeSSEFrame(dst, flusher, rc, writeTimeout, chunk.data); err != nil {
+				return err
+			}
+			if ticker != nil {
+				ticker.Reset(keepaliveInterval)
+			}
+
+		case <-tickCh:
+			if err := writeSSEFrame(dst, flusher, rc, writeTimeout, sseKeepaliveFrame); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func readSSEFrames(
+	ctx context.Context,
 	src io.Reader,
 	maxLineBytes int,
 	maxEventBytes int,
-) error {
+	out chan<- sseFrameChunk,
+) {
 	bufSize := 64 * 1024
 	if maxLineBytes+1 < bufSize {
 		bufSize = maxLineBytes + 1
@@ -191,21 +301,31 @@ func relaySSEStream(
 	}
 	br := bufio.NewReaderSize(src, bufSize)
 
-	var eventBuf bytes.Buffer
+	send := func(chunk sseFrameChunk) bool {
+		select {
+		case out <- chunk:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 
+	var eventBuf bytes.Buffer
 	for {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return
 		}
 
 		line, eof, err := readBoundedSSELine(br, maxLineBytes)
 		if err != nil {
-			return err
+			send(sseFrameChunk{err: err})
+			return
 		}
 
 		// Discard trailing incomplete line at EOF without a blank-line terminator.
 		if eof && len(line) == 0 {
-			return io.EOF
+			send(sseFrameChunk{err: io.EOF})
+			return
 		}
 
 		trimmed := bytes.TrimSuffix(line, []byte{'\n'})
@@ -215,14 +335,15 @@ func relaySSEStream(
 		if len(trimmed) == 0 {
 			if eventBuf.Len() > 0 {
 				eventBuf.WriteByte('\n')
-				if _, wErr := dst.Write(eventBuf.Bytes()); wErr != nil {
-					return wErr
-				}
-				flusher.Flush()
+				frame := append([]byte(nil), eventBuf.Bytes()...)
 				eventBuf.Reset()
+				if !send(sseFrameChunk{data: frame}) {
+					return
+				}
 			}
 			if eof {
-				return io.EOF
+				send(sseFrameChunk{err: io.EOF})
+				return
 			}
 			continue
 		}
@@ -230,31 +351,85 @@ func relaySSEStream(
 		// Comment / heartbeat line: forward & flush immediately regardless of whether
 		// an SSE event is currently buffered, without counting toward maxEventBytes.
 		if trimmed[0] == ':' {
-			if _, wErr := dst.Write(trimmed); wErr != nil {
-				return wErr
+			comment := make([]byte, len(trimmed)+1)
+			copy(comment, trimmed)
+			comment[len(trimmed)] = '\n'
+			if !send(sseFrameChunk{data: comment}) {
+				return
 			}
-			if _, wErr := dst.Write([]byte{'\n'}); wErr != nil {
-				return wErr
-			}
-			flusher.Flush()
 			if eof {
-				return io.EOF
+				send(sseFrameChunk{err: io.EOF})
+				return
 			}
 			continue
 		}
 
 		// Accumulate SSE field line into bounded event buffer (normalized to \n).
 		if eventBuf.Len()+len(trimmed)+2 > maxEventBytes {
-			return errSSEEventTooLarge
+			send(sseFrameChunk{err: errSSEEventTooLarge})
+			return
 		}
 		eventBuf.Write(trimmed)
 		eventBuf.WriteByte('\n')
 
 		if eof {
 			// Upstream closed mid-event without blank line terminator; discard partial frame cleanly.
-			return io.EOF
+			send(sseFrameChunk{err: io.EOF})
+			return
 		}
 	}
+}
+
+func writeSSEFrame(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	rc *http.ResponseController,
+	writeTimeout time.Duration,
+	payload []byte,
+) error {
+	if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+		return err
+	}
+	if _, err := w.Write(payload); err != nil {
+		return err
+	}
+	if err := flushSSE(rc, flusher); err != nil {
+		return err
+	}
+	clearSSEWriteDeadline(rc, writeTimeout)
+	return nil
+}
+
+func setSSEWriteDeadline(rc *http.ResponseController, writeTimeout time.Duration) error {
+	if rc == nil || writeTimeout <= 0 {
+		return nil
+	}
+	err := rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+func clearSSEWriteDeadline(rc *http.ResponseController, writeTimeout time.Duration) {
+	if rc == nil || writeTimeout <= 0 {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+func flushSSE(rc *http.ResponseController, flusher http.Flusher) error {
+	if rc != nil {
+		err := rc.Flush()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+	}
+	flusher.Flush()
+	return nil
 }
 
 // readBoundedSSELine reads a single \n-terminated line (or final bytes before EOF)

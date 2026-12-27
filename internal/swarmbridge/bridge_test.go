@@ -12,10 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -73,6 +76,11 @@ func TestNewConfigValidation(t *testing.T) {
 		{Resolver: dummyResolver, BasePath: "/api/../me"},
 		{Resolver: dummyResolver, StateUpstreamPrefix: "/"},
 		{Resolver: dummyResolver, SwarmUpstreamPrefix: "/api//swarms"},
+		{Resolver: dummyResolver, AllowedSocketRoots: []string{"relative/path"}},
+		{Resolver: dummyResolver, AllowedSocketRoots: []string{"/"}},
+		{Resolver: dummyResolver, AllowedSocketRoots: []string{"/run/../etc"}},
+		{Resolver: dummyResolver, UDSStateHost: "evil.example.test:18472"},
+		{Resolver: dummyResolver, UDSSwarmHost: "127.0.0.2:18473"},
 	}
 	for i, cfg := range badConfigs {
 		if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
@@ -123,7 +131,6 @@ func TestAuthorizedStateAndSwarmProxy(t *testing.T) {
 
 	var stateHits atomic.Int32
 	stateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stateHits.Add(1)
 		if r.Header.Get(HeaderCallerPrincipal) != alicePrincipal {
 			t.Errorf("unexpected caller principal header: %q", r.Header.Get(HeaderCallerPrincipal))
 		}
@@ -132,9 +139,11 @@ func TestAuthorizedStateAndSwarmProxy(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/v2/prds":
+			stateHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"prds":[{"id":"PRD-bench-state-and-swarm","revision":1}]}`)
 		case "/api/v2/tasks":
+			stateHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"prd":%q,"tasks":[{"id":"T406","status":"in_progress"}]}`, r.URL.Query().Get("prd"))
 		default:
@@ -1589,4 +1598,889 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func parseRawTargetForTest(raw string) (*url.URL, error) {
 	return url.ParseRequestURI(raw)
+}
+
+func startUDSHTTPServer(t *testing.T, sockPath string, handler http.Handler) {
+	t.Helper()
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+}
+
+func TestUDSDialingAndOpenatValidation(t *testing.T) {
+	t.Parallel()
+
+	tmpRoot, err := os.MkdirTemp("/tmp", "ab-uds-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpRoot) })
+
+	sandboxesRoot := filepath.Join(tmpRoot, "sandboxes")
+	operatorRoot := filepath.Join(tmpRoot, "operator")
+	aliceDir := filepath.Join(sandboxesRoot, "alice")
+	bobDir := filepath.Join(sandboxesRoot, "bob")
+	outsideDir := filepath.Join(tmpRoot, "outside")
+	for _, dir := range []string{aliceDir, bobDir, operatorRoot, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", dir, err)
+		}
+	}
+
+	aliceStateSock := filepath.Join(aliceDir, "state.sock")
+	aliceSwarmSock := filepath.Join(aliceDir, "swarm.sock")
+	bobStateSock := filepath.Join(bobDir, "state.sock")
+	opStateSock := filepath.Join(operatorRoot, "state.sock")
+	outsideSock := filepath.Join(outsideDir, "state.sock")
+
+	var aliceStateHost atomic.Value
+	startUDSHTTPServer(t, aliceStateSock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aliceStateHost.Store(r.Host)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v2/catalog" {
+			_, _ = io.WriteString(w, `{"api_version":"2.0","repositories":[]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	var aliceSwarmHost atomic.Value
+	startUDSHTTPServer(t, aliceSwarmSock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aliceSwarmHost.Store(r.Host)
+		switch r.URL.Path {
+		case "/api/v1/swarms":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"swarms":[{"id":"uds-sw-1","status":"active"}]}`)
+		case "/api/v1/swarms/uds-sw-1/board/events":
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "id: 1\nevent: board.post\ndata: {\"seq\":1,\"body\":\"over-uds\"}\n\n")
+			flusher.Flush()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	startUDSHTTPServer(t, bobStateSock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v2/prds" {
+			_, _ = io.WriteString(w, `{"prds":[{"id":"PRD-bob-only","revision":1}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	startUDSHTTPServer(t, opStateSock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v2/prds" {
+			_, _ = io.WriteString(w, `{"prds":[{"id":"PRD-track-a-operator","revision":2}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	var outsideHit atomic.Bool
+	startUDSHTTPServer(t, outsideSock, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		outsideHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	allowedRoots := []string{sandboxesRoot, operatorRoot}
+
+	// 1. Valid Track B (alice + bob isolated pools) and Track A (operator) UDS calls.
+	bridge, err := New(Config{
+		AllowedSocketRoots: allowedRoots,
+		Resolver: RouteResolverFunc(func(_ context.Context, caller Caller, benchID string) (BenchRoute, error) {
+			switch {
+			case benchID == "operator":
+				return BenchRoute{
+					SandboxID:      "operator",
+					OwnerPrincipal: caller.Principal,
+					StateUpstream:  "unix://" + opStateSock,
+				}, nil
+			case caller.Principal == bobPrincipal:
+				return BenchRoute{
+					SandboxID:      "bob",
+					OwnerPrincipal: bobPrincipal,
+					StateUpstream:  "unix://" + bobStateSock,
+				}, nil
+			default:
+				return BenchRoute{
+					SandboxID:      "alice",
+					OwnerPrincipal: alicePrincipal,
+					StateUpstream:  "unix://" + aliceStateSock,
+					SwarmUpstream:  "unix://" + aliceSwarmSock,
+				}, nil
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	recAlice := httptest.NewRecorder()
+	bridge.ServeHTTP(recAlice, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
+	if recAlice.Code != http.StatusOK || !strings.Contains(recAlice.Body.String(), `"prds":[]`) {
+		t.Fatalf("alice UDS /state/prds failed: %d %s", recAlice.Code, recAlice.Body.String())
+	}
+	if aliceStateHost.Load() != DefaultUDSStateHost {
+		t.Fatalf("expected Host=%q over state.sock, got %v", DefaultUDSStateHost, aliceStateHost.Load())
+	}
+
+	// Verify bob's UDS request uses its own pool key and hits bob's socket, never alice's idle conn.
+	recBob := httptest.NewRecorder()
+	bridge.ServeHTTP(recBob, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, bobCaller()))
+	if recBob.Code != http.StatusOK || !strings.Contains(recBob.Body.String(), "PRD-bob-only") {
+		t.Fatalf("bob UDS /state/prds failed: %d %s", recBob.Code, recBob.Body.String())
+	}
+
+	// Track A singleton operator UDS
+	recOp := httptest.NewRecorder()
+	bridge.ServeHTTP(recOp, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds?bench_id=operator", nil, aliceCaller()))
+	if recOp.Code != http.StatusOK || !strings.Contains(recOp.Body.String(), "PRD-track-a-operator") {
+		t.Fatalf("operator Track A UDS /state/prds failed: %d %s", recOp.Code, recOp.Body.String())
+	}
+
+	// Swarm HTTP + SSE over UDS
+	recSwarm := httptest.NewRecorder()
+	bridge.ServeHTTP(recSwarm, newAuthedRequest(t, http.MethodGet, "/api/v1/me/swarms", nil, aliceCaller()))
+	if recSwarm.Code != http.StatusOK || !strings.Contains(recSwarm.Body.String(), "uds-sw-1") {
+		t.Fatalf("alice UDS /swarms failed: %d %s", recSwarm.Code, recSwarm.Body.String())
+	}
+	if aliceSwarmHost.Load() != DefaultUDSSwarmHost {
+		t.Fatalf("expected Host=%q over swarm.sock, got %v", DefaultUDSSwarmHost, aliceSwarmHost.Load())
+	}
+
+	recSSE := httptest.NewRecorder()
+	bridge.ServeHTTP(recSSE, newAuthedRequest(t, http.MethodGet, "/api/v1/me/swarms/uds-sw-1/board/events", nil, aliceCaller()))
+	if recSSE.Code != http.StatusOK || !strings.Contains(recSSE.Body.String(), "over-uds") {
+		t.Fatalf("alice UDS SSE failed: %d %s", recSSE.Code, recSSE.Body.String())
+	}
+
+	// 2. Missing socket strictly inside AllowedSocketRoots -> 503 backend_unavailable (bench stopped).
+	missingBridge, err := New(Config{
+		AllowedSocketRoots: allowedRoots,
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{
+				SandboxID:      "stopped",
+				OwnerPrincipal: alicePrincipal,
+				StateUpstream:  "unix://" + filepath.Join(sandboxesRoot, "stopped", "state.sock"),
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New missingBridge: %v", err)
+	}
+	defer func() { _ = missingBridge.Close() }()
+	recMissing := httptest.NewRecorder()
+	missingBridge.ServeHTTP(recMissing, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
+	if recMissing.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing socket under allowed root expected 503, got %d (%s)", recMissing.Code, recMissing.Body.String())
+	}
+
+	// 3. Security violations -> ALL fail closed with 403 and NEVER dial outsideSock.
+	leafSymlink := filepath.Join(aliceDir, "symlink.sock")
+	if err := os.Symlink(outsideSock, leafSymlink); err != nil {
+		t.Fatalf("Symlink leaf: %v", err)
+	}
+	ancestorSymlinkDir := filepath.Join(sandboxesRoot, "linkdir")
+	if err := os.Symlink(outsideDir, ancestorSymlinkDir); err != nil {
+		t.Fatalf("Symlink ancestor: %v", err)
+	}
+	regularFile := filepath.Join(aliceDir, "regular.sock")
+	if err := os.WriteFile(regularFile, []byte("not-a-socket"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	dirLeaf := filepath.Join(aliceDir, "dir.sock")
+	if err := os.Mkdir(dirLeaf, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	fifoLeaf := filepath.Join(aliceDir, "fifo.sock")
+	if err := syscall.Mkfifo(fifoLeaf, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	over104 := sandboxesRoot + "/" + strings.Repeat("a", MaxUnixSocketPathBytes-len(sandboxesRoot)) + ".sock"
+	if len(over104) <= MaxUnixSocketPathBytes {
+		t.Fatalf("test setup error: expected len(over104) > %d, got %d", MaxUnixSocketPathBytes, len(over104))
+	}
+
+	forbiddenCases := []struct {
+		name string
+		url  string
+	}{
+		{"outside_allowed_roots", "unix://" + outsideSock},
+		{"leaf_symlink", "unix://" + leafSymlink},
+		{"ancestor_symlink", "unix://" + filepath.Join(ancestorSymlinkDir, "state.sock")},
+		{"regular_file_leaf", "unix://" + regularFile},
+		{"directory_leaf", "unix://" + dirLeaf},
+		{"fifo_leaf", "unix://" + fifoLeaf},
+		{"dotdot_traversal", "unix://" + sandboxesRoot + "/../outside/state.sock"},
+		{"percent_encoded_traversal", "unix://" + sandboxesRoot + "/%2e%2e/outside/state.sock"},
+		{"over_104_bytes", "unix://" + over104},
+		{"non_empty_host", "unix://evil" + aliceStateSock},
+		{"query_string", "unix://" + aliceStateSock + "?foo=bar"},
+		{"fragment", "unix://" + aliceStateSock + "#frag"},
+	}
+
+	for _, tc := range forbiddenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badBridge, err := New(Config{
+				AllowedSocketRoots: allowedRoots,
+				Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+					return BenchRoute{
+						SandboxID:      "alice",
+						OwnerPrincipal: alicePrincipal,
+						StateUpstream:  tc.url,
+						SwarmUpstream:  tc.url,
+					}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = badBridge.Close() }()
+
+			for _, path := range []string{"/api/v1/me/state/prds", "/api/v1/me/swarms/sw-1/board/events"} {
+				rec := httptest.NewRecorder()
+				badBridge.ServeHTTP(rec, newAuthedRequest(t, http.MethodGet, path, nil, aliceCaller()))
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%s (%s): expected 403 fail-closed, got %d (%s)", tc.name, path, rec.Code, rec.Body.String())
+				}
+				if strings.Contains(rec.Body.String(), tmpRoot) {
+					t.Fatalf("%s (%s): 403 leaked host socket path: %s", tc.name, path, rec.Body.String())
+				}
+			}
+		})
+	}
+	if outsideHit.Load() {
+		t.Fatal("forbidden UDS target was dialed")
+	}
+}
+
+func TestStateAdapterAnvilRSV2Projection(t *testing.T) {
+	t.Parallel()
+
+	var catalogHits, snapHits, conflictHits atomic.Int32
+	v2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/catalog":
+			catalogHits.Add(1)
+			_, _ = io.WriteString(w, `{
+				"api_version": "2.0",
+				"repositories": [
+					{"id": "repo-abc123", "label": "Demo Bench", "project_id": "demo-bench"}
+				]
+			}`)
+		case "/api/v2/repositories/repo-abc123/snapshot":
+			snapHits.Add(1)
+			_, _ = io.WriteString(w, `{
+				"api_version": "2.0",
+				"repository": {"id": "repo-abc123", "project_id": "demo-bench"},
+				"snapshot": {
+					"payload": {
+						"prds": [
+							{
+								"id": "PRD-bench-state-swarm-live",
+								"prd_id": "bench-state-swarm-live",
+								"title": "Live State & Swarm",
+								"status": "approved",
+								"revision": 3,
+								"open_decisions": 1
+							},
+							{
+								"id": "PRD-done-history",
+								"prd_id": "done-history",
+								"title": "Done History",
+								"status": "approved",
+								"revision": 1
+							}
+						],
+						"tasks": [
+							{
+								"id": "bench-state-swarm-live:T801",
+								"local_id": "T801",
+								"prd_id": "bench-state-swarm-live",
+								"title": "Harden contracts",
+								"status": "claimed",
+								"priority": "critical",
+								"depends_on": [],
+								"active_claim_id": "CLM-1"
+							},
+							{
+								"id": "bench-state-swarm-live:T802",
+								"local_id": "T802",
+								"prd_id": "bench-state-swarm-live",
+								"title": "Worker sync",
+								"status": "ready",
+								"priority": "high",
+								"depends_on": ["bench-state-swarm-live:T801"]
+							},
+							{
+								"id": "bench-state-swarm-live:T804",
+								"local_id": "T804",
+								"prd_id": "bench-state-swarm-live",
+								"title": "Swarmbridge UDS",
+								"status": "claimed",
+								"priority": "critical",
+								"depends_on": [],
+								"active_claim_id": "CLM-2"
+							},
+							{
+								"id": "done-history:T101",
+								"local_id": "T101",
+								"prd_id": "done-history",
+								"title": "Completed task A",
+								"status": "done",
+								"depends_on": []
+							},
+							{
+								"id": "done-history:T102",
+								"local_id": "T102",
+								"prd_id": "done-history",
+								"title": "Completed task B",
+								"status": "done",
+								"depends_on": []
+							}
+						],
+						"active_claims": [
+							{
+								"claim_id": "CLM-1",
+								"task_id": "bench-state-swarm-live:T801",
+								"prd_id": "PRD-bench-state-swarm-live",
+								"holder": "impl-1"
+							},
+							{
+								"claim_id": "CLM-2",
+								"task_id": "bench-state-swarm-live:T804",
+								"prd_id": "PRD-bench-state-swarm-live",
+								"holder": "t804-worker"
+							}
+						]
+					}
+				},
+				"claim_telemetry": {
+					"bench-state-swarm-live:T804": {"claim_id": "CLM-2", "claimed_by": "t804-worker"}
+				}
+			}`)
+		case "/api/v2/repositories/repo-abc123/conflicts":
+			conflictHits.Add(1)
+			_, _ = io.WriteString(w, `{
+				"api_version": "2.0",
+				"repository_id": "repo-abc123",
+				"conflict_groups": [
+					{
+						"id": "file:shared.go",
+						"name": "shared.go",
+						"task_ids": ["bench-state-swarm-live:T801", "bench-state-swarm-live:T804"],
+						"reason": "Shared conflict file path",
+						"active_task_ids": ["bench-state-swarm-live:T801", "bench-state-swarm-live:T804"]
+					},
+					{
+						"id": "file:old.go",
+						"name": "old.go",
+						"task_ids": ["done-history:T101", "done-history:T102"],
+						"reason": "Historical done overlap",
+						"active_task_ids": []
+					}
+				],
+				"active_claims": [
+					{
+						"claim_id": "CLM-2",
+						"task_id": "bench-state-swarm-live:T804",
+						"claimed_by": "t804-worker",
+						"branch": "agent/t804"
+					}
+				]
+			}`)
+		default:
+			// Real anvil-rs web 0.1.0 returns 404 for /api/v2/prds and /api/v2/tasks.
+			http.NotFound(w, r)
+		}
+	}))
+	defer v2Srv.Close()
+
+	bridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{
+				SandboxID:      "alice-bench",
+				OwnerPrincipal: alicePrincipal,
+				StateUpstream:  v2Srv.URL,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	// 1. GET /api/v1/me/state/prds
+	recPrds := httptest.NewRecorder()
+	bridge.ServeHTTP(recPrds, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
+	if recPrds.Code != http.StatusOK {
+		t.Fatalf("GET /state/prds expected 200, got %d (%s)", recPrds.Code, recPrds.Body.String())
+	}
+	var prdsResp statePRDsResponse
+	if err := json.Unmarshal(recPrds.Body.Bytes(), &prdsResp); err != nil {
+		t.Fatalf("unmarshal prdsResp: %v (%s)", err, recPrds.Body.String())
+	}
+	if len(prdsResp.PRDs) != 2 {
+		t.Fatalf("expected 2 PRDs, got %+v", prdsResp.PRDs)
+	}
+	p0 := prdsResp.PRDs[0]
+	if p0.ID != "PRD-bench-state-swarm-live" || p0.Revision != 3 || p0.OpenDecisions != 1 || p0.TotalTasks != 3 || p0.ReadyTasks != 1 || p0.ActiveClaims != 2 || p0.ConflictCount != 2 {
+		t.Fatalf("unexpected projected PRD[0]: %+v", p0)
+	}
+	// Historical done PRD must NOT falsely report active conflicts.
+	if prdsResp.PRDs[1].ConflictCount != 0 {
+		t.Fatalf("expected 0 conflicts on done-history PRD, got %+v", prdsResp.PRDs[1])
+	}
+
+	// 2. GET /api/v1/me/state/tasks?prd=PRD-bench-state-swarm-live (and short ID form)
+	for _, query := range []string{"?prd=PRD-bench-state-swarm-live", "?prd=bench-state-swarm-live"} {
+		recTasks := httptest.NewRecorder()
+		bridge.ServeHTTP(recTasks, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/tasks"+query, nil, aliceCaller()))
+		if recTasks.Code != http.StatusOK {
+			t.Fatalf("GET /state/tasks%s expected 200, got %d (%s)", query, recTasks.Code, recTasks.Body.String())
+		}
+		var tasksResp stateTasksResponse
+		if err := json.Unmarshal(recTasks.Body.Bytes(), &tasksResp); err != nil {
+			t.Fatalf("unmarshal tasksResp: %v", err)
+		}
+		if len(tasksResp.Tasks) != 3 {
+			t.Fatalf("%s: expected 3 tasks, got %d", query, len(tasksResp.Tasks))
+		}
+		if tasksResp.StatusCounts.Ready != 1 || tasksResp.StatusCounts.Active != 2 || tasksResp.StatusCounts.Conflicts != 2 {
+			t.Fatalf("%s: unexpected status_counts: %+v", query, tasksResp.StatusCounts)
+		}
+		byID := make(map[string]StateTaskItem)
+		for _, item := range tasksResp.Tasks {
+			byID[item.ID] = item
+		}
+		t801 := byID["bench-state-swarm-live:T801"]
+		t802 := byID["bench-state-swarm-live:T802"]
+		t804 := byID["bench-state-swarm-live:T804"]
+		if t801.Wave != 1 || t804.Wave != 1 || t802.Wave != 2 {
+			t.Fatalf("unexpected waves: T801=%d T802=%d T804=%d", t801.Wave, t802.Wave, t804.Wave)
+		}
+		if t804.Holder == nil || *t804.Holder != "t804-worker" || t804.Branch == nil || *t804.Branch != "agent/t804" {
+			t.Fatalf("unexpected T804 claim metadata: %+v", t804)
+		}
+		if !t801.Conflict || !t804.Conflict || t802.Conflict || len(t802.ConflictFiles) != 0 {
+			t.Fatalf("unexpected conflict flags: T801=%v T802=%v(%v) T804=%v", t801.Conflict, t802.Conflict, t802.ConflictFiles, t804.Conflict)
+		}
+	}
+
+	if catalogHits.Load() != 3 || snapHits.Load() != 3 || conflictHits.Load() != 3 {
+		t.Fatalf("expected 3 hits each on catalog/snapshot/conflicts, got %d/%d/%d", catalogHits.Load(), snapHits.Load(), conflictHits.Load())
+	}
+
+	// 3. Oversized snapshot response bounded by MaxBodyBytes fails closed with 502.
+	oversizedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/catalog":
+			_, _ = io.WriteString(w, `{"api_version":"2.0","repositories":[{"id":"r1"}]}`)
+		case "/api/v2/repositories/r1/snapshot":
+			_, _ = fmt.Fprintf(w, `{"pad":"%s"}`, strings.Repeat("x", 1024))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oversizedSrv.Close()
+
+	boundedBridge, err := New(Config{
+		MaxBodyBytes: 256,
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, StateUpstream: oversizedSrv.URL}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New boundedBridge: %v", err)
+	}
+	defer func() { _ = boundedBridge.Close() }()
+
+	recBig := httptest.NewRecorder()
+	boundedBridge.ServeHTTP(recBig, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
+	if recBig.Code != http.StatusBadGateway {
+		t.Fatalf("oversized snapshot expected 502, got %d (%s)", recBig.Code, recBig.Body.String())
+	}
+	er := decodeErrorResponse(t, recBig.Body.Bytes())
+	if er.Error != "upstream_response_too_large" {
+		t.Fatalf("expected upstream_response_too_large, got %+v", er)
+	}
+
+	// 4. Unsafe repository ID from catalog fails closed with 502.
+	badRepoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"api_version":"2.0","repositories":[{"id":"../etc"}]}`)
+	}))
+	defer badRepoSrv.Close()
+
+	badRepoBridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, StateUpstream: badRepoSrv.URL}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New badRepoBridge: %v", err)
+	}
+	defer func() { _ = badRepoBridge.Close() }()
+
+	recBadRepo := httptest.NewRecorder()
+	badRepoBridge.ServeHTTP(recBadRepo, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
+	if recBadRepo.Code != http.StatusBadGateway {
+		t.Fatalf("unsafe repo ID expected 502, got %d (%s)", recBadRepo.Code, recBadRepo.Body.String())
+	}
+}
+
+func TestStrictMemberControlValidationAndCanonicalization(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var lastPayload map[string]any
+	swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if len(body) > 0 {
+			var parsed map[string]any
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			lastPayload = parsed
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer swarmSrv.Close()
+
+	bridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{
+				SandboxID:      "alice-bench",
+				OwnerPrincipal: alicePrincipal,
+				SwarmUpstream:  swarmSrv.URL,
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	// 1. Required action+name, URL-vs-body matching, and unknown/duplicate alias rejection.
+	rejectCases := []struct {
+		name       string
+		path       string
+		body       string
+		ctHeaders  []string
+		wantStatus int
+	}{
+		{"empty_object_on_members", "/api/v1/me/swarms/sw-1/members", `{}`, []string{"application/json"}, http.StatusBadRequest},
+		{"missing_name_on_members", "/api/v1/me/swarms/sw-1/members", `{"action":"pause"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"missing_action_on_members", "/api/v1/me/swarms/sw-1/members", `{"name":"impl-1"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"empty_object_on_member_without_action", "/api/v1/me/swarms/sw-1/members/impl-1", `{}`, []string{"application/json"}, http.StatusBadRequest},
+		{"url_vs_body_name_mismatch", "/api/v1/me/swarms/sw-1/members/impl-1/pause", `{"name":"impl-2","action":"pause"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"url_vs_body_memberName_mismatch", "/api/v1/me/swarms/sw-1/members/impl-1/pause", `{"memberName":"impl-2"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"url_vs_body_action_mismatch", "/api/v1/me/swarms/sw-1/members/impl-1/pause", `{"name":"impl-1","action":"archive"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"url_vs_body_action_only_mismatch", "/api/v1/me/swarms/sw-1/members/impl-1/pause", `{"action":"resume"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"duplicate_name_aliases", "/api/v1/me/swarms/sw-1/members", `{"action":"pause","name":"impl-1","member":"impl-1"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"duplicate_request_id_aliases", "/api/v1/me/swarms/sw-1/members", `{"action":"hire","name":"impl-1","request_id":"r1","requestId":"r1"}`, []string{"application/json"}, http.StatusBadRequest},
+		{"duplicate_metered_aliases", "/api/v1/me/swarms/sw-1/members", `{"action":"hire","name":"impl-1","meteredOptIn":true,"metered_opt_in":true}`, []string{"application/json"}, http.StatusBadRequest},
+		{"duplicate_content_type_same", "/api/v1/me/swarms/sw-1/members", `{"action":"pause","name":"impl-1"}`, []string{"application/json", "application/json"}, http.StatusUnsupportedMediaType},
+		{"duplicate_content_type_mixed", "/api/v1/me/swarms/sw-1/members", `{"action":"pause","name":"impl-1"}`, []string{"application/json", "text/plain"}, http.StatusUnsupportedMediaType},
+		{"duplicate_content_type_board_post", "/api/v1/me/swarms/sw-1/board/posts", `{"body":"hi","request_id":"r1"}`, []string{"application/json", "application/json"}, http.StatusUnsupportedMediaType},
+		{"missing_content_type_with_body", "/api/v1/me/swarms/sw-1/members", `{"action":"pause","name":"impl-1"}`, nil, http.StatusUnsupportedMediaType},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newAuthedRequest(t, http.MethodPost, tc.path, strings.NewReader(tc.body), aliceCaller())
+			for _, ct := range tc.ctHeaders {
+				req.Header.Add("Content-Type", ct)
+			}
+			rec := httptest.NewRecorder()
+			bridge.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s: expected %d, got %d (%s)", tc.name, tc.wantStatus, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 2. Key canonicalization: snake_case / aliases canonicalized to contract keys.
+	canonReq := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/members", strings.NewReader(`{
+		"action": "budget",
+		"memberName": "impl-1",
+		"role_id": "implementer",
+		"workspace_mode": "branch",
+		"metered_opt_in": false,
+		"requestId": "req-canon-1",
+		"budget": {
+			"allowed_providers": ["anvil"],
+			"max_tokens": 120000,
+			"on_limit": "pause"
+		}
+	}`), aliceCaller())
+	canonReq.Header.Set("Content-Type", "application/json")
+	canonRec := httptest.NewRecorder()
+	bridge.ServeHTTP(canonRec, canonReq)
+	if canonRec.Code != http.StatusOK {
+		t.Fatalf("canonicalized POST /members expected 200, got %d (%s)", canonRec.Code, canonRec.Body.String())
+	}
+
+	mu.Lock()
+	got := lastPayload
+	mu.Unlock()
+	if got["action"] != "update_budget" || got["name"] != "impl-1" || got["roleId"] != "implementer" || got["workspaceMode"] != "branch" || got["request_id"] != "req-canon-1" {
+		t.Fatalf("unexpected canonicalized payload: %+v", got)
+	}
+	if _, leaked := got["memberName"]; leaked {
+		t.Fatalf("non-canonical key memberName leaked: %+v", got)
+	}
+	if _, leaked := got["role_id"]; leaked {
+		t.Fatalf("non-canonical key role_id leaked: %+v", got)
+	}
+	budgetObj, ok := got["budget"].(map[string]any)
+	if !ok || budgetObj["maxTokens"] != float64(120000) || budgetObj["onLimit"] != "pause" {
+		t.Fatalf("unexpected canonicalized budget: %+v", got["budget"])
+	}
+
+	// 3. Matching subpath action with partial body injects canonical name + action.
+	subReq := newAuthedRequest(t, http.MethodPost, "/api/v1/me/swarms/sw-1/members/impl-1/resume", strings.NewReader(`{"force":true}`), aliceCaller())
+	subReq.Header.Set("Content-Type", "application/json")
+	subRec := httptest.NewRecorder()
+	bridge.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("matching subpath action expected 200, got %d (%s)", subRec.Code, subRec.Body.String())
+	}
+	mu.Lock()
+	gotSub := lastPayload
+	mu.Unlock()
+	if gotSub["name"] != "impl-1" || gotSub["action"] != "resume" || gotSub["force"] != true {
+		t.Fatalf("unexpected subpath canonicalized payload: %+v", gotSub)
+	}
+}
+
+type stalledDeadlineWriter struct {
+	hdr          http.Header
+	status       int
+	mu           sync.Mutex
+	deadline     time.Time
+	deadlineSets int
+	stallAfter   int
+	writes       int
+}
+
+func (s *stalledDeadlineWriter) Header() http.Header {
+	if s.hdr == nil {
+		s.hdr = make(http.Header)
+	}
+	return s.hdr
+}
+
+func (s *stalledDeadlineWriter) WriteHeader(code int) {
+	s.status = code
+}
+
+func (s *stalledDeadlineWriter) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.deadline = t
+	if !t.IsZero() {
+		s.deadlineSets++
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *stalledDeadlineWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	s.writes++
+	n := s.writes
+	dl := s.deadline
+	stallAfter := s.stallAfter
+	s.mu.Unlock()
+
+	if n > stallAfter {
+		if dl.IsZero() {
+			time.Sleep(5 * time.Second)
+			return 0, errors.New("stalled without write deadline")
+		}
+		wait := time.Until(dl)
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		return 0, os.ErrDeadlineExceeded
+	}
+	return len(p), nil
+}
+
+func (s *stalledDeadlineWriter) Flush() {}
+
+func TestSSEKeepaliveAndStalledWriterDeadlineZeroLeak(t *testing.T) {
+	// Not parallel for clean goroutine and timing checks.
+
+	t.Run("quiet_stream_emits_keepalive", func(t *testing.T) {
+		release := make(chan struct{})
+		swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+			select {
+			case <-release:
+				_, _ = io.WriteString(w, "id: 9\nevent: board.post\ndata: {\"seq\":9,\"body\":\"after-keepalive\"}\n\n")
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
+		}))
+		defer swarmSrv.Close()
+
+		bridge, err := New(Config{
+			SSEKeepaliveInterval: 40 * time.Millisecond,
+			SSEWriteTimeout:      2 * time.Second,
+			Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+				return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, SwarmUpstream: swarmSrv.URL}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = bridge.Close() }()
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			bridge.ServeHTTP(w, r.WithContext(WithCaller(r.Context(), aliceCaller())))
+		}))
+		defer apiSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, apiSrv.URL+"/api/v1/me/swarms/sw-1/board/events", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("SSE connect: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		reader := bufio.NewReader(resp.Body)
+		l1, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read keepalive line 1: %v", err)
+		}
+		l2, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read keepalive line 2: %v", err)
+		}
+		if l1+l2 != ": keepalive\n\n" {
+			t.Fatalf("expected ': keepalive\\n\\n', got %q", l1+l2)
+		}
+
+		// Now emit a real event and confirm it arrives intact after keepalives.
+		close(release)
+		var buf strings.Builder
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				t.Fatalf("read event after keepalive: %v (partial=%q)", readErr, buf.String())
+			}
+			buf.WriteString(line)
+			if strings.Contains(buf.String(), "after-keepalive") && line == "\n" {
+				break
+			}
+		}
+		cancel()
+		_ = resp.Body.Close()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for bridge.ActiveStreams() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if bridge.ActiveStreams() != 0 {
+			t.Fatalf("expected 0 active streams after cancel, got %d", bridge.ActiveStreams())
+		}
+	})
+
+	t.Run("stalled_writer_hits_deadline_and_frees_active_streams", func(t *testing.T) {
+		upstreamCancelled := make(chan struct{}, 1)
+		swarmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+			<-r.Context().Done()
+			select {
+			case upstreamCancelled <- struct{}{}:
+			default:
+			}
+		}))
+		defer swarmSrv.Close()
+
+		bridge, err := New(Config{
+			SSEKeepaliveInterval: 20 * time.Millisecond,
+			SSEWriteTimeout:      50 * time.Millisecond,
+			Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+				return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, SwarmUpstream: swarmSrv.URL}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = bridge.Close() }()
+
+		runtime.GC()
+		baseGoroutines := runtime.NumGoroutine()
+
+		stalled := &stalledDeadlineWriter{stallAfter: 0}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := newAuthedRequest(t, http.MethodGet, "/api/v1/me/swarms/sw-1/board/events", nil, aliceCaller())
+			bridge.ServeHTTP(stalled, req)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled SSE writer did not abort on write deadline")
+		}
+
+		stalled.mu.Lock()
+		sets := stalled.deadlineSets
+		stalled.mu.Unlock()
+		if sets == 0 {
+			t.Fatal("expected ResponseController.SetWriteDeadline to be called")
+		}
+		if got := bridge.ActiveStreams(); got != 0 {
+			t.Fatalf("expected ActiveStreams=0 after stalled write timeout, got %d", got)
+		}
+
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected upstream SSE request cancellation after downstream write timeout")
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			runtime.GC()
+			if runtime.NumGoroutine() <= baseGoroutines+4 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if after := runtime.NumGoroutine(); after > baseGoroutines+8 {
+			t.Fatalf("possible goroutine leak after stalled SSE write: before=%d after=%d", baseGoroutines, after)
+		}
+	})
 }
