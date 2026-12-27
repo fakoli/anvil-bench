@@ -95,30 +95,36 @@ func runValidate(_ context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 		return exitFailure
 	}
 
-	// Verify manifest-driven systemd unit rendering against canonical hardening invariants.
-	rendered, err := initcli.RenderSystemdUnits(
-		manifest,
-		initcli.DefaultConfigPath,
-		initcli.DefaultSystemdDir,
-		initcli.DefaultBinaryPath,
-	)
-	if err != nil {
-		writeError(stderr, opts.jsonOutput, "validate", &cliError{
-			Code:    "systemd_render_failed",
-			Message: fmt.Sprintf("failed to render systemd units from manifest: %v", err),
-		})
-		return exitFailure
-	}
-	renderedMap := make(map[string]string, len(rendered))
-	for _, u := range rendered {
-		renderedMap[u.Name] = u.Content
-	}
-	if err := config.ValidateSystemdUnitMap(renderedMap); err != nil {
-		writeError(stderr, opts.jsonOutput, "validate", &cliError{
-			Code:    "systemd_validation_failed",
-			Message: err.Error(),
-		})
-		return exitFailure
+	systemdChecked := false
+	renderedCount := 0
+	if opts.strict {
+		// Verify manifest-driven systemd unit rendering against canonical hardening invariants.
+		rendered, renderErr := initcli.RenderSystemdUnits(
+			manifest,
+			initcli.DefaultConfigPath,
+			initcli.DefaultSystemdDir,
+			initcli.DefaultBinaryPath,
+		)
+		if renderErr != nil {
+			writeError(stderr, opts.jsonOutput, "validate", &cliError{
+				Code:    "systemd_render_failed",
+				Message: fmt.Sprintf("failed to render systemd units from manifest: %v", renderErr),
+			})
+			return exitFailure
+		}
+		renderedMap := make(map[string]string, len(rendered))
+		for _, u := range rendered {
+			renderedMap[u.Name] = u.Content
+		}
+		if err := config.ValidateSystemdUnitMap(renderedMap); err != nil {
+			writeError(stderr, opts.jsonOutput, "validate", &cliError{
+				Code:    "systemd_validation_failed",
+				Message: err.Error(),
+			})
+			return exitFailure
+		}
+		systemdChecked = true
+		renderedCount = len(rendered)
 	}
 
 	systemdDir := strings.TrimSpace(opts.systemdDir)
@@ -138,6 +144,7 @@ func runValidate(_ context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 			})
 			return exitFailure
 		}
+		systemdChecked = true
 	}
 
 	absPath, absErr := filepath.Abs(opts.configPath)
@@ -154,9 +161,9 @@ func runValidate(_ context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 		EdgeMode:        manifest.Edge.Mode,
 		IdentityMode:    manifest.Identity.Mode,
 		EgressTransport: manifest.Egress.Transport,
-		SystemdChecked:  true,
+		SystemdChecked:  systemdChecked,
 		SystemdDir:      systemdDir,
-		RenderedUnits:   len(rendered),
+		RenderedUnits:   renderedCount,
 		Manifest:        manifest,
 	}
 
@@ -171,7 +178,11 @@ func runValidate(_ context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 	fmt.Fprintf(stdout, "  Edge mode:     %s\n", resp.EdgeMode)
 	fmt.Fprintf(stdout, "  Identity mode: %s\n", resp.IdentityMode)
 	fmt.Fprintf(stdout, "  Egress:        %s (%s)\n", resp.EgressTransport, manifest.Egress.BindAddr)
-	fmt.Fprintf(stdout, "  Systemd check: passed (%d canonical units)\n", resp.RenderedUnits)
+	if resp.SystemdChecked {
+		fmt.Fprintf(stdout, "  Systemd check: passed (%d canonical units)\n", resp.RenderedUnits)
+	} else {
+		fmt.Fprintf(stdout, "  Systemd check: skipped (--strict=false)\n")
+	}
 	return exitOK
 }
 
@@ -196,7 +207,7 @@ func loadSystemdUnitDir(dir string) (map[string]string, error) {
 			continue
 		}
 		p := filepath.Join(absDir, name)
-		data, readErr := readRegularNoSymlinkBounded(p, maxSystemdUnitFileBytes)
+		data, readErr := readRegularNoSymlinkBounded(p, maxSystemdUnitFileBytes, false)
 		if readErr != nil {
 			return nil, fmt.Errorf("read systemd unit %q: %w", name, readErr)
 		}
@@ -227,7 +238,10 @@ func verifyNoSymlinkPath(absPath string) error {
 	return nil
 }
 
-func readRegularNoSymlinkBounded(path string, maxBytes int64) ([]byte, error) {
+// readRegularNoSymlinkBounded reads a regular non-symlink file up to maxBytes.
+// When rejectWorldPerm is true, any world-accessible permission bit (mode & 0o007 != 0)
+// fails closed.
+func readRegularNoSymlinkBounded(path string, maxBytes int64, rejectWorldPerm bool) ([]byte, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -247,6 +261,9 @@ func readRegularNoSymlinkBounded(path string, maxBytes int64) ([]byte, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q is not a regular file", absPath)
+	}
+	if rejectWorldPerm && fi.Mode().Perm()&0o007 != 0 {
+		return nil, fmt.Errorf("secret file %q permissions %#o are world-accessible; require 0640 or stricter", absPath, fi.Mode().Perm())
 	}
 	if fi.Size() > maxBytes {
 		return nil, fmt.Errorf("%q exceeds maximum size of %d bytes", absPath, maxBytes)

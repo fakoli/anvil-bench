@@ -100,6 +100,7 @@ type cmdOptions struct {
 
 	// daemon flags
 	listenAddr      string
+	proxyHealthAddr string
 	socketPath      string
 	adminSocket     string
 	controlSocket   string
@@ -252,7 +253,7 @@ func allSubcommands() []subcommand {
 				fs.StringVar(&opts.routesPath, "routes", defaultProxyRoutesPath, "Path to routes.json written by bench-provisioner")
 				fs.StringVar(&opts.stateDir, "state-dir", defaultProxyStateDir, "Private 0700 state directory for standalone revocations.db")
 				fs.StringVar(&opts.keyDir, "key-dir", defaultProxyKeyDir, "Directory containing connect-identity.key, ed25519.key, and cookie.key")
-				fs.StringVar(&opts.acaiKID, "acai-kid", defaultACAIKID, "Expected acai1 key identifier (kid)")
+				fs.StringVar(&opts.acaiKID, "acai-kid", "", `Expected acai1 key identifier (defaults to ANVIL_ACAI_KID env or "k1")`)
 			},
 			Validate: requireConfigOnly("proxy"),
 			Run:      runProxy,
@@ -278,11 +279,12 @@ func allSubcommands() []subcommand {
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
 				fs.StringVar(&opts.listenAddr, "listen", api.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18468)")
+				fs.StringVar(&opts.proxyHealthAddr, "proxy-health-addr", proxy.DefaultListenAddr, "Loopback address of bench-proxy for /healthz probes")
 				fs.StringVar(&opts.adminSocket, "admin-socket", provisioner.DefaultAdminSocketPath, "Scoped Unix admin.sock path served by bench-provisioner")
 				fs.StringVar(&opts.identityKeyFile, "identity-key-file", "", "Optional 0600 per-resource acai1 HMAC key file (defaults to env or /etc/anvil-bench/api/bench-api-identity.env)")
 				fs.StringVar(&opts.socketRoot, "socket-root", service.DefaultSocketRoot, "Host runtime root directory for per-sandbox state.sock/swarm.sock UDS endpoints")
 				fs.StringVar(&opts.runtimeOrigin, "runtime-origin", "", "Override runtime viewport origin for CSP frame-src (defaults to manifest public_origin)")
-				fs.StringVar(&opts.acaiKID, "acai-kid", defaultACAIKID, "Expected acai1 key identifier (kid)")
+				fs.StringVar(&opts.acaiKID, "acai-kid", "", `Expected acai1 key identifier (defaults to ANVIL_ACAI_KID env or "k1")`)
 			},
 			Validate: requireConfigOnly("api"),
 			Run:      runAPI,
@@ -335,6 +337,13 @@ func allSubcommands() []subcommand {
 						Code:    "missing_argument",
 						Message: "missing required flag --output <path>",
 						Hint:    `run "anvil-bench backup --help" for usage`,
+					}
+				}
+				if strings.TrimSpace(opts.snapshotID) != "" && strings.TrimSpace(opts.sandboxID) == "" {
+					return &cliError{
+						Code:    "invalid_arguments",
+						Message: "flag --snapshot requires --sandbox <id> to prevent snapshot ID collisions across multi-target backups",
+						Hint:    `pass --sandbox <id> alongside --snapshot <id>, or omit --snapshot for automatic unique IDs`,
 					}
 				}
 				return nil

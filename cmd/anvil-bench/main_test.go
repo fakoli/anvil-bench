@@ -310,6 +310,13 @@ func TestJSONErrorsAndFlagSwallowingPrevention(t *testing.T) {
 			wantCommand: "backup",
 		},
 		{
+			name:        "backup --snapshot without --sandbox rejected",
+			args:        []string{"backup", "--config", "/etc/anvil-bench/manifest.json", "--output", "/var/backups/anvil-bench", "--snapshot", "snap-1", "--json"},
+			wantExit:    exitUsageError,
+			wantCode:    "invalid_arguments",
+			wantCommand: "backup",
+		},
+		{
 			name:        "backup --output does not swallow sibling --verify flag",
 			args:        []string{"backup", "--config", "/etc/anvil-bench/manifest.json", "--output", "--verify", "--json"},
 			wantExit:    exitUsageError,
@@ -623,7 +630,7 @@ func TestInitAndValidateSubcommandsIntegration(t *testing.T) {
 		t.Fatalf("unexpected validate response: %+v", valResp)
 	}
 
-	// 4. Positional validate in plain text.
+	// 4. Positional validate in plain text + --strict=false skips canonical systemd check.
 	var posOut, posErr bytes.Buffer
 	code = run([]string{"validate", writeRes.ManifestPath}, &posOut, &posErr)
 	if code != exitOK {
@@ -631,6 +638,19 @@ func TestInitAndValidateSubcommandsIntegration(t *testing.T) {
 	}
 	if !strings.Contains(posOut.String(), "Anvil Bench manifest valid:") {
 		t.Fatalf("unexpected plain validate output: %q", posOut.String())
+	}
+
+	var nonStrictOut, nonStrictErr bytes.Buffer
+	code = run([]string{"validate", "--strict=false", "--config", writeRes.ManifestPath, "--json"}, &nonStrictOut, &nonStrictErr)
+	if code != exitOK {
+		t.Fatalf("validate --strict=false failed (exit=%d): stderr=%s", code, nonStrictErr.String())
+	}
+	var nonStrictResp validateResponse
+	if err := json.Unmarshal(nonStrictOut.Bytes(), &nonStrictResp); err != nil {
+		t.Fatalf("decode non-strict validate JSON: %v", err)
+	}
+	if !nonStrictResp.OK || nonStrictResp.SystemdChecked {
+		t.Fatalf("expected ok=true and systemd_checked=false for --strict=false, got %+v", nonStrictResp)
 	}
 
 	// 5. Invalid manifest fails closed with structured validation_failed JSON.
@@ -1115,6 +1135,147 @@ func TestBackupAndRestoreSubcommandsIntegration(t *testing.T) {
 	}
 	if !vrResp.OK || vrResp.Volume == nil || vrResp.Volume.Checksum != vbResp.Volumes[0].Checksum {
 		t.Fatalf("unexpected volume restore response: %+v", vrResp)
+	}
+
+	// 3. Fail-closed checks (F-02, F-03, F-04):
+	// (a) restic backup without --password-file must fail closed (never downgrade to local).
+	var noPassOut, noPassErr bytes.Buffer
+	code = run([]string{
+		"backup",
+		"--config", manifestPath,
+		"--output", t.TempDir(),
+		"--method", "restic",
+		"--json",
+	}, &noPassOut, &noPassErr)
+	if code != exitFailure {
+		t.Fatalf("expected restic backup without --password-file to fail closed, got exit=%d stdout=%s", code, noPassOut.String())
+	}
+
+	// (b) restic control-plane backup with --verify must fail closed with verify_unsupported.
+	pwFile := filepath.Join(t.TempDir(), "backup.key")
+	if err := os.WriteFile(pwFile, []byte("synthetic-backup-passphrase-for-test\n"), 0o600); err != nil {
+		t.Fatalf("write pwFile: %v", err)
+	}
+	var verUnsupOut, verUnsupErr bytes.Buffer
+	code = run([]string{
+		"backup",
+		"--config", manifestPath,
+		"--output", t.TempDir(),
+		"--method", "restic",
+		"--password-file", pwFile,
+		"--verify",
+		"--json",
+	}, &verUnsupOut, &verUnsupErr)
+	if code != exitFailure {
+		t.Fatalf("expected restic control-plane --verify to fail closed, got exit=%d", code)
+	}
+	var verUnsupResp jsonErrorResponse
+	if err := json.Unmarshal(verUnsupErr.Bytes(), &verUnsupResp); err != nil {
+		t.Fatalf("decode verify_unsupported JSON: %v", err)
+	}
+	if verUnsupResp.Error.Code != "verify_unsupported" {
+		t.Fatalf("expected verify_unsupported, got %+v", verUnsupResp)
+	}
+
+	// (c) restore without --sandbox on restic method fails closed with unsupported_method.
+	var restUnsupOut, restUnsupErr bytes.Buffer
+	code = run([]string{
+		"restore",
+		"--config", manifestPath,
+		"--input", t.TempDir(),
+		"--method", "restic",
+		"--verify",
+		"--json",
+	}, &restUnsupOut, &restUnsupErr)
+	if code != exitFailure {
+		t.Fatalf("expected restic control-plane restore to fail closed, got exit=%d", code)
+	}
+	var restUnsupResp jsonErrorResponse
+	if err := json.Unmarshal(restUnsupErr.Bytes(), &restUnsupResp); err != nil {
+		t.Fatalf("decode unsupported_method JSON: %v", err)
+	}
+	if restUnsupResp.Error.Code != "unsupported_method" {
+		t.Fatalf("expected unsupported_method, got %+v", restUnsupResp)
+	}
+
+	// (d) malformed manifest.json inside a local control-plane snapshot fails closed (F-04).
+	if err := os.WriteFile(filepath.Join(cpResp.ControlPlane.ArtifactPath, "manifest.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt manifest.json: %v", err)
+	}
+	var badMetaOut, badMetaErr bytes.Buffer
+	code = run([]string{
+		"restore",
+		"--config", manifestPath,
+		"--input", cpResp.ControlPlane.ArtifactPath,
+		"--verify",
+		"--json",
+	}, &badMetaOut, &badMetaErr)
+	if code != exitFailure {
+		t.Fatalf("expected corrupt manifest.json to fail closed, got exit=%d stdout=%s", code, badMetaOut.String())
+	}
+}
+
+func TestACAIKIDEnvFallbackAndProxyHealthAddrFlag(t *testing.T) {
+	// Not parallel because t.Setenv mutates process environment.
+	t.Setenv("ANVIL_ACAI_KID", "k2-rotated")
+
+	if got := resolveACAIKID(""); got != "k2-rotated" {
+		t.Fatalf("expected ANVIL_ACAI_KID fallback \"k2-rotated\", got %q", got)
+	}
+	if got := resolveACAIKID("k3-flag"); got != "k3-flag" {
+		t.Fatalf("expected explicit flag \"k3-flag\" to override env, got %q", got)
+	}
+
+	// Verify both proxy and api subcommands register --acai-kid with default ""
+	// so ANVIL_ACAI_KID is reachable when the flag is omitted.
+	for _, name := range []string{"proxy", "api"} {
+		var found bool
+		for _, c := range allSubcommands() {
+			if c.Name != name {
+				continue
+			}
+			found = true
+			var opts cmdOptions
+			fs := newSubcommandFlagSet(c, &opts)
+			f := fs.Lookup("acai-kid")
+			if f == nil {
+				t.Fatalf("%s missing --acai-kid flag", name)
+			}
+			if f.DefValue != "" {
+				t.Fatalf("%s --acai-kid default must be empty so ANVIL_ACAI_KID works, got %q", name, f.DefValue)
+			}
+		}
+		if !found {
+			t.Fatalf("subcommand %q not found", name)
+		}
+	}
+
+	// Verify api rejects non-loopback --proxy-health-addr fail-closed (F-07).
+	sockDir := shortTempDir(t, "ab-kid-")
+	dataDir := t.TempDir()
+	manifestPath := writeTestManifest(t, dataDir, filepath.Join(sockDir, "egress.sock"))
+	apiKeyBytes := bytes.Repeat([]byte("e"), 32)
+	apiKeyFile := filepath.Join(dataDir, "bench-api-identity.env")
+	if err := os.WriteFile(apiKeyFile, []byte("BENCH_API_HMAC_KEY="+hex.EncodeToString(apiKeyBytes)+"\n"), 0o600); err != nil {
+		t.Fatalf("write api key: %v", err)
+	}
+	var outBuf, errBuf bytes.Buffer
+	code := run([]string{
+		"api",
+		"--config", manifestPath,
+		"--identity-key-file", apiKeyFile,
+		"--proxy-health-addr", "0.0.0.0:18470",
+		"--json",
+	}, &outBuf, &errBuf)
+	if code != exitFailure {
+		t.Fatalf("expected non-loopback --proxy-health-addr to fail closed, got exit=%d", code)
+	}
+	var errResp jsonErrorResponse
+	if err := json.Unmarshal(errBuf.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode api error JSON: %v", err)
+	}
+	if errResp.Error.Code != "invalid_flag" {
+		t.Fatalf("expected invalid_flag for non-loopback --proxy-health-addr, got %+v", errResp)
 	}
 }
 

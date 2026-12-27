@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/fakoli/anvil-bench/internal/api"
@@ -94,7 +93,7 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 	}
 	defer zeroSecretBytes(acaiSecret)
 
-	edPEM, err := readStrictDaemonSecretFile(filepath.Join(keyDir, "ed25519.key"), maxDaemonKeyFileBytes)
+	edPEM, err := readRegularNoSymlinkBounded(filepath.Join(keyDir, "ed25519.key"), maxDaemonKeyFileBytes, true)
 	if err != nil {
 		writeError(stderr, opts.jsonOutput, "proxy", &cliError{
 			Code:    "key_load_failed",
@@ -123,14 +122,7 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 	}
 	defer zeroSecretBytes(cookieSecret)
 
-	acaiKID := strings.TrimSpace(opts.acaiKID)
-	if acaiKID == "" {
-		if envKID := strings.TrimSpace(os.Getenv("ANVIL_ACAI_KID")); envKID != "" {
-			acaiKID = envKID
-		} else {
-			acaiKID = defaultACAIKID
-		}
-	}
+	acaiKID := resolveACAIKID(opts.acaiKID)
 
 	acaiVerifier, err := crypto.NewACAI1Verifier(crypto.ACAI1VerifierConfig{
 		Secret:   acaiSecret,
@@ -394,14 +386,7 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 	}
 	defer zeroSecretBytes(hmacKey)
 
-	acaiKID := strings.TrimSpace(opts.acaiKID)
-	if acaiKID == "" {
-		if envKID := strings.TrimSpace(os.Getenv("ANVIL_ACAI_KID")); envKID != "" {
-			acaiKID = envKID
-		} else {
-			acaiKID = defaultACAIKID
-		}
-	}
+	acaiKID := resolveACAIKID(opts.acaiKID)
 
 	acaiVerifier, err := crypto.NewACAI1Verifier(crypto.ACAI1VerifierConfig{
 		Secret:   hmacKey,
@@ -498,10 +483,23 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 	}
 	defer func() { _ = bridge.Close() }()
 
+	proxyHealthAddr := strings.TrimSpace(opts.proxyHealthAddr)
+	if proxyHealthAddr == "" {
+		proxyHealthAddr = proxy.DefaultListenAddr
+	}
+	validatedProxyHealthAddr, err := api.ValidateLoopbackListenAddr(proxyHealthAddr)
+	if err != nil {
+		writeError(stderr, opts.jsonOutput, "api", &cliError{
+			Code:    "invalid_flag",
+			Message: fmt.Sprintf("invalid --proxy-health-addr: %v", err),
+		})
+		return exitFailure
+	}
+
 	healthSvc := &api.ProbeHealthService{
 		Runner: health.NewRunner(),
 		Probes: []health.Probe{
-			health.NewProxyDaemonProbe("http://"+proxy.DefaultListenAddr+proxy.RouteHealthz, health.DefaultProbeTimeout),
+			health.NewProxyDaemonProbe("http://"+validatedProxyHealthAddr+proxy.RouteHealthz, health.DefaultProbeTimeout),
 			health.NewProvisionerDaemonProbe(adminSocketPath, health.DefaultProbeTimeout),
 		},
 	}
@@ -929,11 +927,21 @@ func loadAPIIdentityHMACKey(explicitFile string) ([]byte, error) {
 	return api.LoadPerResourceHMACKey(defaultAPIIdentityFile)
 }
 
+func resolveACAIKID(flagVal string) string {
+	if kid := strings.TrimSpace(flagVal); kid != "" {
+		return kid
+	}
+	if envKID := strings.TrimSpace(os.Getenv("ANVIL_ACAI_KID")); envKID != "" {
+		return envKID
+	}
+	return defaultACAIKID
+}
+
 func loadDaemonHMACKeyFile(filePath string) ([]byte, error) {
 	if strings.EqualFold(filepath.Base(filePath), "gateway.env") {
 		return nil, errors.New("shared gateway.env is forbidden; use dedicated per-service key files")
 	}
-	raw, err := readStrictDaemonSecretFile(filePath, maxDaemonKeyFileBytes)
+	raw, err := readRegularNoSymlinkBounded(filePath, maxDaemonKeyFileBytes, true)
 	if err != nil {
 		return nil, err
 	}
@@ -971,44 +979,6 @@ func decodeHMACSecretValue(val string) ([]byte, error) {
 		return nil, fmt.Errorf("HMAC key must be at least %d bytes", crypto.MinHMACKeyBytes)
 	}
 	return secret, nil
-}
-
-// readStrictDaemonSecretFile reads a regular non-symlink key file enforcing no world access (0640 or stricter).
-func readStrictDaemonSecretFile(filePath string, maxBytes int64) ([]byte, error) {
-	absPath, err := filepath.Abs(filePath)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyNoSymlinkPath(absPath); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular file", absPath)
-	}
-	if fi.Mode().Perm()&0o007 != 0 {
-		return nil, fmt.Errorf("secret file %q permissions %#o are world-accessible; require 0640 or stricter", absPath, fi.Mode().Perm())
-	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("secret file %q exceeds %d bytes", absPath, maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("secret file %q exceeds %d bytes", absPath, maxBytes)
-	}
-	return data, nil
 }
 
 func zeroSecretBytes(b []byte) {

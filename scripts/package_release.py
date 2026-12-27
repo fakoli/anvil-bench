@@ -189,17 +189,16 @@ def _write_reproducible_tarball(
                         arc_name = f"{prefix}/{rel_path}"
                         parent = pathlib.PurePosixPath(arc_name).parent.as_posix()
                         ensure_dir(parent)
-                        data = src_path.read_bytes()
-                        ti = tarfile.TarInfo(name=arc_name)
-                        ti.type = tarfile.REGTYPE
-                        ti.size = len(data)
-                        ti.mode = mode
-                        ti.uid = 0
-                        ti.gid = 0
-                        ti.uname = "root"
-                        ti.gname = "root"
-                        ti.mtime = mtime
                         with src_path.open("rb") as fh:
+                            ti = tarfile.TarInfo(name=arc_name)
+                            ti.type = tarfile.REGTYPE
+                            ti.size = os.fstat(fh.fileno()).st_size
+                            ti.mode = mode
+                            ti.uid = 0
+                            ti.gid = 0
+                            ti.uname = "root"
+                            ti.gname = "root"
+                            ti.mtime = mtime
                             tf.addfile(ti, fh)
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, archive_path)

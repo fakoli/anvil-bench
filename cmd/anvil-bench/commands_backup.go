@@ -125,11 +125,17 @@ func runBackup(ctx context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 	// Back up control plane (control.db via VACUUM INTO + owners.json) when no single
 	// sandbox filter is specified and control.db exists.
 	if sandboxFilter == "" && store != nil {
-		cpMethod := storage.BackupMethodLocal
-		if method == storage.BackupMethodRestic || method == storage.BackupMethodBorg {
-			if passwordFile != "" {
-				cpMethod = method
-			}
+		cpMethod := strings.ToLower(strings.TrimSpace(method))
+		if cpMethod == "" || cpMethod == storage.BackupMethodXFSReflink {
+			// xfs-reflink applies only to ext4 block images; control.db uses online VACUUM INTO.
+			cpMethod = storage.BackupMethodLocal
+		}
+		if (cpMethod == storage.BackupMethodRestic || cpMethod == storage.BackupMethodBorg) && opts.verify {
+			writeError(stderr, opts.jsonOutput, "backup", &cliError{
+				Code:    "verify_unsupported",
+				Message: fmt.Sprintf("control-plane snapshot --verify is not supported for %q backups; pass --sandbox <id> --verify to verify volume snapshots or omit --verify for %q control-plane backups", cpMethod, cpMethod),
+			})
+			return exitFailure
 		}
 		cpRes, cpErr := mgr.BackupControlPlane(ctx, storage.ControlPlaneBackupRequest{
 			Store:        store,
@@ -139,7 +145,6 @@ func runBackup(ctx context.Context, opts *cmdOptions, _ io.Reader, stdout, stder
 			StagingDir:   strings.TrimSpace(opts.targetPath),
 			Method:       cpMethod,
 			PasswordFile: passwordFile,
-			SnapshotID:   strings.TrimSpace(opts.snapshotID),
 		})
 		if cpErr != nil {
 			writeError(stderr, opts.jsonOutput, "backup", &cliError{
@@ -289,6 +294,21 @@ func runRestore(ctx context.Context, opts *cmdOptions, _ io.Reader, stdout, stde
 
 	sandboxID := strings.TrimSpace(opts.sandboxID)
 	if sandboxID == "" {
+		explicitMethod := strings.ToLower(strings.TrimSpace(opts.backupMethod))
+		if explicitMethod == storage.BackupMethodRestic || explicitMethod == storage.BackupMethodBorg {
+			writeError(stderr, opts.jsonOutput, "restore", &cliError{
+				Code:    "unsupported_method",
+				Message: fmt.Sprintf("control-plane restore/verify is not supported for %q repositories; pass --sandbox <id> for volume snapshots or --method local for local control-plane snapshots", explicitMethod),
+			})
+			return exitFailure
+		}
+		if explicitMethod == "" && (manifest.Backup.Method == storage.BackupMethodRestic || manifest.Backup.Method == storage.BackupMethodBorg) && !hasLocalControlPlaneSnapshot(inputDir) {
+			writeError(stderr, opts.jsonOutput, "restore", &cliError{
+				Code:    "unsupported_method",
+				Message: fmt.Sprintf("control-plane restore/verify is not supported for manifest backup method %q; pass --sandbox <id> for volume snapshots or point --input at a local control-plane snapshot", manifest.Backup.Method),
+			})
+			return exitFailure
+		}
 		// Control-plane local snapshot verify/restore path when --sandbox is omitted.
 		cpRes, cpErr := restoreOrVerifyControlPlaneSnapshot(inputDir, strings.TrimSpace(opts.targetPath), opts.verify)
 		if cpErr != nil {
@@ -328,6 +348,12 @@ func runRestore(ctx context.Context, opts *cmdOptions, _ io.Reader, stdout, stde
 			return exitFailure
 		}
 		defer func() { _ = store.Close() }()
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		writeError(stderr, opts.jsonOutput, "restore", &cliError{
+			Code:    "db_open_failed",
+			Message: statErr.Error(),
+		})
+		return exitFailure
 	}
 
 	snapshotID := strings.TrimSpace(opts.snapshotID)
@@ -480,6 +506,22 @@ func listRecordedVolumeTargets(ctx context.Context, store *db.Store) ([]volumeRe
 	return out, nil
 }
 
+func hasLocalControlPlaneSnapshot(inputDir string) bool {
+	if _, err := os.Lstat(filepath.Join(inputDir, "control.db")); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(filepath.Join(inputDir, "control-plane"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func restoreOrVerifyControlPlaneSnapshot(inputDir, targetDir string, verifyOnly bool) (controlPlaneRestoreResult, error) {
 	if err := verifyNoSymlinkPath(inputDir); err != nil {
 		return controlPlaneRestoreResult{}, fmt.Errorf("input path %q: %w", inputDir, err)
@@ -507,7 +549,7 @@ func restoreOrVerifyControlPlaneSnapshot(inputDir, targetDir string, verifyOnly 
 		dbSnapPath = filepath.Join(snapDir, "control.db")
 	}
 
-	dbData, err := readRegularNoSymlinkBounded(dbSnapPath, 512<<20)
+	dbData, err := readRegularNoSymlinkBounded(dbSnapPath, 512<<20, false)
 	if err != nil {
 		return controlPlaneRestoreResult{}, fmt.Errorf("read snapshot control.db: %w", err)
 	}
@@ -521,7 +563,7 @@ func restoreOrVerifyControlPlaneSnapshot(inputDir, targetDir string, verifyOnly 
 		if _, parseErr := db.ReadOwnersMirror(ownersSnapPath); parseErr != nil {
 			return controlPlaneRestoreResult{}, fmt.Errorf("verify snapshot owners.json: %w", parseErr)
 		}
-		ownersData, err = readRegularNoSymlinkBounded(ownersSnapPath, 16<<20)
+		ownersData, err = readRegularNoSymlinkBounded(ownersSnapPath, 16<<20, false)
 		if err != nil {
 			return controlPlaneRestoreResult{}, fmt.Errorf("read snapshot owners.json: %w", err)
 		}
@@ -529,21 +571,29 @@ func restoreOrVerifyControlPlaneSnapshot(inputDir, targetDir string, verifyOnly 
 		ownersChecksum = "sha256:" + hex.EncodeToString(oSum[:])
 	}
 
-	// If metadata manifest exists inside the snapshot dir, verify recorded digests match.
+	// If metadata manifest.json is present inside the snapshot dir, fail closed on
+	// symlink/read/parse errors and verify recorded digests match.
 	metaPath := filepath.Join(snapDir, "manifest.json")
-	if rawMeta, mErr := readRegularNoSymlinkBounded(metaPath, 64<<10); mErr == nil {
+	if _, statErr := os.Lstat(metaPath); statErr == nil {
+		rawMeta, mErr := readRegularNoSymlinkBounded(metaPath, 64<<10, false)
+		if mErr != nil {
+			return controlPlaneRestoreResult{}, fmt.Errorf("read snapshot manifest.json: %w", mErr)
+		}
 		var meta struct {
 			DBChecksum     string `json:"db_checksum"`
 			OwnersChecksum string `json:"owners_checksum"`
 		}
-		if json.Unmarshal(rawMeta, &meta) == nil {
-			if meta.DBChecksum != "" && meta.DBChecksum != dbChecksum {
-				return controlPlaneRestoreResult{}, fmt.Errorf("%w: control.db checksum mismatch", storage.ErrChecksumMismatch)
-			}
-			if meta.OwnersChecksum != "" && meta.OwnersChecksum != ownersChecksum {
-				return controlPlaneRestoreResult{}, fmt.Errorf("%w: owners.json checksum mismatch", storage.ErrChecksumMismatch)
-			}
+		if err := json.Unmarshal(rawMeta, &meta); err != nil {
+			return controlPlaneRestoreResult{}, fmt.Errorf("parse snapshot manifest.json: %w", err)
 		}
+		if meta.DBChecksum != "" && meta.DBChecksum != dbChecksum {
+			return controlPlaneRestoreResult{}, fmt.Errorf("%w: control.db checksum mismatch", storage.ErrChecksumMismatch)
+		}
+		if meta.OwnersChecksum != "" && meta.OwnersChecksum != ownersChecksum {
+			return controlPlaneRestoreResult{}, fmt.Errorf("%w: owners.json checksum mismatch", storage.ErrChecksumMismatch)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return controlPlaneRestoreResult{}, fmt.Errorf("stat snapshot manifest.json: %w", statErr)
 	}
 
 	res := controlPlaneRestoreResult{
@@ -618,5 +668,17 @@ func writeAtomicPrivateFile(destPath string, data []byte) error {
 		return err
 	}
 	cleanup = false
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open parent dir %q for fsync: %w", dir, err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return fmt.Errorf("fsync parent dir %q: %w", dir, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close parent dir %q: %w", dir, closeErr)
+	}
 	return nil
 }
