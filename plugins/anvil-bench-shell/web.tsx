@@ -284,7 +284,7 @@ export interface BenchShellPlugin {
 }
 
 export interface TitleBarViewWrapperOptions {
-  getUseOpenConversation?: () => UseOpenConversationHook | undefined;
+  useOpenConversation?: UseOpenConversationHook;
   onOpenConversationReady?: (opener: OpenConversationFn | null) => void;
 }
 
@@ -461,7 +461,7 @@ export function normalizeWorktreePath(rawPath: string): string | null {
   if (
     typeof rawPath !== "string" ||
     rawPath.length === 0 ||
-    rawPath.trim().length === 0 ||
+    rawPath !== rawPath.trim() ||
     rawPath.length > 512 ||
     rawPath.includes("\\") ||
     /[\x00-\x1f\x7f]/.test(rawPath)
@@ -823,14 +823,28 @@ export function createTitleBarViewWrapper<TResult = unknown>(
   isEmbeddedFn: () => boolean,
   options?: TitleBarViewWrapperOptions,
 ): TitleBarComponent<TResult> {
-  return function AnvilBenchTitleBarView(props: TitleBarViewProps): TResult {
-    const useOpenConversationHook = options?.getUseOpenConversation?.();
-    if (typeof useOpenConversationHook === "function") {
+  const useOpenConversationHook = options?.useOpenConversation;
+  const onOpenConversationReady = options?.onOpenConversationReady;
+
+  if (typeof useOpenConversationHook === "function") {
+    return function AnvilBenchTitleBarView(props: TitleBarViewProps): TResult {
+      // Invoked unconditionally on every render (strict React Rules of Hooks).
       const opener = useOpenConversationHook();
       if (typeof opener === "function") {
-        options?.onOpenConversationReady?.(opener);
+        onOpenConversationReady?.(opener);
       }
-    }
+      if (!isEmbeddedFn()) {
+        return BuiltIn(props);
+      }
+      return BuiltIn({
+        ...props,
+        home: null,
+        account: null,
+      });
+    };
+  }
+
+  return function AnvilBenchTitleBarView(props: TitleBarViewProps): TResult {
     if (!isEmbeddedFn()) {
       return BuiltIn(props);
     }
@@ -1029,6 +1043,9 @@ export function createBenchShellPlugin(
   );
 
   let activeHost: PiRoamWebHostContext | undefined = options.host;
+  let mountGeneration = 0;
+  let activeDispose: (() => void) | null = null;
+  let isDisposed = false;
   const openConversationRef: { current: OpenConversationFn | null } = { current: null };
 
   const isEmbedded = (): boolean => isWindowEmbedded(win);
@@ -1038,6 +1055,9 @@ export function createBenchShellPlugin(
   const ensureStylesheet = (): ElementLike | null => ensureThemeStylesheet(doc, stylesheetHref);
 
   const publishOpenConversation = (opener: OpenConversationFn | null): void => {
+    if (isDisposed) {
+      return;
+    }
     openConversationRef.current = opener;
     openConversationBridgeRef.current = opener;
   };
@@ -1076,9 +1096,10 @@ export function createBenchShellPlugin(
   function wrapTitleBarView<TResult = unknown>(
     BuiltIn: TitleBarComponent<TResult>,
   ): TitleBarComponent<TResult> {
+    const resolvedHook =
+      activeHost?.useOpenConversation ?? options.useOpenConversation;
     return createTitleBarViewWrapper(BuiltIn, isEmbedded, {
-      getUseOpenConversation: () =>
-        activeHost?.useOpenConversation ?? options.useOpenConversation,
+      useOpenConversation: resolvedHook,
       onOpenConversationReady: publishOpenConversation,
     });
   }
@@ -1086,12 +1107,20 @@ export function createBenchShellPlugin(
   let pluginInstance!: BenchShellPlugin;
 
   function mount(host?: PiRoamWebHostContext): () => void {
+    // Clean up any prior active mount before attaching new listeners/subscriptions
+    // so repeated mount() calls never leak listeners or break dispose() symmetry.
+    if (activeDispose) {
+      activeDispose();
+    }
+
     if (host) {
       activeHost = host;
     }
     ensureStylesheet();
     applyTheme(readRememberedTheme(storage));
 
+    const generation = ++mountGeneration;
+    isDisposed = false;
     const cleanups: Array<() => void> = [];
 
     if (bridge) {
@@ -1120,9 +1149,8 @@ export function createBenchShellPlugin(
       });
     }
 
-    const hostToWire = host ?? activeHost;
     const activeContextSub =
-      hostToWire?.onActiveContextChange ?? hostToWire?.subscribeActiveContext;
+      activeHost?.onActiveContextChange ?? activeHost?.subscribeActiveContext;
     if (typeof activeContextSub === "function") {
       const unsub = activeContextSub((payload) => {
         sendActiveContextFn(payload);
@@ -1133,7 +1161,7 @@ export function createBenchShellPlugin(
     }
 
     const connectionSub =
-      hostToWire?.onConnectionChange ?? hostToWire?.subscribeConnection;
+      activeHost?.onConnectionChange ?? activeHost?.subscribeConnection;
     if (typeof connectionSub === "function") {
       const unsub = connectionSub((state) => {
         sendConnectionFn(state);
@@ -1145,7 +1173,16 @@ export function createBenchShellPlugin(
 
     activeMountedPlugin = pluginInstance;
 
-    return () => {
+    let disposed = false;
+    const dispose = (): void => {
+      if (disposed || generation !== mountGeneration) {
+        return;
+      }
+      disposed = true;
+      isDisposed = true;
+      if (activeDispose === dispose) {
+        activeDispose = null;
+      }
       for (const cleanup of cleanups) {
         cleanup();
       }
@@ -1158,6 +1195,9 @@ export function createBenchShellPlugin(
         activeMountedPlugin = null;
       }
     };
+
+    activeDispose = dispose;
+    return dispose;
   }
 
   function register(host: PiRoamWebHostContext): BenchShellRegistration {

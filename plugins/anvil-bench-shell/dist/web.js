@@ -139,7 +139,7 @@ function validateStylesheetHref(href) {
   return href;
 }
 function normalizeWorktreePath(rawPath) {
-  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath.trim().length === 0 || rawPath.length > 512 || rawPath.includes("\\") || /[\x00-\x1f\x7f]/.test(rawPath)) {
+  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath !== rawPath.trim() || rawPath.length > 512 || rawPath.includes("\\") || /[\x00-\x1f\x7f]/.test(rawPath)) {
     return null;
   }
   if (rawPath.startsWith("//")) {
@@ -393,14 +393,25 @@ function readRememberedTheme(storage) {
   }
 }
 function createTitleBarViewWrapper(BuiltIn, isEmbeddedFn, options) {
-  return function AnvilBenchTitleBarView(props) {
-    const useOpenConversationHook = options?.getUseOpenConversation?.();
-    if (typeof useOpenConversationHook === "function") {
+  const useOpenConversationHook = options?.useOpenConversation;
+  const onOpenConversationReady = options?.onOpenConversationReady;
+  if (typeof useOpenConversationHook === "function") {
+    return function AnvilBenchTitleBarView(props) {
       const opener = useOpenConversationHook();
       if (typeof opener === "function") {
-        options?.onOpenConversationReady?.(opener);
+        onOpenConversationReady?.(opener);
       }
-    }
+      if (!isEmbeddedFn()) {
+        return BuiltIn(props);
+      }
+      return BuiltIn({
+        ...props,
+        home: null,
+        account: null
+      });
+    };
+  }
+  return function AnvilBenchTitleBarView(props) {
     if (!isEmbeddedFn()) {
       return BuiltIn(props);
     }
@@ -539,12 +550,18 @@ function createBenchShellPlugin(options = {}) {
     mergeCapabilities(DEFAULT_CAPABILITIES, options.capabilities)
   );
   let activeHost = options.host;
+  let mountGeneration = 0;
+  let activeDispose = null;
+  let isDisposed = false;
   const openConversationRef = { current: null };
   const isEmbedded = () => isWindowEmbedded(win);
   const hostKeepsSignIn = () => isEmbedded();
   const applyTheme = (theme) => applyAnvilTheme(theme, doc, storage);
   const ensureStylesheet = () => ensureThemeStylesheet(doc, stylesheetHref);
   const publishOpenConversation = (opener) => {
+    if (isDisposed) {
+      return;
+    }
     openConversationRef.current = opener;
     openConversationBridgeRef.current = opener;
   };
@@ -570,18 +587,24 @@ function createBenchShellPlugin(options = {}) {
   const sendActiveContextFn = (payload) => bridge?.sendActiveContext(payload) ?? false;
   const sendConnectionFn = (state) => bridge?.sendConnection(state) ?? false;
   function wrapTitleBarView(BuiltIn) {
+    const resolvedHook = activeHost?.useOpenConversation ?? options.useOpenConversation;
     return createTitleBarViewWrapper(BuiltIn, isEmbedded, {
-      getUseOpenConversation: () => activeHost?.useOpenConversation ?? options.useOpenConversation,
+      useOpenConversation: resolvedHook,
       onOpenConversationReady: publishOpenConversation
     });
   }
   let pluginInstance;
   function mount(host) {
+    if (activeDispose) {
+      activeDispose();
+    }
     if (host) {
       activeHost = host;
     }
     ensureStylesheet();
     applyTheme(readRememberedTheme(storage));
+    const generation = ++mountGeneration;
+    isDisposed = false;
     const cleanups = [];
     if (bridge) {
       bridge.start();
@@ -607,8 +630,7 @@ function createBenchShellPlugin(options = {}) {
         win.removeEventListener("offline", handleOffline);
       });
     }
-    const hostToWire = host ?? activeHost;
-    const activeContextSub = hostToWire?.onActiveContextChange ?? hostToWire?.subscribeActiveContext;
+    const activeContextSub = activeHost?.onActiveContextChange ?? activeHost?.subscribeActiveContext;
     if (typeof activeContextSub === "function") {
       const unsub = activeContextSub((payload) => {
         sendActiveContextFn(payload);
@@ -617,7 +639,7 @@ function createBenchShellPlugin(options = {}) {
         cleanups.push(unsub);
       }
     }
-    const connectionSub = hostToWire?.onConnectionChange ?? hostToWire?.subscribeConnection;
+    const connectionSub = activeHost?.onConnectionChange ?? activeHost?.subscribeConnection;
     if (typeof connectionSub === "function") {
       const unsub = connectionSub((state) => {
         sendConnectionFn(state);
@@ -627,7 +649,16 @@ function createBenchShellPlugin(options = {}) {
       }
     }
     activeMountedPlugin = pluginInstance;
-    return () => {
+    let disposed = false;
+    const dispose = () => {
+      if (disposed || generation !== mountGeneration) {
+        return;
+      }
+      disposed = true;
+      isDisposed = true;
+      if (activeDispose === dispose) {
+        activeDispose = null;
+      }
       for (const cleanup of cleanups) {
         cleanup();
       }
@@ -640,6 +671,8 @@ function createBenchShellPlugin(options = {}) {
         activeMountedPlugin = null;
       }
     };
+    activeDispose = dispose;
+    return dispose;
   }
   function register2(host) {
     activeHost = host;

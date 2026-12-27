@@ -497,6 +497,29 @@ test("compiled dist/web.js invokes useOpenConversation() legally inside AnvilBen
 
   reg.dispose();
   assert.equal(distModule.openConversationBridgeRef.current, null);
+
+  // Re-rendering AnvilBenchTitleBarView after dispose() must NOT repopulate the bridge ref.
+  if (react19) {
+    const BuiltInTitleBar = (props: Record<string, unknown>) =>
+      react19.React.createElement("header", { "data-after-dispose": "true" }, String(props.home));
+    const WrappedAfterDispose = capturedWrapper!(BuiltInTitleBar);
+    react19.ReactDOMServer.renderToStaticMarkup(
+      react19.React.createElement(WrappedAfterDispose, { home: "Home", account: "Sign Out" }),
+    );
+  } else {
+    const WrappedAfterDispose = capturedWrapper!((props: Record<string, unknown>) => props);
+    insideRender = true;
+    try {
+      WrappedAfterDispose({ home: "Home", account: "Sign Out" });
+    } finally {
+      insideRender = false;
+    }
+  }
+  assert.equal(
+    distModule.openConversationBridgeRef.current,
+    null,
+    "renders after dispose() must not repopulate openConversationBridgeRef.current",
+  );
 });
 
 test("HostKeepsSignIn suppresses duplicate sign-out when embedded and allows standalone", () => {
@@ -861,6 +884,9 @@ test("RuntimeBridgeMessage schema validates all 6 allowed types, sandbox /sandbo
   assert.equal(normalizeWorktreePath("/sandbox/data/.."), null);
   assert.equal(normalizeWorktreePath("/sandbox/data2/wt-1"), null);
   assert.equal(normalizeWorktreePath("//sandbox/data/wt-1"), null);
+  assert.equal(normalizeWorktreePath(" /etc/passwd"), null);
+  assert.equal(normalizeWorktreePath(" //evil/share"), null);
+  assert.equal(normalizeWorktreePath("/sandbox/data/workspace.worktrees/wt-1 "), null);
   assert.equal(normalizeWorktreePath("/sandbox/data/wt\0evil"), null);
   assert.equal(normalizeWorktreePath("/sandbox/data/wt\nevil"), null);
 
@@ -915,6 +941,8 @@ test("RuntimeBridgeMessage schema validates all 6 allowed types, sandbox /sandbo
     { type: "anvil:open-conversation", payload: { conversationKey: "" } },
     { type: "anvil:open-conversation", payload: { conversationKey: "conv\n1" } },
     { type: "anvil:focus-worktree", payload: { path: "/etc/passwd", branch: "main" } },
+    { type: "anvil:focus-worktree", payload: { path: " /etc/passwd", branch: "main" } },
+    { type: "anvil:focus-worktree", payload: { path: " //evil/share", branch: "" } },
     {
       type: "anvil:focus-worktree",
       payload: { path: "/sandbox/data/../etc/passwd", branch: "main" },
@@ -1247,4 +1275,111 @@ test("register wires TitleBarView hook opener + focusWorktree and treats cross-o
     { path: "/sandbox/data/workspace.worktrees/wt-507", branch: "agent/t507" },
   ]);
   dispose();
+});
+
+test("repeated mount() cleans up prior listeners/subscriptions and stale dispose() does not tear down the newer active mount", () => {
+  const env = createMockWindow(true, {
+    origin: "https://bench.example.test",
+    pathname: "/_runtime/",
+  });
+
+  let host1CtxEmit: ((payload: { title: string; conversationKey: string }) => void) | undefined;
+  let host2CtxEmit: ((payload: { title: string; conversationKey: string }) => void) | undefined;
+  let host1UnsubCount = 0;
+  let host2UnsubCount = 0;
+  const receivedThemes: string[] = [];
+
+  const plugin = createBenchShellPlugin({
+    window: env.win as never,
+    onTheme(payload) {
+      receivedThemes.push(payload.theme);
+    },
+  });
+
+  const dispose1 = plugin.mount({
+    onActiveContextChange(cb) {
+      host1CtxEmit = cb;
+      return () => {
+        host1UnsubCount += 1;
+      };
+    },
+  });
+
+  // Second mount without calling dispose1() must clean up mount #1 first.
+  const dispose2 = plugin.mount({
+    onActiveContextChange(cb) {
+      host2CtxEmit = cb;
+      return () => {
+        host2UnsubCount += 1;
+      };
+    },
+  });
+
+  assert.equal(host1UnsubCount, 1, "mount #2 must clean up mount #1 host subscription");
+  assert.equal(host2UnsubCount, 0);
+
+  // Calling stale dispose1() must be a no-op and leave mount #2 active.
+  dispose1();
+  assert.equal(host1UnsubCount, 1);
+  assert.equal(host2UnsubCount, 0);
+
+  // Single online event emits exactly ONE runtime:connection frame (zero duplicate listeners).
+  const beforeOnline = env.posted.length;
+  env.dispatchEvent("online", {});
+  assert.equal(env.posted.length - beforeOnline, 1);
+  assert.deepEqual(env.posted[env.posted.length - 1].message, {
+    type: "runtime:connection",
+    payload: { state: "connected" },
+  });
+
+  // Active host #2 subscription works, and bridge still processes inbound messages.
+  const beforeCtx = env.posted.length;
+  host2CtxEmit?.({ title: "Active Mount 2", conversationKey: "conv-2" });
+  assert.equal(env.posted.length - beforeCtx, 1);
+  assert.ok(host1CtxEmit !== undefined);
+
+  env.dispatchMessage({
+    origin: DEFAULT_ALLOWED_ORIGIN,
+    source: env.parentWindow,
+    data: { type: "anvil:theme", payload: { theme: "night" } },
+  });
+  assert.deepEqual(receivedThemes, ["night"]);
+
+  // Disposing mount #2 cleanly tears down mount #2 (idempotent on repeat call).
+  dispose2();
+  dispose2();
+  assert.equal(host2UnsubCount, 1);
+  assert.equal(sendConnection("offline"), false);
+});
+
+test("wrapTitleBarView binds useOpenConversation once at wrap time so hook calls never flip conditionally across renders", () => {
+  const env = createMockWindow(true, {
+    origin: "https://bench.example.test",
+    pathname: "/_runtime/",
+  });
+  let hookCalls = 0;
+
+  // Wrapper created while host has no hook stays hookless even if a later mount supplies a hook.
+  const plugin = createBenchShellPlugin({ window: env.win as never });
+  const HooklessWrapped = plugin.wrapTitleBarView((props) => props);
+  const dispose1 = plugin.mount({
+    useOpenConversation: () => {
+      hookCalls += 1;
+      return () => {};
+    },
+  });
+  HooklessWrapped({ home: "Home", account: "Account" });
+  assert.equal(hookCalls, 0, "hookless wrapper must not start calling hooks after activeHost mutates");
+
+  // Wrapper created while host has a hook keeps invoking it unconditionally even if activeHost swaps.
+  const HookedWrapped = plugin.wrapTitleBarView((props) => props);
+  HookedWrapped({ home: "Home", account: "Account" });
+  assert.equal(hookCalls, 1);
+
+  const dispose2 = plugin.mount({});
+  HookedWrapped({ home: "Home", account: "Account" });
+  assert.equal(hookCalls, 2, "hooked wrapper must invoke bound hook unconditionally across renders");
+
+  dispose1();
+  dispose2();
 });
