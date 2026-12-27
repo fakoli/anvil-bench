@@ -258,7 +258,8 @@ fi
 
 ANVIL_SWARM_PLUGIN_ENTRY="${ANVIL_SWARM_PLUGIN_ENTRY:-/etc/pi/plugins/anvil.swarm/plugin.ts}"
 ANVIL_NODE_BIN="${ANVIL_NODE_BIN:-node}"
-export ANVIL_SWARM_SOCKET ANVIL_SWARM_DB
+ANVIL_SWARM_DB_PATH="${ANVIL_SWARM_DB}"
+export ANVIL_SWARM_SOCKET ANVIL_SWARM_DB ANVIL_SWARM_DB_PATH
 
 EGRESS_PID=""
 ANVIL_WEB_PID=""
@@ -512,6 +513,10 @@ if [[ -d "${SWARM_SOCKET_DIR}" ]]; then
     if [[ "${SWARM_DB_DIR}" == "${SANDBOX_DATA_ROOT}/d/anvil-swarm" ]]; then
         ensure_safe_dir "${SWARM_DB_DIR}" "0700"
     fi
+    pre_swarm_sock_id=""
+    if [[ -S "${ANVIL_SWARM_SOCKET}" && ! -L "${ANVIL_SWARM_SOCKET}" ]]; then
+        pre_swarm_sock_id="$(stat -c '%d:%i' -- "${ANVIL_SWARM_SOCKET}" 2>/dev/null || true)"
+    fi
     (
         umask 0007
         exec "${ANVIL_NODE_BIN}" "${ANVIL_SWARM_PLUGIN_ENTRY}" \
@@ -519,7 +524,6 @@ if [[ -d "${SWARM_SOCKET_DIR}" ]]; then
             --db "${ANVIL_SWARM_DB}"
     ) &
     SWARM_PID=$!
-    SWARM_SOCKET_CREATED=1
 
     swarm_ready=0
     for (( attempt = 1; attempt <= ANVIL_SWARM_HEALTH_ATTEMPTS; attempt++ )); do
@@ -540,12 +544,16 @@ if [[ -d "${SWARM_SOCKET_DIR}" ]]; then
             exit 1
         fi
         if [[ -S "${ANVIL_SWARM_SOCKET}" && ! -L "${ANVIL_SWARM_SOCKET}" ]]; then
-            if "${ANVIL_NODE_BIN}" "${ANVIL_SWARM_PLUGIN_ENTRY}" \
-                --healthcheck \
-                --socket "${ANVIL_SWARM_SOCKET}" \
-                --timeout-ms 1000 >/dev/null 2>&1; then
-                swarm_ready=1
-                break
+            cur_swarm_sock_id="$(stat -c '%d:%i' -- "${ANVIL_SWARM_SOCKET}" 2>/dev/null || true)"
+            if [[ -n "${cur_swarm_sock_id}" && "${cur_swarm_sock_id}" != "${pre_swarm_sock_id}" ]]; then
+                SWARM_SOCKET_CREATED=1
+                if "${ANVIL_NODE_BIN}" "${ANVIL_SWARM_PLUGIN_ENTRY}" \
+                    --healthcheck \
+                    --socket "${ANVIL_SWARM_SOCKET}" \
+                    --timeout-ms 1000 >/dev/null 2>&1; then
+                    swarm_ready=1
+                    break
+                fi
             fi
         fi
         sleep 0.1

@@ -846,9 +846,14 @@ def _uds_http_request(
             chunks.append(chunk)
 
     raw_resp = b"".join(chunks)
+    if b"\r\n\r\n" not in raw_resp:
+        raise OSError("empty or truncated HTTP response")
     head_bytes, _, body_bytes = raw_resp.partition(b"\r\n\r\n")
     head_lines = head_bytes.decode("utf-8", "replace").split("\r\n")
-    status_code = int(head_lines[0].split(" ", 2)[1])
+    status_parts = head_lines[0].split(" ", 2)
+    if len(status_parts) < 2 or not status_parts[1].isdigit():
+        raise OSError(f"malformed HTTP status line: {head_lines[0]!r}")
+    status_code = int(status_parts[1])
     resp_headers: dict[str, str] = {}
     for line in head_lines[1:]:
         if ":" in line:
@@ -890,25 +895,34 @@ def _uds_open_sse(
     raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    sock.connect(str(sock_path))
-    sock.sendall(raw_req)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        sock.sendall(raw_req)
 
-    buf = bytearray()
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf.extend(chunk)
-    head_bytes, _, tail = bytes(buf).partition(b"\r\n\r\n")
-    head_lines = head_bytes.decode("utf-8", "replace").split("\r\n")
-    status_code = int(head_lines[0].split(" ", 2)[1])
-    resp_headers: dict[str, str] = {}
-    for line in head_lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            resp_headers[k.strip().lower()] = v.strip()
-    return sock, status_code, resp_headers, tail
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\r\n\r\n" not in buf:
+            raise OSError("empty or truncated SSE HTTP response")
+        head_bytes, _, tail = bytes(buf).partition(b"\r\n\r\n")
+        head_lines = head_bytes.decode("utf-8", "replace").split("\r\n")
+        status_parts = head_lines[0].split(" ", 2)
+        if len(status_parts) < 2 or not status_parts[1].isdigit():
+            raise OSError(f"malformed SSE HTTP status line: {head_lines[0]!r}")
+        status_code = int(status_parts[1])
+        resp_headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        return sock, status_code, resp_headers, tail
+    except Exception:
+        sock.close()
+        raise
 
 
 def _read_sse_until(sock: socket.socket, initial: bytes, needle: str, *, timeout: float = 5.0) -> str:
@@ -930,14 +944,38 @@ def _read_sse_until(sock: socket.socket, initial: bytes, needle: str, *, timeout
     return buf.decode("utf-8", "replace")
 
 
+def _require_live_tool(
+    test_case: unittest.TestCase,
+    name: str,
+    *,
+    min_node_major: int = 24,
+) -> str:
+    """Return path to required live tool, skipping in minimal CI unless ANVIL_REQUIRE_LIVE_UDS=1."""
+    require_live = os.environ.get("ANVIL_REQUIRE_LIVE_UDS") == "1"
+    path = shutil.which(name)
+    if path is None:
+        msg = f"{name} binary not installed on test host"
+        if require_live:
+            test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+        test_case.skipTest(msg)
+    if name == "node":
+        ver = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        m = re.match(r"^v(\d+)\.", ver.stdout.strip())
+        major = int(m.group(1)) if m else 0
+        if ver.returncode != 0 or major < min_node_major:
+            msg = f"node >= {min_node_major} required (found {ver.stdout.strip()!r})"
+            if require_live:
+                test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+            test_case.skipTest(msg)
+    return path
+
+
 class TestLiveStateAndSwarmUdsRoundTrip(unittest.TestCase):
     """Live end-to-end UDS round-trip tests against real anvil-rs web 0.1.0 and real anvil.swarm (T805)."""
 
     def test_live_real_anvil_rs_web_over_uds_and_swarmbridge_contract(self) -> None:
-        anvil_bin = shutil.which("anvil-rs")
-        socat_bin = shutil.which("socat")
-        self.assertIsNotNone(anvil_bin, "real anvil-rs binary must be available on PATH")
-        self.assertIsNotNone(socat_bin, "socat must be available on PATH")
+        anvil_bin = _require_live_tool(self, "anvil-rs")
+        socat_bin = _require_live_tool(self, "socat")
 
         short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-rs-", dir="/tmp"))
         web_proc: subprocess.Popen[str] | None = None
@@ -1161,8 +1199,7 @@ class TestLiveStateAndSwarmUdsRoundTrip(unittest.TestCase):
             shutil.rmtree(short_tmp, ignore_errors=True)
 
     def test_live_real_anvil_swarm_sqlite_uds_sse_and_restart_persistence(self) -> None:
-        node_bin = shutil.which("node")
-        self.assertIsNotNone(node_bin, "node binary must be available on PATH")
+        node_bin = _require_live_tool(self, "node", min_node_major=24)
         self.assertTrue(SWARM_PLUGIN_ENTRY.is_file(), f"missing {SWARM_PLUGIN_ENTRY}")
 
         short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-sw-", dir="/tmp"))
@@ -1381,12 +1418,9 @@ class TestLiveStateAndSwarmUdsRoundTrip(unittest.TestCase):
             shutil.rmtree(short_tmp, ignore_errors=True)
 
     def test_live_entrypoint_supervises_real_anvil_rs_and_anvil_swarm_with_clean_sigterm(self) -> None:
-        anvil_bin = shutil.which("anvil-rs")
-        socat_bin = shutil.which("socat")
-        node_bin = shutil.which("node")
-        self.assertIsNotNone(anvil_bin, "real anvil-rs binary must be available on PATH")
-        self.assertIsNotNone(socat_bin, "socat must be available on PATH")
-        self.assertIsNotNone(node_bin, "node binary must be available on PATH")
+        anvil_bin = _require_live_tool(self, "anvil-rs")
+        _require_live_tool(self, "socat")
+        node_bin = _require_live_tool(self, "node", min_node_major=24)
 
         short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-ep-", dir="/tmp"))
         proc: subprocess.Popen[str] | None = None

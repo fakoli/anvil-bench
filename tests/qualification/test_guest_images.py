@@ -249,6 +249,31 @@ def _validate_runtime_dockerfile_contract(text: str) -> list[str]:
     return errors
 
 
+def _require_tool_or_skip(
+    test_case: unittest.TestCase,
+    name: str,
+    *,
+    min_node_major: int = 24,
+) -> str:
+    require_live = os.environ.get("ANVIL_REQUIRE_LIVE_UDS") == "1"
+    path = shutil.which(name)
+    if path is None:
+        msg = f"{name} not installed on test host"
+        if require_live:
+            test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+        test_case.skipTest(msg)
+    if name == "node":
+        ver = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        m = re.match(r"^v(\d+)\.", ver.stdout.strip())
+        major = int(m.group(1)) if m else 0
+        if ver.returncode != 0 or major < min_node_major:
+            msg = f"node >= {min_node_major} required (found {ver.stdout.strip()!r})"
+            if require_live:
+                test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+            test_case.skipTest(msg)
+    return path
+
+
 def _pick_free_port() -> int:
     while True:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -778,6 +803,7 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertIn('ANVIL_STATE_SOCKET="${ANVIL_STATE_SOCKET:-/.openshell/run/state.sock}"', non_comment)
         self.assertIn('ANVIL_SWARM_SOCKET="${ANVIL_SWARM_SOCKET:-/.openshell/run/swarm.sock}"', non_comment)
         self.assertIn('ANVIL_SWARM_DB="${ANVIL_SWARM_DB:-${SANDBOX_DATA_ROOT}/d/anvil-swarm/swarm.db}"', non_comment)
+        self.assertIn('ANVIL_SWARM_DB_PATH="${ANVIL_SWARM_DB}"', non_comment)
         self.assertIn('ANVIL_SWARM_PLUGIN_ENTRY="${ANVIL_SWARM_PLUGIN_ENTRY:-/etc/pi/plugins/anvil.swarm/plugin.ts}"', non_comment)
         self.assertIn("--healthcheck", non_comment)
         self.assertIn("umask 0007", non_comment)
@@ -788,10 +814,8 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertIn("trap 'on_signal INT' SIGINT", non_comment)
 
     def test_entrypoint_bridges_state_sock_0660_and_rejects_symlinks_and_non_sockets(self) -> None:
-        if shutil.which("socat") is None:
-            self.skipTest("socat not installed on test host")
-        if shutil.which("node") is None:
-            self.skipTest("node not installed on test host")
+        _require_tool_or_skip(self, "socat")
+        _require_tool_or_skip(self, "node", min_node_major=24)
 
         short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-t711-", dir="/tmp"))
         try:
@@ -952,6 +976,34 @@ class TestGuestImagesContract(unittest.TestCase):
                 timeout=10,
             )
             self.assertNotEqual(p_collide.returncode, 0, "colliding state/swarm socket paths must fail closed")
+
+            # Negative 6: pre-existing LIVE listener at ANVIL_SWARM_SOCKET fails closed and is NOT unlinked (F-002)
+            live_foreign_sock = run_dir / "live-foreign.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as foreign_srv:
+                foreign_srv.bind(str(live_foreign_sock))
+                foreign_srv.listen(1)
+                foreign_ino = live_foreign_sock.lstat().st_ino
+                p_live = subprocess.run(
+                    [str(ENTRYPOINT_SH), "true"],
+                    env=dict(
+                        env,
+                        ANVIL_RS_WEB_PORT=str(_pick_free_port()),
+                        ANVIL_SWARM_SOCKET=str(live_foreign_sock),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(p_live.returncode, 0, "live foreign listener at ANVIL_SWARM_SOCKET must fail closed")
+                self.assertTrue(
+                    live_foreign_sock.exists() and stat.S_ISSOCK(live_foreign_sock.lstat().st_mode),
+                    "cleanup() must NOT unlink a pre-existing foreign live listener socket",
+                )
+                self.assertEqual(
+                    live_foreign_sock.lstat().st_ino,
+                    foreign_ino,
+                    "foreign live listener socket inode must remain intact",
+                )
         finally:
             shutil.rmtree(short_tmp, ignore_errors=True)
 
