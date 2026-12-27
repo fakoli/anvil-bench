@@ -1864,6 +1864,58 @@ func TestUDSDialingAndOpenatValidation(t *testing.T) {
 	if outsideHit.Load() {
 		t.Fatal("forbidden UDS target was dialed")
 	}
+
+	// 4. Verify pinned-fd dial connects directly to the pinned socket inode via
+	// /proc/self/fd/<leafFD> even if the directory entry is subsequently swapped
+	// to a symlink pointing elsewhere (eliminating verification-to-dial TOCTOU).
+	t.Run("pinned_fd_dial_immune_to_post_open_symlink_swap", func(t *testing.T) {
+		swapSock := filepath.Join(aliceDir, "pinned.sock")
+		var pinnedHit atomic.Bool
+		startUDSHTTPServer(t, swapSock, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			pinnedHit.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "pinned-ok")
+		}))
+
+		leafFD, err := openPinnedUnixSocket(swapSock, allowedRoots)
+		if err != nil {
+			t.Fatalf("openPinnedUnixSocket: %v", err)
+		}
+		defer func() { _ = syscall.Close(leafFD) }()
+
+		// Replace swapSock on disk with a symlink to outsideSock AFTER pinning leafFD.
+		if err := os.Remove(swapSock); err != nil {
+			t.Fatalf("Remove swapSock: %v", err)
+		}
+		if err := os.Symlink(outsideSock, swapSock); err != nil {
+			t.Fatalf("Symlink swapSock -> outsideSock: %v", err)
+		}
+
+		// Dialing through /proc/self/fd/<leafFD> MUST reach the original pinned listener,
+		// NEVER outsideSock!
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "unix", fmt.Sprintf("/proc/self/fd/%d", leafFD))
+		if err != nil {
+			t.Fatalf("dial /proc/self/fd/%d failed: %v", leafFD, err)
+		}
+		_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: 127.0.0.1:18472\r\nConnection: close\r\n\r\n")
+		rawResp, _ := io.ReadAll(conn)
+		_ = conn.Close()
+
+		if !pinnedHit.Load() || !strings.Contains(string(rawResp), "pinned-ok") {
+			t.Fatalf("expected pinned socket response, got %q (pinnedHit=%v)", string(rawResp), pinnedHit.Load())
+		}
+		if outsideHit.Load() {
+			t.Fatal("symlink swap redirected pinned-fd dial to outsideSock")
+		}
+
+		// A fresh openPinnedUnixSocket on the swapped symlink MUST fail closed with ErrForbiddenSocketPath.
+		if fd2, err2 := openPinnedUnixSocket(swapSock, allowedRoots); !errors.Is(err2, ErrForbiddenSocketPath) {
+			if fd2 >= 0 {
+				_ = syscall.Close(fd2)
+			}
+			t.Fatalf("expected ErrForbiddenSocketPath on swapped symlink, got fd=%d err=%v", fd2, err2)
+		}
+	})
 }
 
 func TestStateAdapterAnvilRSV2Projection(t *testing.T) {
@@ -2140,6 +2192,80 @@ func TestStateAdapterAnvilRSV2Projection(t *testing.T) {
 	badRepoBridge.ServeHTTP(recBadRepo, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds", nil, aliceCaller()))
 	if recBadRepo.Code != http.StatusBadGateway {
 		t.Fatalf("unsafe repo ID expected 502, got %d (%s)", recBadRepo.Code, recBadRepo.Body.String())
+	}
+
+	// 5. Catalog exceeding maxAdaptedRepositories fails closed with 422 unfiltered,
+	// and succeeds with 200 when filtered by ?repo= or ?repository_id=.
+	totalRepos := maxAdaptedRepositories + 3
+	targetRepoID := fmt.Sprintf("repo-%02d", totalRepos)
+	multiRepoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/catalog":
+			repos := make([]map[string]string, 0, totalRepos)
+			for i := 1; i <= totalRepos; i++ {
+				id := fmt.Sprintf("repo-%02d", i)
+				repos = append(repos, map[string]string{"id": id, "label": id, "project_id": id})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"api_version":  "2.0",
+				"repositories": repos,
+			})
+		case "/api/v2/repositories/" + targetRepoID + "/snapshot":
+			_, _ = io.WriteString(w, `{
+				"api_version": "2.0",
+				"snapshot": {
+					"payload": {
+						"prds": [{"id":"PRD-late","prd_id":"late","title":"Late Repo PRD","status":"approved","revision":1}],
+						"tasks": [{"id":"late:T901","local_id":"T901","prd_id":"late","title":"Late Task","status":"ready"}]
+					}
+				}
+			}`)
+		case "/api/v2/repositories/" + targetRepoID + "/conflicts":
+			_, _ = io.WriteString(w, `{"api_version":"2.0","conflict_groups":[],"active_claims":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer multiRepoSrv.Close()
+
+	multiBridge, err := New(Config{
+		Resolver: RouteResolverFunc(func(context.Context, Caller, string) (BenchRoute, error) {
+			return BenchRoute{SandboxID: "alice-bench", OwnerPrincipal: alicePrincipal, StateUpstream: multiRepoSrv.URL}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New multiBridge: %v", err)
+	}
+	defer func() { _ = multiBridge.Close() }()
+
+	// Unfiltered /state/prds and /state/tasks MUST fail closed with 422 repository_filter_required.
+	for _, path := range []string{"/api/v1/me/state/prds", "/api/v1/me/state/tasks?prd=PRD-late"} {
+		rec := httptest.NewRecorder()
+		multiBridge.ServeHTTP(rec, newAuthedRequest(t, http.MethodGet, path, nil, aliceCaller()))
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("unfiltered %s with %d repos expected 422, got %d (%s)", path, totalRepos, rec.Code, rec.Body.String())
+		}
+		var errResp repositoryFilterRequiredResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("unmarshal 422 response: %v (%s)", err, rec.Body.String())
+		}
+		if errResp.Error != "repository_filter_required" || errResp.RepositoryCount != totalRepos || errResp.MaxRepositories != maxAdaptedRepositories || len(errResp.Repositories) != totalRepos {
+			t.Fatalf("unexpected 422 payload: %+v", errResp)
+		}
+	}
+
+	// Filtered by ?repo= and ?repository_id= MUST resolve the 35th repository with 200 OK.
+	recFilteredPRDs := httptest.NewRecorder()
+	multiBridge.ServeHTTP(recFilteredPRDs, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/prds?repo="+targetRepoID, nil, aliceCaller()))
+	if recFilteredPRDs.Code != http.StatusOK || !strings.Contains(recFilteredPRDs.Body.String(), "PRD-late") {
+		t.Fatalf("filtered /state/prds?repo=%s failed: %d %s", targetRepoID, recFilteredPRDs.Code, recFilteredPRDs.Body.String())
+	}
+
+	recFilteredTasks := httptest.NewRecorder()
+	multiBridge.ServeHTTP(recFilteredTasks, newAuthedRequest(t, http.MethodGet, "/api/v1/me/state/tasks?prd=PRD-late&repository_id="+targetRepoID, nil, aliceCaller()))
+	if recFilteredTasks.Code != http.StatusOK || !strings.Contains(recFilteredTasks.Body.String(), "late:T901") {
+		t.Fatalf("filtered /state/tasks?repository_id=%s failed: %d %s", targetRepoID, recFilteredTasks.Code, recFilteredTasks.Body.String())
 	}
 }
 

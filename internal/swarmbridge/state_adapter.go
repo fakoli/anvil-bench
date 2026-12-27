@@ -13,7 +13,19 @@ import (
 	"strings"
 )
 
-const maxAdaptedRepositories = 8
+const (
+	maxAdaptedRepositories    = 32
+	maxReportedRepositoryIDs  = 64
+)
+
+type repositoryFilterRequiredResponse struct {
+	Error           string   `json:"error"`
+	Message         string   `json:"message"`
+	Service         string   `json:"service"`
+	RepositoryCount int      `json:"repository_count"`
+	MaxRepositories int      `json:"max_repositories"`
+	Repositories    []string `json:"repositories"`
+}
 
 var (
 	errUpstreamRedirect         = errors.New("swarmbridge: upstream attempted disallowed redirect")
@@ -248,7 +260,7 @@ func (b *Bridge) proxyStateAdapter(
 		repoFilter = strings.TrimSpace(qVals.Get("repository_id"))
 	}
 
-	selectedRepos := make([]anvilCatalogRepository, 0, len(catalog.Repositories))
+	allValidRepos := make([]anvilCatalogRepository, 0, len(catalog.Repositories))
 	for _, repo := range catalog.Repositories {
 		if !isSafePathSegment(repo.ID) {
 			b.logger.Warn("swarmbridge rejected unsafe repository id from anvil-rs catalog")
@@ -259,13 +271,38 @@ func (b *Bridge) proxyStateAdapter(
 			})
 			return
 		}
-		if repoFilter != "" && repo.ID != repoFilter {
-			continue
+		allValidRepos = append(allValidRepos, repo)
+	}
+
+	var selectedRepos []anvilCatalogRepository
+	if repoFilter != "" {
+		selectedRepos = make([]anvilCatalogRepository, 0, 1)
+		for _, repo := range allValidRepos {
+			if repo.ID == repoFilter {
+				selectedRepos = append(selectedRepos, repo)
+			}
 		}
-		selectedRepos = append(selectedRepos, repo)
-		if len(selectedRepos) >= maxAdaptedRepositories {
-			break
+	} else {
+		if len(allValidRepos) > maxAdaptedRepositories {
+			listedCount := len(allValidRepos)
+			if listedCount > maxReportedRepositoryIDs {
+				listedCount = maxReportedRepositoryIDs
+			}
+			repoIDs := make([]string, 0, listedCount)
+			for i := 0; i < listedCount; i++ {
+				repoIDs = append(repoIDs, allValidRepos[i].ID)
+			}
+			writeAdapterJSON(w, r.Method, http.StatusUnprocessableEntity, repositoryFilterRequiredResponse{
+				Error:           "repository_filter_required",
+				Message:         fmt.Sprintf("catalog contains %d repositories, exceeding the unfiltered limit of %d; pass ?repo=<id> or ?repository_id=<id>", len(allValidRepos), maxAdaptedRepositories),
+				Service:         string(serviceState),
+				RepositoryCount: len(allValidRepos),
+				MaxRepositories: maxAdaptedRepositories,
+				Repositories:    repoIDs,
+			})
+			return
 		}
+		selectedRepos = allValidRepos
 	}
 
 	if route.kind == routeStatePRDs {
