@@ -225,6 +225,23 @@ type Config struct {
 	// SSEResponseHeaderTimeout bounds upstream SSE handshake/header latency (default 10s).
 	SSEResponseHeaderTimeout time.Duration
 
+	// SSEKeepaliveInterval controls how often ": keepalive\n\n" is emitted on quiet SSE streams (default 15s).
+	SSEKeepaliveInterval time.Duration
+
+	// SSEWriteTimeout bounds each downstream SSE write/flush via ResponseController.SetWriteDeadline (default 10s).
+	SSEWriteTimeout time.Duration
+
+	// AllowedSocketRoots restricts unix:// upstream socket paths to files strictly beneath
+	// one of these absolute directory prefixes (verified via openat(O_NOFOLLOW)).
+	// Defaults to ["/run/anvil-bench/sandboxes", "/run/anvil-bench/operator"].
+	AllowedSocketRoots []string
+
+	// UDSStateHost sets the Host header sent when dialing state.sock over UDS (default "127.0.0.1:18472").
+	UDSStateHost string
+
+	// UDSSwarmHost sets the Host header sent when dialing swarm.sock over UDS (default "127.0.0.1:18473").
+	UDSSwarmHost string
+
 	// RetryAfterSeconds sets the Retry-After header on 503 responses (default 3).
 	RetryAfterSeconds int
 
@@ -249,6 +266,8 @@ type routeKind int
 
 const (
 	routeStandard routeKind = iota
+	routeStatePRDs
+	routeStateTasks
 	routeBoardSSE
 	routeStateSSE
 	routeBoardPost
@@ -262,10 +281,13 @@ type matchedRoute struct {
 	kind         routeKind
 	upstreamPath string
 	swarmID      string
+	memberName   string
+	memberAction string
 }
 
 // Bridge proxies user-scoped /api/v1/me/state/* and /api/v1/me/swarms/*
-// requests strictly to the authenticated caller's authorized loopback bench.
+// requests strictly to the authenticated caller's authorized bench over
+// validated per-sandbox UDS sockets or loopback HTTP.
 type Bridge struct {
 	resolver            RouteResolver
 	callerExtractor     func(r *http.Request) (Caller, error)
@@ -273,11 +295,17 @@ type Bridge struct {
 	stateUpstreamPrefix string
 	swarmUpstreamPrefix string
 
+	allowedSocketRoots []string
+	udsStateHost       string
+	udsSwarmHost       string
+
 	maxBodyBytes             int64
 	maxSSELineBytes          int
 	maxSSEEventBytes         int
 	requestTimeout           time.Duration
 	sseResponseHeaderTimeout time.Duration
+	sseKeepaliveInterval     time.Duration
+	sseWriteTimeout          time.Duration
 	retryAfterStr            string
 
 	httpTransport  http.RoundTripper
@@ -360,6 +388,31 @@ func New(cfg Config) (*Bridge, error) {
 		sseHeaderTimeout = DefaultSSEResponseHeaderTimeout
 	}
 
+	sseKeepaliveInterval := cfg.SSEKeepaliveInterval
+	if sseKeepaliveInterval <= 0 {
+		sseKeepaliveInterval = DefaultSSEKeepaliveInterval
+	}
+
+	sseWriteTimeout := cfg.SSEWriteTimeout
+	if sseWriteTimeout <= 0 {
+		sseWriteTimeout = DefaultSSEWriteTimeout
+	}
+
+	allowedSocketRoots, err := normalizeAllowedSocketRoots(cfg.AllowedSocketRoots)
+	if err != nil {
+		return nil, err
+	}
+
+	udsStateHost, err := normalizeUDSHost(cfg.UDSStateHost, DefaultUDSStateHost, "UDSStateHost")
+	if err != nil {
+		return nil, err
+	}
+
+	udsSwarmHost, err := normalizeUDSHost(cfg.UDSSwarmHost, DefaultUDSSwarmHost, "UDSSwarmHost")
+	if err != nil {
+		return nil, err
+	}
+
 	retryAfter := cfg.RetryAfterSeconds
 	if retryAfter <= 0 {
 		retryAfter = DefaultRetryAfterSeconds
@@ -378,13 +431,13 @@ func New(cfg Config) (*Bridge, error) {
 	var ownedHTTP, ownedSSE *http.Transport
 	httpRT := cfg.HTTPTransport
 	if httpRT == nil {
-		ownedHTTP = newLoopbackTransport(dialTimeout, requestTimeout, false)
+		ownedHTTP = newUpstreamTransport(dialTimeout, requestTimeout, false, allowedSocketRoots)
 		httpRT = ownedHTTP
 	}
 
 	sseRT := cfg.SSETransport
 	if sseRT == nil {
-		ownedSSE = newLoopbackTransport(dialTimeout, sseHeaderTimeout, true)
+		ownedSSE = newUpstreamTransport(dialTimeout, sseHeaderTimeout, true, allowedSocketRoots)
 		sseRT = ownedSSE
 	}
 
@@ -396,11 +449,16 @@ func New(cfg Config) (*Bridge, error) {
 		basePath:                 basePath,
 		stateUpstreamPrefix:      statePrefix,
 		swarmUpstreamPrefix:      swarmPrefix,
+		allowedSocketRoots:       allowedSocketRoots,
+		udsStateHost:             udsStateHost,
+		udsSwarmHost:             udsSwarmHost,
 		maxBodyBytes:             maxBodyBytes,
 		maxSSELineBytes:          maxSSELineBytes,
 		maxSSEEventBytes:         maxSSEEventBytes,
 		requestTimeout:           requestTimeout,
 		sseResponseHeaderTimeout: sseHeaderTimeout,
+		sseKeepaliveInterval:     sseKeepaliveInterval,
+		sseWriteTimeout:          sseWriteTimeout,
 		retryAfterStr:            strconv.Itoa(retryAfter),
 		httpTransport:            httpRT,
 		sseTransport:             sseRT,
@@ -530,7 +588,7 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var forwardBody []byte
 	var idempotencyKey string
 	if methodAllowsBody(r.Method) {
-		bodyBytes, idemKey, bodyStatus, bodyErrCode, bodyErrMsg := b.readAndValidateBody(w, r, route.kind)
+		bodyBytes, idemKey, bodyStatus, bodyErrCode, bodyErrMsg := b.readAndValidateBody(w, r, route)
 		if bodyStatus != 0 {
 			writeJSONError(w, bodyStatus, ErrorResponse{
 				Error:   bodyErrCode,
@@ -567,7 +625,9 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 9. Select service-specific upstream and strictly validate as http://127.0.0.1:<port>.
+	// 9. Select service-specific upstream and strictly validate as either
+	// unix:///... under AllowedSocketRoots (verified via openat O_NOFOLLOW) or
+	// http://127.0.0.1:<port>.
 	rawUpstream := resolved.StateUpstream
 	if route.service == serviceSwarm {
 		rawUpstream = resolved.SwarmUpstream
@@ -576,64 +636,69 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.writeBackendUnavailable(w, route.service)
 		return
 	}
-	upstreamBase, err := ValidateLoopbackURL(rawUpstream)
+	upstream, err := b.resolveUpstream(rawUpstream, route.service)
 	if err != nil {
-		b.logger.Warn("swarmbridge rejected unsafe upstream URL", "service", route.service, "error", err)
-		writeJSONError(w, http.StatusBadGateway, ErrorResponse{
-			Error:   "invalid_upstream",
-			Message: "bench upstream route failed safety validation",
-			Service: string(route.service),
-		})
+		switch {
+		case errors.Is(err, ErrForbiddenSocketPath):
+			b.logger.Warn("swarmbridge rejected forbidden unix socket upstream", "service", route.service, "error", err)
+			writeJSONError(w, http.StatusForbidden, ErrorResponse{
+				Error:   "forbidden_upstream",
+				Message: "bench upstream socket failed security validation",
+				Service: string(route.service),
+			})
+		case errors.Is(err, ErrUpstreamUnavailable):
+			b.writeBackendUnavailable(w, route.service)
+		default:
+			b.logger.Warn("swarmbridge rejected unsafe upstream URL", "service", route.service, "error", err)
+			writeJSONError(w, http.StatusBadGateway, ErrorResponse{
+				Error:   "invalid_upstream",
+				Message: "bench upstream route failed safety validation",
+				Service: string(route.service),
+			})
+		}
 		return
 	}
 
-	// 10. Construct final validated upstream URL (path already validated against traversal).
-	targetURL := &url.URL{
-		Scheme:   upstreamBase.Scheme,
-		Host:     upstreamBase.Host,
-		Path:     route.upstreamPath,
-		RawQuery: sanitizedQuery,
-	}
-
-	// 11. Dispatch SSE stream or standard HTTP proxy.
+	// 10. Dispatch SSE stream, anvil-rs v2 state adapter, or standard HTTP proxy.
 	if route.kind == routeBoardSSE || route.kind == routeStateSSE {
-		b.proxySSE(w, r, targetURL, caller, resolved.SandboxID, route.service, lastEventID)
+		b.proxySSE(w, r, upstream, caller, resolved.SandboxID, route, sanitizedQuery, lastEventID)
 		return
 	}
-	b.proxyHTTP(w, r, targetURL, caller, resolved.SandboxID, route, forwardBody, idempotencyKey)
+	if route.kind == routeStatePRDs || route.kind == routeStateTasks {
+		b.proxyStateAdapter(w, r, upstream, caller, resolved.SandboxID, route, sanitizedQuery)
+		return
+	}
+	b.proxyHTTP(w, r, upstream, caller, resolved.SandboxID, route, sanitizedQuery, forwardBody, idempotencyKey)
 }
+
+type bytesReaderOrNil = bytes.Reader
 
 func (b *Bridge) proxyHTTP(
 	w http.ResponseWriter,
 	r *http.Request,
-	targetURL *url.URL,
+	upstream resolvedUpstream,
 	caller Caller,
 	sandboxID string,
 	route matchedRoute,
+	sanitizedQuery string,
 	bodyBytes []byte,
 	idempotencyKey string,
 ) {
 	reqCtx, cancel := context.WithTimeout(r.Context(), b.requestTimeout)
 	defer cancel()
 
-	var bodyReader io.Reader
+	var bodyReader *bytes.Reader
 	if len(bodyBytes) > 0 {
 		bodyReader = bytes.NewReader(bodyBytes)
 	}
 
-	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL.String(), bodyReader)
+	outReq, err := upstream.buildRequest(reqCtx, r.Method, route.upstreamPath, sanitizedQuery, bodyReader)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, ErrorResponse{
 			Error:   "invalid_request",
 			Message: "failed to construct upstream request",
 		})
 		return
-	}
-	outReq.Host = targetURL.Host
-	if len(bodyBytes) > 0 {
-		outReq.ContentLength = int64(len(bodyBytes))
-	} else {
-		outReq.ContentLength = 0
 	}
 
 	populateSafeRequestHeaders(outReq.Header, r.Header, caller, sandboxID, len(bodyBytes) > 0, idempotencyKey)
@@ -642,6 +707,14 @@ func (b *Bridge) proxyHTTP(
 	resp, err := b.httpTransport.RoundTrip(outReq)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrForbiddenSocketPath) {
+			writeJSONError(w, http.StatusForbidden, ErrorResponse{
+				Error:   "forbidden_upstream",
+				Message: "bench upstream socket failed security validation",
+				Service: string(route.service),
+			})
 			return
 		}
 		if errors.Is(err, ErrInvalidUpstream) {
@@ -769,6 +842,10 @@ func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string)
 		kind := routeStandard
 		if r.Method == http.MethodGet && (subpath == "events" || strings.HasSuffix(subpath, "/events")) && acceptsEventStream(r.Header) {
 			kind = routeStateSSE
+		} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && subpath == "prds" {
+			kind = routeStatePRDs
+		} else if (r.Method == http.MethodGet || r.Method == http.MethodHead) && subpath == "tasks" {
+			kind = routeStateTasks
 		}
 		return matchedRoute{
 			service:      serviceState,
@@ -886,6 +963,8 @@ func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string)
 					kind:         routeMemberAction,
 					upstreamPath: upstreamPath,
 					swarmID:      swarmID,
+					memberName:   rest[1],
+					memberAction: rest[2],
 				}, 0, "", ""
 			}
 			if !isAllowedStandardMethod(r.Method) {
@@ -900,6 +979,7 @@ func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string)
 				kind:         kind,
 				upstreamPath: upstreamPath,
 				swarmID:      swarmID,
+				memberName:   rest[1],
 			}, 0, "", ""
 		}
 
@@ -934,17 +1014,26 @@ func (b *Bridge) matchRoute(r *http.Request) (matchedRoute, int, string, string)
 func (b *Bridge) readAndValidateBody(
 	w http.ResponseWriter,
 	r *http.Request,
-	kind routeKind,
+	route matchedRoute,
 ) (body []byte, idempotencyKey string, errStatus int, errCode string, errMsg string) {
-	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+	kind := route.kind
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) > 1 {
+		return nil, "", http.StatusUnsupportedMediaType, "unsupported_media_type", "duplicate Content-Type header is not allowed"
+	}
+	hasContentType := len(ctVals) == 1
+	if hasContentType {
+		ct := strings.TrimSpace(ctVals[0])
 		mediaType, _, err := mime.ParseMediaType(ct)
 		if err != nil || !strings.EqualFold(mediaType, "application/json") {
 			return nil, "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"
 		}
 	}
 
+	requiresBody := kind == routeBoardPost || kind == routeMemberControl || (kind == routeMemberAction && route.memberAction == "")
+
 	if r.Body == nil {
-		if kind == routeBoardPost || kind == routeMemberControl {
+		if requiresBody {
 			return nil, "", http.StatusBadRequest, "invalid_json", "JSON request body is required"
 		}
 		return nil, "", 0, "", ""
@@ -966,10 +1055,14 @@ func (b *Bridge) readAndValidateBody(
 
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		if kind == routeBoardPost || kind == routeMemberControl {
+		if requiresBody {
 			return nil, "", http.StatusBadRequest, "invalid_json", "JSON request body is required"
 		}
 		return nil, "", 0, "", ""
+	}
+
+	if !hasContentType {
+		return nil, "", http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type: application/json header is required"
 	}
 
 	switch kind {
@@ -981,7 +1074,7 @@ func (b *Bridge) readAndValidateBody(
 		return validated, reqID, 0, "", ""
 
 	case routeMemberControl, routeMemberAction:
-		validated, reqID, vErr := validateMemberControlBody(trimmed)
+		validated, reqID, vErr := validateMemberControlBody(trimmed, route.memberName, route.memberAction)
 		if vErr != nil {
 			return nil, "", http.StatusBadRequest, "invalid_request", vErr.Error()
 		}
@@ -1201,40 +1294,76 @@ func validateBoardPostBody(raw []byte) ([]byte, string, error) {
 	return canonical, req.RequestID, nil
 }
 
-func validateMemberControlBody(raw []byte) ([]byte, string, error) {
+func canonicalMemberAction(action string) string {
+	switch action {
+	case "model":
+		return "set_model"
+	case "budget", "set_budget":
+		return "update_budget"
+	default:
+		return action
+	}
+}
+
+func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]byte, string, error) {
 	fields, err := decodeStrictJSONObject(raw, allowedMemberControlFields)
 	if err != nil {
 		return nil, "", fmt.Errorf("malformed member control JSON: %v", err)
 	}
 
-	canonical := make(map[string]any, len(fields))
+	canonical := make(map[string]any, len(fields)+2)
 
+	var bodyAction string
 	if rawAction, ok := fields["action"]; ok {
 		action, err := decodeStrictString(rawAction)
 		if err != nil || !isAllowedMemberAction(action) {
 			return nil, "", errors.New("unsupported or invalid member control action")
 		}
-		canonical["action"] = action
+		bodyAction = canonicalMemberAction(action)
+	}
+	if urlAction != "" {
+		wantAction := canonicalMemberAction(urlAction)
+		if bodyAction != "" && bodyAction != wantAction {
+			return nil, "", errors.New("body action does not match URL action")
+		}
+		canonical["action"] = wantAction
+	} else {
+		if bodyAction == "" {
+			return nil, "", errors.New("action is required for member mutations")
+		}
+		canonical["action"] = bodyAction
 	}
 
 	var memberName string
+	nameAliasCount := 0
 	for _, key := range []string{"name", "member", "memberName"} {
 		rawName, ok := fields[key]
 		if !ok {
 			continue
 		}
+		nameAliasCount++
 		name, err := decodeStrictString(rawName)
 		if err != nil || !isSafeMemberName(name) {
 			return nil, "", fmt.Errorf("invalid %s value", key)
 		}
-		if memberName != "" && memberName != name {
-			return nil, "", errors.New("conflicting member name fields")
-		}
 		memberName = name
-		canonical[key] = name
+	}
+	if nameAliasCount > 1 {
+		return nil, "", errors.New("conflicting member name alias fields")
+	}
+	if urlMemberName != "" {
+		if memberName != "" && memberName != urlMemberName {
+			return nil, "", errors.New("body member name does not match URL member name")
+		}
+		canonical["name"] = urlMemberName
+	} else {
+		if memberName == "" {
+			return nil, "", errors.New("name is required for member mutations")
+		}
+		canonical["name"] = memberName
 	}
 
-	if err := validateAliasBoundedString(fields, canonical, "roleId", "role_id", MaxRoleIDRunes); err != nil {
+	if err := validateAliasBoundedString(fields, canonical, "roleId", "role_id", "roleId", MaxRoleIDRunes); err != nil {
 		return nil, "", err
 	}
 
@@ -1252,7 +1381,7 @@ func validateMemberControlBody(raw []byte) ([]byte, string, error) {
 		if err != nil || !isValidWorkspaceMode(mode) {
 			return nil, "", fmt.Errorf("invalid %s value", key)
 		}
-		canonical[key] = mode
+		canonical["workspaceMode"] = mode
 	}
 
 	if _, hasA := fields["worktreePath"]; hasA {
@@ -1261,20 +1390,23 @@ func validateMemberControlBody(raw []byte) ([]byte, string, error) {
 		}
 	}
 	for _, key := range []string{"worktreePath", "worktree_path"} {
-		if err := validateNullableField(fields, canonical, key, MaxWorktreePathRunes); err != nil {
+		if err := validateNullableFieldAs(fields, canonical, key, "worktreePath", MaxWorktreePathRunes); err != nil {
 			return nil, "", err
 		}
 	}
 
-	if err := validateNullableField(fields, canonical, "conversation", MaxConversationRunes); err != nil {
+	if err := validateNullableFieldAs(fields, canonical, "conversation", "conversation", MaxConversationRunes); err != nil {
 		return nil, "", err
 	}
-	if err := validateNullableField(fields, canonical, "model", MaxModelRunes); err != nil {
+	if err := validateNullableFieldAs(fields, canonical, "model", "model", MaxModelRunes); err != nil {
 		return nil, "", err
 	}
 
-	var meteredSet bool
-	var meteredVal bool
+	if _, hasA := fields["meteredOptIn"]; hasA {
+		if _, hasB := fields["metered_opt_in"]; hasB {
+			return nil, "", errors.New("conflicting meteredOptIn and metered_opt_in fields")
+		}
+	}
 	for _, key := range []string{"meteredOptIn", "metered_opt_in"} {
 		rawBool, ok := fields[key]
 		if !ok {
@@ -1284,12 +1416,7 @@ func validateMemberControlBody(raw []byte) ([]byte, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("%s %v", key, err)
 		}
-		if meteredSet && meteredVal != v {
-			return nil, "", errors.New("conflicting meteredOptIn and metered_opt_in fields")
-		}
-		meteredSet = true
-		meteredVal = v
-		canonical[key] = v
+		canonical["meteredOptIn"] = v
 	}
 
 	if rawForce, ok := fields["force"]; ok {
@@ -1300,6 +1427,11 @@ func validateMemberControlBody(raw []byte) ([]byte, string, error) {
 		canonical["force"] = v
 	}
 
+	if _, hasA := fields["request_id"]; hasA {
+		if _, hasB := fields["requestId"]; hasB {
+			return nil, "", errors.New("conflicting request_id and requestId fields")
+		}
+	}
 	var reqID string
 	for _, key := range []string{"request_id", "requestId"} {
 		rawID, ok := fields[key]
@@ -1313,11 +1445,8 @@ func validateMemberControlBody(raw []byte) ([]byte, string, error) {
 		if err := validateRequestID(id); err != nil {
 			return nil, "", err
 		}
-		if reqID != "" && reqID != id {
-			return nil, "", errors.New("conflicting request_id and requestId fields")
-		}
 		reqID = id
-		canonical[key] = id
+		canonical["request_id"] = id
 	}
 
 	if rawBudget, ok := fields["budget"]; ok {
@@ -1357,7 +1486,7 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 		if err != nil || v < 0 {
 			return nil, fmt.Errorf("budget.%s must be a non-negative integer", key)
 		}
-		canonical[key] = v
+		canonical["maxTokens"] = v
 	}
 
 	if _, hasA := fields["onLimit"]; hasA {
@@ -1374,7 +1503,7 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 		if err != nil || (s != "pause" && s != "fallback-local") {
 			return nil, fmt.Errorf("budget.%s must be pause or fallback-local", key)
 		}
-		canonical[key] = s
+		canonical["onLimit"] = s
 	}
 
 	if _, hasA := fields["allowedProviders"]; hasA {
@@ -1397,13 +1526,13 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 				return nil, fmt.Errorf("budget.%s[%d] is invalid", key, i)
 			}
 		}
-		canonical[key] = providers
+		canonical["allowedProviders"] = providers
 	}
 
 	return canonical, nil
 }
 
-func validateAliasBoundedString(fields map[string]json.RawMessage, canonical map[string]any, nameA, nameB string, maxRunes int) error {
+func validateAliasBoundedString(fields map[string]json.RawMessage, canonical map[string]any, nameA, nameB, canonicalKey string, maxRunes int) error {
 	_, hasA := fields[nameA]
 	_, hasB := fields[nameB]
 	if hasA && hasB {
@@ -1422,12 +1551,12 @@ func validateAliasBoundedString(fields map[string]json.RawMessage, canonical map
 		if n < 1 || n > maxRunes || strings.TrimSpace(s) != s || hasControlChars(s) {
 			return fmt.Errorf("invalid %s value", name)
 		}
-		canonical[name] = s
+		canonical[canonicalKey] = s
 	}
 	return nil
 }
 
-func validateNullableField(fields map[string]json.RawMessage, canonical map[string]any, name string, maxRunes int) error {
+func validateNullableFieldAs(fields map[string]json.RawMessage, canonical map[string]any, name, canonicalKey string, maxRunes int) error {
 	rawVal, ok := fields[name]
 	if !ok {
 		return nil
@@ -1437,14 +1566,14 @@ func validateNullableField(fields map[string]json.RawMessage, canonical map[stri
 		return fmt.Errorf("invalid %s value", name)
 	}
 	if isNull {
-		canonical[name] = nil
+		canonical[canonicalKey] = nil
 		return nil
 	}
 	n := utf8.RuneCountInString(val)
 	if n < 1 || n > maxRunes || hasControlChars(val) {
 		return fmt.Errorf("invalid %s value", name)
 	}
-	canonical[name] = val
+	canonical[canonicalKey] = val
 	return nil
 }
 
@@ -1527,30 +1656,6 @@ func ValidateLoopbackURL(raw string) (*url.URL, error) {
 		Scheme: "http",
 		Host:   "127.0.0.1:" + strconv.Itoa(port),
 	}, nil
-}
-
-func newLoopbackTransport(dialTimeout, responseHeaderTimeout time.Duration, isSSE bool) *http.Transport {
-	dialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
-	return &http.Transport{
-		Proxy: nil, // Never consult ambient HTTP_PROXY/HTTPS_PROXY env vars for loopback upstreams.
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if err := validateLoopbackDialAddr(addr); err != nil {
-				return nil, err
-			}
-			return dialer.DialContext(ctx, "tcp4", addr)
-		},
-		ForceAttemptHTTP2:      false,
-		DisableCompression:     isSSE,
-		MaxIdleConns:           64,
-		MaxIdleConnsPerHost:    16,
-		IdleConnTimeout:        60 * time.Second,
-		ResponseHeaderTimeout:  responseHeaderTimeout,
-		ExpectContinueTimeout:  1 * time.Second,
-		MaxResponseHeaderBytes: DefaultMaxResponseHeaderBytes,
-	}
 }
 
 func validateLoopbackDialAddr(addr string) error {
