@@ -213,80 +213,72 @@ function isValidOnLimit(value: unknown): value is BudgetLimitAction {
   return value === "pause" || value === "fallback-local";
 }
 
-function hasValidPolicyField(rec: Record<string, unknown>): boolean {
-  if (typeof rec.defaultModel === "string" && rec.defaultModel.trim().length > 0) {
-    return true;
+function applyPolicyPatch(
+  raw: unknown,
+  fallback: PolicyConfig
+): PolicyConfig | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+
+  let changed = false;
+  let defaultModel = fallback.defaultModel;
+  if (typeof rec.defaultModel === "string" && rec.defaultModel.trim()) {
+    defaultModel = rec.defaultModel.trim();
+    changed = true;
   }
-  if (
-    Array.isArray(rec.allowedProviders) &&
-    rec.allowedProviders.some((p) => typeof p === "string" && p.trim().length > 0)
-  ) {
-    return true;
+
+  let allowedProviders = fallback.allowedProviders;
+  if (Array.isArray(rec.allowedProviders)) {
+    const valid = rec.allowedProviders.filter(
+      (p): p is string => typeof p === "string" && p.trim().length > 0
+    );
+    if (valid.length > 0) {
+      allowedProviders = valid;
+      changed = true;
+    }
   }
+
+  let meteredProviders = fallback.meteredProviders;
   if (Array.isArray(rec.meteredProviders)) {
-    return true;
+    meteredProviders = rec.meteredProviders.filter(
+      (p): p is string => typeof p === "string" && p.trim().length > 0
+    );
+    changed = true;
   }
+
+  let requireOptInForMetered = fallback.requireOptInForMetered;
   if (typeof rec.requireOptInForMetered === "boolean") {
-    return true;
+    requireOptInForMetered = rec.requireOptInForMetered;
+    changed = true;
   }
+
+  let maxWorkers = fallback.maxWorkers;
   if (
     typeof rec.maxWorkers === "number" &&
     Number.isFinite(rec.maxWorkers) &&
     rec.maxWorkers >= 1
   ) {
-    return true;
+    maxWorkers = Math.trunc(rec.maxWorkers);
+    changed = true;
   }
+
+  let defaultOnLimit = fallback.defaultOnLimit;
   if (isValidOnLimit(rec.defaultOnLimit)) {
-    return true;
+    defaultOnLimit = rec.defaultOnLimit;
+    changed = true;
   }
+
+  let defaultMaxTokens = fallback.defaultMaxTokens;
   if (
     typeof rec.defaultMaxTokens === "number" &&
     Number.isFinite(rec.defaultMaxTokens) &&
     rec.defaultMaxTokens >= 0
   ) {
-    return true;
+    defaultMaxTokens = Math.trunc(rec.defaultMaxTokens);
+    changed = true;
   }
-  return false;
-}
 
-function normalizePolicy(
-  raw: unknown,
-  fallback: PolicyConfig = DEFAULT_POLICY
-): PolicyConfig {
-  const rec = asRecord(raw);
-  if (!rec) return { ...fallback };
-
-  const defaultModel =
-    typeof rec.defaultModel === "string" && rec.defaultModel.trim()
-      ? rec.defaultModel.trim()
-      : fallback.defaultModel;
-
-  const allowedProviders = Array.isArray(rec.allowedProviders)
-    ? rec.allowedProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : fallback.allowedProviders;
-
-  const meteredProviders = Array.isArray(rec.meteredProviders)
-    ? rec.meteredProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : fallback.meteredProviders;
-
-  const requireOptInForMetered =
-    typeof rec.requireOptInForMetered === "boolean"
-      ? rec.requireOptInForMetered
-      : fallback.requireOptInForMetered;
-
-  const maxWorkers =
-    typeof rec.maxWorkers === "number" && Number.isFinite(rec.maxWorkers) && rec.maxWorkers >= 1
-      ? Math.trunc(rec.maxWorkers)
-      : fallback.maxWorkers;
-
-  const defaultOnLimit = isValidOnLimit(rec.defaultOnLimit)
-    ? rec.defaultOnLimit
-    : fallback.defaultOnLimit;
-
-  const defaultMaxTokens =
-    typeof rec.defaultMaxTokens === "number" && Number.isFinite(rec.defaultMaxTokens) && rec.defaultMaxTokens >= 0
-      ? Math.trunc(rec.defaultMaxTokens)
-      : fallback.defaultMaxTokens;
+  if (!changed) return null;
 
   return {
     defaultModel,
@@ -297,6 +289,13 @@ function normalizePolicy(
     defaultOnLimit,
     defaultMaxTokens,
   };
+}
+
+function normalizePolicy(
+  raw: unknown,
+  fallback: PolicyConfig = DEFAULT_POLICY
+): PolicyConfig {
+  return applyPolicyPatch(raw, fallback) ?? { ...fallback };
 }
 
 function normalizeBudget(
@@ -1238,9 +1237,12 @@ export function SwarmBoard({
       }
 
       if (evtType === "policy.updated" && rec) {
-        const policyCandidate = asRecord(rec.policy) ?? rec;
-        if (hasValidPolicyField(policyCandidate)) {
-          effectivePolicy = normalizePolicy(policyCandidate, effectivePolicy);
+        const patched = applyPolicyPatch(
+          asRecord(rec.policy) ?? rec,
+          effectivePolicy
+        );
+        if (patched) {
+          effectivePolicy = patched;
           nextPolicy = effectivePolicy;
           advanceSseCursor(evt.id);
         }
@@ -1968,10 +1970,11 @@ export function SwarmBoard({
           (typeof resRec.name === "string" ? resRec : null)
         : null;
 
-      if (
-        budgetForceResume &&
-        (returnedMember ? returnedMember.paused === true : target.paused)
-      ) {
+      const isStillPaused =
+        typeof returnedMember?.paused === "boolean"
+          ? returnedMember.paused
+          : target.paused;
+      if (budgetForceResume && isStillPaused) {
         const resumeRes = await apiClient.mutateSwarmMember<unknown>(
           targetSwarmId,
           {
@@ -1988,6 +1991,8 @@ export function SwarmBoard({
           : null;
         if (resumedMember) {
           returnedMember = resumedMember;
+        } else if (returnedMember) {
+          returnedMember = { ...returnedMember, paused: false };
         }
       }
 

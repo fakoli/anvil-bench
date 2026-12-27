@@ -298,7 +298,10 @@
     },
     "SwarmReplayResponse": {
       "type": "object",
-      "required": ["swarm_id", "posts", "members"],
+      "anyOf": [
+        { "required": ["swarm_id", "posts", "members"] },
+        { "required": ["boardId", "board_jsonl"] }
+      ],
       "properties": {
         "swarm_id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "boardId": { "type": "string", "minLength": 1, "maxLength": 128 },

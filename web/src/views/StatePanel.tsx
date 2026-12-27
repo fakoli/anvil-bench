@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnvilApiClient, ApiError, api as defaultApi } from "../api";
 import "./SwarmBoard.css";
 
@@ -406,18 +406,20 @@ export function StatePanel({
   const [refreshTick, setRefreshTick] = useState(0);
 
   const activePrdId = selectedPrdId ?? internalPrdId;
+  const selectedPrdIdRef = useRef(selectedPrdId);
+  selectedPrdIdRef.current = selectedPrdId;
 
   // Clear stale PRD & task state immediately when effectiveApi (bench) changes so
   // listStateTasks never fires against the new bench with the prior bench's PRD ID.
   useEffect(() => {
     setPrds([]);
     setPrdsApiClient(null);
-    setInternalPrdId(selectedPrdId ?? null);
+    setInternalPrdId(selectedPrdIdRef.current ?? null);
     setTasks([]);
     setTasksForPrdId(null);
     setServerCounts({});
     setTaskError(null);
-  }, [effectiveApi, selectedPrdId]);
+  }, [effectiveApi]);
 
   const loadPrds = useCallback(
     async (signal?: AbortSignal) => {
@@ -429,9 +431,10 @@ export function StatePanel({
         const normalized = normalizePrds(raw);
         setPrds(normalized);
         setPrdsApiClient(effectiveApi);
+        const controlledPrd = selectedPrdIdRef.current;
         setInternalPrdId((prev) => {
-          if (selectedPrdId && normalized.some((p) => p.id === selectedPrdId)) {
-            return selectedPrdId;
+          if (controlledPrd && normalized.some((p) => p.id === controlledPrd)) {
+            return controlledPrd;
           }
           if (prev && normalized.some((p) => p.id === prev)) {
             return prev;
@@ -455,7 +458,7 @@ export function StatePanel({
         }
       }
     },
-    [effectiveApi, selectedPrdId]
+    [effectiveApi]
   );
 
   useEffect(() => {
