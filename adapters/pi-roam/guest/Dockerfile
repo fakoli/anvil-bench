@@ -27,7 +27,8 @@
 #   egress relay (`127.0.0.1:18469` -> `/.openshell/egress.sock`, matching
 #   `policy.yaml`) with `allow_direct_registries: false`.
 # - Local `anvil-rs web` (`127.0.0.1:18472`) is bridged over `socat` to
-#   `/.openshell/run/state.sock` (`0660`, group-accessible via `02770` setgid parent).
+#   `/.openshell/run/state.sock` (`0660`, group-accessible via `02770` setgid parent)
+#   and `anvil.swarm` serves `/api/v1/swarms*` over `/.openshell/run/swarm.sock` (`0660`).
 
 ARG TOOLCHAIN_IMAGE_REPO="anvil-bench-toolchain"
 ARG TOOLCHAIN_IMAGE_DIGEST=""
@@ -104,7 +105,7 @@ RUN --mount=type=bind,source=adapters/pi-roam/guest/offline-stage,target=/stage,
     test -x /opt/anvil-rs/bin/anvil-rs
 
 # Immutable root-owned /etc/pi/ configuration and required runtime plugins (zero secrets)
-RUN mkdir -p /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect
+RUN mkdir -p /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/pi.json /etc/pi/pi.json
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/models.json /etc/pi/models.json
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/mcp.json /etc/pi/mcp.json
@@ -114,15 +115,45 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/plugin/plugin.ts \
     adapters/pi-roam/plugin/server.ts \
     /etc/pi/plugins/anvil.connect/
+COPY --chown=root:root --chmod=0444 \
+    adapters/pi-roam/swarm/package.json \
+    adapters/pi-roam/swarm/plugin.json \
+    adapters/pi-roam/swarm/plugin.ts \
+    adapters/pi-roam/swarm/contract.ts \
+    adapters/pi-roam/swarm/mentions.ts \
+    adapters/pi-roam/swarm/policy.ts \
+    adapters/pi-roam/swarm/replay.ts \
+    adapters/pi-roam/swarm/roles.ts \
+    adapters/pi-roam/swarm/server.ts \
+    adapters/pi-roam/swarm/sqlite-store.ts \
+    adapters/pi-roam/swarm/http-server.ts \
+    adapters/pi-roam/swarm/wake.ts \
+    adapters/pi-roam/swarm/worker.ts \
+    adapters/pi-roam/swarm/worktree.ts \
+    /etc/pi/plugins/anvil.swarm/
 RUN chown -R root:root /etc/pi \
-    && chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect \
+    && chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm \
     && chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json \
         /etc/pi/plugins/anvil.connect/package.json \
         /etc/pi/plugins/anvil.connect/plugin.json \
         /etc/pi/plugins/anvil.connect/plugin.ts \
-        /etc/pi/plugins/anvil.connect/server.ts
+        /etc/pi/plugins/anvil.connect/server.ts \
+        /etc/pi/plugins/anvil.swarm/package.json \
+        /etc/pi/plugins/anvil.swarm/plugin.json \
+        /etc/pi/plugins/anvil.swarm/plugin.ts \
+        /etc/pi/plugins/anvil.swarm/contract.ts \
+        /etc/pi/plugins/anvil.swarm/mentions.ts \
+        /etc/pi/plugins/anvil.swarm/policy.ts \
+        /etc/pi/plugins/anvil.swarm/replay.ts \
+        /etc/pi/plugins/anvil.swarm/roles.ts \
+        /etc/pi/plugins/anvil.swarm/server.ts \
+        /etc/pi/plugins/anvil.swarm/sqlite-store.ts \
+        /etc/pi/plugins/anvil.swarm/http-server.ts \
+        /etc/pi/plugins/anvil.swarm/wake.ts \
+        /etc/pi/plugins/anvil.swarm/worker.ts \
+        /etc/pi/plugins/anvil.swarm/worktree.ts
 
-# Canonical supervising entrypoint (egress UDS relay + anvil-rs web + state.sock bridge + wait -n)
+# Canonical supervising entrypoint (egress UDS relay + anvil-rs web + state.sock bridge + anvil.swarm + wait -n)
 COPY --chown=root:root --chmod=0555 adapters/pi-roam/guest/entrypoint.sh /opt/pi-roam/entrypoint.sh
 
 # Ensure non-root runtime user UID/GID 1000 exists with passwd pw_dir=/sandbox/data/h
@@ -164,9 +195,11 @@ ENV CARGO_HOME=/sandbox/data/h/.cargo \
     ZIG_GLOBAL_CACHE_DIR=/sandbox/data/c/zig \
     GOPATH=/sandbox/data/d/go
 
-# Persistent anvil-rs state, state.sock UDS bridge, and L7 memory endpoint URL (zero secrets)
+# Persistent anvil-rs state, state.sock & swarm.sock UDS endpoints, and L7 memory endpoint URL (zero secrets)
 ENV ANVIL_RS_HOME=/sandbox/data/d/anvil-rs \
     ANVIL_STATE_SOCKET=/.openshell/run/state.sock \
+    ANVIL_SWARM_SOCKET=/.openshell/run/swarm.sock \
+    ANVIL_SWARM_DB=/sandbox/data/d/anvil-swarm/swarm.db \
     ANVIL_MEMORY_BASE_URL=http://127.0.0.1:8888/v1/memory/mcp
 
 # In-container loopback-to-UDS egress relay (pinned to 127.0.0.1:18469 matching policy.yaml; allow_direct_registries: false)

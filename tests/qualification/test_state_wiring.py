@@ -18,6 +18,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "adapters" / "pi-roam" / "guest"
+SWARM_PLUGIN_ENTRY = REPO_ROOT / "adapters" / "pi-roam" / "swarm" / "plugin.ts"
 MCP_JSON = GUEST_DIR / "mcp.json"
 ENTRYPOINT_SH = GUEST_DIR / "entrypoint.sh"
 DOCKERFILE_RUNTIME = GUEST_DIR / "Dockerfile"
@@ -805,6 +806,716 @@ class TestStateWiringRuntimeBehavior(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"real anvil-rs web entrypoint failed: {proc.stderr}")
             self.assertTrue((data_root / "d" / "anvil-rs").is_dir())
             self.assertEqual(stat.S_IMODE((data_root / "d" / "anvil-rs").stat().st_mode), 0o700)
+
+
+def _uds_http_request(
+    sock_path: pathlib.Path,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, str], bytes]:
+    """Send a single HTTP/1.1 request over a Unix domain socket and decode status, headers, body."""
+    req_headers: dict[str, str] = {
+        "Host": "127.0.0.1",
+        "Connection": "close",
+    }
+    if body is not None:
+        req_headers["Content-Length"] = str(len(body))
+    if headers:
+        req_headers.update(headers)
+
+    lines = [f"{method} {path} HTTP/1.1"]
+    for key, val in req_headers.items():
+        lines.append(f"{key}: {val}")
+    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+    if body is not None:
+        raw_req += body
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        sock.sendall(raw_req)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+
+    raw_resp = b"".join(chunks)
+    if b"\r\n\r\n" not in raw_resp:
+        raise OSError("empty or truncated HTTP response")
+    head_bytes, _, body_bytes = raw_resp.partition(b"\r\n\r\n")
+    head_lines = head_bytes.decode("utf-8", "replace").split("\r\n")
+    status_parts = head_lines[0].split(" ", 2)
+    if len(status_parts) < 2 or not status_parts[1].isdigit():
+        raise OSError(f"malformed HTTP status line: {head_lines[0]!r}")
+    status_code = int(status_parts[1])
+    resp_headers: dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+
+    if resp_headers.get("transfer-encoding", "").lower() == "chunked":
+        decoded = bytearray()
+        idx = 0
+        while idx < len(body_bytes):
+            crlf = body_bytes.find(b"\r\n", idx)
+            if crlf == -1:
+                break
+            size_hex = body_bytes[idx:crlf].split(b";", 1)[0].strip()
+            size = int(size_hex, 16)
+            idx = crlf + 2
+            if size == 0:
+                break
+            decoded.extend(body_bytes[idx : idx + size])
+            idx += size + 2
+        body_bytes = bytes(decoded)
+
+    return status_code, resp_headers, body_bytes
+
+
+def _uds_open_sse(
+    sock_path: pathlib.Path,
+    path: str,
+    *,
+    headers: dict[str, str],
+    timeout: float = 5.0,
+) -> tuple[socket.socket, int, dict[str, str], bytes]:
+    """Open an HTTP/1.1 SSE stream over a Unix domain socket and return (sock, status, headers, buffered_body)."""
+    req_headers = {"Host": "127.0.0.1", "Accept": "text/event-stream"}
+    req_headers.update(headers)
+    lines = [f"GET {path} HTTP/1.1"]
+    for key, val in req_headers.items():
+        lines.append(f"{key}: {val}")
+    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        sock.sendall(raw_req)
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if b"\r\n\r\n" not in buf:
+            raise OSError("empty or truncated SSE HTTP response")
+        head_bytes, _, tail = bytes(buf).partition(b"\r\n\r\n")
+        head_lines = head_bytes.decode("utf-8", "replace").split("\r\n")
+        status_parts = head_lines[0].split(" ", 2)
+        if len(status_parts) < 2 or not status_parts[1].isdigit():
+            raise OSError(f"malformed SSE HTTP status line: {head_lines[0]!r}")
+        status_code = int(status_parts[1])
+        resp_headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        return sock, status_code, resp_headers, tail
+    except Exception:
+        sock.close()
+        raise
+
+
+def _read_sse_until(sock: socket.socket, initial: bytes, needle: str, *, timeout: float = 5.0) -> str:
+    """Read from an open SSE socket until `needle` appears in the stream text."""
+    buf = bytearray(initial)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        text = buf.decode("utf-8", "replace")
+        if needle in text:
+            return text
+        sock.settimeout(max(0.1, deadline - time.monotonic()))
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return buf.decode("utf-8", "replace")
+
+
+def _require_live_tool(
+    test_case: unittest.TestCase,
+    name: str,
+    *,
+    min_node_major: int = 24,
+) -> str:
+    """Return path to required live tool, skipping in minimal CI unless ANVIL_REQUIRE_LIVE_UDS=1."""
+    require_live = os.environ.get("ANVIL_REQUIRE_LIVE_UDS") == "1"
+    path = shutil.which(name)
+    if path is None:
+        msg = f"{name} binary not installed on test host"
+        if require_live:
+            test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+        test_case.skipTest(msg)
+    if name == "node":
+        ver = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        m = re.match(r"^v(\d+)\.", ver.stdout.strip())
+        major = int(m.group(1)) if m else 0
+        if ver.returncode != 0 or major < min_node_major:
+            msg = f"node >= {min_node_major} required (found {ver.stdout.strip()!r})"
+            if require_live:
+                test_case.fail(f"ANVIL_REQUIRE_LIVE_UDS=1 but {msg}")
+            test_case.skipTest(msg)
+    return path
+
+
+class TestLiveStateAndSwarmUdsRoundTrip(unittest.TestCase):
+    """Live end-to-end UDS round-trip tests against real anvil-rs web 0.1.0 and real anvil.swarm (T805)."""
+
+    def test_live_real_anvil_rs_web_over_uds_and_swarmbridge_contract(self) -> None:
+        anvil_bin = _require_live_tool(self, "anvil-rs")
+        socat_bin = _require_live_tool(self, "socat")
+
+        short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-rs-", dir="/tmp"))
+        web_proc: subprocess.Popen[str] | None = None
+        socat_proc: subprocess.Popen[str] | None = None
+        try:
+            repo_dir = short_tmp / "repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.email", "alice@example.test"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "alice"], cwd=repo_dir, check=True)
+            (repo_dir / "README.md").write_text("# sample live wiring\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
+
+            anvil_home = short_tmp / "anvil-home"
+            anvil_env = _clean_base_env()
+            anvil_env["ANVIL_RS_HOME"] = str(anvil_home)
+
+            init_res = subprocess.run(
+                [anvil_bin, "--cwd", str(repo_dir), "init", "--json"],
+                env=anvil_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(init_res.returncode, 0, f"anvil-rs init failed: {init_res.stderr}")
+
+            prd_dir = repo_dir / "prds"
+            prd_dir.mkdir()
+            (prd_dir / "live-wiring.md").write_text(
+                textwrap.dedent(
+                    """\
+                    # Project: Live UDS Wiring
+
+                    ## Summary
+
+                    Sample PRD parsed by real anvil-rs for UDS qualification.
+
+                    ## Goals
+
+                    - Serve live catalog, snapshot, and conflicts over UDS.
+
+                    ## Requirements
+
+                    - R001: Serve catalog, snapshot, and conflicts over UDS.
+
+                    ## Features
+
+                    ### F001: State UDS Bridge
+
+                    **Requirements:** R001
+
+                    ## Tasks
+
+                    ### T001: Parse sample PRD
+
+                    **Feature:** F001
+                    **Priority:** high
+                    **Likely files:** README.md
+                    **Dependencies:** None
+
+                    Verify catalog and snapshot endpoints return T001.
+
+                    **Acceptance criteria:**
+                    - When snapshot is queried over UDS, then T001 is returned.
+
+                    **Verification:**
+                    - `true` (covers 1)
+
+                    ### T002: Verify conflicts endpoint
+
+                    **Feature:** F001
+                    **Priority:** medium
+                    **Likely files:** README.md
+                    **Dependencies:** T001
+
+                    Verify conflicts endpoint returns canonical response.
+
+                    **Acceptance criteria:**
+                    - When conflicts are queried over UDS, then HTTP 200 is returned.
+
+                    **Verification:**
+                    - `true` (covers 1)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            parse_res = subprocess.run(
+                [
+                    anvil_bin,
+                    "--cwd",
+                    str(repo_dir),
+                    "prd",
+                    "parse",
+                    "--id",
+                    "live-wiring",
+                    "--file",
+                    "prds/live-wiring.md",
+                    "--json",
+                ],
+                env=anvil_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(parse_res.returncode, 0, f"anvil-rs prd parse failed: {parse_res.stdout} {parse_res.stderr}")
+
+            add_res = subprocess.run(
+                [
+                    anvil_bin,
+                    "--cwd",
+                    str(repo_dir),
+                    "add",
+                    "--check",
+                    "python3 -m unittest",
+                    "--file",
+                    "README.md",
+                    "--json",
+                    "Verify live UDS state task",
+                ],
+                env=anvil_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(add_res.returncode, 0, f"anvil-rs add failed: {add_res.stdout} {add_res.stderr}")
+
+            port = _pick_free_port()
+            state_sock = short_tmp / "state.sock"
+            self.assertLessEqual(len(str(state_sock).encode("utf-8")), 104)
+
+            web_proc = subprocess.Popen(
+                [anvil_bin, "web", "--cwd", str(repo_dir), "--host", "127.0.0.1", "--port", str(port)],
+                env=anvil_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            socat_proc = subprocess.Popen(
+                [
+                    socat_bin,
+                    f"UNIX-LISTEN:{state_sock},mode=0660,reuseaddr,fork",
+                    f"TCP:127.0.0.1:{port}",
+                ],
+                env=_clean_base_env(),
+                umask=0o007,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            # Wait for both socket and live /api/v2/healthz over UDS
+            state_headers = {"Host": f"127.0.0.1:{port}"}
+            deadline = time.monotonic() + 10.0
+            healthy = False
+            while time.monotonic() < deadline:
+                if state_sock.exists():
+                    try:
+                        status, _, body = _uds_http_request(
+                            state_sock, "GET", "/api/v2/healthz", headers=state_headers, timeout=1.0
+                        )
+                        if status == 200 and json.loads(body.decode("utf-8")).get("status") == "ok":
+                            healthy = True
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.1)
+            self.assertTrue(healthy, "anvil-rs web over state.sock did not become healthy")
+            self.assertEqual(stat.S_IMODE(state_sock.lstat().st_mode), 0o660)
+
+            # 1. /api/v2/catalog (consumed by internal/swarmbridge/state_adapter.go)
+            cat_status, _, cat_body = _uds_http_request(state_sock, "GET", "/api/v2/catalog", headers=state_headers)
+            self.assertEqual(cat_status, 200, f"catalog failed: {cat_body!r}")
+            catalog = json.loads(cat_body.decode("utf-8"))
+            self.assertEqual(catalog.get("api_version"), "2.0")
+            repos = catalog.get("repositories", [])
+            self.assertGreaterEqual(len(repos), 1)
+            repo_id = repos[0]["id"]
+            self.assertTrue(repo_id)
+
+            # 2. /api/v2/repositories/<id>/snapshot
+            snap_status, _, snap_body = _uds_http_request(
+                state_sock, "GET", f"/api/v2/repositories/{repo_id}/snapshot", headers=state_headers
+            )
+            self.assertEqual(snap_status, 200, f"snapshot failed: {snap_body!r}")
+            snapshot = json.loads(snap_body.decode("utf-8"))
+            payload = snapshot["snapshot"]["payload"]
+            prds = payload["prds"]
+            tasks = payload["tasks"]
+            self.assertEqual(len(prds), 1)
+            prd_id = prds[0].get("id") or prds[0].get("prd_id")
+            self.assertIn("live-wiring", prd_id)
+            self.assertGreaterEqual(len(tasks), 1, f"expected at least 1 task in snapshot: {payload}")
+            task_titles = [t.get("title", "") for t in tasks]
+            self.assertIn("Verify live UDS state task", task_titles)
+
+            # 3. /api/v2/repositories/<id>/conflicts?prd_id=<prd_id>
+            conf_status, _, conf_body = _uds_http_request(
+                state_sock,
+                "GET",
+                f"/api/v2/repositories/{repo_id}/conflicts?prd_id={prd_id}",
+                headers=state_headers,
+            )
+            self.assertEqual(conf_status, 200, f"conflicts failed: {conf_body!r}")
+            conflicts = json.loads(conf_body.decode("utf-8"))
+            self.assertIsInstance(conflicts.get("conflict_groups"), list)
+        finally:
+            for proc in (socat_proc, web_proc):
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+            shutil.rmtree(short_tmp, ignore_errors=True)
+
+    def test_live_real_anvil_swarm_sqlite_uds_sse_and_restart_persistence(self) -> None:
+        node_bin = _require_live_tool(self, "node", min_node_major=24)
+        self.assertTrue(SWARM_PLUGIN_ENTRY.is_file(), f"missing {SWARM_PLUGIN_ENTRY}")
+
+        short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-sw-", dir="/tmp"))
+        swarm_sock = short_tmp / "swarm.sock"
+        swarm_db = short_tmp / "swarm.db"
+        self.assertLessEqual(len(str(swarm_sock).encode("utf-8")), 104)
+
+        caller_headers = {
+            "X-Anvil-Caller-Sub": "human:" + ("a1b2c3d4" * 8),
+            "X-Anvil-Caller-Role": "member",
+            "X-Anvil-Caller-Username": "alice",
+        }
+
+        def _start_daemon() -> subprocess.Popen[str]:
+            proc = subprocess.Popen(
+                [
+                    node_bin,
+                    str(SWARM_PLUGIN_ENTRY),
+                    "--socket",
+                    str(swarm_sock),
+                    "--db",
+                    str(swarm_db),
+                ],
+                env=_clean_base_env(),
+                umask=0o007,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    _, err = proc.communicate()
+                    self.fail(f"anvil.swarm daemon exited early ({proc.returncode}): {err}")
+                if swarm_sock.exists():
+                    try:
+                        st, _, body = _uds_http_request(swarm_sock, "GET", "/healthz", timeout=1.0)
+                        if st == 200 and json.loads(body.decode("utf-8")).get("status") == "ok":
+                            return proc
+                    except OSError:
+                        pass
+                time.sleep(0.1)
+            proc.kill()
+            _, err = proc.communicate()
+            self.fail(f"anvil.swarm daemon did not become healthy: {err}")
+
+        proc1: subprocess.Popen[str] | None = None
+        proc2: subprocess.Popen[str] | None = None
+        sse_sock1: socket.socket | None = None
+        sse_sock2: socket.socket | None = None
+        try:
+            proc1 = _start_daemon()
+            self.assertEqual(stat.S_IMODE(swarm_sock.lstat().st_mode), 0o660)
+
+            # 1. Missing caller headers must fail closed (401)
+            unauth_status, _, _ = _uds_http_request(swarm_sock, "GET", "/api/v1/swarms")
+            self.assertEqual(unauth_status, 401, "missing X-Anvil-Caller-* must return 401")
+
+            # 2. Create a board
+            create_body = json.dumps({"id": "live-board-1", "goal": "Verify persistent UDS swarm"}).encode("utf-8")
+            c_status, _, c_resp = _uds_http_request(
+                swarm_sock,
+                "POST",
+                "/api/v1/swarms",
+                headers={**caller_headers, "Content-Type": "application/json"},
+                body=create_body,
+            )
+            self.assertEqual(c_status, 201, f"create board failed: {c_resp!r}")
+
+            # 3. Hire a member
+            hire_body = json.dumps(
+                {
+                    "action": "hire",
+                    "name": "impl-1",
+                    "roleId": "implementer",
+                    "workspaceMode": "inherit",
+                    "request_id": "hire-live-1",
+                }
+            ).encode("utf-8")
+            h_status, _, h_resp = _uds_http_request(
+                swarm_sock,
+                "POST",
+                "/api/v1/swarms/live-board-1/members",
+                headers={**caller_headers, "Content-Type": "application/json"},
+                body=hire_body,
+            )
+            self.assertIn(h_status, (200, 201), f"hire member failed: {h_resp!r}")
+
+            # 4. Open live SSE stream, post message #1, verify real-time event delivery
+            sse_sock1, sse_status1, sse_headers1, sse_tail1 = _uds_open_sse(
+                swarm_sock,
+                "/api/v1/swarms/live-board-1/board/events",
+                headers=caller_headers,
+            )
+            self.assertEqual(sse_status1, 200)
+            self.assertIn("text/event-stream", sse_headers1.get("content-type", ""))
+
+            post1_body = json.dumps(
+                {
+                    "body": "hello @impl-1 from live UDS test",
+                    "kind": "message",
+                    "request_id": "post-live-1",
+                }
+            ).encode("utf-8")
+            p1_status, _, p1_resp = _uds_http_request(
+                swarm_sock,
+                "POST",
+                "/api/v1/swarms/live-board-1/board/posts",
+                headers={**caller_headers, "Content-Type": "application/json"},
+                body=post1_body,
+            )
+            self.assertEqual(p1_status, 201, f"post #1 failed: {p1_resp!r}")
+            post1_seq = json.loads(p1_resp.decode("utf-8"))["seq"]
+
+            sse_text1 = _read_sse_until(sse_sock1, sse_tail1, "hello @impl-1 from live UDS test")
+            self.assertIn(f"id: {post1_seq}", sse_text1)
+            self.assertIn("hello @impl-1 from live UDS test", sse_text1)
+            sse_sock1.close()
+            sse_sock1 = None
+
+            # 5. Resume SSE with Last-Event-ID, post message #2, verify only #2 streams
+            sse_sock2, sse_status2, _, sse_tail2 = _uds_open_sse(
+                swarm_sock,
+                "/api/v1/swarms/live-board-1/board/events",
+                headers={**caller_headers, "Last-Event-ID": str(post1_seq)},
+            )
+            self.assertEqual(sse_status2, 200)
+
+            post2_body = json.dumps(
+                {
+                    "body": "second message after SSE resume",
+                    "kind": "decision",
+                    "request_id": "post-live-2",
+                }
+            ).encode("utf-8")
+            p2_status, _, p2_resp = _uds_http_request(
+                swarm_sock,
+                "POST",
+                "/api/v1/swarms/live-board-1/board/posts",
+                headers={**caller_headers, "Content-Type": "application/json"},
+                body=post2_body,
+            )
+            self.assertEqual(p2_status, 201, f"post #2 failed: {p2_resp!r}")
+            post2_seq = json.loads(p2_resp.decode("utf-8"))["seq"]
+            self.assertGreater(post2_seq, post1_seq)
+
+            sse_text2 = _read_sse_until(sse_sock2, sse_tail2, "second message after SSE resume")
+            self.assertIn(f"id: {post2_seq}", sse_text2)
+            self.assertIn("second message after SSE resume", sse_text2)
+            self.assertNotIn("hello @impl-1 from live UDS test", sse_text2)
+            sse_sock2.close()
+            sse_sock2 = None
+
+            # 6. Stop daemon cleanly and restart against the same swarm.db -> verify full persistence
+            proc1.terminate()
+            proc1.wait(timeout=5)
+            self.assertEqual(proc1.returncode, 0)
+            if proc1.stdout is not None:
+                proc1.stdout.close()
+            if proc1.stderr is not None:
+                proc1.stderr.close()
+            proc1 = None
+
+            proc2 = _start_daemon()
+            g_status, _, g_resp = _uds_http_request(
+                swarm_sock,
+                "GET",
+                "/api/v1/swarms/live-board-1",
+                headers=caller_headers,
+            )
+            self.assertEqual(g_status, 200, f"get board after restart failed: {g_resp!r}")
+            board_data = json.loads(g_resp.decode("utf-8"))
+            self.assertEqual(board_data.get("id") or board_data.get("boardId"), "live-board-1")
+
+            m_status, _, m_resp = _uds_http_request(
+                swarm_sock,
+                "GET",
+                "/api/v1/swarms/live-board-1/members",
+                headers=caller_headers,
+            )
+            self.assertEqual(m_status, 200, f"list members after restart failed: {m_resp!r}")
+            member_names = [m["name"] for m in json.loads(m_resp.decode("utf-8"))["members"]]
+            self.assertIn("impl-1", member_names)
+
+            posts_status, _, posts_resp = _uds_http_request(
+                swarm_sock,
+                "GET",
+                "/api/v1/swarms/live-board-1/board/posts",
+                headers=caller_headers,
+            )
+            self.assertEqual(posts_status, 200, f"list posts after restart failed: {posts_resp!r}")
+            posts = json.loads(posts_resp.decode("utf-8"))["posts"]
+            seqs_by_body = {p["body"]: p["seq"] for p in posts}
+            self.assertEqual(seqs_by_body.get("hello @impl-1 from live UDS test"), post1_seq)
+            self.assertEqual(seqs_by_body.get("second message after SSE resume"), post2_seq)
+        finally:
+            for s in (sse_sock1, sse_sock2):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            for proc in (proc1, proc2):
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+            shutil.rmtree(short_tmp, ignore_errors=True)
+
+    def test_live_entrypoint_supervises_real_anvil_rs_and_anvil_swarm_with_clean_sigterm(self) -> None:
+        anvil_bin = _require_live_tool(self, "anvil-rs")
+        _require_live_tool(self, "socat")
+        node_bin = _require_live_tool(self, "node", min_node_major=24)
+
+        short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-ep-", dir="/tmp"))
+        proc: subprocess.Popen[str] | None = None
+        try:
+            data_root = short_tmp / "data"
+            run_dir = short_tmp / "run"
+            run_dir.mkdir(mode=0o770)
+            state_sock = run_dir / "state.sock"
+            swarm_sock = run_dir / "swarm.sock"
+            swarm_db = data_root / "d" / "anvil-swarm" / "swarm.db"
+            main_pid_file = short_tmp / "main.pid"
+
+            web_port = _pick_free_port()
+            env = _clean_base_env()
+            env.update(
+                {
+                    "ANVIL_BENCH_DATA_ROOT": str(data_root),
+                    "ANVIL_RS_BIN": anvil_bin,
+                    "ANVIL_RS_WEB_PORT": str(web_port),
+                    "ANVIL_EGRESS_SOCKET": str(short_tmp / "missing-egress.sock"),
+                    "ANVIL_STATE_SOCKET": str(state_sock),
+                    "ANVIL_SWARM_SOCKET": str(swarm_sock),
+                    "ANVIL_SWARM_DB": str(swarm_db),
+                    "ANVIL_SWARM_PLUGIN_ENTRY": str(SWARM_PLUGIN_ENTRY),
+                    "ANVIL_NODE_BIN": node_bin,
+                }
+            )
+            main_cmd = [
+                "python3",
+                "-c",
+                (
+                    "import os, signal, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))\n"
+                    "with open(sys.argv[1], 'w', encoding='utf-8') as fh:\n"
+                    "    fh.write(str(os.getpid()))\n"
+                    "time.sleep(60)\n"
+                ),
+                str(main_pid_file),
+            ]
+            proc = subprocess.Popen(
+                [str(ENTRYPOINT_SH), *main_cmd],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    _, err = proc.communicate()
+                    self.fail(f"entrypoint exited prematurely ({proc.returncode}): {err}")
+                if main_pid_file.is_file() and state_sock.exists() and swarm_sock.exists():
+                    break
+                time.sleep(0.1)
+
+            self.assertTrue(main_pid_file.is_file(), "main command did not start")
+            self.assertTrue(state_sock.exists(), "state.sock did not appear")
+            self.assertTrue(swarm_sock.exists(), "swarm.sock did not appear")
+            self.assertEqual(stat.S_IMODE(state_sock.lstat().st_mode), 0o660)
+            self.assertEqual(stat.S_IMODE(swarm_sock.lstat().st_mode), 0o660)
+
+            # Both UDS services answer live HTTP requests simultaneously
+            st_code, _, st_body = _uds_http_request(
+                state_sock, "GET", "/api/v2/healthz", headers={"Host": f"127.0.0.1:{web_port}"}
+            )
+            self.assertEqual(st_code, 200)
+            self.assertEqual(json.loads(st_body.decode("utf-8")).get("status"), "ok")
+
+            sw_code, _, sw_body = _uds_http_request(swarm_sock, "GET", "/healthz")
+            self.assertEqual(sw_code, 200)
+            self.assertEqual(json.loads(sw_body.decode("utf-8")).get("status"), "ok")
+
+            main_pid = int(main_pid_file.read_text(encoding="utf-8").strip())
+
+            # Clean SIGTERM teardown
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            _, err = proc.communicate(timeout=10)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 143, f"expected rc=143 on SIGTERM, stderr: {err}")
+            self.assertLess(elapsed, 4.0, f"SIGTERM teardown took too long ({elapsed:.2f}s)")
+            self.assertFalse(_pid_exists(main_pid), f"main PID {main_pid} leaked after SIGTERM")
+            self.assertFalse(state_sock.exists(), "state.sock must be cleaned up on SIGTERM")
+            self.assertFalse(swarm_sock.exists(), "swarm.sock must be cleaned up on SIGTERM")
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            shutil.rmtree(short_tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
