@@ -6,18 +6,25 @@
   "base_path": "/api/v1",
   "auth": "acai1-verified-plus-csrf-on-mutations",
   "endpoints": [
-    { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User bench state, storage/inodes, runtime toolchains, and capability flags." },
-    { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream." },
+    { "method": "GET", "path": "/me/session", "scope": "member", "description": "Authenticated session metadata, principal identity, and CSRF token bootstrap." },
+    { "method": "POST", "path": "/me/signout", "scope": "member", "csrf": true, "description": "Expire CSRF cookie, record sign-out audit event, and return optional logout URL." },
+    { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User or authorized collaborator bench state (supports ?bench_id= or verified __Host-roam-target), storage/inodes, runtime toolchains, and capability flags." },
+    { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream (supports ?bench_id= or verified __Host-roam-target)." },
     { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches for the switcher hub." },
     { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create an expiring single-origin invite link." },
     { "method": "DELETE", "path": "/me/invites/{invite_id}", "scope": "member", "csrf": true, "description": "Revoke an existing single-origin invite link." },
     { "method": "GET", "path": "/me/capabilities", "scope": "member", "description": "Personal memory enrollment, scoped router keys, and device-login status." },
-    { "method": "GET", "path": "/me/state/prds", "scope": "member", "description": "List Anvil State RS PRDs, revisions, and open decisions in the user bench." },
-    { "method": "GET", "path": "/me/state/tasks", "scope": "member", "description": "List task waves, holders, dependencies, and status counts for a PRD." },
-    { "method": "GET", "path": "/me/swarms", "scope": "member", "description": "List persistent bot swarm boards in the user bench." },
+    { "method": "POST", "path": "/me/capabilities/router-keys", "scope": "member", "csrf": true, "description": "Create a new scoped router API key and return its one-time plaintext value." },
+    { "method": "PATCH", "path": "/me/capabilities/router-keys/{key_id}", "scope": "member", "csrf": true, "description": "Update allowed_models for an active scoped router API key." },
+    { "method": "DELETE", "path": "/me/capabilities/router-keys/{key_id}", "scope": "member", "csrf": true, "description": "Revoke a scoped router API key." },
+    { "method": "GET", "path": "/me/capabilities/memory", "scope": "member", "description": "Read personal memory bank enrollment and editable profile notes." },
+    { "method": "PUT", "path": "/me/capabilities/memory", "scope": "member", "csrf": true, "description": "Save personal memory profile notes." },
+    { "method": "GET", "path": "/me/state/prds", "scope": "member", "description": "List Anvil State RS PRDs, revisions, and open decisions in the target bench (supports ?bench_id= or verified __Host-roam-target)." },
+    { "method": "GET", "path": "/me/state/tasks", "scope": "member", "description": "List task waves, holders, dependencies, and status counts for a PRD in the target bench." },
+    { "method": "GET", "path": "/me/swarms", "scope": "member", "description": "List persistent bot swarm boards in the target bench." },
     { "method": "GET", "path": "/me/swarms/{swarm_id}/board/events", "scope": "member", "transport": "sse", "description": "Stream Agent Message Board posts, @mentions, member state, and budgets." },
     { "method": "POST", "path": "/me/swarms/{swarm_id}/board/posts", "scope": "member", "csrf": true, "description": "Post an idempotent message onto the Agent Message Board." },
-    { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Hire, pause, resume, archive, or update budget caps for a persistent bot." },
+    { "method": "POST", "path": "/me/swarms/{swarm_id}/members", "scope": "member", "csrf": true, "description": "Hire, pause, resume, archive, restore, update, or update budget caps for a persistent bot." },
     { "method": "GET", "path": "/me/swarms/{swarm_id}/replay", "scope": "member", "description": "Export deterministic board.jsonl and members.json replay snapshot." },
     { "method": "GET", "path": "/admin/users", "scope": "admin", "description": "List users, opaque principals, and bench grants." },
     { "method": "POST", "path": "/admin/users", "scope": "admin", "csrf": true, "description": "Create a user account, assign initial grants, and request password setup." },
@@ -30,25 +37,272 @@
     { "method": "GET", "path": "/admin/health", "scope": "admin", "description": "Tunnel, Caddy TLS leaf, Connect 24h cert window, Authelia, backup, and daemon health." }
   ],
   "$defs": {
-    "CreateUserRequest": {
+    "SessionResponse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["username", "email", "role", "grants", "send_password_setup_email"],
+      "required": ["principal", "username", "role", "sid", "epoch", "session_exp", "csrf_token", "expires_at"],
       "properties": {
-        "username": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$" },
-        "email": { "type": "string", "format": "email" },
+        "principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
         "role": { "enum": ["member", "admin"] },
-        "grants": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-        "send_password_setup_email": { "type": "boolean" }
+        "sid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "epoch": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "session_exp": { "type": "integer", "minimum": 0 },
+        "csrf_token": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "expires_at": { "type": "string", "format": "date-time" }
       }
     },
-    "SandboxActionRequest": {
+    "SignOutResponse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["action", "confirm"],
+      "required": ["signed_out"],
       "properties": {
-        "action": { "enum": ["start", "stop", "revoke", "upgrade"] },
-        "confirm": { "const": true }
+        "signed_out": { "const": true },
+        "logout_url": { "type": "string", "format": "uri" }
+      }
+    },
+    "StorageMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used_bytes", "limit_bytes", "used_inodes", "limit_inodes"],
+      "properties": {
+        "used_bytes": { "type": "integer", "minimum": 0 },
+        "limit_bytes": { "type": "integer", "minimum": 0 },
+        "used_inodes": { "type": "integer", "minimum": 0 },
+        "limit_inodes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BenchCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inference_attached", "memory_enrolled", "internet_egress"],
+      "properties": {
+        "inference_attached": { "type": "boolean" },
+        "memory_enrolled": { "type": "boolean" },
+        "internet_egress": { "type": "boolean" }
+      }
+    },
+    "RuntimeInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "version", "image_current", "toolchains", "ui"],
+      "properties": {
+        "adapter": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "image_current": { "type": "boolean" },
+        "toolchains": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "ui": { "$ref": "#/$defs/RuntimeUICapabilities" }
+      }
+    },
+    "BenchResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal", "username", "role", "track", "sandbox_id", "status", "open_url", "storage", "runtime", "capabilities"],
+      "properties": {
+        "principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "role": { "enum": ["member", "admin"] },
+        "track": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "provisioning_stage": { "type": "string", "maxLength": 64 },
+        "open_url": { "type": "string", "format": "uri", "examples": ["https://bench.example.test/"] },
+        "storage": { "$ref": "#/$defs/StorageMetrics" },
+        "runtime": { "$ref": "#/$defs/RuntimeInfo" },
+        "capabilities": { "$ref": "#/$defs/BenchCapabilities" }
+      }
+    },
+    "BenchEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "sandbox_id", "stage", "step", "total_steps", "message"],
+      "properties": {
+        "event": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sandbox_id": { "type": "string", "maxLength": 48 },
+        "stage": { "type": "string", "maxLength": 64 },
+        "step": { "type": "integer", "minimum": 0 },
+        "total_steps": { "type": "integer", "minimum": 0 },
+        "message": { "type": "string", "maxLength": 1024 }
+      }
+    },
+    "BenchSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sandbox_id", "owner_principal", "owner_username", "track", "status", "relationship", "switch_path"],
+      "properties": {
+        "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "owner_principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+        "owner_username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "track": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "relationship": { "enum": ["owner", "collaborator"] },
+        "switch_path": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "storage": { "$ref": "#/$defs/StorageMetrics" },
+        "toolchains": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } }
+      }
+    },
+    "InviteRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invite_id", "sandbox_id", "join_path", "created_at", "expires_at", "max_uses", "uses"],
+      "properties": {
+        "invite_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "join_path": { "type": "string", "maxLength": 256 },
+        "label": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "max_uses": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "uses": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BenchesResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owned", "invited", "invites"],
+      "properties": {
+        "active_sandbox_id": { "type": "string", "maxLength": 48 },
+        "owned": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },
+        "invited": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },
+        "invites": { "type": "array", "items": { "$ref": "#/$defs/InviteRecord" } }
+      }
+    },
+    "CreateInviteRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string", "maxLength": 120 },
+        "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "max_uses": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "RouterKeySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "label", "allowed_models", "status", "created_at"],
+      "properties": {
+        "key_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "allowed_models": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 160 } },
+        "status": { "enum": ["active", "revoked"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "last_used_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "CapabilitiesResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["memory_enrolled", "available_models", "router_keys"],
+      "properties": {
+        "memory_enrolled": { "type": "boolean" },
+        "memory_bank_id": { "type": "string", "maxLength": 128 },
+        "available_models": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 160 } },
+        "router_keys": { "type": "array", "items": { "$ref": "#/$defs/RouterKeySummary" } },
+        "device_login_url": { "type": "string", "format": "uri" },
+        "account_url": { "type": "string", "format": "uri" },
+        "cli_download_url": { "type": "string", "format": "uri" }
+      }
+    },
+    "CreateRouterKeyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "allowed_models"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "allowed_models": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+        }
+      }
+    },
+    "CreateRouterKeyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "plaintext_key"],
+      "properties": {
+        "key": { "$ref": "#/$defs/RouterKeySummary" },
+        "plaintext_key": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "UpdateRouterKeyModelsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed_models"],
+      "properties": {
+        "allowed_models": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+        }
+      }
+    },
+    "RevokeRouterKeyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "status"],
+      "properties": {
+        "key_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "const": "revoked" }
+      }
+    },
+    "MemoryProfileResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enrolled", "content"],
+      "properties": {
+        "bank_id": { "type": "string", "maxLength": 128 },
+        "enrolled": { "type": "boolean" },
+        "content": { "type": "string", "maxLength": 32768 },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "UpdateMemoryProfileRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content"],
+      "properties": {
+        "bank_id": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "maxLength": 32768 }
+      }
+    },
+    "StatePRDsResponse": {
+      "type": "object",
+      "required": ["prds"],
+      "properties": {
+        "prds": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "StateTasksResponse": {
+      "type": "object",
+      "required": ["tasks"],
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "SwarmListResponse": {
+      "type": "object",
+      "required": ["swarms"],
+      "properties": {
+        "swarms": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "SwarmReplayResponse": {
+      "type": "object",
+      "required": ["swarm_id", "posts", "members"],
+      "properties": {
+        "swarm_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "posts": { "type": "array", "items": { "type": "object" } },
+        "members": { "type": "array", "items": { "type": "object" } }
       }
     },
     "CreateBoardPostRequest": {
@@ -61,6 +315,268 @@
         "request_id": { "type": "string", "minLength": 1, "maxLength": 128 }
       }
     },
+    "SwarmMemberBudgetPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "allowed_providers": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "maxTokens": { "type": "integer", "minimum": 0 },
+        "max_tokens": { "type": "integer", "minimum": 0 },
+        "onLimit": { "enum": ["pause", "fallback-local"] },
+        "on_limit": { "enum": ["pause", "fallback-local"] }
+      }
+    },
+    "MutateSwarmMemberRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": {
+        "action": { "enum": ["hire", "pause", "resume", "archive", "restore", "update", "update_budget"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "member": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "memberName": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "role_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "workspaceMode": { "enum": ["inherit", "branch", "share"] },
+        "workspace_mode": { "enum": ["inherit", "branch", "share"] },
+        "worktreePath": { "type": ["string", "null"], "maxLength": 512 },
+        "worktree_path": { "type": ["string", "null"], "maxLength": 512 },
+        "conversation": { "type": ["string", "null"], "maxLength": 128 },
+        "model": { "type": ["string", "null"], "maxLength": 160 },
+        "budget": { "$ref": "#/$defs/SwarmMemberBudgetPatch" },
+        "meteredOptIn": { "type": "boolean" },
+        "metered_opt_in": { "type": "boolean" },
+        "force": { "type": "boolean" },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "AdminUser": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal", "username", "email", "role", "grants", "disabled", "created_at"],
+      "properties": {
+        "principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+        "username": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "enum": ["member", "admin"] },
+        "track": { "type": "string", "maxLength": 32 },
+        "grants": { "type": "array", "items": { "type": "string" } },
+        "disabled": { "type": "boolean" },
+        "protected": { "type": "boolean" },
+        "sandbox_id": { "type": "string", "maxLength": 48 },
+        "password_setup_requested": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "AdminUsersResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["users"],
+      "properties": {
+        "users": { "type": "array", "items": { "$ref": "#/$defs/AdminUser" } }
+      }
+    },
+    "CreateUserRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["username", "email", "role", "grants", "send_password_setup_email"],
+      "properties": {
+        "username": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "enum": ["member", "admin"] },
+        "grants": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "send_password_setup_email": { "type": "boolean" }
+      }
+    },
+    "UpdateUserRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": { "enum": ["member", "admin"] },
+        "grants": { "type": "array", "items": { "type": "string" } },
+        "disabled": { "type": "boolean" }
+      }
+    },
+    "DeleteUserRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confirm_username"],
+      "properties": {
+        "confirm_username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "confirm": { "const": true }
+      }
+    },
+    "RouterApprovalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approval_id", "principal", "username", "requested_models", "status", "created_at"],
+      "properties": {
+        "approval_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "principal": { "type": "string", "pattern": "^human:[0-9a-f]{64}$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "requested_models": { "type": "array", "items": { "type": "string" } },
+        "approved_models": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string", "maxLength": 512 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "decided_at": { "type": "string", "format": "date-time" },
+        "decided_by": { "type": "string", "maxLength": 128 }
+      }
+    },
+    "AdminApprovalsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvals"],
+      "properties": {
+        "approvals": { "type": "array", "items": { "$ref": "#/$defs/RouterApprovalRequest" } }
+      }
+    },
+    "ApprovalDecisionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {
+        "decision": { "enum": ["approve", "decline"] },
+        "reason": { "type": "string", "maxLength": 512 },
+        "approved_models": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 160 } }
+      }
+    },
+    "FleetCapacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active_guests", "max_sandboxes", "data_free_bytes", "data_min_free_bytes"],
+      "properties": {
+        "active_guests": { "type": "integer", "minimum": 0 },
+        "max_sandboxes": { "type": "integer", "minimum": 0 },
+        "data_free_bytes": { "type": "integer", "minimum": 0 },
+        "data_min_free_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "FleetEdgeStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tunnel_healthy",
+        "active_connectors",
+        "caddy_leaf_expires_in_seconds",
+        "connect_gateway_cert_expires_in_seconds",
+        "authelia_healthy",
+        "proxy_healthy",
+        "provisioner_healthy",
+        "egress_proxy_healthy"
+      ],
+      "properties": {
+        "tunnel_healthy": { "type": "boolean" },
+        "active_connectors": { "type": "integer", "minimum": 0 },
+        "caddy_leaf_expires_in_seconds": { "type": "integer" },
+        "connect_gateway_cert_expires_in_seconds": { "type": "integer" },
+        "authelia_healthy": { "type": "boolean" },
+        "proxy_healthy": { "type": "boolean" },
+        "provisioner_healthy": { "type": "boolean" },
+        "egress_proxy_healthy": { "type": "boolean" }
+      }
+    },
+    "FleetSandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sandbox_id",
+        "username",
+        "role",
+        "phase",
+        "port",
+        "disk_used_bytes",
+        "disk_limit_bytes",
+        "inodes_used",
+        "inodes_limit",
+        "memory_attached",
+        "image_current",
+        "active_ws_connections"
+      ],
+      "properties": {
+        "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "role": { "enum": ["member", "admin"] },
+        "phase": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "disk_used_bytes": { "type": "integer", "minimum": 0 },
+        "disk_limit_bytes": { "type": "integer", "minimum": 0 },
+        "inodes_used": { "type": "integer", "minimum": 0 },
+        "inodes_limit": { "type": "integer", "minimum": 0 },
+        "memory_attached": { "type": "boolean" },
+        "image_current": { "type": "boolean" },
+        "active_ws_connections": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "FleetResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capacity", "edge", "sandboxes"],
+      "properties": {
+        "capacity": { "$ref": "#/$defs/FleetCapacity" },
+        "edge": { "$ref": "#/$defs/FleetEdgeStatus" },
+        "sandboxes": { "type": "array", "items": { "$ref": "#/$defs/FleetSandbox" } }
+      }
+    },
+    "SandboxActionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "confirm"],
+      "properties": {
+        "action": { "enum": ["start", "stop", "revoke", "upgrade"] },
+        "confirm": { "const": true }
+      }
+    },
+    "SandboxActionResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sandbox_id", "action", "status"],
+      "properties": {
+        "sandbox_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "action": { "enum": ["start", "stop", "revoke", "upgrade"] },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "HealthProbeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 512 },
+        "checked_at": { "type": "string", "format": "date-time" },
+        "latency_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BackupHealthSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["healthy", "status"],
+      "properties": {
+        "healthy": { "type": "boolean" },
+        "method": { "type": "string", "maxLength": 64 },
+        "last_snapshot_id": { "type": "string", "maxLength": 128 },
+        "last_snapshot_at": { "type": "string", "format": "date-time" },
+        "last_verified_at": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "preserves_data_dir": { "type": "boolean" }
+      }
+    },
+    "AdminHealthResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "checked_at", "probes"],
+      "properties": {
+        "status": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "checked_at": { "type": "string", "format": "date-time" },
+        "probes": { "type": "array", "items": { "$ref": "#/$defs/HealthProbeResult" } },
+        "backup": { "$ref": "#/$defs/BackupHealthSummary" }
+      }
+    },
     "RuntimeUICapabilities": {
       "type": "object",
       "additionalProperties": false,
@@ -69,7 +585,12 @@
         "adapter": { "type": "string", "minLength": 1, "maxLength": 64 },
         "display_name": { "type": "string", "minLength": 1, "maxLength": 64 },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "embed_url": { "type": "string", "format": "uri" },
+        "embed_url": {
+          "type": "string",
+          "format": "uri",
+          "default": "https://bench.example.test/_runtime/",
+          "examples": ["https://bench.example.test/_runtime/"]
+        },
         "capabilities": {
           "type": "object",
           "additionalProperties": false,
@@ -82,6 +603,15 @@
             "theme_sync": { "type": "boolean" }
           }
         }
+      }
+    },
+    "FocusWorktreePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "branch": { "type": "string", "maxLength": 256 }
       }
     },
     "RuntimeBridgeMessage": {
@@ -100,7 +630,19 @@
           ]
         },
         "payload": { "type": "object" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "type": { "const": "anvil:focus-worktree" } }
+          },
+          "then": {
+            "properties": {
+              "payload": { "$ref": "#/$defs/FocusWorktreePayload" }
+            }
+          }
+        }
+      ]
     }
   }
 }

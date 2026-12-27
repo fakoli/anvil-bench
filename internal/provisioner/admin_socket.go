@@ -47,7 +47,7 @@ const (
 	// DefaultAdminClientTimeout is the default client RPC timeout for admin.sock calls.
 	DefaultAdminClientTimeout = 30 * time.Second
 
-	defaultMaxAdminRequestBytes    = 64 * 1024
+	defaultMaxAdminRequestBytes    = 256 * 1024
 	defaultMaxAdminResponseBytes   = 1 << 20 // 1 MiB
 	defaultMaxAdminConns           = 32
 	defaultMaxAdminCommandsPerConn = 64
@@ -87,6 +87,7 @@ type AdminRequest struct {
 	SandboxID              string         `json:"sandbox_id,omitempty"`
 	CollaboratorID         string         `json:"collaborator_id,omitempty"`
 	InviteID               string         `json:"invite_id,omitempty"`
+	KeyID                  string         `json:"key_id,omitempty"`
 	ApprovalID             string         `json:"approval_id,omitempty"`
 	Username               string         `json:"username,omitempty"`
 	Email                  string         `json:"email,omitempty"`
@@ -98,6 +99,8 @@ type AdminRequest struct {
 	Protected              *bool          `json:"protected,omitempty"`
 	PasswordSetupRequested *bool          `json:"password_setup_requested,omitempty"`
 	Label                  string         `json:"label,omitempty"`
+	AllowedModels          []string       `json:"allowed_models,omitempty"`
+	Content                string         `json:"content,omitempty"`
 	TTLSeconds             int            `json:"ttl_seconds,omitempty"`
 	MaxUses                int            `json:"max_uses,omitempty"`
 	Decision               string         `json:"decision,omitempty"`
@@ -201,6 +204,13 @@ type AdminRouterKeyRecord struct {
 	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
 }
 
+// AdminMemoryDraftRecord describes a principal's durable personal memory draft in control.db.
+type AdminMemoryDraftRecord struct {
+	OwnerPrincipal string     `json:"owner_principal"`
+	Content        string     `json:"content"`
+	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
+}
+
 // AdminBackupRecord describes a recorded crash-consistent backup snapshot.
 type AdminBackupRecord struct {
 	SnapshotID string     `json:"snapshot_id"`
@@ -230,7 +240,10 @@ type AdminResponse struct {
 	Users        []AdminUserRecord        `json:"users,omitempty"`
 	Approval     *AdminApprovalRecord     `json:"approval,omitempty"`
 	Approvals    []AdminApprovalRecord    `json:"approvals,omitempty"`
+	RouterKey    *AdminRouterKeyRecord    `json:"router_key,omitempty"`
+	PlaintextKey string                   `json:"plaintext_key,omitempty"`
 	RouterKeys   []AdminRouterKeyRecord   `json:"router_keys,omitempty"`
+	MemoryDraft  *AdminMemoryDraftRecord  `json:"memory_draft,omitempty"`
 	Backup       *AdminBackupRecord       `json:"backup,omitempty"`
 	Backups      []AdminBackupRecord      `json:"backups,omitempty"`
 	Progress     *ProgressEvent           `json:"progress,omitempty"`
@@ -758,6 +771,16 @@ func (s *AdminSocketServer) dispatch(ctx context.Context, req AdminRequest) Admi
 		return s.handleDecideApproval(ctx, req)
 	case "list_router_keys":
 		return s.handleListRouterKeys(ctx, req)
+	case "create_router_key":
+		return s.handleCreateRouterKey(ctx, req)
+	case "update_router_key":
+		return s.handleUpdateRouterKey(ctx, req)
+	case "revoke_router_key":
+		return s.handleRevokeRouterKey(ctx, req)
+	case "get_memory_draft":
+		return s.handleGetMemoryDraft(ctx, req)
+	case "upsert_memory_draft":
+		return s.handleUpsertMemoryDraft(ctx, req)
 	case "check_revocation":
 		return s.handleCheckRevocation(ctx, req)
 	case "append_audit":
@@ -1862,6 +1885,232 @@ func (s *AdminSocketServer) handleListRouterKeys(ctx context.Context, req AdminR
 	return AdminResponse{OK: true, Action: "list_router_keys", RouterKeys: out}
 }
 
+func (s *AdminSocketServer) handleCreateRouterKey(ctx context.Context, req AdminRequest) AdminResponse {
+	if !db.IsValidPrincipalID(req.PrincipalID) {
+		return AdminResponse{OK: false, Action: "create_router_key", Error: "invalid_request", Message: "valid principal_id is required"}
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" || utf8.RuneCountInString(label) > 120 || hasControlBytes(label) {
+		return AdminResponse{OK: false, Action: "create_router_key", Error: "invalid_request", Message: "label must be 1..120 printable characters"}
+	}
+	models, err := validateAdminModelList(req.AllowedModels)
+	if err != nil {
+		return AdminResponse{OK: false, Action: "create_router_key", Error: "invalid_request", Message: err.Error()}
+	}
+
+	var idRaw [8]byte
+	if _, err := io.ReadFull(rand.Reader, idRaw[:]); err != nil {
+		return AdminResponse{OK: false, Action: "create_router_key", Error: "internal_error", Message: "failed to generate key identifier"}
+	}
+	var secretRaw [24]byte
+	if _, err := io.ReadFull(rand.Reader, secretRaw[:]); err != nil {
+		return AdminResponse{OK: false, Action: "create_router_key", Error: "internal_error", Message: "failed to generate key secret"}
+	}
+
+	keyID := "rk-" + hex.EncodeToString(idRaw[:])
+	plaintextKey := "ak_live_" + hex.EncodeToString(secretRaw[:])
+	sum := sha256.Sum256([]byte(plaintextKey))
+	keySHA256 := hex.EncodeToString(sum[:])
+	prefix := sanitizeRouterKeyPrefix(label, plaintextKey)
+
+	created, err := s.provisioner.cfg.Store.CreateRouterKey(ctx, db.RouterKey{
+		KeyID:          keyID,
+		OwnerPrincipal: req.PrincipalID,
+		Prefix:         prefix,
+		KeySHA256:      keySHA256,
+		AllowedModels:  models,
+		CreatedAt:      s.provisioner.now().UTC(),
+	})
+	if err != nil {
+		return mapStoreErrorResponse("create_router_key", err)
+	}
+	rec := toAdminRouterKeyRecord(created)
+	return AdminResponse{
+		OK:           true,
+		Action:       "create_router_key",
+		RouterKey:    &rec,
+		PlaintextKey: plaintextKey,
+	}
+}
+
+func (s *AdminSocketServer) handleUpdateRouterKey(ctx context.Context, req AdminRequest) AdminResponse {
+	if !db.IsValidPrincipalID(req.PrincipalID) {
+		return AdminResponse{OK: false, Action: "update_router_key", Error: "invalid_request", Message: "valid principal_id is required"}
+	}
+	keyID := strings.TrimSpace(req.KeyID)
+	if keyID == "" || len(keyID) > 128 || hasControlBytes(keyID) || strings.Contains(keyID, "/") {
+		return AdminResponse{OK: false, Action: "update_router_key", Error: "invalid_request", Message: "valid key_id is required"}
+	}
+	models, err := validateAdminModelList(req.AllowedModels)
+	if err != nil {
+		return AdminResponse{OK: false, Action: "update_router_key", Error: "invalid_request", Message: err.Error()}
+	}
+
+	updated, err := s.provisioner.cfg.Store.UpdateRouterKeyModels(ctx, req.PrincipalID, keyID, models)
+	if err != nil {
+		return mapStoreErrorResponse("update_router_key", err)
+	}
+	rec := toAdminRouterKeyRecord(updated)
+	return AdminResponse{
+		OK:        true,
+		Action:    "update_router_key",
+		RouterKey: &rec,
+	}
+}
+
+func (s *AdminSocketServer) handleRevokeRouterKey(ctx context.Context, req AdminRequest) AdminResponse {
+	if !db.IsValidPrincipalID(req.PrincipalID) {
+		return AdminResponse{OK: false, Action: "revoke_router_key", Error: "invalid_request", Message: "valid principal_id is required"}
+	}
+	keyID := strings.TrimSpace(req.KeyID)
+	if keyID == "" || len(keyID) > 128 || hasControlBytes(keyID) || strings.Contains(keyID, "/") {
+		return AdminResponse{OK: false, Action: "revoke_router_key", Error: "invalid_request", Message: "valid key_id is required"}
+	}
+
+	revoked, err := s.provisioner.cfg.Store.RevokeRouterKey(ctx, req.PrincipalID, keyID)
+	if err != nil {
+		return mapStoreErrorResponse("revoke_router_key", err)
+	}
+	rec := toAdminRouterKeyRecord(revoked)
+	return AdminResponse{
+		OK:        true,
+		Action:    "revoke_router_key",
+		RouterKey: &rec,
+	}
+}
+
+func (s *AdminSocketServer) handleGetMemoryDraft(ctx context.Context, req AdminRequest) AdminResponse {
+	if !db.IsValidPrincipalID(req.PrincipalID) {
+		return AdminResponse{OK: false, Action: "get_memory_draft", Error: "invalid_request", Message: "valid principal_id is required"}
+	}
+	draft, found, err := s.provisioner.cfg.Store.GetMemoryDraft(ctx, req.PrincipalID)
+	if err != nil {
+		return mapStoreErrorResponse("get_memory_draft", err)
+	}
+	rec := AdminMemoryDraftRecord{
+		OwnerPrincipal: req.PrincipalID,
+		Content:        "",
+	}
+	if found {
+		ts := draft.UpdatedAt.UTC()
+		rec.Content = draft.Content
+		rec.UpdatedAt = &ts
+	}
+	return AdminResponse{
+		OK:          true,
+		Action:      "get_memory_draft",
+		MemoryDraft: &rec,
+	}
+}
+
+func (s *AdminSocketServer) handleUpsertMemoryDraft(ctx context.Context, req AdminRequest) AdminResponse {
+	if !db.IsValidPrincipalID(req.PrincipalID) {
+		return AdminResponse{OK: false, Action: "upsert_memory_draft", Error: "invalid_request", Message: "valid principal_id is required"}
+	}
+	if len(req.Content) > 32*1024 || !utf8.ValidString(req.Content) || strings.IndexByte(req.Content, 0) >= 0 {
+		return AdminResponse{OK: false, Action: "upsert_memory_draft", Error: "invalid_request", Message: "content must be valid UTF-8 <= 32768 bytes without NUL"}
+	}
+	draft, err := s.provisioner.cfg.Store.UpsertMemoryDraft(ctx, req.PrincipalID, req.Content)
+	if err != nil {
+		return mapStoreErrorResponse("upsert_memory_draft", err)
+	}
+	ts := draft.UpdatedAt.UTC()
+	return AdminResponse{
+		OK:     true,
+		Action: "upsert_memory_draft",
+		MemoryDraft: &AdminMemoryDraftRecord{
+			OwnerPrincipal: draft.OwnerPrincipal,
+			Content:        draft.Content,
+			UpdatedAt:      &ts,
+		},
+	}
+}
+
+func toAdminRouterKeyRecord(rk db.RouterKey) AdminRouterKeyRecord {
+	models := make([]string, len(rk.AllowedModels))
+	copy(models, rk.AllowedModels)
+	var revAt *time.Time
+	if rk.RevokedAt != nil {
+		ts := rk.RevokedAt.UTC()
+		revAt = &ts
+	}
+	return AdminRouterKeyRecord{
+		KeyID:         rk.KeyID,
+		Owner:         rk.OwnerPrincipal,
+		Prefix:        rk.Prefix,
+		AllowedModels: models,
+		CreatedAt:     rk.CreatedAt.UTC(),
+		RevokedAt:     revAt,
+	}
+}
+
+func mapStoreErrorResponse(action string, err error) AdminResponse {
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		return AdminResponse{OK: false, Action: action, Error: "not_found", Message: err.Error()}
+	case errors.Is(err, db.ErrConflict):
+		return AdminResponse{OK: false, Action: action, Error: "conflict", Message: err.Error()}
+	case errors.Is(err, db.ErrInvalidInput), errors.Is(err, db.ErrInvalidPrincipal):
+		return AdminResponse{OK: false, Action: action, Error: "invalid_request", Message: err.Error()}
+	default:
+		return AdminResponse{OK: false, Action: action, Error: "internal_error", Message: err.Error()}
+	}
+}
+
+func validateAdminModelList(models []string) ([]string, error) {
+	if len(models) == 0 {
+		return nil, errors.New("allowed_models must contain at least 1 model")
+	}
+	if len(models) > 128 {
+		return nil, errors.New("allowed_models exceeds maximum 128 entries")
+	}
+	seen := make(map[string]struct{}, len(models))
+	out := make([]string, 0, len(models))
+	for i, m := range models {
+		if m == "" || len(m) > 160 || strings.TrimSpace(m) != m || hasControlBytes(m) {
+			return nil, fmt.Errorf("allowed_models[%d] is invalid", i)
+		}
+		if _, dup := seen[m]; dup {
+			return nil, fmt.Errorf("duplicate model %q in allowed_models", m)
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func sanitizeRouterKeyPrefix(label, plaintextKey string) string {
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(label) && b.Len() < 32; i++ {
+		c := label[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+			prevDash = (c == '-')
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	cleaned := strings.Trim(b.String(), "-")
+	if len(cleaned) >= 4 && len(cleaned) <= 32 {
+		return cleaned
+	}
+	if len(plaintextKey) >= 16 {
+		return plaintextKey[:16]
+	}
+	return "rk_live_key"
+}
+
+func hasControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *AdminSocketServer) handleCheckRevocation(ctx context.Context, req AdminRequest) AdminResponse {
 	if !db.IsValidPrincipalID(req.PrincipalID) {
 		return AdminResponse{OK: false, Action: "check_revocation", Error: "invalid_request", Message: "valid principal_id is required"}
@@ -2351,12 +2600,13 @@ func (c *UnixAdminClient) Call(ctx context.Context, req AdminRequest) (AdminResp
 	}
 	_ = conn.SetDeadline(deadline)
 
-	reqBytes, err := json.Marshal(req)
-	if err != nil {
+	var reqBuf bytes.Buffer
+	enc := json.NewEncoder(&reqBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
 		return AdminResponse{}, fmt.Errorf("marshal admin request: %w", err)
 	}
-	reqBytes = append(reqBytes, '\n')
-	if _, err := conn.Write(reqBytes); err != nil {
+	if _, err := conn.Write(reqBuf.Bytes()); err != nil {
 		return AdminResponse{}, fmt.Errorf("write admin request: %w", err)
 	}
 	if uc, ok := conn.(*net.UnixConn); ok {

@@ -227,6 +227,18 @@ func (p *ProbeHealthService) GetHealth(ctx context.Context, _ Caller) (AdminHeal
 	return resp, nil
 }
 
+var adminAPIRoutes = []apiRouteSpec{
+	{Method: http.MethodGet, Path: "/admin/users", Scope: "admin"},
+	{Method: http.MethodPost, Path: "/admin/users", Scope: "admin", CSRF: true},
+	{Method: http.MethodPatch, Path: "/admin/users/{principal}", Scope: "admin", CSRF: true},
+	{Method: http.MethodDelete, Path: "/admin/users/{principal}", Scope: "admin", CSRF: true},
+	{Method: http.MethodGet, Path: "/admin/approvals", Scope: "admin"},
+	{Method: http.MethodPost, Path: "/admin/approvals/{approval_id}", Scope: "admin", CSRF: true},
+	{Method: http.MethodGet, Path: "/admin/fleet", Scope: "admin"},
+	{Method: http.MethodPost, Path: "/admin/sandboxes/{sandbox_id}/action", Scope: "admin", CSRF: true},
+	{Method: http.MethodGet, Path: "/admin/health", Scope: "admin"},
+}
+
 // handleAdmin routes all /api/v1/admin/* requests.
 // Server-side role === "admin" and CSRF validation are enforced by serveAPI
 // before dispatch reaches handleAdmin.
@@ -843,20 +855,35 @@ func parseApprovalDecisionRequest(fields map[string]json.RawMessage) (ApprovalDe
 		if err != nil {
 			return ApprovalDecisionRequest{}, fmt.Errorf("approved_models %v", err)
 		}
-		seen := make(map[string]struct{}, len(models))
-		for i, m := range models {
-			if m == "" || len(m) > 160 || strings.TrimSpace(m) != m || hasControlChars(m) {
-				return ApprovalDecisionRequest{}, fmt.Errorf("approved_models[%d] is invalid", i)
-			}
-			if _, dup := seen[m]; dup {
-				return ApprovalDecisionRequest{}, fmt.Errorf("duplicate model %q in approved_models", m)
-			}
-			seen[m] = struct{}{}
+		if err := ValidateModelList("approved_models", models, false); err != nil {
+			return ApprovalDecisionRequest{}, err
 		}
 		req.ApprovedModels = models
 	}
 
 	return req, nil
+}
+
+// ValidateModelList enforces canonical bounds, printable trimmed identifiers, and uniqueness
+// on router model allowlists across Control API handlers and concrete services.
+func ValidateModelList(field string, models []string, requireNonEmpty bool) error {
+	if requireNonEmpty && len(models) == 0 {
+		return fmt.Errorf("%s must contain at least 1 model", field)
+	}
+	if len(models) > 128 {
+		return fmt.Errorf("%s exceeds maximum 128 entries", field)
+	}
+	seen := make(map[string]struct{}, len(models))
+	for i, m := range models {
+		if m == "" || len(m) > 160 || strings.TrimSpace(m) != m || hasControlChars(m) {
+			return fmt.Errorf("%s[%d] is invalid", field, i)
+		}
+		if _, dup := seen[m]; dup {
+			return fmt.Errorf("duplicate model %q in %s", m, field)
+		}
+		seen[m] = struct{}{}
+	}
+	return nil
 }
 
 func parseSandboxActionRequest(fields map[string]json.RawMessage) (SandboxActionRequest, error) {

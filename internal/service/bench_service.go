@@ -112,8 +112,9 @@ type BenchServiceConfig struct {
 	DiskStat DiskStatFunc
 }
 
-// BenchService implements api.BenchService and api.AuditRecorder strictly over
-// bench-provisioner's scoped admin.sock NDJSON RPC (bench-api never opens control.db).
+// BenchService implements api.BenchService, api.CapabilitiesMutationService,
+// api.ScopedBenchService, and api.AuditRecorder strictly over bench-provisioner's
+// scoped admin.sock NDJSON RPC (bench-api never opens control.db).
 type BenchService struct {
 	client                AdminRPCClient
 	publicOrigin          string
@@ -134,8 +135,10 @@ type BenchService struct {
 }
 
 var (
-	_ api.BenchService  = (*BenchService)(nil)
-	_ api.AuditRecorder = (*BenchService)(nil)
+	_ api.BenchService                = (*BenchService)(nil)
+	_ api.CapabilitiesMutationService = (*BenchService)(nil)
+	_ api.ScopedBenchService          = (*BenchService)(nil)
+	_ api.AuditRecorder               = (*BenchService)(nil)
 )
 
 // NewBenchService constructs a validated admin.sock-backed BenchService.
@@ -255,6 +258,129 @@ func (s *BenchService) GetMyBench(ctx context.Context, caller api.Caller) (api.B
 		return api.BenchResponse{}, fmt.Errorf("%w: bench ownership mismatch", api.ErrForbidden)
 	}
 	return s.toBenchResponse(caller, resp.Bench), nil
+}
+
+// GetBenchByID resolves a specific bench_id strictly when caller is the owner
+// (or an authorized Track B collaborator; Track A operator benches are owner+admin only).
+func (s *BenchService) GetBenchByID(ctx context.Context, caller api.Caller, benchID string) (api.BenchResponse, error) {
+	if s == nil || s.client == nil {
+		return api.BenchResponse{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.BenchResponse{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	benchID = strings.TrimSpace(benchID)
+	if benchID == "" {
+		return s.GetMyBench(ctx, caller)
+	}
+	if !db.IsValidSandboxID(benchID) || strings.Contains(benchID, "..") {
+		return api.BenchResponse{}, fmt.Errorf("%w: invalid bench_id", api.ErrInvalidInput)
+	}
+
+	b, err := s.fetchAuthorizedBench(ctx, caller, benchID)
+	if err != nil {
+		return api.BenchResponse{}, err
+	}
+	return s.toBenchResponse(caller, b), nil
+}
+
+// SubscribeBenchEventsForBench streams provisioning/upgrade SSE events for an
+// authorized bench_id (owned or collaborated Track B bench).
+func (s *BenchService) SubscribeBenchEventsForBench(ctx context.Context, caller api.Caller, benchID, lastEventID string) (<-chan api.BenchEvent, error) {
+	if s == nil || s.client == nil {
+		return nil, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return nil, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	benchID = strings.TrimSpace(benchID)
+	if benchID == "" {
+		return s.SubscribeBenchEvents(ctx, caller, lastEventID)
+	}
+	if !db.IsValidSandboxID(benchID) || strings.Contains(benchID, "..") {
+		return nil, fmt.Errorf("%w: invalid bench_id", api.ErrInvalidInput)
+	}
+	if hasControlChars(lastEventID) || len(lastEventID) > 128 {
+		return nil, fmt.Errorf("%w: invalid Last-Event-ID", api.ErrInvalidInput)
+	}
+
+	b, err := s.fetchAuthorizedBench(ctx, caller, benchID)
+	if err != nil {
+		return nil, err
+	}
+
+	upstream, err := s.client.SubscribeEvents(ctx, b.OwnerPrincipal, strings.TrimSpace(lastEventID))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+
+	routeSID := effectiveSandboxID(b)
+	out := make(chan api.BenchEvent, 64)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-upstream:
+				if !ok {
+					return
+				}
+				if ev.Principal != "" && ev.Principal != b.OwnerPrincipal {
+					continue
+				}
+				if ev.SandboxID != "" && ev.SandboxID != b.SandboxID && ev.SandboxID != routeSID {
+					continue
+				}
+				mapped := api.BenchEvent{
+					ID:         ev.ID,
+					Event:      ev.Event,
+					SandboxID:  ev.SandboxID,
+					Stage:      ev.Stage,
+					Step:       ev.Step,
+					TotalSteps: ev.TotalSteps,
+					Message:    ev.Message,
+				}
+				select {
+				case out <- mapped:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (s *BenchService) fetchAuthorizedBench(ctx context.Context, caller api.Caller, benchID string) (*provisioner.AdminBenchRecord, error) {
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:    "get_bench",
+		Actor:     caller.Principal,
+		SandboxID: benchID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !resp.OK || resp.Bench == nil {
+		switch resp.Error {
+		case "not_found", "forbidden", "denied", "invalid_request":
+			return nil, fmt.Errorf("%w: not authorized for target bench", api.ErrForbidden)
+		default:
+			return nil, mapAdminRPCError(resp)
+		}
+	}
+
+	b := resp.Bench
+	if b.Track == provisioner.TrackOperator {
+		if b.OwnerPrincipal != caller.Principal || caller.Role != "admin" {
+			return nil, fmt.Errorf("%w: not authorized for target bench", api.ErrForbidden)
+		}
+		return b, nil
+	}
+	if b.OwnerPrincipal != caller.Principal && !containsString(b.Collaborators, caller.Principal) {
+		return nil, fmt.Errorf("%w: not authorized for target bench", api.ErrForbidden)
+	}
+	return b, nil
 }
 
 func (s *BenchService) ensureAndDescribeMyBench(ctx context.Context, caller api.Caller) (api.BenchResponse, error) {
@@ -592,27 +718,14 @@ func (s *BenchService) GetMyCapabilities(ctx context.Context, caller api.Caller)
 		if k.Owner != caller.Principal {
 			continue
 		}
-		status := "active"
-		if k.RevokedAt != nil {
-			status = "revoked"
-		}
-		models := cloneStrings(k.AllowedModels)
-		if models == nil {
-			models = []string{}
-		}
-		for _, m := range models {
-			if _, seen := modelSet[m]; !seen && status == "active" {
+		summary := toAPIRouterKeySummary(k)
+		for _, m := range summary.AllowedModels {
+			if _, seen := modelSet[m]; !seen && summary.Status == "active" {
 				modelSet[m] = struct{}{}
 				out.AvailableModels = append(out.AvailableModels, m)
 			}
 		}
-		out.RouterKeys = append(out.RouterKeys, api.RouterKeySummary{
-			KeyID:         k.KeyID,
-			Label:         k.Prefix,
-			AllowedModels: models,
-			Status:        status,
-			CreatedAt:     k.CreatedAt,
-		})
+		out.RouterKeys = append(out.RouterKeys, summary)
 	}
 
 	if len(out.AvailableModels) == 0 {
@@ -624,6 +737,251 @@ func (s *BenchService) GetMyCapabilities(ctx context.Context, caller api.Caller)
 		out.AvailableModels = []string{}
 	}
 	return out, nil
+}
+
+// CreateRouterKey durably creates a hashed router API key for caller.Principal over
+// admin.sock (control.db router_keys), returning non-secret metadata and the one-time
+// plaintext key.
+func (s *BenchService) CreateRouterKey(ctx context.Context, caller api.Caller, req api.CreateRouterKeyRequest) (api.CreateRouterKeyResponse, error) {
+	if s == nil || s.client == nil {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" || utf8.RuneCountInString(label) > 120 || hasControlChars(label) {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: invalid router key label", api.ErrInvalidInput)
+	}
+	if err := api.ValidateModelList("allowed_models", req.AllowedModels, true); err != nil {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: %v", api.ErrInvalidInput, err)
+	}
+
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:        "create_router_key",
+		Actor:         caller.Principal,
+		PrincipalID:   caller.Principal,
+		Label:         label,
+		AllowedModels: cloneStrings(req.AllowedModels),
+	})
+	if err != nil {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !resp.OK {
+		return api.CreateRouterKeyResponse{}, mapAdminRPCError(resp)
+	}
+	if resp.RouterKey == nil || resp.PlaintextKey == "" {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: provisioner returned incomplete router key response", api.ErrBackendUnavailable)
+	}
+	if resp.RouterKey.Owner != caller.Principal {
+		return api.CreateRouterKeyResponse{}, fmt.Errorf("%w: router key ownership mismatch", api.ErrForbidden)
+	}
+	return api.CreateRouterKeyResponse{
+		Key:          toAPIRouterKeySummary(*resp.RouterKey),
+		PlaintextKey: resp.PlaintextKey,
+	}, nil
+}
+
+// UpdateRouterKeyModels durably updates allowed_models for an active router key
+// owned by caller.Principal over admin.sock.
+func (s *BenchService) UpdateRouterKeyModels(ctx context.Context, caller api.Caller, keyID string, req api.UpdateRouterKeyModelsRequest) (api.RouterKeySummary, error) {
+	if s == nil || s.client == nil {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	keyID = strings.TrimSpace(keyID)
+	if keyID == "" || len(keyID) > 128 || hasControlChars(keyID) || strings.Contains(keyID, "/") {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: invalid key_id", api.ErrInvalidInput)
+	}
+	if err := api.ValidateModelList("allowed_models", req.AllowedModels, true); err != nil {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: %v", api.ErrInvalidInput, err)
+	}
+
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:        "update_router_key",
+		Actor:         caller.Principal,
+		PrincipalID:   caller.Principal,
+		KeyID:         keyID,
+		AllowedModels: cloneStrings(req.AllowedModels),
+	})
+	if err != nil {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !resp.OK {
+		return api.RouterKeySummary{}, mapAdminRPCError(resp)
+	}
+	if resp.RouterKey == nil {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: provisioner returned empty router key record", api.ErrBackendUnavailable)
+	}
+	if resp.RouterKey.Owner != caller.Principal {
+		return api.RouterKeySummary{}, fmt.Errorf("%w: router key ownership mismatch", api.ErrForbidden)
+	}
+	return toAPIRouterKeySummary(*resp.RouterKey), nil
+}
+
+// RevokeRouterKey durably revokes a router key owned by caller.Principal over admin.sock.
+func (s *BenchService) RevokeRouterKey(ctx context.Context, caller api.Caller, keyID string) (api.RevokeRouterKeyResponse, error) {
+	if s == nil || s.client == nil {
+		return api.RevokeRouterKeyResponse{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.RevokeRouterKeyResponse{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	keyID = strings.TrimSpace(keyID)
+	if keyID == "" || len(keyID) > 128 || hasControlChars(keyID) || strings.Contains(keyID, "/") {
+		return api.RevokeRouterKeyResponse{}, fmt.Errorf("%w: invalid key_id", api.ErrInvalidInput)
+	}
+
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:      "revoke_router_key",
+		Actor:       caller.Principal,
+		PrincipalID: caller.Principal,
+		KeyID:       keyID,
+	})
+	if err != nil {
+		return api.RevokeRouterKeyResponse{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !resp.OK {
+		return api.RevokeRouterKeyResponse{}, mapAdminRPCError(resp)
+	}
+	return api.RevokeRouterKeyResponse{
+		KeyID:  keyID,
+		Status: "revoked",
+	}, nil
+}
+
+// GetMyMemory returns caller.Principal's authoritative personal memory enrollment
+// from their bench record and their durable memory draft from control.db over admin.sock.
+func (s *BenchService) GetMyMemory(ctx context.Context, caller api.Caller) (api.MemoryProfileResponse, error) {
+	if s == nil || s.client == nil {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+
+	enrolled, bankID, err := s.lookupBenchMemoryEnrollment(ctx, caller)
+	if err != nil {
+		return api.MemoryProfileResponse{}, err
+	}
+
+	draftResp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:      "get_memory_draft",
+		Actor:       caller.Principal,
+		PrincipalID: caller.Principal,
+	})
+	if err != nil {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !draftResp.OK {
+		return api.MemoryProfileResponse{}, mapAdminRPCError(draftResp)
+	}
+
+	out := api.MemoryProfileResponse{
+		BankID:   bankID,
+		Enrolled: enrolled,
+	}
+	if draftResp.MemoryDraft != nil {
+		out.Content = draftResp.MemoryDraft.Content
+		if draftResp.MemoryDraft.UpdatedAt != nil {
+			ts := draftResp.MemoryDraft.UpdatedAt.UTC()
+			out.UpdatedAt = &ts
+		}
+	}
+	return out, nil
+}
+
+// UpdateMyMemory durably saves caller.Principal's personal memory draft over admin.sock.
+// Enrollment and bank_id are derived strictly from the caller's bench record; a client-supplied
+// bank_id can never self-enroll an unenrolled caller or override another bank_id.
+func (s *BenchService) UpdateMyMemory(ctx context.Context, caller api.Caller, req api.UpdateMemoryProfileRequest) (api.MemoryProfileResponse, error) {
+	if s == nil || s.client == nil {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: bench service not initialized", api.ErrBackendUnavailable)
+	}
+	if !db.IsValidPrincipalID(caller.Principal) {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: invalid caller principal", api.ErrForbidden)
+	}
+	reqBankID := strings.TrimSpace(req.BankID)
+	if reqBankID != "" && (len(reqBankID) > 128 || hasControlChars(reqBankID) || strings.ContainsAny(reqBankID, " \t/\\")) {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: invalid bank_id", api.ErrInvalidInput)
+	}
+	if len(req.Content) > 32*1024 || !utf8.ValidString(req.Content) || strings.IndexByte(req.Content, 0) >= 0 {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: invalid memory content", api.ErrInvalidInput)
+	}
+
+	enrolled, bankID, err := s.lookupBenchMemoryEnrollment(ctx, caller)
+	if err != nil {
+		return api.MemoryProfileResponse{}, err
+	}
+	if reqBankID != "" && (!enrolled || bankID == "" || reqBankID != bankID) {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: bank_id does not match enrolled personal memory bank", api.ErrInvalidInput)
+	}
+
+	resp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:      "upsert_memory_draft",
+		Actor:       caller.Principal,
+		PrincipalID: caller.Principal,
+		Content:     req.Content,
+	})
+	if err != nil {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if !resp.OK {
+		return api.MemoryProfileResponse{}, mapAdminRPCError(resp)
+	}
+	if resp.MemoryDraft == nil {
+		return api.MemoryProfileResponse{}, fmt.Errorf("%w: provisioner returned empty memory draft", api.ErrBackendUnavailable)
+	}
+
+	var updatedAt *time.Time
+	if resp.MemoryDraft.UpdatedAt != nil {
+		ts := resp.MemoryDraft.UpdatedAt.UTC()
+		updatedAt = &ts
+	}
+	return api.MemoryProfileResponse{
+		BankID:    bankID,
+		Enrolled:  enrolled,
+		Content:   resp.MemoryDraft.Content,
+		UpdatedAt: updatedAt,
+	}, nil
+}
+
+func (s *BenchService) lookupBenchMemoryEnrollment(ctx context.Context, caller api.Caller) (enrolled bool, bankID string, err error) {
+	benchResp, err := s.client.Call(ctx, provisioner.AdminRequest{
+		Action:      "get_bench",
+		Actor:       caller.Principal,
+		PrincipalID: caller.Principal,
+	})
+	if err != nil {
+		return false, "", fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
+	}
+	if benchResp.OK && benchResp.Bench != nil && benchResp.Bench.OwnerPrincipal == caller.Principal {
+		return benchResp.Bench.MemoryAttached, benchResp.Bench.MemoryBankID, nil
+	}
+	if !benchResp.OK && benchResp.Error != "not_found" {
+		return false, "", mapAdminRPCError(benchResp)
+	}
+	return false, "", nil
+}
+
+func toAPIRouterKeySummary(k provisioner.AdminRouterKeyRecord) api.RouterKeySummary {
+	status := "active"
+	if k.RevokedAt != nil {
+		status = "revoked"
+	}
+	models := cloneStrings(k.AllowedModels)
+	if models == nil {
+		models = []string{}
+	}
+	return api.RouterKeySummary{
+		KeyID:         k.KeyID,
+		Label:         k.Prefix,
+		AllowedModels: models,
+		Status:        status,
+		CreatedAt:     k.CreatedAt,
+	}
 }
 
 // AppendAuditEvent records a control-plane audit event over admin.sock so bench-api
@@ -702,7 +1060,7 @@ func (s *BenchService) toBenchResponse(caller api.Caller, b *provisioner.AdminBe
 		ProvisioningStage: b.ProvisioningStage,
 		OpenURL:           s.publicOrigin + "/",
 		Storage:           s.buildStorageMetrics(b),
-		Runtime:           s.buildRuntimeInfo(b.ImageCurrent, b.Track != provisioner.TrackOperator),
+		Runtime:           s.buildRuntimeInfo(b.ImageCurrent, b.Track != provisioner.TrackOperator && b.OwnerPrincipal == caller.Principal),
 		Capabilities: api.BenchCapabilities{
 			InferenceAttached: b.Phase == provisioner.PhaseRunning,
 			MemoryEnrolled:    b.MemoryAttached,
