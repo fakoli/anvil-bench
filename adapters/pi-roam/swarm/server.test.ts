@@ -9,6 +9,7 @@ import {
   CHORD_KIND_DESCRIPTORS,
   CHORD_KIND_POLICY,
   CHORD_KIND_ROLE,
+  CONTRACT_LIMITS,
   ContractValidationError,
   POLICY_CHORD_KIND,
   ROLE_CHORD_KIND,
@@ -167,6 +168,13 @@ describe("contract.ts — schema parity with contracts/swarm-board.v1.json", () 
     assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_ROLE], ROLE_CHORD_KIND);
     assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_BOARD], BOARD_CHORD_KIND);
     assert.equal(CHORD_KIND_DESCRIPTORS[CHORD_KIND_POLICY], POLICY_CHORD_KIND);
+
+    const boardPostProps = schema.$defs.BoardPost.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    assert.equal(boardPostProps.from.maxLength, 64);
+    assert.equal(CONTRACT_LIMITS.postFromMaxLen, 64);
   });
 
   it("validates valid instances of every contract definition", () => {
@@ -351,6 +359,15 @@ describe("contract.ts — schema parity with contracts/swarm-board.v1.json", () 
     // BoardPost bounds
     assert.equal(validateBoardPost(makePost({ seq: 0 })).ok, false);
     assert.equal(validateBoardPost(makePost({ at: -1 })).ok, false);
+    assert.equal(validateBoardPost(makePost({ from: "" })).ok, false);
+    assert.equal(
+      validateBoardPost(makePost({ from: "u".repeat(64) })).ok,
+      true,
+    );
+    assert.equal(
+      validateBoardPost(makePost({ from: "u".repeat(65) })).ok,
+      false,
+    );
     assert.equal(validateBoardPost(makePost({ body: "" })).ok, false);
     assert.equal(
       validateBoardPost(makePost({ body: "b".repeat(64001) })).ok,
@@ -1535,5 +1552,372 @@ describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and sn
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("T801: accepts 64-char BoardPost.from usernames and rejects 65-char senders", () => {
+    const store = new SwarmStore();
+    store.createBoard({ boardId: "b-from-64", goal: "64-char username parity" });
+
+    const maxUsername = `user-${"a".repeat(59)}`;
+    assert.equal(maxUsername.length, 64);
+    const posted = store.postMessage({
+      boardId: "b-from-64",
+      from: maxUsername,
+      body: "hello from 64-char username",
+    });
+    assert.equal(posted.from, maxUsername);
+    assert.equal(posted.seq, 1);
+
+    const tooLong = `user-${"a".repeat(60)}`;
+    assert.equal(tooLong.length, 65);
+    assert.throws(
+      () =>
+        store.postMessage({
+          boardId: "b-from-64",
+          from: tooLong,
+          body: "should fail closed",
+        }),
+      ContractValidationError,
+    );
+  });
+
+  it("T801: enforces idempotent hireMember via hiresByRequestId with payload conflict checks and snapshot persistence", () => {
+    let clock = 1700000000000;
+    const events: SwarmStoreEvent[] = [];
+    const store = new SwarmStore({
+      now: () => (clock += 1000),
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil"],
+        meteredProviders: [],
+        requireOptInForMetered: true,
+        maxWorkers: 1,
+        defaultOnLimit: "pause",
+      },
+    });
+    store.subscribe((ev) => events.push(ev));
+    store.putRole(makeRole({ roleId: "implementer" }));
+    store.putRole(makeRole({ roleId: "verifier", workspaceMode: "inherit" }));
+    store.createBoard({ boardId: "b-hire-idemp" });
+
+    // Invalid requestId fails closed.
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-hire-idemp",
+          name: "impl-1",
+          roleId: "implementer",
+          requestId: "",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_ID",
+    );
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-hire-idemp",
+          name: "impl-1",
+          roleId: "implementer",
+          requestId: "r".repeat(129),
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_ID",
+    );
+
+    // Failed hire (unknown role) must NOT poison requestId.
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-hire-idemp",
+          name: "impl-1",
+          roleId: "missing-role",
+          requestId: "hire-req-1",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "ROLE_NOT_FOUND",
+    );
+
+    const hired = store.hireMember({
+      boardId: "b-hire-idemp",
+      name: "impl-1",
+      roleId: "implementer",
+      conversation: "conv-impl-1",
+      workspaceMode: "branch",
+      budget: { maxTokens: 50000, onLimit: "pause" },
+      requestId: "hire-req-1",
+    });
+    assert.equal(hired.name, "impl-1");
+    assert.equal(store.listMembers("b-hire-idemp").length, 1);
+
+    // Exact retry succeeds idempotently even though maxWorkers=1 is full and clock advanced,
+    // without emitting a duplicate member.updated event.
+    const eventsBeforeRetry = events.length;
+    const retried = store.hireMember({
+      boardId: "b-hire-idemp",
+      name: "impl-1",
+      roleId: "implementer",
+      conversation: "conv-impl-1",
+      workspaceMode: "branch",
+      budget: { onLimit: "pause", maxTokens: 50000 },
+      requestId: "hire-req-1",
+    });
+    assert.deepEqual(retried, hired);
+    assert.equal(store.listMembers("b-hire-idemp").length, 1);
+    assert.equal(events.length, eventsBeforeRetry);
+
+    // Mismatched payloads reusing same requestId fail closed with REQUEST_ID_CONFLICT.
+    const conflictingPayloads = [
+      { name: "impl-2", roleId: "implementer", conversation: "conv-impl-1", workspaceMode: "branch" as const, budget: { maxTokens: 50000, onLimit: "pause" as const } },
+      { name: "impl-1", roleId: "verifier", conversation: "conv-impl-1", workspaceMode: "branch" as const, budget: { maxTokens: 50000, onLimit: "pause" as const } },
+      { name: "impl-1", roleId: "implementer", conversation: "conv-impl-1", workspaceMode: "share" as const, budget: { maxTokens: 50000, onLimit: "pause" as const } },
+      { name: "impl-1", roleId: "implementer", conversation: "conv-impl-1", workspaceMode: "branch" as const, budget: { maxTokens: 99999, onLimit: "pause" as const } },
+      { name: "impl-1", roleId: "implementer", conversation: "conv-other", workspaceMode: "branch" as const, budget: { maxTokens: 50000, onLimit: "pause" as const } },
+      { name: "impl-1", roleId: "implementer", conversation: "conv-impl-1", workspaceMode: "branch" as const, model: "anvil/llm.secondary", budget: { maxTokens: 50000, onLimit: "pause" as const } },
+    ];
+    for (const conflict of conflictingPayloads) {
+      assert.throws(
+        () =>
+          store.hireMember({
+            boardId: "b-hire-idemp",
+            ...conflict,
+            requestId: "hire-req-1",
+          }),
+        (err: unknown) =>
+          err instanceof SwarmStoreError && err.code === "REQUEST_ID_CONFLICT",
+      );
+    }
+
+    // Different requestId for an already-existing member name still fails with MEMBER_ALREADY_EXISTS.
+    assert.throws(
+      () =>
+        store.hireMember({
+          boardId: "b-hire-idemp",
+          name: "impl-1",
+          roleId: "implementer",
+          requestId: "hire-req-other",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "MEMBER_ALREADY_EXISTS",
+    );
+
+    // Snapshot round-trip preserves hiresByRequestId idempotency and conflict detection.
+    const snapshot = JSON.parse(JSON.stringify(store.exportSnapshot()));
+    const restored = SwarmStore.fromSnapshot(snapshot, {
+      now: () => (clock += 1000),
+    });
+    const retriedAfterRestore = restored.hireMember({
+      boardId: "b-hire-idemp",
+      name: "impl-1",
+      roleId: "implementer",
+      conversation: "conv-impl-1",
+      workspaceMode: "branch",
+      budget: { maxTokens: 50000, onLimit: "pause" },
+      requestId: "hire-req-1",
+    });
+    assert.deepEqual(retriedAfterRestore, hired);
+    assert.throws(
+      () =>
+        restored.hireMember({
+          boardId: "b-hire-idemp",
+          name: "impl-2",
+          roleId: "implementer",
+          requestId: "hire-req-1",
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "REQUEST_ID_CONFLICT",
+    );
+
+    // Corrupted snapshot hiresByRequestId referencing unknown member fails closed.
+    assert.throws(
+      () =>
+        SwarmStore.fromSnapshot({
+          ...snapshot,
+          hiresByRequestId: {
+            "b-hire-idemp": {
+              "bad-req": { memberName: "ghost", payloadKey: "{}" },
+            },
+          },
+        }),
+      (err: unknown) =>
+        err instanceof SwarmStoreError && err.code === "INVALID_SNAPSHOT",
+    );
+  });
+
+  it("T801: provides O(M) getBoardSummary/listBoardSummaries and binary-searched getPosts without full post clones", () => {
+    let clock = 1700000000000;
+    const store = new SwarmStore({ now: () => (clock += 1000) });
+    store.putRole(makeRole({ roleId: "implementer" }));
+    store.createBoard({
+      boardId: "b-summary-empty",
+      goal: "Empty board",
+      stateLink: makeStateLink(),
+    });
+
+    assert.equal(store.getBoardSummary("missing-board"), undefined);
+
+    const emptySummary = store.getBoardSummary("b-summary-empty");
+    assert.ok(emptySummary !== undefined);
+    assert.equal(emptySummary.boardId, "b-summary-empty");
+    assert.equal(emptySummary.goal, "Empty board");
+    assert.equal(emptySummary.status, "active");
+    assert.equal(emptySummary.postCount, 0);
+    assert.equal(emptySummary.lastSeq, 0);
+    assert.equal(emptySummary.lastPostAt, null);
+    assert.equal(emptySummary.lastPost, null);
+    assert.equal(emptySummary.stateLink?.prdId, "PRD-bench-state-and-swarm");
+
+    store.createBoard({ boardId: "b-summary-full", goal: "Large board" });
+    store.hireMember({
+      boardId: "b-summary-full",
+      name: "impl-1",
+      roleId: "implementer",
+    });
+    for (let i = 1; i <= 50; i += 1) {
+      store.postMessage({
+        boardId: "b-summary-full",
+        from: "operator",
+        body: `post number ${i}`,
+      });
+    }
+
+    const summary = store.getBoardSummary("b-summary-full");
+    assert.ok(summary !== undefined);
+    assert.equal(summary.postCount, 50);
+    assert.equal(summary.lastSeq, 50);
+    assert.equal(summary.lastPost?.seq, 50);
+    assert.equal(summary.lastPostAt, summary.lastPost?.at);
+    assert.equal(summary.members.length, 1);
+
+    // Returned summary is defensively cloned.
+    summary.members[0].tokensUsed = 999999;
+    assert.equal(store.getMember("b-summary-full", "impl-1")?.tokensUsed, 0);
+
+    // listBoardSummaries returns sorted summaries.
+    assert.deepEqual(
+      store.listBoardSummaries().map((s) => s.boardId),
+      ["b-summary-empty", "b-summary-full"],
+    );
+
+    // Binary-searched getPosts edge cases.
+    assert.deepEqual(
+      store.getPosts("b-summary-full", { sinceSeq: 48 }).map((p) => p.seq),
+      [49, 50],
+    );
+    assert.deepEqual(
+      store.getPosts("b-summary-full", { sinceSeq: 45, limit: 2 }).map((p) => p.seq),
+      [46, 47],
+    );
+    assert.deepEqual(
+      store.getPosts("b-summary-full", { sinceSeq: 50 }),
+      [],
+    );
+    assert.deepEqual(
+      store.getPosts("b-summary-full", { sinceSeq: Number.NaN }),
+      [],
+    );
+  });
+
+  it("T801: clears per-member budget alert latches when !limitReached so re-lowering maxTokens emits a fresh budget alert", () => {
+    let clock = 1700000000000;
+    const store = new SwarmStore({ now: () => (clock += 1000) });
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        budget: {
+          allowedProviders: ["anvil"],
+          maxTokens: 200000,
+          onLimit: "pause",
+        },
+      }),
+    );
+    store.createBoard({ boardId: "b-latch-reset", goal: "Latch reset test" });
+    store.hireMember({
+      boardId: "b-latch-reset",
+      name: "impl-1",
+      roleId: "implementer",
+    });
+    store.hireMember({
+      boardId: "b-latch-reset",
+      name: "impl-2",
+      roleId: "implementer",
+    });
+
+    // Both impl-1 and impl-2 reach 200000 and emit their initial budget alerts.
+    const hit1 = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-1",
+      deltaTokens: 250000,
+    });
+    assert.ok(hit1.alertPost !== null);
+    assert.equal(hit1.alertPost.kind, "budget");
+
+    const hit2 = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-2",
+      deltaTokens: 250000,
+    });
+    assert.ok(hit2.alertPost !== null);
+
+    // Raise impl-1 maxTokens from 200000 -> 400000 (!limitReached clears impl-1 latch only).
+    store.updateMemberBudget({
+      boardId: "b-latch-reset",
+      memberName: "impl-1",
+      budget: { maxTokens: 400000 },
+    });
+    store.resumeMember({ boardId: "b-latch-reset", memberName: "impl-1" });
+
+    // impl-2's latch must remain intact (no duplicate alert for impl-2).
+    const impl2Repeat = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-2",
+      deltaTokens: 1000,
+    });
+    assert.equal(impl2Repeat.alertPost, null);
+
+    // Lower impl-1 maxTokens back to 200000 while tokensUsed (250000) >= 200000 -> MUST emit fresh alert!
+    const postsBeforeLower = store.getPosts("b-latch-reset").length;
+    const relowered = store.updateMemberBudget({
+      boardId: "b-latch-reset",
+      memberName: "impl-1",
+      budget: { maxTokens: 200000 },
+    });
+    assert.equal(relowered.paused, true);
+    const postsAfterLower = store.getPosts("b-latch-reset");
+    assert.equal(postsAfterLower.length, postsBeforeLower + 1);
+    assert.equal(postsAfterLower.at(-1)?.kind, "budget");
+    assert.ok(postsAfterLower.at(-1)?.body.includes("@impl-1"));
+
+    // Once re-latched at 200000, further usage does not emit another duplicate alert.
+    const afterRelatch = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-1",
+      deltaTokens: 500,
+    });
+    assert.equal(afterRelatch.alertPost, null);
+
+    // Also verify policy.defaultMaxTokens raise -> lower clears latch for inheriting member (maxTokens: 0).
+    store.hireMember({
+      boardId: "b-latch-reset",
+      name: "impl-3",
+      roleId: "implementer",
+      budget: { maxTokens: 0, onLimit: "fallback-local" },
+    });
+    const hit3 = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-3",
+      deltaTokens: 210000,
+    });
+    assert.ok(hit3.alertPost !== null);
+    assert.equal(hit3.actionApplied, "fallback-local");
+
+    store.updatePolicy({ defaultMaxTokens: 400000 });
+    store.updatePolicy({ defaultMaxTokens: 200000 });
+    const freshAfterPolicy = store.recordUsage({
+      boardId: "b-latch-reset",
+      memberName: "impl-3",
+      deltaTokens: 100,
+    });
+    assert.ok(freshAfterPolicy.alertPost !== null);
+    assert.equal(freshAfterPolicy.alertPost.kind, "budget");
   });
 });

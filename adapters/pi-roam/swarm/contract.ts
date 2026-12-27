@@ -87,7 +87,7 @@ export const CONTRACT_LIMITS = Object.freeze({
   worktreePathMaxLen: 512,
   postSeqMin: 1,
   postFromMinLen: 1,
-  postFromMaxLen: 48,
+  postFromMaxLen: 64,
   postBodyMinLen: 1,
   postBodyMaxLen: 64000,
   mentionMinLen: 1,

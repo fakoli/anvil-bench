@@ -16,8 +16,20 @@
  * no TypeScript enums or parameter properties).
  */
 
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { basename, join } from "node:path";
 
 import { assertBoardPost, assertSwarmBoard } from "./contract.ts";
 import type { BoardPost, SwarmBoard, SwarmMember } from "./contract.ts";
@@ -28,7 +40,8 @@ export const REDACTED_VALUE = "[REDACTED]";
 export type ReplayErrorCode =
   | "BOARD_NOT_FOUND"
   | "DUPLICATE_SEQ"
-  | "INVALID_JSONL";
+  | "INVALID_JSONL"
+  | "UNSAFE_PATH";
 
 export class ReplayError extends Error {
   readonly code: ReplayErrorCode;
@@ -77,8 +90,10 @@ const CREDENTIAL_KEY_NAMES = new Set<string>([
   "cookie",
   "credential",
   "credentials",
+  "csrf1",
   "csrftoken",
   "hmacsecret",
+  "hrt1",
   "idtoken",
   "passwd",
   "password",
@@ -90,6 +105,8 @@ const CREDENTIAL_KEY_NAMES = new Set<string>([
   "setcookie",
   "signingkey",
   "token",
+  "xanvilconnectidentity",
+  "xanvilcsrftoken",
   "xapikey",
 ]);
 
@@ -109,20 +126,37 @@ function compareCodePoints(a: string, b: string): number {
 const PEM_PRIVATE_KEY_PATTERN =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
-const BEARER_TOKEN_PATTERN =
-  /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+// HTTP(S)/Git/FTP URL userinfo (e.g. `https://user:pass@host`, `https://token@host`,
+// `git://user:pass@host`) strictly bounded inside the URL authority.
+const HTTP_GIT_URL_USERINFO_PATTERN =
+  /\b((?:https?|git|ftps?):\/\/)([^\s/?#"'<>),;}\]]+)(@[A-Za-z0-9._:\[\]-]+)/gi;
 
+// Any other RFC 3986 `scheme://user:pass@host` URL carrying an explicit password.
+const GENERIC_URL_PASSWORD_USERINFO_PATTERN =
+  /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#"'<>),;}\]:]+:[^\s/?#"'<>),;}\]]+)(@[A-Za-z0-9._:\[\]-]+)/gi;
+
+const BEARER_TOKEN_PATTERN =
+  /\b((?:Bearer|Basic)\s+)(?=[A-Za-z0-9._~+/=-]{8,})[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*/gi;
+
+// Anvil signed tokens (`acai1.`, `ari1.`, `hrt1.`, `csrf1.`) including padded base64 (`=`, `==`).
+const ANVIL_SIGNED_TOKEN_PATTERN =
+  /\b(?:acai1|ari1|hrt1|csrf1)\.[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*/gi;
+
+// Standard third-party provider keys and standalone JWTs (including base64 padding).
 const PROVIDER_SECRET_KEY_PATTERN =
-  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?:acai1|ari1)\.[A-Za-z0-9._~+/=-]{8,})\b/g;
+  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b|\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_+/=-]{6,}/g;
 
 // Embedded JSON key/value credential fields inside text bodies, e.g.:
 // `"api_key": "value"`, `"authorization": "Bearer ..."`, `"password": "a\"b"`, `"acai1": "..."`
 const EMBEDDED_JSON_CREDENTIAL_PATTERN =
-  /("(?:acai1|ari1|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|credentials?|token|x-api-key)"\s*:\s*")((?:\\.|[^"\\\r\n])*)(")/gi;
+  /("(?:acai1|ari1|hrt1|csrf1|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|secret|password|passwd|authorization|cookie|set-cookie|credentials?|token|x-api-key|x-anvil-csrf-token|x-anvil-connect-identity)"\s*:\s*")((?:\\.|[^"\\\r\n])*)(")/gi;
 
 // Inline header or env/query assignments: `api_key=abc123`, `X-API-Key: xyz`, `password=hunter2`
 const INLINE_CREDENTIAL_ASSIGNMENT_PATTERN =
-  /\b(api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|password|passwd|x-api-key|acai1|ari1|secret|token)(\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi;
+  /\b(api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|password|passwd|x-api-key|x-anvil-csrf-token|x-anvil-connect-identity|acai1|ari1|hrt1|csrf1|secret|token)(\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi;
+
+const BENIGN_PARSER_TOKEN_PREFIX = /\bunexpected\s+$/i;
+const PUNCTUATION_ONLY_VALUE = /^[{}[\]()<>,.;:!?\s]+$/;
 
 interface ScrubCounter {
   count: number;
@@ -141,6 +175,28 @@ function scrubTextWithCounter(text: string, counter: ScrubCounter): string {
   });
 
   out = out.replace(
+    HTTP_GIT_URL_USERINFO_PATTERN,
+    (_match, scheme: string, userinfo: string, hostPart: string) => {
+      if (userinfo === REDACTED_VALUE) {
+        return `${scheme}${userinfo}${hostPart}`;
+      }
+      counter.count += 1;
+      return `${scheme}${REDACTED_VALUE}${hostPart}`;
+    },
+  );
+
+  out = out.replace(
+    GENERIC_URL_PASSWORD_USERINFO_PATTERN,
+    (_match, scheme: string, userinfo: string, hostPart: string) => {
+      if (userinfo === REDACTED_VALUE) {
+        return `${scheme}${userinfo}${hostPart}`;
+      }
+      counter.count += 1;
+      return `${scheme}${REDACTED_VALUE}${hostPart}`;
+    },
+  );
+
+  out = out.replace(
     EMBEDDED_JSON_CREDENTIAL_PATTERN,
     (_match, prefix: string, value: string, suffix: string) => {
       if (value === REDACTED_VALUE) {
@@ -156,6 +212,11 @@ function scrubTextWithCounter(text: string, counter: ScrubCounter): string {
     return `${prefix}${REDACTED_VALUE}`;
   });
 
+  out = out.replace(ANVIL_SIGNED_TOKEN_PATTERN, () => {
+    counter.count += 1;
+    return REDACTED_VALUE;
+  });
+
   out = out.replace(PROVIDER_SECRET_KEY_PATTERN, () => {
     counter.count += 1;
     return REDACTED_VALUE;
@@ -163,10 +224,27 @@ function scrubTextWithCounter(text: string, counter: ScrubCounter): string {
 
   out = out.replace(
     INLINE_CREDENTIAL_ASSIGNMENT_PATTERN,
-    (_match, key: string, sep: string, rawVal: string) => {
+    (
+      match,
+      key: string,
+      sep: string,
+      rawVal: string,
+      offset: number,
+      source: string,
+    ) => {
       const stripped = rawVal.replace(/^["']|["']$/g, "");
       if (stripped === REDACTED_VALUE) {
         return `${key}${sep}${rawVal}`;
+      }
+      if (key.toLowerCase() === "token") {
+        const before = source.slice(Math.max(0, offset - 20), offset);
+        if (
+          BENIGN_PARSER_TOKEN_PREFIX.test(before) ||
+          stripped.length === 0 ||
+          PUNCTUATION_ONLY_VALUE.test(stripped)
+        ) {
+          return match;
+        }
       }
       // Preserve quoted style if originally quoted.
       counter.count += 1;
@@ -358,27 +436,157 @@ export function exportBoardReplayFromStore(
   return exportBoardReplay(board, options);
 }
 
+function stripTrailingSlashes(pathValue: string): string {
+  if (pathValue.length <= 1) {
+    return pathValue;
+  }
+  let end = pathValue.length;
+  while (end > 1 && (pathValue[end - 1] === "/" || pathValue[end - 1] === "\\")) {
+    end -= 1;
+  }
+  return pathValue.slice(0, end);
+}
+
+function tryLstat(pathValue: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(pathValue);
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      (err as { code?: unknown }).code === "ENOENT"
+    ) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function assertSafeTargetFile(targetPath: string): void {
+  const st = tryLstat(targetPath);
+  if (st === null) {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    throw new ReplayError(
+      "UNSAFE_PATH",
+      `Refusing to overwrite symlinked replay file "${targetPath}"`,
+    );
+  }
+  if (!st.isFile()) {
+    throw new ReplayError(
+      "UNSAFE_PATH",
+      `Refusing to overwrite non-regular replay target "${targetPath}"`,
+    );
+  }
+}
+
+function atomicWritePrivateFile(
+  dirPath: string,
+  targetPath: string,
+  content: string,
+): void {
+  assertSafeTargetFile(targetPath);
+
+  const tmpName = `.${basename(targetPath)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const tmpPath = join(dirPath, tmpName);
+  const openFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (fsConstants.O_NOFOLLOW ?? 0);
+
+  let fd: number | null = null;
+  let renamed = false;
+  try {
+    fd = openSync(tmpPath, openFlags, 0o600);
+    fchmodSync(fd, 0o600);
+
+    const buf = Buffer.from(content, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      const written = writeSync(fd, buf, offset, buf.length - offset);
+      if (written <= 0) {
+        throw new Error(`Short write while writing replay temp file "${tmpPath}"`);
+      }
+      offset += written;
+    }
+
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+
+    assertSafeTargetFile(targetPath);
+    renameSync(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close on error path.
+      }
+    }
+    if (!renamed) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup of temp file on failure.
+      }
+    }
+  }
+}
+
 /**
- * Writes `board.jsonl` and `members.json` to `dirPath` with restrictive `0600`
- * file permissions.
+ * Writes `board.jsonl` and `members.json` to `dirPath` using symlink-safe
+ * atomic `0600` temp files (`O_CREAT|O_EXCL|O_NOFOLLOW` + `fsyncSync` +
+ * `renameSync`). Fails closed if `dirPath`, `board.jsonl`, or `members.json`
+ * is a symlink or non-expected filesystem entry.
  */
 export function writeBoardReplay(
   dirPath: string,
   bundle: BoardReplayBundle,
 ): WriteBoardReplayResult {
-  mkdirSync(dirPath, { recursive: true });
-  const boardJsonlPath = join(dirPath, "board.jsonl");
-  const membersJsonPath = join(dirPath, "members.json");
-  writeFileSync(boardJsonlPath, bundle.boardJsonl, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  chmodSync(boardJsonlPath, 0o600);
-  writeFileSync(membersJsonPath, bundle.membersJson, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  chmodSync(membersJsonPath, 0o600);
+  if (typeof dirPath !== "string" || dirPath.trim().length === 0) {
+    throw new ReplayError("UNSAFE_PATH", "Replay directory path must be non-empty");
+  }
+  const normalizedDir = stripTrailingSlashes(dirPath);
+  const preStat = tryLstat(normalizedDir);
+  if (preStat !== null) {
+    if (preStat.isSymbolicLink()) {
+      throw new ReplayError(
+        "UNSAFE_PATH",
+        `Refusing to write replay bundle into symlinked directory "${normalizedDir}"`,
+      );
+    }
+    if (!preStat.isDirectory()) {
+      throw new ReplayError(
+        "UNSAFE_PATH",
+        `Replay destination "${normalizedDir}" exists and is not a directory`,
+      );
+    }
+  } else {
+    mkdirSync(normalizedDir, { recursive: true, mode: 0o700 });
+    const postStat = tryLstat(normalizedDir);
+    if (postStat === null || postStat.isSymbolicLink() || !postStat.isDirectory()) {
+      throw new ReplayError(
+        "UNSAFE_PATH",
+        `Replay destination "${normalizedDir}" is not a real directory`,
+      );
+    }
+  }
+
+  const boardJsonlPath = join(normalizedDir, "board.jsonl");
+  const membersJsonPath = join(normalizedDir, "members.json");
+
+  // Validate both targets before writing either file so a symlink on one fails closed cleanly.
+  assertSafeTargetFile(boardJsonlPath);
+  assertSafeTargetFile(membersJsonPath);
+
+  atomicWritePrivateFile(normalizedDir, boardJsonlPath, bundle.boardJsonl);
+  atomicWritePrivateFile(normalizedDir, membersJsonPath, bundle.membersJson);
+
   return { boardJsonlPath, membersJsonPath };
 }
 

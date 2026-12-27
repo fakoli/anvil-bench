@@ -113,7 +113,7 @@
       "properties": {
         "seq": { "type": "integer", "minimum": 1 },
         "at": { "type": "integer", "minimum": 0 },
-        "from": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "from": { "type": "string", "minLength": 1, "maxLength": 64 },
         "kind": { "$ref": "#/$defs/BoardPostKind" },
         "body": { "type": "string", "minLength": 1, "maxLength": 64000 },
         "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 32 } },

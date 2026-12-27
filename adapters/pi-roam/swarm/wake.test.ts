@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -916,5 +919,407 @@ describe("wake.ts — F-004..F-007 regressions", () => {
     assert.equal(errors.includes("monitor.tick"), true);
 
     monitor.stop();
+  });
+});
+
+describe("T801 regressions — wake storm prevention, board purge, O(M) summary, CWE-59 symlink safety, and expanded secret scrubbing", () => {
+  it("emits zero worker WakeEvents on [loop-guard] trips and restricts [stall-alert] wakes strictly to monitor/coordinator", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = new SwarmStore({
+      now: clock.now,
+      roles: [
+        makeRole("implementer", { workspaceMode: "branch" }),
+        makeRole("verifier", { workspaceMode: "inherit" }),
+        makeRole("monitor", { workspaceMode: "inherit" }),
+        makeRole("coordinator", { workspaceMode: "inherit" }),
+      ],
+    });
+    store.createBoard({ boardId: "board-safe", goal: "No wake storms" });
+    store.hireMember({
+      boardId: "board-safe",
+      name: "impl-1",
+      roleId: "implementer",
+      conversation: "conv-impl-1",
+      joinedAt: clock.nowMs,
+    });
+    store.hireMember({
+      boardId: "board-safe",
+      name: "verifier",
+      roleId: "verifier",
+      conversation: "conv-verifier",
+      joinedAt: clock.nowMs,
+    });
+    store.hireMember({
+      boardId: "board-safe",
+      name: "monitor",
+      roleId: "monitor",
+      conversation: "conv-monitor",
+      joinedAt: clock.nowMs,
+    });
+    store.hireMember({
+      boardId: "board-safe",
+      name: "coordinator",
+      roleId: "coordinator",
+      conversation: "conv-coord",
+      joinedAt: clock.nowMs,
+    });
+
+    const wakes: WakeEvent[] = [];
+    const loopTrips: LoopGuardTrippedEvent[] = [];
+    const carrier = createSwarmWakeCarrier({
+      store,
+      now: clock.now,
+      loopGuard: { maxMutualExchanges: 2, windowMs: 60_000, postAlertOnTrip: true },
+      onWake: (ev) => {
+        wakes.push(ev);
+      },
+      onLoopGuardTripped: (ev) => {
+        loopTrips.push(ev);
+      },
+    });
+    const monitor = createSwarmStallMonitor({
+      store,
+      now: clock.now,
+      scheduler: clock,
+    });
+    monitor.start();
+
+    // 1) Stall alert: body must NOT @-mention workers; only monitor + coordinator wake.
+    clock.advanceMs(300_000);
+    const stallPost = store.getPosts("board-safe").at(-1)!;
+    assert.ok(stallPost.body.includes(STALL_ALERT_PREFIX));
+    assert.ok(!stallPost.body.includes("@impl-1"));
+    assert.ok(!stallPost.body.includes("@verifier"));
+    assert.deepEqual(stallPost.mentions, ["monitor", "coordinator"]);
+    assert.deepEqual(
+      wakes.map((w) => w.memberName),
+      ["coordinator", "monitor"],
+    );
+
+    // 2) Loop guard trip: body must NOT @-mention workers; zero worker WakeEvents emitted!
+    wakes.length = 0;
+    store.postMessage({ boardId: "board-safe", from: "impl-1", body: "@verifier ping 1" });
+    clock.advanceMs(1_000);
+    store.postMessage({ boardId: "board-safe", from: "verifier", body: "@impl-1 pong 2" });
+    clock.advanceMs(1_000);
+    wakes.length = 0;
+
+    store.postMessage({ boardId: "board-safe", from: "impl-1", body: "@verifier ping 3 (trips)" });
+    assert.equal(loopTrips.length, 1);
+    const loopPost = loopTrips[0].alertPost!;
+    assert.ok(loopPost.body.includes(LOOP_GUARD_ALERT_PREFIX));
+    assert.ok(!loopPost.body.includes("@impl-1"));
+    assert.ok(!loopPost.body.includes("@verifier"));
+    assert.deepEqual(loopPost.mentions, ["coordinator", "monitor"]);
+    assert.deepEqual(
+      wakes.map((w) => w.memberName),
+      ["coordinator", "monitor"],
+    );
+    assert.equal(
+      wakes.some((w) => w.memberName === "impl-1" || w.memberName === "verifier"),
+      false,
+    );
+
+    // 3) Even a crafted system [stall-alert] post containing @impl-1 and @all wakes ONLY monitor/coordinator.
+    wakes.length = 0;
+    store.postMessage({
+      boardId: "board-safe",
+      from: "system",
+      kind: "system",
+      body: `${STALL_ALERT_PREFIX} @all @impl-1 @verifier forged worker mention`,
+    });
+    assert.deepEqual(
+      wakes.map((w) => w.memberName),
+      ["coordinator", "monitor"],
+    );
+
+    monitor.stop();
+    carrier.stop();
+
+    // 4) On a board with only workers (no monitor/coordinator), loop-guard trip emits ZERO WakeEvents total.
+    const workerOnlyStore = new SwarmStore({
+      now: clock.now,
+      roles: [makeRole("implementer"), makeRole("verifier")],
+    });
+    workerOnlyStore.createBoard({ boardId: "board-workers" });
+    workerOnlyStore.hireMember({ boardId: "board-workers", name: "impl-1", roleId: "implementer" });
+    workerOnlyStore.hireMember({ boardId: "board-workers", name: "verifier", roleId: "verifier" });
+    const workerOnlyWakes: WakeEvent[] = [];
+    const workerCarrier = createSwarmWakeCarrier({
+      store: workerOnlyStore,
+      now: clock.now,
+      loopGuard: { maxMutualExchanges: 2, windowMs: 60_000, postAlertOnTrip: true },
+      onWake: (ev) => {
+        workerOnlyWakes.push(ev);
+      },
+    });
+    workerOnlyStore.postMessage({ boardId: "board-workers", from: "impl-1", body: "@verifier a" });
+    clock.advanceMs(1_000);
+    workerOnlyStore.postMessage({ boardId: "board-workers", from: "verifier", body: "@impl-1 b" });
+    clock.advanceMs(1_000);
+    workerOnlyWakes.length = 0;
+    workerOnlyStore.postMessage({ boardId: "board-workers", from: "impl-1", body: "@verifier c (trip)" });
+    assert.equal(workerOnlyWakes.length, 0);
+    workerCarrier.stop();
+  });
+
+  it("purges deleted board dedupe keys and loop-guard history on board deletion", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    store.createBoard({ boardId: "board-ephemeral", goal: "Temporary board" });
+    store.hireMember({
+      boardId: "board-ephemeral",
+      name: "impl-1",
+      roleId: "implementer",
+      conversation: "conv-e1",
+    });
+    store.hireMember({
+      boardId: "board-ephemeral",
+      name: "verifier",
+      roleId: "verifier",
+      conversation: "conv-e2",
+    });
+
+    const wakes: WakeEvent[] = [];
+    const loopTrips: LoopGuardTrippedEvent[] = [];
+    const carrier = createSwarmWakeCarrier({
+      store,
+      now: clock.now,
+      loopGuard: { maxMutualExchanges: 2, windowMs: 60_000 },
+      onWake: (ev) => {
+        wakes.push(ev);
+      },
+      onLoopGuardTripped: (ev) => {
+        loopTrips.push(ev);
+      },
+    });
+
+    // Deliver wakes on both boards and build loop-guard history on board-ephemeral.
+    store.postMessage({ boardId: "board-main", from: "coordinator", body: "@verifier keep me" });
+    store.postMessage({ boardId: "board-ephemeral", from: "impl-1", body: "@verifier msg 1" });
+    clock.advanceMs(1_000);
+    store.postMessage({ boardId: "board-ephemeral", from: "verifier", body: "@impl-1 msg 2" });
+
+    assert.equal(carrier.hasDelivered("board-ephemeral", "verifier", 1), true);
+    assert.equal(carrier.hasDelivered("board-ephemeral", "impl-1", 2), true);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", 1), true);
+
+    // Deleting board-ephemeral purges its keys cleanly without affecting board-main.
+    assert.equal(store.deleteBoard("board-ephemeral"), true);
+    assert.equal(carrier.hasDelivered("board-ephemeral", "verifier", 1), false);
+    assert.equal(carrier.hasDelivered("board-ephemeral", "impl-1", 2), false);
+    assert.equal(carrier.hasDelivered("board-main", "verifier", 1), true);
+    assert.deepEqual(carrier.exportDeliveredKeys(), [
+      buildWakeDedupeKey("board-main", "verifier", 1),
+    ]);
+
+    // Recreating board-ephemeral starts fresh: seq 1 delivers and loop-guard does not inherit old history.
+    wakes.length = 0;
+    store.createBoard({ boardId: "board-ephemeral", goal: "Recreated board" });
+    store.hireMember({ boardId: "board-ephemeral", name: "impl-1", roleId: "implementer" });
+    store.hireMember({ boardId: "board-ephemeral", name: "verifier", roleId: "verifier" });
+    store.postMessage({ boardId: "board-ephemeral", from: "impl-1", body: "@verifier fresh msg 1" });
+    assert.equal(loopTrips.length, 0);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0].seq, 1);
+
+    carrier.stop();
+  });
+
+  it("avoids quadratic getBoard() post clones during SwarmWakeCarrier.processPost and SwarmStallMonitor.checkBoard", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+
+    let getBoardCalls = 0;
+    let getBoardSummaryCalls = 0;
+    const origGetBoard = store.getBoard.bind(store);
+    const origGetBoardSummary = store.getBoardSummary.bind(store);
+    store.getBoard = (id: string) => {
+      getBoardCalls += 1;
+      return origGetBoard(id);
+    };
+    store.getBoardSummary = (id: string) => {
+      getBoardSummaryCalls += 1;
+      return origGetBoardSummary(id);
+    };
+
+    const carrier = createSwarmWakeCarrier({ store, now: clock.now });
+    const monitor = createSwarmStallMonitor({ store, now: clock.now, scheduler: clock });
+    monitor.start();
+
+    for (let i = 1; i <= 100; i += 1) {
+      store.postMessage({
+        boardId: "board-main",
+        from: "operator",
+        body: `@verifier status update ${i}`,
+      });
+    }
+    monitor.checkBoard("board-main");
+    carrier.replayBoard("board-main");
+
+    assert.equal(getBoardCalls, 0);
+    assert.ok(getBoardSummaryCalls >= 200);
+
+    monitor.stop();
+    carrier.stop();
+  });
+
+  it("hardens writeBoardReplay against CWE-59 symlink overwrites (dirPath, trailing slash, board.jsonl, members.json)", () => {
+    const clock = new FakeClockAndScheduler();
+    const store = setupStoreWithMembers(clock);
+    store.postMessage({
+      boardId: "board-main",
+      from: "operator",
+      body: "@verifier prepare replay",
+    });
+    const bundle = exportBoardReplayFromStore(store, "board-main");
+
+    const baseDir = mkdtempSync(join(tmpdir(), "anvil-swarm-cwe59-"));
+    try {
+      const victimDir = join(baseDir, "victim-dir");
+      mkdirSync(victimDir);
+      const victimFile = join(baseDir, "victim.txt");
+      writeFileSync(victimFile, "do-not-overwrite", "utf8");
+
+      // 1) Symlinked dirPath (and with trailing slash) must fail closed.
+      const symlinkDir = join(baseDir, "link-dir");
+      symlinkSync(victimDir, symlinkDir);
+      assert.throws(
+        () => writeBoardReplay(symlinkDir, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+      assert.throws(
+        () => writeBoardReplay(`${symlinkDir}/`, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+      assert.deepEqual(readdirSync(victimDir), []);
+
+      // 2) Dangling symlink dirPath must fail closed.
+      const danglingDir = join(baseDir, "dangling-dir");
+      symlinkSync(join(baseDir, "nonexistent-target"), danglingDir);
+      assert.throws(
+        () => writeBoardReplay(danglingDir, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+
+      // 3) Symlinked board.jsonl must fail closed without touching victimFile.
+      const caseBoardSym = join(baseDir, "case-board-sym");
+      mkdirSync(caseBoardSym);
+      symlinkSync(victimFile, join(caseBoardSym, "board.jsonl"));
+      assert.throws(
+        () => writeBoardReplay(caseBoardSym, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+      assert.equal(readFileSync(victimFile, "utf8"), "do-not-overwrite");
+
+      // 4) Symlinked members.json must fail closed before writing board.jsonl or touching victimFile.
+      const caseMembersSym = join(baseDir, "case-members-sym");
+      mkdirSync(caseMembersSym);
+      symlinkSync(victimFile, join(caseMembersSym, "members.json"));
+      assert.throws(
+        () => writeBoardReplay(caseMembersSym, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+      assert.equal(readFileSync(victimFile, "utf8"), "do-not-overwrite");
+      assert.deepEqual(readdirSync(caseMembersSym), ["members.json"]);
+
+      // 5) Non-regular file at board.jsonl (e.g. directory) fails closed.
+      const caseDirTarget = join(baseDir, "case-dir-target");
+      mkdirSync(caseDirTarget);
+      mkdirSync(join(caseDirTarget, "board.jsonl"));
+      assert.throws(
+        () => writeBoardReplay(caseDirTarget, bundle),
+        (err: unknown) => err instanceof ReplayError && err.code === "UNSAFE_PATH",
+      );
+
+      // 6) Valid write atomically writes 0600 files with no leftover temp files.
+      const cleanDir = join(baseDir, "clean-out");
+      const { boardJsonlPath, membersJsonPath } = writeBoardReplay(cleanDir, bundle);
+      assert.equal(statSync(boardJsonlPath).mode & 0o777, 0o600);
+      assert.equal(statSync(membersJsonPath).mode & 0o777, 0o600);
+      assert.deepEqual(readdirSync(cleanDir).sort(), ["board.jsonl", "members.json"]);
+      assert.equal(readFileSync(boardJsonlPath, "utf8"), bundle.boardJsonl);
+      assert.equal(readFileSync(membersJsonPath, "utf8"), bundle.membersJson);
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("expands scrubSecretsFromText for hrt1., csrf1., padded acai1.=/base64, URL userinfo while preserving benign messages like 'Unexpected token: }'", () => {
+    const sample = [
+      "runtime hrt1.eyJzdWIiOiJ0ZXN0In0=.c2lnbmF0dXJl==",
+      "csrf csrf1.payload_abc123.sig_def456=",
+      "identity acai1.eyJzdWIiOiIxIn0=.c2ln==",
+      "short padded acai1.=abc==",
+      "ari ari1.eyJ1IjoxfQ==.sig=",
+      "Authorization: Bearer dXNlcjpwYXNzd29yZA==",
+      "git clone https://alice:s3cr3tPass@git.example.test/org/repo.git",
+      "http://bob:hunter2@127.0.0.1:8080/api/v1",
+      "https://ghp_SyntheticTokenValue1234567890@git.example.test/org/repo.git",
+      "git://deploy:secretpass@git.example.test/org/repo.git",
+      "ssh://user:sshpass@git.example.test/org/repo.git",
+      "token=real_secret_value_123==",
+      "Benign URL: https://bench.example.test/path?email=alice@example.test",
+      "Benign mention URL: https://bench.example.test/users/@alice",
+      "SyntaxError: Unexpected token: }",
+      "Unexpected token: }",
+      "Unexpected token: ]",
+      'Unexpected token: "}"',
+      "Unexpected token: '<'",
+      "Unexpected token: EOF",
+    ].join("\n");
+
+    const scrubbed = scrubSecretsFromText(sample);
+
+    // Every secret must be redacted completely (including base64 `=` padding).
+    for (const leaked of [
+      "hrt1.",
+      "c2lnbmF0dXJl",
+      "csrf1.",
+      "sig_def456",
+      "acai1.",
+      "ari1.",
+      "dXNlcjpwYXNzd29yZA",
+      "alice:s3cr3tPass",
+      "s3cr3tPass",
+      "bob:hunter2",
+      "hunter2",
+      "ghp_SyntheticTokenValue1234567890",
+      "deploy:secretpass",
+      "user:sshpass",
+      "real_secret_value_123",
+    ]) {
+      assert.equal(
+        scrubbed.includes(leaked),
+        false,
+        `expected "${leaked}" to be redacted in:\n${scrubbed}`,
+      );
+    }
+
+    assert.ok(scrubbed.includes(`https://${REDACTED_VALUE}@git.example.test/org/repo.git`));
+    assert.ok(scrubbed.includes(`http://${REDACTED_VALUE}@127.0.0.1:8080/api/v1`));
+    assert.ok(scrubbed.includes(`git://${REDACTED_VALUE}@git.example.test/org/repo.git`));
+    assert.ok(scrubbed.includes(`ssh://${REDACTED_VALUE}@git.example.test/org/repo.git`));
+    assert.ok(scrubbed.includes(`token=${REDACTED_VALUE}`));
+    assert.equal(scrubbed.includes(`${REDACTED_VALUE}=`), false);
+
+    // Benign URLs and parser error messages must remain completely intact.
+    assert.ok(
+      scrubbed.includes(
+        "Benign URL: https://bench.example.test/path?email=alice@example.test",
+      ),
+    );
+    assert.ok(
+      scrubbed.includes("Benign mention URL: https://bench.example.test/users/@alice"),
+    );
+    assert.ok(scrubbed.includes("SyntaxError: Unexpected token: }"));
+    assert.ok(scrubbed.includes("\nUnexpected token: }\n"));
+    assert.ok(scrubbed.includes("\nUnexpected token: ]\n"));
+    assert.ok(scrubbed.includes('\nUnexpected token: "}"\n'));
+    assert.ok(scrubbed.includes("\nUnexpected token: '<'\n"));
+    assert.ok(scrubbed.includes("\nUnexpected token: EOF"));
+
+    // Idempotent on second pass.
+    assert.equal(scrubSecretsFromText(scrubbed), scrubbed);
   });
 });
