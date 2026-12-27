@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS swarm_members (
   fallback_active INTEGER NOT NULL,
   archived INTEGER NOT NULL,
   joined_at INTEGER NOT NULL,
+  owner_json TEXT,
   PRIMARY KEY (board_id, name),
   FOREIGN KEY (board_id) REFERENCES swarm_boards(board_id) ON DELETE CASCADE
 );

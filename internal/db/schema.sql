@@ -1,4 +1,4 @@
--- Anvil Bench Control-Plane SQLite WAL Schema (v2)
+-- Anvil Bench Control-Plane SQLite WAL Schema (v3)
 --
 -- This file is the single source of truth for the current schema. Open applies it
 -- verbatim to fresh databases inside one BEGIN IMMEDIATE transaction. The v1 -> v2
@@ -295,6 +295,7 @@ BEGIN
     SELECT RAISE(ABORT, 'invites.invite_id, sandbox_id, and token_sha256 are immutable');
 END;
 
+-- Added in v3. Existing v2 control stores apply this DDL transactionally.
 CREATE TABLE IF NOT EXISTS channel_invites (
     invite_id TEXT PRIMARY KEY NOT NULL,
     sandbox_id TEXT NOT NULL REFERENCES benches(sandbox_id) ON DELETE CASCADE,

@@ -9,7 +9,7 @@ The canonical visual language (**Vellum Drafting** daylight + paired **Blueprint
 ```mermaid
 flowchart TB
     subgraph Shell["Anvil Bench Operate Shell (https://bench.example.test — web/dist/ via Go embed.FS)"]
-        TopBar["48px Prussian Top Bar: Bench Switcher (Cmd+K) · Share · Theme · Identity"]
+        TopBar["56px Prussian Top Bar: Bench Switcher (Cmd+K) · Share · Theme · Identity"]
         Rail["Collapsible Rail (240px / 56px / mobile bottom tabs): 5 Workspaces"]
         Main["Active Workspace (Active Bench · State & Swarm · Benches · Capabilities · Operator)"]
         TopBar --- Main

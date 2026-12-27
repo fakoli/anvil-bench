@@ -3,6 +3,7 @@
   "$id": "https://bench.example.test/schemas/swarm-board.v1.json",
   "title": "Anvil Bench Persistent Bot Swarm and Agent Message Board (v1)",
   "type": "object",
+  "$comment": "Managed chat uses a Unix socket with a dedicated bench-api peer group. Only health probes may omit peer validation. A channel participant roster is required for joins and posting.",
   "$defs": {
     "WorkspaceMode": { "enum": ["inherit", "branch", "share"] },
     "BudgetLimitAction": { "enum": ["pause", "fallback-local"] },

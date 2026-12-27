@@ -23,6 +23,7 @@
  * no TypeScript enums or parameter properties).
  */
 
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
@@ -132,6 +133,7 @@ export interface VerifiedCaller {
 export interface SwarmHttpServerOptions {
   readonly projects?: ReturnType<typeof createProjects>;
   readonly agentChat?: boolean;
+  readonly requireBridgePeer?: boolean;
   readonly store: SwarmStore;
   /** Optional backing SQLite store checked on `/healthz` and persistence failures. */
   readonly sqliteStore?: SqliteSwarmStore;
@@ -1106,6 +1108,9 @@ export class SwarmHttpServer {
   readonly #sseKeepaliveMs: number;
   readonly #projects?: ReturnType<typeof createProjects>;
   readonly #agentChat: boolean;
+  readonly #requireBridgePeer: boolean;
+  readonly #verifiedPeers = new WeakMap<IncomingMessage["socket"], Promise<boolean>>();
+  #bridgeGroup?: number;
   readonly #allowedCallerRoles: ReadonlySet<string>;
 
   #unixServer: Server | null = null;
@@ -1184,6 +1189,10 @@ export class SwarmHttpServer {
     this.#sseKeepaliveMs = sseKeepaliveMs;
     this.#projects = options.projects;
     this.#agentChat = options.agentChat ?? false;
+    this.#requireBridgePeer = options.requireBridgePeer ?? false;
+    if (this.#requireBridgePeer && (hasTcp || !socketPath)) {
+      throw new SwarmHttpServerError("INVALID_CONFIG", "Managed chat requires a Unix socket only");
+    }
     this.#allowedCallerRoles = options.allowedCallerRoles
       ? new Set(options.allowedCallerRoles)
       : ALLOWED_CALLER_ROLE_SET;
@@ -1234,6 +1243,8 @@ export class SwarmHttpServer {
             `Bound socket "${this.#socketPath}" failed post-bind verification`,
           );
         }
+        // The setgid socket directory belongs to the dedicated bench-api group.
+        this.#bridgeGroup = st.gid;
         chmodSync(this.#socketPath, this.#socketMode);
         this.#unixServer = srv;
         this.#ownedSocketPath = this.#socketPath;
@@ -1388,6 +1399,27 @@ export class SwarmHttpServer {
     }
   }
 
+  // Node has no SO_PEERCRED binding. Pass a duplicate of the connected UDS
+  // to the guest's isolated Python interpreter once per HTTP connection.
+  #isBridgePeer(socket: IncomingMessage["socket"]): Promise<boolean> {
+    const cached = this.#verifiedPeers.get(socket);
+    if (cached) return cached;
+    const result = new Promise<boolean>((resolve) => {
+      const child = spawn("/usr/bin/python3", ["-I", "-S", "-c", `
+import os, socket, struct, sys
+peer = socket.socket(fileno=3)
+_, uid, gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534) and gid == int(sys.argv[1]) else 1)
+`, String(this.#bridgeGroup)], {
+        stdio: ["ignore", "ignore", "ignore", socket], env: {}, timeout: 2000,
+      });
+      child.once("error", () => resolve(false));
+      child.once("exit", code => resolve(code === 0));
+    });
+    this.#verifiedPeers.set(socket, result);
+    return result;
+  }
+
   async #handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
     const isHead = method === "HEAD";
@@ -1411,6 +1443,10 @@ export class SwarmHttpServer {
         }
         writeJson(res, 200, { status: "ok", service: "anvil.swarm" }, isHead);
         return;
+      }
+
+      if (this.#requireBridgePeer && !(await this.#isBridgePeer(req.socket))) {
+        return writeError(res, 403, "forbidden", "Bench API connection required");
       }
 
       // Every API route strictly requires verified X-Anvil-Caller-* headers.
@@ -1484,7 +1520,7 @@ export class SwarmHttpServer {
           this.#broadcastStoreEvent({ type: "project.changed", boardId: swarmId });
           return writeJson(res, 200, next);
         } catch (error) {
-          if (error instanceof ProjectError || error instanceof ChannelFileError) return writeError(res, 409, "project_conflict", error.message);
+          if (error instanceof ChannelFileError) return writeError(res, 409, "project_conflict", error.message);
           throw error;
         }
       }
@@ -1605,11 +1641,13 @@ export class SwarmHttpServer {
       if (this.#agentChat && (caller.viewerId !== "bench" || body.members !== undefined || body.posts !== undefined)) {
         throw new HttpRequestError(403, "forbidden", "Only the bench owner can create an empty channel");
       }
-      if (body.folder !== undefined && (!this.#projects || caller.viewerId!=="bench" || !validChannelFolder(body.folder))) {
-        throw new HttpRequestError(400,"invalid_folder","Choose a simple folder name in this channel.");
+      const hasDirectory = body.folder !== undefined || body.parentDirectory !== undefined;
+      if (hasDirectory) {
+        if (!this.#projects || caller.viewerId !== "bench")
+          throw new HttpRequestError(403, "forbidden", "Bench owner with projects required");
+        if (body.folder !== undefined && (body.parentDirectory !== undefined || !validChannelFolder(body.folder)))
+          throw new HttpRequestError(400, "invalid_folder", "Choose one valid channel folder.");
       }
-      if (body.parentDirectory !== undefined && (!this.#projects || caller.viewerId !== "bench" || body.folder !== undefined))
-        throw new HttpRequestError(400, "invalid_folder", "Choose one parent folder.");
       this.#store.createBoard({
         boardId: idVal,
         goal: typeof body.goal === "string" ? body.goal : undefined,
@@ -1630,7 +1668,7 @@ export class SwarmHttpServer {
         meteredOptIn: body.meteredOptIn === true || body.metered_opt_in === true,
       });
       try {
-        if (body.parentDirectory !== undefined || body.folder !== undefined) {
+        if (hasDirectory) {
           this.#projects!.change(idVal, { action: "directory", parentDirectory: body.parentDirectory, folder: body.folder });
         }
         if (this.#agentChat) this.#joinChannel(idVal, caller);
@@ -1928,8 +1966,8 @@ export class SwarmHttpServer {
   #reconcileParticipants(req: IncomingMessage, boardId: string): void {
     if (!this.#agentChat) return;
     const roster = getSingleHeader(req, "x-anvil-channel-participants", 403);
-    if (roster === null) return; // Standalone daemons have no invitation authority.
-    if (!/^bench(?:,[0-9a-f]{32})*$/.test(roster)) {
+    if (roster === null && !this.#requireBridgePeer) return; // Private embedded servers have no invitation authority.
+    if (!roster || !/^bench(?:,[0-9a-f]{32})*$/.test(roster)) {
       throw new HttpRequestError(403, "invalid_header", "Invalid channel roster");
     }
     const allowed = new Set(roster.split(","));

@@ -180,15 +180,8 @@ func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbrid
 	}
 
 	route, err := r.buildBenchRoute(routeSandboxID, b.SandboxID, b.OwnerPrincipal, isOperator)
-	if caller.ChannelID != "" && !isOperator {
-		// Match the swarm viewer ID without passing other callers' principals to the guest.
-		owners := []string{"bench"}
-		for _, principal := range resp.ChannelParticipants {
-			raw, _ := json.Marshal([]string{routeSandboxID, principal})
-			sum := sha256.Sum256(raw)
-			owners = append(owners, fmt.Sprintf("%x", sum[:16]))
-		}
-		route.ChannelParticipants = strings.Join(owners, ",")
+	if caller.ChannelID != "" {
+		route.ChannelParticipants = participantRoster(routeSandboxID, resp.ChannelParticipants)
 	}
 	if limited {
 		route.StateUpstream = ""
@@ -225,7 +218,22 @@ func (r *RouteResolver) resolveViaRouteReader(ctx context.Context, caller swarmb
 	if !db.IsValidSandboxID(matched.SandboxID) {
 		return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
 	}
-	return r.buildBenchRoute(matched.SandboxID, matched.SandboxID, matched.OwnerPrincipal, matched.AdminOnly)
+	route, err := r.buildBenchRoute(matched.SandboxID, matched.SandboxID, matched.OwnerPrincipal, matched.AdminOnly)
+	if caller.ChannelID != "" {
+		route.ChannelParticipants = participantRoster(matched.SandboxID, matched.Collaborators)
+	}
+	return route, err
+}
+
+// Match the swarm viewer ID without passing other callers' principals to the guest.
+func participantRoster(sandboxID string, participants []string) string {
+	owners := []string{"bench"}
+	for _, principal := range participants {
+		raw, _ := json.Marshal([]string{sandboxID, principal})
+		sum := sha256.Sum256(raw)
+		owners = append(owners, fmt.Sprintf("%x", sum[:16]))
+	}
+	return strings.Join(owners, ",")
 }
 
 func isAuthorizedForBench(caller swarmbridge.Caller, ownerPrincipal string, collaborators []string, isOperator bool) bool {

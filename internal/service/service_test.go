@@ -1116,13 +1116,14 @@ func TestRouteResolverTrackBTrackAAndAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRouteResolver(file): %v", err)
 	}
+	opCaller.ChannelID = "general"
 	opFileRoute, err := fileResolver.Resolve(ctx, opCaller, "operator")
 	if err != nil {
 		t.Fatalf("fileResolver.Resolve(operator): %v", err)
 	}
 	wantState := "unix://" + filepath.Join(env.sockDir, "operator", "state.sock")
 	wantSwarm := "unix://" + filepath.Join(env.sockDir, "operator", "swarm.sock")
-	if opFileRoute.StateUpstream != wantState || opFileRoute.SwarmUpstream != wantSwarm {
+	if opFileRoute.StateUpstream != wantState || opFileRoute.SwarmUpstream != wantSwarm || opFileRoute.ChannelParticipants != "bench" {
 		t.Fatalf("fileResolver operator route = %+v, want %s / %s", opFileRoute, wantState, wantSwarm)
 	}
 	if _, err := fileResolver.Resolve(ctx, rogueCaller, "operator"); !errors.Is(err, swarmbridge.ErrForbidden) {

@@ -1855,8 +1855,8 @@ func TestMigrateV1ToV2PreservesDataAndMatchesFreshSchema(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	var version, fk int
-	if err := st.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
-		t.Fatalf("user_version after upgrade = (%d, %v), want 2", version, err)
+	if err := st.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("user_version after upgrade = (%d, %v), want %d", version, err, SchemaVersion)
 	}
 	if err := st.DB().QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
 		t.Fatalf("foreign_keys after upgrade = (%d, %v), want 1", fk, err)
@@ -2777,3 +2777,25 @@ BEGIN
     SELECT RAISE(ABORT, 'audit_events is append-only: DELETE is forbidden');
 END;
 `
+
+func TestOpenUpgradesV2ChannelInvites(t *testing.T) {
+	store, path := openTestStore(t)
+	if _, err := store.DB().Exec("DROP TABLE channel_invites; PRAGMA user_version = 2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var version, objects int
+	if err := upgraded.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("schema version = %d, error = %v", version, err)
+	}
+	if err := upgraded.DB().QueryRow("SELECT count(*) FROM sqlite_master WHERE name IN ('channel_invites', 'idx_channel_invites_recipient')").Scan(&objects); err != nil || objects != 2 {
+		t.Fatalf("channel invite table and index = %d, error = %v", objects, err)
+	}
+}

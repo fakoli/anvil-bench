@@ -20,7 +20,7 @@
  */
 
 import { request as httpRequest } from "node:http";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -118,6 +118,7 @@ export interface AnvilSwarmPluginOptions {
     "dbPath" | "seedRolesOnInit"
   >;
   readonly chatFetch?: typeof fetch;
+  readonly requireBridgePeer?: boolean;
   readonly projects?: ProjectOptions;
   readonly wakeOptions?: Omit<
     SwarmWakeCarrierOptions,
@@ -318,6 +319,7 @@ export function createAnvilSwarmPlugin(
     sseKeepaliveMs: resolved.sseKeepaliveMs,
     allowedCallerRoles: resolved.allowedCallerRoles,
     agentChat: chat !== null,
+    requireBridgePeer: resolved.requireBridgePeer,
   };
   const httpServer = new SwarmHttpServer(httpOpts);
 
@@ -556,6 +558,20 @@ async function runHealthcheck(args: ParsedCliArgs): Promise<number> {
   });
 }
 
+export function configuredRepositories(raw = "{}"): Record<string, string> {
+  let repositories;
+  try {
+    repositories = JSON.parse(raw);
+  } catch {
+    throw new Error("ANVIL_CHANNEL_REPOSITORIES must be a JSON object");
+  }
+  if (!repositories || typeof repositories !== "object" || Array.isArray(repositories) ||
+      Object.values(repositories).some(path => typeof path !== "string" || !isAbsolute(path))) {
+    throw new Error("ANVIL_CHANNEL_REPOSITORIES must map channel IDs to absolute paths");
+  }
+  return repositories;
+}
+
 async function runCli(argv: readonly string[]): Promise<void> {
   const args = parseCliArgs(argv);
   if (args.healthcheck) {
@@ -566,11 +582,12 @@ async function runCli(argv: readonly string[]): Promise<void> {
 
   const plugin = createAnvilSwarmPlugin({
     chatFetch: args.chat ? fetch : undefined,
+    requireBridgePeer: args.chat,
     projects: args.chat && process.env.ANVIL_CHANNEL_PROJECTS ? {
       root: resolve(process.env.ANVIL_CHANNEL_PROJECTS),
       binary: process.env.ANVIL_RS_BIN ?? "/opt/anvil-rs/bin/anvil-rs",
       scorePython: process.env.ANVIL_SCORE_PYTHON,
-      repositories: JSON.parse(process.env.ANVIL_CHANNEL_REPOSITORIES ?? "{}"),
+      repositories: configuredRepositories(process.env.ANVIL_CHANNEL_REPOSITORIES),
       models: ["anvil/llm.primary", "anvil/llm.secondary"],
     } : undefined,
     dbPath: args.dbPath,

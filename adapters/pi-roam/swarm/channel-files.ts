@@ -6,6 +6,34 @@ export type ChannelFile = { id: string; name: string; type: string; size: number
 export type FileInput = { text: string; images: string[]; paths: string[] };
 export class ChannelFileError extends Error {}
 
+// Check dimensions before handing either format to an image decoder.
+function validSize(width: number, height: number) {
+  return width > 0 && width <= 4096 && height > 0 && height <= 4096;
+}
+
+function hasJpegFrame(bytes: Buffer) {
+  if (bytes.length < 4 || bytes.readUInt16BE() !== 0xffd8 || bytes.readUInt16BE(bytes.length - 2) !== 0xffd9)
+    return false;
+  let frame = false;
+  let offset = 2;
+  while (offset + 4 < bytes.length) {
+    if (bytes[offset++] !== 0xff) return false;
+    while (bytes[offset] === 0xff) offset++;
+    if (offset + 3 > bytes.length) return false;
+    const marker = bytes[offset++];
+    const length = bytes.readUInt16BE(offset);
+    if (length < 2 || offset + length > bytes.length - 2) return false;
+    if (marker === 0xda) return frame && length >= 6 && offset + length < bytes.length - 2;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (frame || length < 11 || length !== 8 + 3 * bytes[offset + 7]) return false;
+      if (!validSize(bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3))) return false;
+      frame = true;
+    }
+    offset += length;
+  }
+  return false;
+}
+
 export function uploadFile(root: string, input: Record<string, unknown>): ChannelFile {
   const { name, data } = input;
   if (
@@ -23,17 +51,14 @@ export function uploadFile(root: string, input: Record<string, unknown>): Channe
       bytes.length < 33 ||
       bytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a" ||
       bytes.toString("ascii", 12, 16) !== "IHDR" ||
-      !bytes.readUInt32BE(16) ||
-      !bytes.readUInt32BE(20) ||
-      bytes.readUInt32BE(16) > 4096 ||
-      bytes.readUInt32BE(20) > 4096 ||
+      !validSize(bytes.readUInt32BE(16), bytes.readUInt32BE(20)) ||
       bytes.toString("ascii", bytes.length - 8, bytes.length - 4) !== "IEND"
     )
       throw new ChannelFileError("Use a valid PNG up to 4096 pixels per side.");
     type = "image/png";
   } else if (/\.jpe?g$/i.test(name)) {
-    if (bytes.subarray(0, 3).toString("hex") !== "ffd8ff" || bytes.subarray(-2).toString("hex") !== "ffd9")
-      throw new ChannelFileError("Use a valid JPEG.");
+    if (!hasJpegFrame(bytes))
+      throw new ChannelFileError("Use a valid JPEG up to 4096 pixels per side.");
     type = "image/jpeg";
   } else if (bytes.length > 4096 || bytes.includes(0) || !Buffer.from(bytes.toString()).equals(bytes))
     throw new ChannelFileError("Use UTF-8 text up to 4 KiB.");

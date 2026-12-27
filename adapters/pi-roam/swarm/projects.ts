@@ -1276,6 +1276,19 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       }
       check(current.status === "ready", "Anvil has not released this task for execution.");
       delete task.claim;
+      if (project.mode === "shared" && task.commit) {
+        // A failed submission may leave the unaccepted commit on this branch.
+        // Revert only our own clean tip, preserving both history and other work.
+        const paths = files(task);
+        check(
+          task.worktree === dir && project.branch === git(dir, "branch", "--show-current") &&
+          task.commit === git(dir, "rev-parse", "HEAD") && !git(dir, "status", "--porcelain") &&
+          git(dir, "diff-tree", "--no-commit-id", "--name-only", "-r", task.commit)
+            .split("\n").every(path => paths.includes(path)),
+          "Check the shared worktree before retrying. Its branch, files or commit changed.",
+        );
+        git(dir, "revert", "--no-edit", task.commit);
+      }
       const windowSize =
         task.context === "project" ? limits.contextTokens : Math.min(limits.contextTokens, 8192);
       const member = assignWorker(id, state, project, task, windowSize);

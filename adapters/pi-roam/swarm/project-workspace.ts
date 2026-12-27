@@ -1,6 +1,7 @@
 // Only the orchestrator writes to Git. Run generated tests with no host home,
 // network, tools, credentials, Git metadata or writable project mounts.
 import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -87,6 +88,31 @@ export async function sandboxTest(files: string[], shared: string[], signal: Abo
   const python = files[0].endsWith(".py");
   const runtime = python ? realpathSync("/usr/bin/python3") : process.execPath;
   const name = (path: string) => path.split("/").at(-1)!;
+  // Do not interpret test-authored console output as a runner summary.
+  // A clean early exit must also fail. Only emit this run's marker after the
+  // framework has completed a non-empty test run.
+  const completion = randomUUID();
+  const runner = python
+    ? ["-I", "-B", "-c", `
+import sys, unittest
+suite = unittest.defaultTestLoader.discover("/work", pattern=sys.argv[1])
+result = unittest.TextTestRunner().run(suite)
+if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
+    sys.exit(1)
+print("${completion}")
+`]
+    : ["-e", `
+let passedCase = false;
+require("node:test").run({files:[process.argv[1]], isolation:"none"})
+  .on("test:pass", test => {
+    // Node emits a synthetic pass named after the file when no cases exist.
+    if (test.details.type === "test" && !test.skip && !test.todo && test.name !== process.argv[1]) passedCase = true;
+  })
+  .on("test:summary", ({counts, success}) => {
+    if (success && passedCase && counts.passed > 0) console.log("${completion}");
+    else process.exitCode = 1;
+  }).resume();
+`];
   const args = [
     "--cpu=8",
     "--as=1610612736",
@@ -136,11 +162,10 @@ export async function sandboxTest(files: string[], shared: string[], signal: Abo
     "/work",
     "--",
     "/bin/runtime",
-    ...(python
-      ? ["-B", "-s", "-E", "-m", "unittest", "-v", name(files[1])]
-      : ["--test", "--test-isolation=none", "--test-reporter=tap", name(files[1])]),
+    ...runner,
+    name(files[1]),
   ];
-  const { stdout, stderr } = await promisify(execFile)("/usr/bin/prlimit", args, {
+  const { stdout } = await promisify(execFile)("/usr/bin/prlimit", args, {
     env: {},
     signal,
     timeout: 15000,
@@ -148,7 +173,7 @@ export async function sandboxTest(files: string[], shared: string[], signal: Abo
     maxBuffer: 65536,
     encoding: "utf8",
   });
-  if (!(python ? /Ran [1-9]\d* tests? in / : /# pass [1-9]\d*/).test(stdout + stderr)) {
+  if (!stdout.split("\n").includes(completion)) {
     throw new Error("No tests passed");
   }
 }

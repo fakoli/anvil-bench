@@ -32,7 +32,7 @@ Review active grants in the invitation controls. Revoking an invitation link pre
 
 ### Give the planner evidence
 
-Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB maximum), PNG or JPEG (320 KiB maximum). Choose **Add to chat** and keep the inserted file reference in your message. A turn accepts up to three references. The selected model must support the input. Ask the planner to keep the relevant file references in the plan you will select. Verify the assignments in the draft. Workers receive assigned inputs only.
+Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB maximum), PNG or JPEG (320 KiB maximum and up to 4,096 pixels per side). Choose **Add to chat** and keep the inserted file reference in your message. A turn accepts up to three references. The selected model must support the input. Ask the planner to keep the relevant file references in the plan you will select. Verify the assignments in the draft. Workers receive assigned inputs only.
 
 ### Turn an answer into a PRD
 

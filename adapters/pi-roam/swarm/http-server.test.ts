@@ -1935,3 +1935,22 @@ it("lets the owner choose a parent without exposing other channel directories", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("keeps health probes available but rejects a same-UID peer in managed chat", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "managed.sock");
+  const plugin = createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "managed.db"), startStallMonitor: false,
+    chatFetch: async () => { throw new Error("No inference for probe"); },
+    requireBridgePeer: true,
+  });
+  try {
+    await plugin.start();
+    assert.equal((await sendUnixHttp(socketPath, "GET", "/healthz")).status, 200);
+    const headers = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+    assert.equal((await sendUnixHttp(socketPath, "GET", "/api/v1/swarms", { headers })).status, 403);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

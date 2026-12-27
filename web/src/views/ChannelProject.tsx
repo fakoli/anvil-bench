@@ -570,7 +570,7 @@ export function ChannelProject({
                     }}
                   />
                   <span className="hint">
-                    PNG or JPEG up to 320 KiB · TXT or Markdown up to 4 KiB. Everyone in this channel can read
+                    PNG or JPEG up to 320 KiB and 4096 px per side · TXT or Markdown up to 4 KiB. Everyone in this channel can read
                     uploads.
                   </span>
                 </label>

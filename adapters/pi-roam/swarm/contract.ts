@@ -100,11 +100,11 @@ export const CONTRACT_LIMITS = Object.freeze({
   boardGoalMaxLen: 4000,
 } as const);
 
-export const CHAT_LIMITS = {
+export const CHAT_LIMITS = Object.freeze({
   contextTokens: [1024, 131072],
   memoryMessages: [0, 200],
   lifetimeMinutes: [0, 525600],
-} as const;
+} as const);
 
 export interface RoleBudget {
   contextTokens?: number;

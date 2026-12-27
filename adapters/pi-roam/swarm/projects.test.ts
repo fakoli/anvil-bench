@@ -4,8 +4,9 @@ import { execFileSync } from "node:child_process";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
-import { createAnvilSwarmPlugin } from "./plugin.ts";
-import { git, initWorkspace, projectWorktree } from "./project-workspace.ts";
+import { uploadFile } from "./channel-files.ts";
+import { configuredRepositories, createAnvilSwarmPlugin } from "./plugin.ts";
+import { git, initWorkspace, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import {
   workerName,
   generateText,
@@ -245,7 +246,7 @@ it("uses the installed Anvil rules for all six dimensions", { skip: !process.env
   assert.equal(tasks[1].score?.explanation.split("\n").length, 6);
 });
 
-for (const layout of ["legacy", "channel"])
+for (const layout of ["legacy", "channel", "shared"])
   it(layout + ": gates splits, integrates worktrees and reuses one worker until idle", async (context) => {
     const root = mkdtempSync(join(tmpdir(), "bench-worker-"));
     const dir = projectDirectory(root, "general");
@@ -271,7 +272,7 @@ for (const layout of ["legacy", "channel"])
     if (layout === "legacy") initWorkspace(join(dir, "plan-3"), renderPlan(project));
     else {
       const { branch, draftPath } = projectWorktree(dir, 3, renderPlan(project));
-      Object.assign(project, { branch, draftPath, mode: "isolated" });
+      Object.assign(project, { branch, draftPath, mode: layout === "shared" ? "shared" : "isolated" });
     }
     writeFileSync(
       join(dir, "channel.json"),
@@ -322,7 +323,10 @@ for (const layout of ["legacy", "channel"])
         execFileSync("git",["worktree","add","--detach",worktree_path]);
       }
       data = {claim:{claim_id:"fixture"},worktree_path};
-    } else if (args.includes("submit")) writeFileSync("../submitted-"+args[args.indexOf("submit")+1],"");
+    } else if (args.includes("submit")) {
+      if (existsSync("../fail-submit")) process.exit(1);
+      writeFileSync("../submitted-"+args[args.indexOf("submit")+1],"");
+    } else if (args.includes("release")) data = {};
     else process.exit(1);
     console.log(JSON.stringify({ok:true,data}));
   `,
@@ -392,6 +396,34 @@ for (const layout of ["legacy", "channel"])
       assert.equal(existsSync(join(dir, "planned")), false);
       assert.ok(runtime.view("general").projects[0].tasks.every((t) => t.score?.points === 5));
       assert.throws(() => change("start", { ...current, revision: 1 }), /current revision/);
+      if (layout === "shared") {
+        const fail = join(dir, "fail-submit");
+        writeFileSync(fail, "");
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        const failed = runtime.view("general").projects[0];
+        assert.equal(failed.status, "paused");
+        const worktree = join(dir, "plan-3");
+        const commit = git(worktree, "rev-parse", "HEAD");
+        assert.equal(failed.tasks[0].commit, commit);
+        rmSync(fail);
+        const unrelated = join(worktree, "unrelated.txt");
+        writeFileSync(unrelated, "keep");
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(git(worktree, "rev-parse", "HEAD"), commit);
+        assert.equal(readFileSync(unrelated, "utf8"), "keep");
+        assert.match(runtime.view("general").projects[0].tasks[0].error!, /shared worktree/);
+        rmSync(unrelated);
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        const resumed = runtime.view("general").projects[0];
+        assert.equal(resumed.status, "complete", resumed.tasks.map(t => t.error).join(","));
+        assert.notEqual(resumed.tasks[0].commit, commit);
+        assert.equal(git(worktree, "status", "--porcelain"), "");
+        assert.equal(new Set(resumed.tasks.map(t => t.worktree)).size, 1);
+        return;
+      }
       change("start", current);
       assert.equal(existsSync(join(dir, "planned")), true);
       await new Promise((resolve) => setImmediate(resolve));
@@ -563,4 +595,45 @@ it("allows longer reasoning while respecting the agent context and rejecting tru
   }
   assert.equal(budgets[0], 8192);
   assert.ok(budgets[1] > 0 && budgets[1] < 4096);
+});
+
+it("checks repository configuration and attachment dimensions", () => {
+  for (const raw of ["{", "false", "[]", '{"launch":"relative"}']) {
+    assert.throws(() => configuredRepositories(raw), /ANVIL_CHANNEL_REPOSITORIES/);
+  }
+  assert.deepEqual(configuredRepositories('{"launch":"/source"}'), { launch: "/source" });
+  const root = mkdtempSync(join(tmpdir(), "bench-files-"));
+  try {
+    const image = readFileSync(new URL("../../../docs/assets/channel.jpg", import.meta.url));
+    const attach = (bytes: Buffer) => uploadFile(root, { name: "club.jpg", data: bytes.toString("base64") });
+    assert.equal(attach(image).type, "image/jpeg");
+    const frame = image.indexOf(Buffer.from([0xff, 0xc0]));
+    assert.ok(frame > 0);
+    image.writeUInt16BE(4097, frame + 7);
+    assert.throws(() => attach(image), /4096/);
+    assert.throws(() => attach(Buffer.from("ffd8ff00ffd9", "hex")), /valid JPEG/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("requires a completed non-empty framework run for both worker runtimes", {
+  skip: process.env.ANVIL_TEST_SANDBOX !== "1",
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-runner-"));
+  try {
+    for (const [module, test, passing, empty] of [
+      ["T001.py", "T001_test.py", "import unittest\nclass Test(unittest.TestCase):\n def test_ok(self): self.assertEqual(1, 1)", "print('Ran 1 test in 0.0s')"],
+      ["T001.js", "T001.test.js", "require('node:test')('ok', () => {})", "console.log('# pass 1')"],
+    ]) {
+      const files = [join(root, module), join(root, test)];
+      writeFileSync(files[0], "");
+      writeFileSync(files[1], passing);
+      await sandboxTest(files, [], AbortSignal.timeout(20000));
+      writeFileSync(files[1], empty);
+      await assert.rejects(sandboxTest(files, [], AbortSignal.timeout(20000)));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
