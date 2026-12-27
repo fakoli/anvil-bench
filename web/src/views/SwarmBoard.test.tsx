@@ -1985,13 +1985,78 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
     expect(sseCalls[1].url).not.toContain("since=103");
   });
 
-  it("reloads cleanly with ?bench_id= when context.activeBenchId changes", async () => {
+  it("reloads cleanly with ?bench_id= when context.activeBenchId changes without stale cross-bench SSE or task requests (F001, F002)", async () => {
     const requestedUrls: string[] = [];
-    const { mockFetch } = createApiAndFetchFixture();
-    const trackingFetch: typeof fetch = vi.fn(async (input, init) => {
-      requestedUrls.push(String(input));
-      return mockFetch(input, init);
+    const trackingFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const parsed = new URL(url, "https://bench.example.test");
+      const benchId = parsed.searchParams.get("bench_id") ?? "";
+
+      if (parsed.pathname.endsWith("/me/swarms")) {
+        const isBeta = benchId === "sb-beta";
+        return new Response(
+          JSON.stringify({
+            swarms: [
+              {
+                id: isBeta ? "sw-beta" : "sw-alpha",
+                goal: isBeta ? "Beta goal" : "Alpha goal",
+                status: "active",
+                policy: {
+                  defaultModel: "anvil/llm.primary",
+                  allowedProviders: ["anvil"],
+                  meteredProviders: [],
+                  requireOptInForMetered: true,
+                  maxWorkers: 4,
+                  defaultOnLimit: "pause",
+                },
+                members: makeSampleMembers(),
+                posts: isBeta ? [] : makeSamplePosts(),
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (parsed.pathname.endsWith("/me/state/prds")) {
+        const isBeta = benchId === "sb-beta";
+        return new Response(
+          JSON.stringify({
+            prds: [
+              {
+                id: isBeta ? "PRD-beta" : "PRD-alpha",
+                title: isBeta ? "Beta PRD" : "Alpha PRD",
+                status: "approved",
+                revision: 1,
+                open_decisions: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (parsed.pathname.endsWith("/me/state/tasks")) {
+        return new Response(JSON.stringify({ tasks: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (parsed.pathname.includes("/board/events")) {
+        return new Response(createSseStream().stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
     });
+
     const trackedApi = new AnvilApiClient({ fetchImpl: trackingFetch });
     trackedApi.setCsrfToken("csrf1.valid.sig");
 
@@ -2014,10 +2079,14 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
 
     await waitFor(() => {
       expect(
-        requestedUrls.some((u) => u.includes("/me/swarms?bench_id=sb-alpha"))
+        requestedUrls.some((u) =>
+          u.includes("/me/swarms/sw-alpha/board/events?bench_id=sb-alpha&since=4")
+        )
       ).toBe(true);
       expect(
-        requestedUrls.some((u) => u.includes("/me/state/prds?bench_id=sb-alpha"))
+        requestedUrls.some((u) =>
+          u.includes("/me/state/tasks?prd=PRD-alpha&bench_id=sb-alpha")
+        )
       ).toBe(true);
     });
 
@@ -2034,10 +2103,118 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
       ).toBe(true);
       expect(
         requestedUrls.some((u) =>
-          u.includes("/me/swarms/sw-mvp/board/events?bench_id=sb-beta&since=4")
+          u.includes("/me/swarms/sw-beta/board/events?bench_id=sb-beta")
+        )
+      ).toBe(true);
+      expect(
+        requestedUrls.some((u) =>
+          u.includes("/me/state/tasks?prd=PRD-beta&bench_id=sb-beta")
         )
       ).toBe(true);
     });
+
+    // F001: sb-beta MUST NEVER open SSE with stale sw-alpha or stale since=4
+    expect(
+      requestedUrls.some(
+        (u) =>
+          u.includes("bench_id=sb-beta") &&
+          (u.includes("sw-alpha") || u.includes("since=4"))
+      )
+    ).toBe(false);
+
+    // F002: sb-beta MUST NEVER query listStateTasks with stale PRD-alpha
+    expect(
+      requestedUrls.some(
+        (u) => u.includes("bench_id=sb-beta") && u.includes("prd=PRD-alpha")
+      )
+    ).toBe(false);
+  });
+
+  it("F003 & F004: sends follow-up force resume when update_budget omits member and merges partial policy.updated without clobbering", async () => {
+    const mutations: Array<Record<string, unknown>> = [];
+    const sseCalls: Array<{ url: string; lastEventId: string | null }> = [];
+    let attempt = 0;
+
+    const pausedMembers = makeSampleMembers().map((m) =>
+      m.name === "impl-1" ? { ...m, tokensUsed: 120000, paused: true } : m
+    );
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      members: pausedMembers,
+      onMemberMutation: (body) => {
+        mutations.push(body);
+        // Intentionally omit `member` from update_budget response to test F003 fallback
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      sseHandler: (url, init) => {
+        attempt += 1;
+        const headers = new Headers(init?.headers);
+        sseCalls.push({ url, lastEventId: headers.get("Last-Event-ID") });
+
+        const sse = createSseStream();
+        if (attempt === 1) {
+          // Partial policy.updated (only maxWorkers) MUST preserve meteredProviders: ["external"]
+          sse.push(
+            `id: 200\nevent: policy.updated\ndata: ${JSON.stringify({
+              policy: { maxWorkers: 8 },
+            })}\n\n`
+          );
+          // Malformed policy.updated with zero valid fields MUST be ignored & NOT advance Last-Event-ID
+          sse.push(
+            `id: 201\nevent: policy.updated\ndata: ${JSON.stringify({
+              policy: { maxWorkers: -5 },
+            })}\n\n`
+          );
+          sse.close();
+        }
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    render(
+      <SwarmBoard
+        api={api}
+        fetchImpl={mockFetch}
+        batchWindowMs={5}
+        reconnectBaseMs={20}
+        reconnectMaxMs={40}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("3 / 8 active")).toBeTruthy();
+      expect(sseCalls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    // F004: Last-Event-ID stopped at 200 (malformed 201 rejected) and meteredProviders preserved
+    expect(sseCalls[1].lastEventId).toBe("200");
+    fireEvent.change(screen.getByLabelText("Model for @impl-1"), {
+      target: { value: "external/metered-pro" },
+    });
+    expect(screen.getByTestId("metered-warning-impl-1")).toBeTruthy();
+
+    // F003: Edit budget with force resume when update_budget returns { ok: true } without member
+    fireEvent.click(screen.getByRole("button", { name: "Edit budget for @impl-1" }));
+    const dialog = screen.getByTestId("budget-dialog");
+    fireEvent.change(within(dialog).getByLabelText("Max tokens"), {
+      target: { value: "250000" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", { name: /Force resume bot/i })
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save budget" }));
+
+    await waitFor(() => {
+      expect(mutations).toHaveLength(2);
+    });
+    expect(mutations[0]).toMatchObject({ action: "update_budget", name: "impl-1", force: true });
+    expect(mutations[1]).toMatchObject({ action: "resume", name: "impl-1", force: true });
   });
 
   it("parses anvil-rs web 0.1.0 v2 shapes (ref.prd_id, dependency_refs, needs_review) and uses anvil-rs prd parse hint", async () => {

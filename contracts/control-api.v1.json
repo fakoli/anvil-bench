@@ -301,6 +301,9 @@
       "required": ["swarm_id", "posts", "members"],
       "properties": {
         "swarm_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "boardId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "board_jsonl": { "type": "string" },
+        "members_json": { "type": "string" },
         "posts": { "type": "array", "items": { "type": "object" } },
         "members": { "type": "array", "items": { "type": "object" } }
       }
@@ -332,7 +335,7 @@
       "additionalProperties": false,
       "required": ["action"],
       "properties": {
-        "action": { "enum": ["hire", "pause", "resume", "archive", "restore", "update", "update_budget"] },
+        "action": { "enum": ["hire", "pause", "resume", "archive", "restore", "set_model", "update", "update_budget"] },
         "name": { "type": "string", "minLength": 1, "maxLength": 32 },
         "member": { "type": "string", "minLength": 1, "maxLength": 32 },
         "memberName": { "type": "string", "minLength": 1, "maxLength": 32 },

@@ -391,6 +391,7 @@ export function StatePanel({
     [api, benchId]
   );
   const [prds, setPrds] = useState<StatePrdSummary[]>([]);
+  const [prdsApiClient, setPrdsApiClient] = useState<AnvilApiClient | null>(null);
   const [internalPrdId, setInternalPrdId] = useState<string | null>(
     selectedPrdId ?? null
   );
@@ -406,6 +407,18 @@ export function StatePanel({
 
   const activePrdId = selectedPrdId ?? internalPrdId;
 
+  // Clear stale PRD & task state immediately when effectiveApi (bench) changes so
+  // listStateTasks never fires against the new bench with the prior bench's PRD ID.
+  useEffect(() => {
+    setPrds([]);
+    setPrdsApiClient(null);
+    setInternalPrdId(selectedPrdId ?? null);
+    setTasks([]);
+    setTasksForPrdId(null);
+    setServerCounts({});
+    setTaskError(null);
+  }, [effectiveApi, selectedPrdId]);
+
   const loadPrds = useCallback(
     async (signal?: AbortSignal) => {
       setLoadingPrds(true);
@@ -415,6 +428,7 @@ export function StatePanel({
         if (signal?.aborted) return;
         const normalized = normalizePrds(raw);
         setPrds(normalized);
+        setPrdsApiClient(effectiveApi);
         setInternalPrdId((prev) => {
           if (selectedPrdId && normalized.some((p) => p.id === selectedPrdId)) {
             return selectedPrdId;
@@ -451,7 +465,7 @@ export function StatePanel({
   }, [loadPrds, refreshTick]);
 
   useEffect(() => {
-    if (!activePrdId) {
+    if (!activePrdId || prdsApiClient !== effectiveApi) {
       setTasks([]);
       setTasksForPrdId(null);
       setServerCounts({});
@@ -500,7 +514,7 @@ export function StatePanel({
       });
 
     return () => controller.abort();
-  }, [effectiveApi, activePrdId, refreshTick]);
+  }, [effectiveApi, prdsApiClient, activePrdId, refreshTick]);
 
   const activeTasks = useMemo(
     () => (tasksForPrdId === activePrdId && !taskError ? tasks : []),

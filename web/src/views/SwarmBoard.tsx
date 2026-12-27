@@ -213,41 +213,80 @@ function isValidOnLimit(value: unknown): value is BudgetLimitAction {
   return value === "pause" || value === "fallback-local";
 }
 
-function normalizePolicy(raw: unknown): PolicyConfig {
+function hasValidPolicyField(rec: Record<string, unknown>): boolean {
+  if (typeof rec.defaultModel === "string" && rec.defaultModel.trim().length > 0) {
+    return true;
+  }
+  if (
+    Array.isArray(rec.allowedProviders) &&
+    rec.allowedProviders.some((p) => typeof p === "string" && p.trim().length > 0)
+  ) {
+    return true;
+  }
+  if (Array.isArray(rec.meteredProviders)) {
+    return true;
+  }
+  if (typeof rec.requireOptInForMetered === "boolean") {
+    return true;
+  }
+  if (
+    typeof rec.maxWorkers === "number" &&
+    Number.isFinite(rec.maxWorkers) &&
+    rec.maxWorkers >= 1
+  ) {
+    return true;
+  }
+  if (isValidOnLimit(rec.defaultOnLimit)) {
+    return true;
+  }
+  if (
+    typeof rec.defaultMaxTokens === "number" &&
+    Number.isFinite(rec.defaultMaxTokens) &&
+    rec.defaultMaxTokens >= 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizePolicy(
+  raw: unknown,
+  fallback: PolicyConfig = DEFAULT_POLICY
+): PolicyConfig {
   const rec = asRecord(raw);
-  if (!rec) return { ...DEFAULT_POLICY };
+  if (!rec) return { ...fallback };
 
   const defaultModel =
     typeof rec.defaultModel === "string" && rec.defaultModel.trim()
       ? rec.defaultModel.trim()
-      : DEFAULT_POLICY.defaultModel;
+      : fallback.defaultModel;
 
   const allowedProviders = Array.isArray(rec.allowedProviders)
     ? rec.allowedProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : DEFAULT_POLICY.allowedProviders;
+    : fallback.allowedProviders;
 
   const meteredProviders = Array.isArray(rec.meteredProviders)
     ? rec.meteredProviders.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : DEFAULT_POLICY.meteredProviders;
+    : fallback.meteredProviders;
 
   const requireOptInForMetered =
     typeof rec.requireOptInForMetered === "boolean"
       ? rec.requireOptInForMetered
-      : DEFAULT_POLICY.requireOptInForMetered;
+      : fallback.requireOptInForMetered;
 
   const maxWorkers =
     typeof rec.maxWorkers === "number" && Number.isFinite(rec.maxWorkers) && rec.maxWorkers >= 1
       ? Math.trunc(rec.maxWorkers)
-      : DEFAULT_POLICY.maxWorkers;
+      : fallback.maxWorkers;
 
   const defaultOnLimit = isValidOnLimit(rec.defaultOnLimit)
     ? rec.defaultOnLimit
-    : DEFAULT_POLICY.defaultOnLimit;
+    : fallback.defaultOnLimit;
 
   const defaultMaxTokens =
     typeof rec.defaultMaxTokens === "number" && Number.isFinite(rec.defaultMaxTokens) && rec.defaultMaxTokens >= 0
       ? Math.trunc(rec.defaultMaxTokens)
-      : DEFAULT_POLICY.defaultMaxTokens;
+      : fallback.defaultMaxTokens;
 
   return {
     defaultModel,
@@ -827,6 +866,7 @@ export function SwarmBoard({
 
   // Core swarm state
   const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
+  const [swarmsApiClient, setSwarmsApiClient] = useState<AnvilApiClient | null>(null);
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(null);
   const [loadingSwarms, setLoadingSwarms] = useState(true);
   const [swarmError, setSwarmError] = useState<{ status: number; message: string } | null>(null);
@@ -892,6 +932,7 @@ export function SwarmBoard({
   const [archiveTarget, setArchiveTarget] = useState<SwarmMember | null>(null);
   const archiveDialogRef = useRef<HTMLDialogElement | null>(null);
   const archiveTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wasArchiveOpenRef = useRef(false);
 
   // Edit budget modal state
   const [budgetTarget, setBudgetTarget] = useState<SwarmMember | null>(null);
@@ -902,6 +943,7 @@ export function SwarmBoard({
   const [budgetError, setBudgetError] = useState<string | null>(null);
   const budgetDialogRef = useRef<HTMLDialogElement | null>(null);
   const budgetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wasBudgetOpenRef = useRef(false);
 
   // Hire modal state
   const [hireOpen, setHireOpen] = useState(false);
@@ -917,6 +959,7 @@ export function SwarmBoard({
   const hireRequestIdRef = useRef<string | null>(null);
   const hireDialogRef = useRef<HTMLDialogElement | null>(null);
   const hireTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const wasHireOpenRef = useRef(false);
 
   // Replay export state
   const [exportingReplay, setExportingReplay] = useState(false);
@@ -939,6 +982,21 @@ export function SwarmBoard({
   const archiveTitleId = useId();
   const budgetTitleId = useId();
 
+  // Clear prior bench's swarm list, selection, and SSE cursors immediately when
+  // apiClient (activeBenchId) changes so SSE never connects with a stale swarm ID or ?since=.
+  useEffect(() => {
+    setSwarms([]);
+    setSwarmsApiClient(null);
+    setSelectedSwarmId(null);
+    setPosts([]);
+    setMembers([]);
+    setGoal("");
+    setSwarmStatus("active");
+    setPolicy(DEFAULT_POLICY);
+    lastPostSeqRef.current = 0;
+    lastEventIdRef.current = null;
+  }, [apiClient]);
+
   // Load swarm list
   useEffect(() => {
     const controller = new AbortController();
@@ -951,6 +1009,7 @@ export function SwarmBoard({
         if (controller.signal.aborted) return;
         const list = normalizeSwarms(raw);
         setSwarms(list);
+        setSwarmsApiClient(apiClient);
         setSelectedSwarmId((prev) => {
           if (prev && list.some((s) => s.id === prev)) return prev;
           return list[0]?.id ?? null;
@@ -978,11 +1037,14 @@ export function SwarmBoard({
   }, [apiClient, reloadTick]);
 
   const activeSwarm = useMemo(
-    () => swarms.find((s) => s.id === selectedSwarmId) ?? null,
-    [swarms, selectedSwarmId]
+    () =>
+      swarmsApiClient === apiClient
+        ? (swarms.find((s) => s.id === selectedSwarmId) ?? null)
+        : null,
+    [swarms, swarmsApiClient, apiClient, selectedSwarmId]
   );
 
-  // Reset swarm-scoped transient UI state strictly when selectedSwarmId changes (never on windowSize changes)
+  // Reset swarm-scoped transient UI state whenever apiClient (bench) or selectedSwarmId changes
   useEffect(() => {
     selectionGenRef.current += 1;
     setDraft("");
@@ -1009,7 +1071,7 @@ export function SwarmBoard({
     setMoreOpen(false);
     setSseBanner(null);
     setVisibleLimit(windowSizeRef.current);
-  }, [selectedSwarmId]);
+  }, [apiClient, selectedSwarmId]);
 
   // Update visible post window when windowSize prop changes without clearing drafts or pending state
   useEffect(() => {
@@ -1177,9 +1239,11 @@ export function SwarmBoard({
 
       if (evtType === "policy.updated" && rec) {
         const policyCandidate = asRecord(rec.policy) ?? rec;
-        effectivePolicy = normalizePolicy(policyCandidate);
-        nextPolicy = effectivePolicy;
-        advanceSseCursor(evt.id);
+        if (hasValidPolicyField(policyCandidate)) {
+          effectivePolicy = normalizePolicy(policyCandidate, effectivePolicy);
+          nextPolicy = effectivePolicy;
+          advanceSseCursor(evt.id);
+        }
         continue;
       }
 
@@ -1275,7 +1339,7 @@ export function SwarmBoard({
 
   // Live SSE subscription with Last-Event-ID + since resumption, exponential backoff, and clean abort on unmount
   useEffect(() => {
-    if (!selectedSwarmId) {
+    if (!selectedSwarmId || swarmsApiClient !== apiClient) {
       setSseState("offline");
       setSseBanner(null);
       return;
@@ -1441,6 +1505,7 @@ export function SwarmBoard({
     };
   }, [
     apiClient,
+    swarmsApiClient,
     selectedSwarmId,
     sseFetch,
     enqueueSseEvent,
@@ -1475,17 +1540,37 @@ export function SwarmBoard({
     };
   }, [moreOpen]);
 
-  // Sync native <dialog> modals
+  // Sync native <dialog> modals and restore focus AFTER dialog.close() clears modal inertness
   useEffect(() => {
-    syncDialogOpen(archiveDialogRef.current, archiveTarget !== null);
+    const isOpen = archiveTarget !== null;
+    syncDialogOpen(archiveDialogRef.current, isOpen);
+    if (wasArchiveOpenRef.current && !isOpen) {
+      if (archiveTriggerRef.current?.isConnected) {
+        archiveTriggerRef.current.focus();
+      }
+    }
+    wasArchiveOpenRef.current = isOpen;
   }, [archiveTarget]);
 
   useEffect(() => {
-    syncDialogOpen(budgetDialogRef.current, budgetTarget !== null);
+    const isOpen = budgetTarget !== null;
+    syncDialogOpen(budgetDialogRef.current, isOpen);
+    if (wasBudgetOpenRef.current && !isOpen) {
+      if (budgetTriggerRef.current?.isConnected) {
+        budgetTriggerRef.current.focus();
+      }
+    }
+    wasBudgetOpenRef.current = isOpen;
   }, [budgetTarget]);
 
   useEffect(() => {
     syncDialogOpen(hireDialogRef.current, hireOpen);
+    if (wasHireOpenRef.current && !hireOpen) {
+      if (hireTriggerRef.current?.isConnected) {
+        hireTriggerRef.current.focus();
+      }
+    }
+    wasHireOpenRef.current = hireOpen;
   }, [hireOpen]);
 
   // Auto-expand textarea height
@@ -1815,20 +1900,17 @@ export function SwarmBoard({
 
   const closeArchiveDialog = useCallback(() => {
     setArchiveTarget(null);
-    archiveTriggerRef.current?.focus();
   }, []);
 
   const closeBudgetDialog = useCallback(() => {
     if (budgetSubmitting) return;
     setBudgetTarget(null);
     setBudgetError(null);
-    budgetTriggerRef.current?.focus();
   }, [budgetSubmitting]);
 
   const closeHireDialog = useCallback(() => {
     if (hireSubmitting) return;
     setHireOpen(false);
-    hireTriggerRef.current?.focus();
   }, [hireSubmitting]);
 
   const openBudgetModal = (
@@ -1886,7 +1968,10 @@ export function SwarmBoard({
           (typeof resRec.name === "string" ? resRec : null)
         : null;
 
-      if (budgetForceResume && returnedMember && returnedMember.paused === true) {
+      if (
+        budgetForceResume &&
+        (returnedMember ? returnedMember.paused === true : target.paused)
+      ) {
         const resumeRes = await apiClient.mutateSwarmMember<unknown>(
           targetSwarmId,
           {
@@ -1927,7 +2012,6 @@ export function SwarmBoard({
       }
 
       setBudgetTarget(null);
-      budgetTriggerRef.current?.focus();
       notify?.(
         budgetForceResume
           ? `Updated budget and resumed @${target.name}.`
