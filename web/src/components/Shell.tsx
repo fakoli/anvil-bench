@@ -60,6 +60,7 @@ export interface ShellProps {
   onShareBench?: () => void;
   storageSummary?: StorageSummary;
   swarmBadgeCount?: number;
+  benchesBadgeCount?: number;
   adminBadgeCount?: number;
   signedOut: boolean;
   signedOutError?: string | null;
@@ -218,6 +219,7 @@ export function Shell({
   onShareBench,
   storageSummary,
   swarmBadgeCount = 0,
+  benchesBadgeCount = 0,
   adminBadgeCount = 0,
   signedOut,
   signedOutError = null,
@@ -231,6 +233,15 @@ export function Shell({
 }: ShellProps) {
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return false;
+    }
+    return window.matchMedia("(max-width: 768px)").matches;
+  });
   const [identityMenuOpen, setIdentityMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
@@ -238,16 +249,61 @@ export function Shell({
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const paletteInputRef = useRef<HTMLInputElement | null>(null);
+  const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileNavBtnRef = useRef<HTMLButtonElement | null>(null);
+  const navRailRef = useRef<HTMLElement | null>(null);
   const identityWrapRef = useRef<HTMLDivElement | null>(null);
+  const identityTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const identityMenuRef = useRef<HTMLDivElement | null>(null);
+  const pendingIdentityFocusRef = useRef<"first" | "last" | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const paletteTitleId = useId();
+  const paletteListboxId = useId();
   const signedOutTitleId = useId();
 
   const isDark = theme === "dark";
+  const railInert = isMobileViewport && !mobileNavOpen;
   const visibleNav = useMemo(
     () => WORKSPACE_NAV.filter((item) => !item.adminOnly || role === "admin"),
     [role]
   );
+
+  // Track mobile viewport breakpoint so off-screen #nav-rail is inert when closed
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mql = window.matchMedia("(max-width: 768px)");
+    const syncViewport = () => {
+      setIsMobileViewport(mql.matches);
+      if (!mql.matches) {
+        setMobileNavOpen(false);
+      }
+    };
+    syncViewport();
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", syncViewport);
+      return () => mql.removeEventListener("change", syncViewport);
+    }
+    mql.addListener(syncViewport);
+    return () => mql.removeListener(syncViewport);
+  }, []);
+
+  // Synchronize DOM inert attribute & property on #nav-rail when off-screen on mobile
+  useEffect(() => {
+    const rail = navRailRef.current;
+    if (!rail) return;
+    if (railInert) {
+      rail.setAttribute("inert", "");
+      (rail as HTMLElement & { inert?: boolean }).inert = true;
+    } else {
+      rail.removeAttribute("inert");
+      (rail as HTMLElement & { inert?: boolean }).inert = false;
+    }
+  }, [railInert]);
 
   const openPalette = () => {
     setPaletteQuery("");
@@ -256,8 +312,18 @@ export function Shell({
     setIdentityMenuOpen(false);
   };
 
-  const closePalette = () => {
+  const closePalette = (restoreFocus = false) => {
     setPaletteOpen(false);
+    if (restoreFocus) {
+      switcherBtnRef.current?.focus();
+    }
+  };
+
+  const closeIdentityMenu = (restoreFocus = false) => {
+    setIdentityMenuOpen(false);
+    if (restoreFocus) {
+      identityTriggerRef.current?.focus();
+    }
   };
 
   // Sync <dialog> element open/modal state (safe in both real browsers and jsdom)
@@ -283,7 +349,24 @@ export function Shell({
     }
   }, [paletteOpen]);
 
-  // Global Cmd+K / Ctrl+K shortcut and Escape for identity menu
+  // Move focus into #identity-menu items when opened
+  useEffect(() => {
+    if (!identityMenuOpen) return;
+    const menu = identityMenuRef.current;
+    if (!menu) return;
+    const items = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+    );
+    if (items.length === 0) return;
+    const target =
+      pendingIdentityFocusRef.current === "last"
+        ? items[items.length - 1]
+        : items[0];
+    pendingIdentityFocusRef.current = null;
+    target?.focus();
+  }, [identityMenuOpen]);
+
+  // Global Cmd+K / Ctrl+K shortcut and Escape for identity menu / mobile drawer
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (signedOut) return;
@@ -293,18 +376,24 @@ export function Shell({
       ) {
         event.preventDefault();
         if (paletteOpen) {
-          closePalette();
+          closePalette(true);
         } else {
           openPalette();
         }
       } else if (event.key === "Escape") {
-        setIdentityMenuOpen(false);
-        setMobileNavOpen(false);
+        if (identityMenuOpen) {
+          event.preventDefault();
+          closeIdentityMenu(true);
+        } else if (mobileNavOpen) {
+          event.preventDefault();
+          setMobileNavOpen(false);
+          mobileNavBtnRef.current?.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [signedOut, paletteOpen]);
+  }, [signedOut, paletteOpen, identityMenuOpen, mobileNavOpen]);
 
   // Close identity menu on outside pointer click
   useEffect(() => {
@@ -427,7 +516,24 @@ export function Shell({
     paletteQuery,
   ]);
 
+  const activePaletteIndex =
+    paletteEntries.length > 0
+      ? Math.min(Math.max(paletteIndex, 0), paletteEntries.length - 1)
+      : -1;
+  const getPaletteOptionId = (index: number) =>
+    `${paletteListboxId}-option-${index}`;
+  const activePaletteOptionId =
+    paletteOpen && activePaletteIndex >= 0
+      ? getPaletteOptionId(activePaletteIndex)
+      : undefined;
+
   const handlePaletteKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closePalette(true);
+      return;
+    }
     if (paletteEntries.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -437,10 +543,76 @@ export function Shell({
       setPaletteIndex(
         (prev) => (prev - 1 + paletteEntries.length) % paletteEntries.length
       );
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setPaletteIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setPaletteIndex(paletteEntries.length - 1);
     } else if (event.key === "Enter") {
       event.preventDefault();
-      const chosen = paletteEntries[paletteIndex] ?? paletteEntries[0];
+      const chosen = paletteEntries[activePaletteIndex] ?? paletteEntries[0];
       chosen?.onSelect();
+    }
+  };
+
+  const handleIdentityTriggerKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>
+  ) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      pendingIdentityFocusRef.current = "first";
+      setIdentityMenuOpen(true);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      pendingIdentityFocusRef.current = "last";
+      setIdentityMenuOpen(true);
+    } else if (event.key === "Escape" && identityMenuOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeIdentityMenu(true);
+    }
+  };
+
+  const handleIdentityMenuKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>
+  ) => {
+    const menu = identityMenuRef.current;
+    if (!menu) return;
+    const items = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+    );
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeIdentityMenu(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      closeIdentityMenu(false);
+      return;
+    }
+    if (items.length === 0) return;
+    const activeEl = document.activeElement as HTMLButtonElement | null;
+    const currentIndex = activeEl ? items.indexOf(activeEl) : -1;
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+      items[nextIndex]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      const prevIndex =
+        currentIndex >= 0
+          ? (currentIndex - 1 + items.length) % items.length
+          : items.length - 1;
+      items[prevIndex]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
     }
   };
 
@@ -502,6 +674,7 @@ export function Shell({
         <header className="topbar" role="banner">
           <div className="topbar-left">
             <button
+              ref={mobileNavBtnRef}
               type="button"
               className="icon-btn mobile-only"
               aria-label={
@@ -569,6 +742,7 @@ export function Shell({
 
           <div className="topbar-center">
             <button
+              ref={switcherBtnRef}
               type="button"
               className="switcher"
               aria-haspopup="dialog"
@@ -615,12 +789,17 @@ export function Shell({
 
             <div className="identity-wrap" ref={identityWrapRef}>
               <button
+                ref={identityTriggerRef}
                 type="button"
                 className="top-btn"
                 aria-expanded={identityMenuOpen}
                 aria-haspopup="menu"
                 aria-controls="identity-menu"
-                onClick={() => setIdentityMenuOpen((prev) => !prev)}
+                onClick={() => {
+                  pendingIdentityFocusRef.current = "first";
+                  setIdentityMenuOpen((prev) => !prev);
+                }}
+                onKeyDown={handleIdentityTriggerKeyDown}
               >
                 <span
                   className={
@@ -641,9 +820,11 @@ export function Shell({
               {identityMenuOpen && (
                 <div
                   id="identity-menu"
+                  ref={identityMenuRef}
                   className="popover-menu"
                   role="menu"
                   aria-label="Account menu"
+                  onKeyDown={handleIdentityMenuKeyDown}
                 >
                   <div className="menu-header">
                     <strong>{username ? `@${username}` : "Unverified session"}</strong>
@@ -659,6 +840,7 @@ export function Shell({
                   <button
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     className="menu-item"
                     onClick={() => navigate("capabilities")}
                   >
@@ -667,6 +849,7 @@ export function Shell({
                   <button
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     className="menu-item"
                     onClick={() => navigate("benches")}
                   >
@@ -676,6 +859,7 @@ export function Shell({
                   <button
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     className="menu-item danger-text"
                     onClick={() => {
                       setIdentityMenuOpen(false);
@@ -725,7 +909,14 @@ export function Shell({
           />
         )}
 
-        <aside id="nav-rail" className="rail" aria-label="Primary navigation">
+        <aside
+          id="nav-rail"
+          ref={navRailRef}
+          className="rail"
+          aria-label="Primary navigation"
+          aria-hidden={railInert || undefined}
+          inert={railInert ? true : undefined}
+        >
           <div className="rail-scroll">
             <div className="nav-group">
               <div className="nav-section-label">Workspace</div>
@@ -751,6 +942,11 @@ export function Shell({
                     {item.id === "swarm" && swarmBadgeCount > 0 && (
                       <span className="nav-badge tabular">
                         {swarmBadgeCount}
+                      </span>
+                    )}
+                    {item.id === "benches" && benchesBadgeCount > 0 && (
+                      <span className="nav-badge tabular">
+                        {benchesBadgeCount}
                       </span>
                     )}
                   </button>
@@ -862,7 +1058,7 @@ export function Shell({
         aria-labelledby={paletteTitleId}
         onCancel={(event) => {
           event.preventDefault();
-          closePalette();
+          closePalette(true);
         }}
       >
         <div className="dialog-shell">
@@ -872,7 +1068,7 @@ export function Shell({
               type="button"
               className="btn btn-sm"
               aria-label="Close switcher"
-              onClick={closePalette}
+              onClick={() => closePalette(true)}
             >
               Esc
             </button>
@@ -885,6 +1081,11 @@ export function Shell({
               id="palette-input"
               ref={paletteInputRef}
               type="search"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded={paletteOpen}
+              aria-controls={paletteListboxId}
+              aria-activedescendant={activePaletteOptionId}
               className="input"
               placeholder="Search @bench, workspace, or action…"
               autoComplete="off"
@@ -897,6 +1098,7 @@ export function Shell({
             />
           </div>
           <div
+            id={paletteListboxId}
             className="palette-list"
             role="listbox"
             aria-label="Available benches and commands"
@@ -909,9 +1111,11 @@ export function Shell({
               paletteEntries.map((entry, index) => (
                 <button
                   key={entry.id}
+                  id={getPaletteOptionId(index)}
                   type="button"
                   role="option"
-                  aria-selected={index === paletteIndex}
+                  tabIndex={-1}
+                  aria-selected={index === activePaletteIndex}
                   className="palette-item"
                   onMouseEnter={() => setPaletteIndex(index)}
                   onClick={entry.onSelect}

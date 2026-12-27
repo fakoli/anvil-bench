@@ -648,7 +648,9 @@ describe("AdminApprovals — Router Approvals queue, scoped pending state, and e
         reason: "Use bench default quota first",
       },
     });
-    expect(onPendingCountChange).toHaveBeenLastCalledWith(0);
+    await waitFor(() => {
+      expect(onPendingCountChange).toHaveBeenLastCalledWith(0);
+    });
   });
 
   it("renders a clean empty state when the approval queue is empty", async () => {

@@ -50,7 +50,7 @@ function makeFleetResponse(
       tunnel_healthy: true,
       active_connectors: 4,
       caddy_leaf_expires_in_seconds: 30 * 86400,
-      connect_gateway_cert_expires_seconds: 18 * 3600,
+      connect_gateway_cert_expires_in_seconds: 18 * 3600,
       authelia_healthy: true,
       proxy_healthy: true,
       provisioner_healthy: true,

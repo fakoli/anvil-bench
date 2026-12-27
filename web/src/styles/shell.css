@@ -1173,12 +1173,17 @@ tr:last-child td {
     width: 256px;
     z-index: 80;
     transform: translateX(-100%);
-    transition: transform 180ms ease;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 180ms ease, visibility 0s linear 180ms;
     border-right: 1px solid var(--frame-line);
   }
 
   .shell.mobile-nav-open .rail {
     transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
+    transition: transform 180ms ease, visibility 0s linear 0s;
   }
 
   .shell.mobile-nav-open .rail-backdrop {

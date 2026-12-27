@@ -23,14 +23,14 @@
   --ink: #112031;
   --muted: #4b6178;
 
-  /* Semantic signals */
+  /* Semantic signals (alpha-composited >= 4.5:1 on vellum, plate, and plate-alt) */
   --mark-red: #b83226;
   --mark-red-hover: #9c281e;
-  --mark-red-bg: rgba(184, 50, 38, 0.1);
-  --teal: #0f766e;
-  --teal-bg: rgba(15, 118, 110, 0.11);
-  --amber: #a86408;
-  --amber-bg: rgba(168, 100, 8, 0.12);
+  --mark-red-bg: rgba(184, 50, 38, 0.08);
+  --teal: #0c645d;
+  --teal-bg: rgba(12, 100, 93, 0.1);
+  --amber: #8a5000;
+  --amber-bg: rgba(138, 80, 0, 0.11);
   --cobalt: #1d4ed8;
   --cobalt-bg: rgba(29, 78, 216, 0.1);
   --focus: #f5ad35;
@@ -116,16 +116,16 @@
   --ink: #e8eef5;
   --muted: #93a7be;
 
-  /* Semantic signals (night contrast-tuned) */
-  --mark-red: #f06558;
+  /* Semantic signals (night contrast-tuned >= 4.5:1 on vellum, plate, and plate-alt) */
+  --mark-red: #ff8075;
   --mark-red-hover: #b83226;
-  --mark-red-bg: rgba(240, 101, 88, 0.15);
+  --mark-red-bg: rgba(255, 128, 117, 0.14);
   --teal: #2dd4bf;
   --teal-bg: rgba(45, 212, 191, 0.14);
   --amber: #f5ad35;
   --amber-bg: rgba(245, 173, 53, 0.15);
-  --cobalt: #60a5fa;
-  --cobalt-bg: rgba(96, 165, 250, 0.14);
+  --cobalt: #6cb0ff;
+  --cobalt-bg: rgba(108, 176, 255, 0.14);
   --focus: #f5ad35;
 
   /* Primary & danger button fills (high-contrast white text >= 4.5:1) */
