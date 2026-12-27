@@ -150,7 +150,9 @@ export interface BoardAuxiliaryState {
   hiresByRequestId: Record<string, HireIdempotencyRecord>;
 }
 
-export type SwarmStorePersistenceHook = (event: SwarmStoreEvent) => void;
+export type SwarmStorePersistenceHook = (
+  events: readonly SwarmStoreEvent[],
+) => void;
 
 export interface SwarmBoardSummary {
   boardId: string;
@@ -555,22 +557,31 @@ export class SwarmStore {
     }
   }
 
-  #emit(event: SwarmStoreEvent): void {
-    if (this.#persistenceHook !== null) {
-      this.#persistenceHook(event);
+  #emitBatch(events: readonly SwarmStoreEvent[]): void {
+    if (events.length === 0) {
+      return;
     }
-    for (const listener of [...this.#listeners]) {
-      try {
-        const result: unknown = listener(event);
-        if (isPromiseLike(result)) {
-          void Promise.resolve(result).catch((err: unknown) => {
-            this.#reportListenerError(err, event);
-          });
+    if (this.#persistenceHook !== null) {
+      this.#persistenceHook(events);
+    }
+    for (const event of events) {
+      for (const listener of [...this.#listeners]) {
+        try {
+          const result: unknown = listener(event);
+          if (isPromiseLike(result)) {
+            void Promise.resolve(result).catch((err: unknown) => {
+              this.#reportListenerError(err, event);
+            });
+          }
+        } catch (err) {
+          this.#reportListenerError(err, event);
         }
-      } catch (err) {
-        this.#reportListenerError(err, event);
       }
     }
+  }
+
+  #emit(event: SwarmStoreEvent): void {
+    this.#emitBatch([event]);
   }
 
   // ---------------------------------------------------------------------------
@@ -633,14 +644,15 @@ export class SwarmStore {
     }
 
     const out = clonePolicy(this.#policy);
-    this.#emit({ type: "policy.updated", policy: out });
+    const events: SwarmStoreEvent[] = [{ type: "policy.updated", policy: out }];
     for (const { boardId, member } of migratedFallbackMembers) {
-      this.#emit({
+      events.push({
         type: "member.updated",
         boardId,
         member: cloneMember(member),
       });
     }
+    this.#emitBatch(events);
     return clonePolicy(this.#policy);
   }
 
@@ -1466,29 +1478,33 @@ export class SwarmStore {
       clearMemberBudgetAlertLatches(entry.budgetAlertLatches, member.name);
     }
 
+    const events: SwarmStoreEvent[] = [];
     if (staged.alertPost !== null) {
       entry.board.posts.push(staged.alertPost);
       entry.budgetAlertLatches.add(staged.latchKey);
-      this.#emit({
-        type: "board.post",
-        boardId,
-        post: clonePost(staged.alertPost),
-      });
-      this.#emit({
-        type: "member.budget_limit",
-        boardId,
-        member: cloneMember(member),
-        effectiveLimit: staged.effectiveLimit,
-        action: staged.actionApplied,
-        alertPost: clonePost(staged.alertPost),
-      });
+      events.push(
+        {
+          type: "board.post",
+          boardId,
+          post: clonePost(staged.alertPost),
+        },
+        {
+          type: "member.budget_limit",
+          boardId,
+          member: cloneMember(member),
+          effectiveLimit: staged.effectiveLimit,
+          action: staged.actionApplied,
+          alertPost: clonePost(staged.alertPost),
+        },
+      );
     }
 
-    this.#emit({
+    events.push({
       type: "member.updated",
       boardId,
       member: cloneMember(member),
     });
+    this.#emitBatch(events);
   }
 
   recordUsage(input: RecordUsageInput): RecordUsageResult {

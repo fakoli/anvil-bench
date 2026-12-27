@@ -1190,6 +1190,103 @@ describe("T803 — Fail-closed security invariants (symlinks, X-Anvil-Caller-*, 
     }
   });
 
+  it("rolls back budget alert post + member + latch atomically in one SQLite transaction with zero premature broadcasts", () => {
+    const tmp = makeTempDir();
+    const dbPath = join(tmp, "db", "swarm.db");
+    const sqlite = new SqliteSwarmStore({ dbPath, seedRolesOnInit: true });
+
+    try {
+      sqlite.store.createBoard({ boardId: "atomic-1", goal: "Atomic budget rollback" });
+      sqlite.store.hireMember({
+        boardId: "atomic-1",
+        name: "impl-1",
+        roleId: "implementer",
+        budget: {
+          allowedProviders: ["anvil"],
+          maxTokens: 100,
+          onLimit: "pause",
+        },
+      });
+
+      const observedEvents: string[] = [];
+      const unsub = sqlite.store.subscribe((evt) => {
+        observedEvents.push(evt.type);
+      });
+
+      // Allow swarm_posts INSERT to succeed inside the transaction, then abort on swarm_budget_latches INSERT
+      const faultDb = new DatabaseSync(dbPath);
+      faultDb.exec(`
+        CREATE TRIGGER fail_latch_insert
+        BEFORE INSERT ON swarm_budget_latches
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated latch write failure');
+        END;
+      `);
+
+      assert.throws(
+        () =>
+          sqlite.store.recordUsage({
+            boardId: "atomic-1",
+            memberName: "impl-1",
+            deltaTokens: 100,
+          }),
+        (err: unknown) =>
+          err instanceof SqliteSwarmStoreError && err.code === "DATABASE_ERROR",
+      );
+
+      // Zero premature listener notifications (no board.post, member.budget_limit, or member.updated)
+      assert.deepEqual(observedEvents, []);
+
+      // In-memory state must have neither the alert post nor partial member/latch mutations
+      assert.equal(sqlite.store.getPosts("atomic-1").length, 0);
+      const memInMem = sqlite.store.getMember("atomic-1", "impl-1");
+      assert.equal(memInMem?.tokensUsed, 0);
+      assert.equal(memInMem?.paused, false);
+      assert.equal(sqlite.store.exportBoardAuxiliaryState("atomic-1")?.budgetAlertLatches.length, 0);
+
+      // Verify on-disk SQLite state via a fresh reader has zero partial commit
+      const postCount = (
+        faultDb.prepare("SELECT COUNT(*) AS cnt FROM swarm_posts WHERE board_id = ?").get("atomic-1") as {
+          cnt: number;
+        }
+      ).cnt;
+      assert.equal(postCount, 0);
+      const latchCount = (
+        faultDb.prepare("SELECT COUNT(*) AS cnt FROM swarm_budget_latches WHERE board_id = ?").get("atomic-1") as {
+          cnt: number;
+        }
+      ).cnt;
+      assert.equal(latchCount, 0);
+
+      // Clear fault and verify retry commits alert post + paused member + latch atomically
+      faultDb.exec("DROP TRIGGER fail_latch_insert;");
+      faultDb.close();
+
+      const okUsage = sqlite.store.recordUsage({
+        boardId: "atomic-1",
+        memberName: "impl-1",
+        deltaTokens: 100,
+      });
+      assert.equal(okUsage.limitReached, true);
+      assert.equal(okUsage.alertPost?.seq, 1);
+      assert.deepEqual(observedEvents, [
+        "board.post",
+        "member.budget_limit",
+        "member.updated",
+      ]);
+      assert.equal(sqlite.store.getPosts("atomic-1").length, 1);
+      assert.equal(sqlite.store.getMember("atomic-1", "impl-1")?.paused, true);
+      assert.equal(
+        sqlite.store.exportBoardAuxiliaryState("atomic-1")?.budgetAlertLatches.length,
+        1,
+      );
+      unsub();
+    } finally {
+      sqlite.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("enforces loopback-only TCP binds, socket path safety, live-socket rejection, and stale ECONNREFUSED recovery", async () => {
     const tmp = makeTempDir();
     const dbPath = join(tmp, "db", "swarm.db");

@@ -1469,6 +1469,9 @@ export class SwarmHttpServer {
 
       writeError(res, 404, "not_found", "unknown anvil.swarm route", isHead);
     } catch (err) {
+      if (res.destroyed) {
+        return;
+      }
       const mapped = mapDomainError(err);
       if (!res.headersSent) {
         writeError(

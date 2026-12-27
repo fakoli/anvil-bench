@@ -568,8 +568,8 @@ export class SqliteSwarmStore {
         this.#writeFullSnapshot(this.store.exportSnapshot());
       }
 
-      this.store.setPersistenceHook((event) => {
-        this.#persistEventOrRollback(event);
+      this.store.setPersistenceHook((events) => {
+        this.#persistEventsOrRollback(events);
       });
     } catch (err) {
       try {
@@ -601,17 +601,27 @@ export class SqliteSwarmStore {
     }
   }
 
-  #persistEventOrRollback(event: SwarmStoreEvent): void {
+  #persistEventsOrRollback(events: readonly SwarmStoreEvent[]): void {
+    if (events.length === 0) {
+      return;
+    }
+    const now = this.#now();
     try {
       this.assertHealthy();
-      this.#handleStoreEvent(event);
+      const syncedAuxBoards = new Set<string>();
+      this.#runTransaction(() => {
+        for (const event of events) {
+          this.#applyStoreEventInTx(event, now, syncedAuxBoards);
+        }
+      });
     } catch (err) {
+      const eventTypes = events.map((e) => e.type).join("+");
       const wrapped =
         err instanceof SqliteSwarmStoreError
           ? err
           : new SqliteSwarmStoreError(
               "DATABASE_ERROR",
-              `SQLite persistence failed during ${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+              `SQLite persistence failed during ${eventTypes}: ${err instanceof Error ? err.message : String(err)}`,
             );
 
       // Reconcile in-memory SwarmStore back to the last committed SQLite state
@@ -633,7 +643,7 @@ export class SqliteSwarmStore {
       }
 
       try {
-        this.#onPersistenceError?.(wrapped, event);
+        this.#onPersistenceError?.(wrapped, events[0]);
       } catch {
         // Never mask the original persistence error.
       }
@@ -1025,66 +1035,60 @@ export class SqliteSwarmStore {
     tightenSidecarPermissions(this.dbPath);
   }
 
-  #handleStoreEvent(event: SwarmStoreEvent): void {
-    const now = this.#now();
+  #applyStoreEventInTx(
+    event: SwarmStoreEvent,
+    now: number,
+    syncedAuxBoards: Set<string>,
+  ): void {
     switch (event.type) {
       case "board.post":
-        this.#runTransaction(() => {
-          this.#insertPostRow(event.boardId, event.post);
-        });
+        this.#insertPostRow(event.boardId, event.post);
         return;
 
       case "role.upserted":
-        this.#runTransaction(() => {
-          this.#db
-            .prepare(
-              `INSERT INTO swarm_roles (role_id, role_json, updated_at)
-               VALUES (?, ?, ?)
-               ON CONFLICT(role_id) DO UPDATE SET
-                 role_json = excluded.role_json,
-                 updated_at = excluded.updated_at`,
-            )
-            .run(event.role.roleId, JSON.stringify(event.role), now);
-        });
+        this.#db
+          .prepare(
+            `INSERT INTO swarm_roles (role_id, role_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(role_id) DO UPDATE SET
+               role_json = excluded.role_json,
+               updated_at = excluded.updated_at`,
+          )
+          .run(event.role.roleId, JSON.stringify(event.role), now);
         return;
 
       case "role.deleted":
-        this.#runTransaction(() => {
-          this.#db
-            .prepare("DELETE FROM swarm_roles WHERE role_id = ?")
-            .run(event.roleId);
-        });
+        this.#db
+          .prepare("DELETE FROM swarm_roles WHERE role_id = ?")
+          .run(event.roleId);
         return;
 
       case "board.updated":
-        this.#runTransaction(() => {
-          this.#db
-            .prepare(
-              `UPDATE swarm_boards
-                  SET goal = ?, status = ?, state_link_json = ?, updated_at = ?
-                WHERE board_id = ?`,
-            )
-            .run(
-              event.board.goal,
-              event.board.status,
-              event.board.stateLink !== undefined
-                ? JSON.stringify(event.board.stateLink)
-                : null,
-              now,
-              event.boardId,
-            );
-        });
+        this.#db
+          .prepare(
+            `UPDATE swarm_boards
+                SET goal = ?, status = ?, state_link_json = ?, updated_at = ?
+              WHERE board_id = ?`,
+          )
+          .run(
+            event.board.goal,
+            event.board.status,
+            event.board.stateLink !== undefined
+              ? JSON.stringify(event.board.stateLink)
+              : null,
+            now,
+            event.boardId,
+          );
         return;
 
       case "board.deleted":
-        this.#runTransaction(() => {
-          this.#db
-            .prepare("DELETE FROM swarm_boards WHERE board_id = ?")
-            .run(event.boardId);
-          this.#db
-            .prepare("DELETE FROM swarm_delivered_wake_keys WHERE board_id = ?")
-            .run(event.boardId);
-        });
+        this.#db
+          .prepare("DELETE FROM swarm_boards WHERE board_id = ?")
+          .run(event.boardId);
+        this.#db
+          .prepare("DELETE FROM swarm_delivered_wake_keys WHERE board_id = ?")
+          .run(event.boardId);
+        syncedAuxBoards.delete(event.boardId);
         return;
 
       case "board.created": {
@@ -1092,71 +1096,71 @@ export class SqliteSwarmStore {
         if (!aux) {
           return;
         }
-        this.#runTransaction(() => {
-          this.#upsertBoardAuxiliaryRows(
-            event.boardId,
-            aux,
-            aux.budgetAlertLatches,
-            aux.meteredOptInMembers,
-            aux.hiresByRequestId,
-            now,
-          );
-          for (const post of event.board.posts) {
-            this.#insertPostRow(event.boardId, post);
-          }
-        });
+        this.#upsertBoardAuxiliaryRows(
+          event.boardId,
+          aux,
+          aux.budgetAlertLatches,
+          aux.meteredOptInMembers,
+          aux.hiresByRequestId,
+          now,
+        );
+        syncedAuxBoards.add(event.boardId);
+        for (const post of event.board.posts) {
+          this.#insertPostRow(event.boardId, post);
+        }
         return;
       }
 
       case "member.updated": {
+        if (syncedAuxBoards.has(event.boardId)) {
+          return;
+        }
         const aux = this.store.exportBoardAuxiliaryState(event.boardId);
         if (!aux) {
           return;
         }
-        this.#runTransaction(() => {
+        this.#upsertBoardAuxiliaryRows(
+          event.boardId,
+          aux,
+          aux.budgetAlertLatches,
+          aux.meteredOptInMembers,
+          aux.hiresByRequestId,
+          now,
+        );
+        syncedAuxBoards.add(event.boardId);
+        return;
+      }
+
+      case "member.budget_limit":
+        // Persisted atomically alongside board.post and member.updated in the same transaction.
+        return;
+
+      case "policy.updated": {
+        this.#db
+          .prepare(
+            `INSERT INTO swarm_meta (key, value_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at`,
+          )
+          .run("policy", JSON.stringify(event.policy), now);
+
+        for (const boardId of this.store.listBoardIds()) {
+          const aux = this.store.exportBoardAuxiliaryState(boardId);
+          if (!aux) {
+            continue;
+          }
           this.#upsertBoardAuxiliaryRows(
-            event.boardId,
+            aux.boardId,
             aux,
             aux.budgetAlertLatches,
             aux.meteredOptInMembers,
             aux.hiresByRequestId,
             now,
           );
-        });
-        return;
-      }
-
-      case "member.budget_limit":
-        // Followed immediately by `member.updated` inside SwarmStore; no duplicate write needed.
-        return;
-
-      case "policy.updated": {
-        const boardIds = this.store.listBoardIds();
-        const auxByBoard = boardIds
-          .map((boardId) => this.store.exportBoardAuxiliaryState(boardId))
-          .filter((aux): aux is BoardAuxiliaryState => aux !== undefined);
-        this.#runTransaction(() => {
-          this.#db
-            .prepare(
-              `INSERT INTO swarm_meta (key, value_json, updated_at)
-               VALUES (?, ?, ?)
-               ON CONFLICT(key) DO UPDATE SET
-                 value_json = excluded.value_json,
-                 updated_at = excluded.updated_at`,
-            )
-            .run("policy", JSON.stringify(event.policy), now);
-
-          for (const aux of auxByBoard) {
-            this.#upsertBoardAuxiliaryRows(
-              aux.boardId,
-              aux,
-              aux.budgetAlertLatches,
-              aux.meteredOptInMembers,
-              aux.hiresByRequestId,
-              now,
-            );
-          }
-        });
+          syncedAuxBoards.add(boardId);
+        }
         return;
       }
     }
