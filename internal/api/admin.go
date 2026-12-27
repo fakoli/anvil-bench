@@ -855,7 +855,7 @@ func parseApprovalDecisionRequest(fields map[string]json.RawMessage) (ApprovalDe
 		if err != nil {
 			return ApprovalDecisionRequest{}, fmt.Errorf("approved_models %v", err)
 		}
-		if err := validateModelList("approved_models", models, false); err != nil {
+		if err := ValidateModelList("approved_models", models, false); err != nil {
 			return ApprovalDecisionRequest{}, err
 		}
 		req.ApprovedModels = models
@@ -864,7 +864,9 @@ func parseApprovalDecisionRequest(fields map[string]json.RawMessage) (ApprovalDe
 	return req, nil
 }
 
-func validateModelList(field string, models []string, requireNonEmpty bool) error {
+// ValidateModelList enforces canonical bounds, printable trimmed identifiers, and uniqueness
+// on router model allowlists across Control API handlers and concrete services.
+func ValidateModelList(field string, models []string, requireNonEmpty bool) error {
 	if requireNonEmpty && len(models) == 0 {
 		return fmt.Errorf("%s must contain at least 1 model", field)
 	}

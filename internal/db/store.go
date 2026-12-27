@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	sqlite "modernc.org/sqlite"
 )
@@ -102,7 +103,11 @@ var unsafeExactMountTypes = map[string]struct{}{
 	"rclone":    {},
 }
 
-var reSandboxID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$`)
+var (
+	reSandboxID       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$`)
+	reRouterKeyPrefix = regexp.MustCompile(`^[A-Za-z0-9_-]{4,32}$`)
+	reLowerHex64      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 var (
 	// ErrUnsafeWALMount indicates the target path resides on a filesystem unsuitable for SQLite WAL.
@@ -951,6 +956,292 @@ func pruneExpiredRevocations(ctx context.Context, sqlDB *sql.DB, nowUTC time.Tim
 		return 0, fmt.Errorf("read pruned revocation count: %w", err)
 	}
 	return n, nil
+}
+
+// RouterKey describes a durable non-secret router API key row in control.db.
+// Plaintext keys are never persisted; only SHA-256 digests are stored in key_sha256.
+type RouterKey struct {
+	KeyID          string
+	OwnerPrincipal string
+	Prefix         string
+	KeySHA256      string
+	AllowedModels  []string
+	CreatedAt      time.Time
+	RevokedAt      *time.Time
+}
+
+// MemoryDraft describes a durable personal memory profile note row in control.db.
+type MemoryDraft struct {
+	OwnerPrincipal string
+	Content        string
+	UpdatedAt      time.Time
+}
+
+// CreateRouterKey durably inserts a hashed router API key for owner_principal.
+func (s *Store) CreateRouterKey(ctx context.Context, rk RouterKey) (RouterKey, error) {
+	keyID := strings.TrimSpace(rk.KeyID)
+	if keyID == "" || len(keyID) > 128 || keyID != rk.KeyID {
+		return RouterKey{}, fmt.Errorf("%w: key_id must be 1..128 trimmed characters", ErrInvalidInput)
+	}
+	if !IsValidPrincipalID(rk.OwnerPrincipal) {
+		return RouterKey{}, ErrInvalidPrincipal
+	}
+	if !reRouterKeyPrefix.MatchString(rk.Prefix) {
+		return RouterKey{}, fmt.Errorf("%w: prefix must match ^[A-Za-z0-9_-]{4,32}$", ErrInvalidInput)
+	}
+	if !reLowerHex64.MatchString(rk.KeySHA256) {
+		return RouterKey{}, fmt.Errorf("%w: key_sha256 must be 64 lowercase hex characters", ErrInvalidInput)
+	}
+	if len(rk.AllowedModels) == 0 {
+		return RouterKey{}, fmt.Errorf("%w: allowed_models must contain at least 1 model", ErrInvalidInput)
+	}
+	models := make([]string, len(rk.AllowedModels))
+	copy(models, rk.AllowedModels)
+	modelsJSON, err := json.Marshal(models)
+	if err != nil {
+		return RouterKey{}, fmt.Errorf("%w: marshal allowed_models: %v", ErrInvalidInput, err)
+	}
+
+	createdAt := rk.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = s.now()
+	}
+	createdAt = createdAt.UTC()
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO router_keys (key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, keyID, rk.OwnerPrincipal, rk.Prefix, rk.KeySHA256, string(modelsJSON), formatUTCTime(createdAt))
+	if err != nil {
+		var sqlErr *sqlite.Error
+		if errors.As(err, &sqlErr) && sqlErr.Code() == 787 { // SQLITE_CONSTRAINT_FOREIGNKEY
+			return RouterKey{}, fmt.Errorf("create router key: %w: unknown owner principal", ErrNotFound)
+		}
+		return RouterKey{}, classifyDBError("create router key", err)
+	}
+
+	return RouterKey{
+		KeyID:          keyID,
+		OwnerPrincipal: rk.OwnerPrincipal,
+		Prefix:         rk.Prefix,
+		KeySHA256:      rk.KeySHA256,
+		AllowedModels:  models,
+		CreatedAt:      createdAt,
+	}, nil
+}
+
+// UpdateRouterKeyModels durably updates allowed_models_json for an active router key
+// owned by ownerPrincipal, failing closed with ErrNotFound on missing/unowned keys
+// and ErrConflict on revoked keys.
+func (s *Store) UpdateRouterKeyModels(ctx context.Context, ownerPrincipal, keyID string, allowedModels []string) (RouterKey, error) {
+	if !IsValidPrincipalID(ownerPrincipal) {
+		return RouterKey{}, ErrInvalidPrincipal
+	}
+	keyID = strings.TrimSpace(keyID)
+	if keyID == "" || len(keyID) > 128 {
+		return RouterKey{}, fmt.Errorf("%w: invalid key_id", ErrInvalidInput)
+	}
+	if len(allowedModels) == 0 {
+		return RouterKey{}, fmt.Errorf("%w: allowed_models must contain at least 1 model", ErrInvalidInput)
+	}
+	models := make([]string, len(allowedModels))
+	copy(models, allowedModels)
+	modelsJSON, err := json.Marshal(models)
+	if err != nil {
+		return RouterKey{}, fmt.Errorf("%w: marshal allowed_models: %v", ErrInvalidInput, err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RouterKey{}, classifyDBError("begin update router key tx", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rk, err := scanRouterKeyRow(tx.QueryRowContext(ctx, `
+		SELECT key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at, revoked_at
+		FROM router_keys
+		WHERE key_id = ? AND owner_principal = ?
+	`, keyID, ownerPrincipal))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RouterKey{}, ErrNotFound
+	}
+	if err != nil {
+		return RouterKey{}, classifyDBError("lookup router key", err)
+	}
+	if rk.RevokedAt != nil {
+		return RouterKey{}, fmt.Errorf("%w: cannot update a revoked router key", ErrConflict)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE router_keys
+		SET allowed_models_json = ?
+		WHERE key_id = ? AND owner_principal = ? AND revoked_at IS NULL
+	`, string(modelsJSON), keyID, ownerPrincipal)
+	if err != nil {
+		return RouterKey{}, classifyDBError("update router key models", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return RouterKey{}, fmt.Errorf("read updated router key rows: %w", err)
+	}
+	if affected != 1 {
+		return RouterKey{}, fmt.Errorf("%w: router key state changed concurrently", ErrConflict)
+	}
+	if err := tx.Commit(); err != nil {
+		return RouterKey{}, classifyDBError("commit update router key tx", err)
+	}
+
+	rk.AllowedModels = models
+	return rk, nil
+}
+
+// RevokeRouterKey durably marks a router key owned by ownerPrincipal as revoked,
+// failing closed with ErrNotFound when the key does not exist or belongs to another principal.
+func (s *Store) RevokeRouterKey(ctx context.Context, ownerPrincipal, keyID string) (RouterKey, error) {
+	if !IsValidPrincipalID(ownerPrincipal) {
+		return RouterKey{}, ErrInvalidPrincipal
+	}
+	keyID = strings.TrimSpace(keyID)
+	if keyID == "" || len(keyID) > 128 {
+		return RouterKey{}, fmt.Errorf("%w: invalid key_id", ErrInvalidInput)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RouterKey{}, classifyDBError("begin revoke router key tx", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rk, err := scanRouterKeyRow(tx.QueryRowContext(ctx, `
+		SELECT key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at, revoked_at
+		FROM router_keys
+		WHERE key_id = ? AND owner_principal = ?
+	`, keyID, ownerPrincipal))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RouterKey{}, ErrNotFound
+	}
+	if err != nil {
+		return RouterKey{}, classifyDBError("lookup router key", err)
+	}
+	if rk.RevokedAt == nil {
+		now := s.now().UTC()
+		res, err := tx.ExecContext(ctx, `
+			UPDATE router_keys
+			SET revoked_at = ?
+			WHERE key_id = ? AND owner_principal = ? AND revoked_at IS NULL
+		`, formatUTCTime(now), keyID, ownerPrincipal)
+		if err != nil {
+			return RouterKey{}, classifyDBError("revoke router key", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return RouterKey{}, fmt.Errorf("read revoked router key rows: %w", err)
+		}
+		if affected == 1 {
+			rk.RevokedAt = &now
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return RouterKey{}, classifyDBError("commit revoke router key tx", err)
+	}
+	return rk, nil
+}
+
+func scanRouterKeyRow(row *sql.Row) (RouterKey, error) {
+	var (
+		rk         RouterKey
+		modelsJSON string
+		createdStr string
+		revokedStr sql.NullString
+	)
+	if err := row.Scan(
+		&rk.KeyID,
+		&rk.OwnerPrincipal,
+		&rk.Prefix,
+		&rk.KeySHA256,
+		&modelsJSON,
+		&createdStr,
+		&revokedStr,
+	); err != nil {
+		return RouterKey{}, err
+	}
+	if err := json.Unmarshal([]byte(modelsJSON), &rk.AllowedModels); err != nil {
+		return RouterKey{}, fmt.Errorf("decode router key allowed_models_json: %w", err)
+	}
+	if rk.AllowedModels == nil {
+		rk.AllowedModels = []string{}
+	}
+	createdAt, err := parseUTCTime(createdStr)
+	if err != nil {
+		return RouterKey{}, fmt.Errorf("parse router key created_at: %w", err)
+	}
+	rk.CreatedAt = createdAt
+	if revokedStr.Valid {
+		revAt, err := parseUTCTime(revokedStr.String)
+		if err != nil {
+			return RouterKey{}, fmt.Errorf("parse router key revoked_at: %w", err)
+		}
+		rk.RevokedAt = &revAt
+	}
+	return rk, nil
+}
+
+// GetMemoryDraft returns the durable personal memory draft for ownerPrincipal if present.
+func (s *Store) GetMemoryDraft(ctx context.Context, ownerPrincipal string) (MemoryDraft, bool, error) {
+	if !IsValidPrincipalID(ownerPrincipal) {
+		return MemoryDraft{}, false, ErrInvalidPrincipal
+	}
+	var (
+		draft      MemoryDraft
+		updatedStr string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT owner_principal, content, updated_at
+		FROM memory_drafts
+		WHERE owner_principal = ?
+	`, ownerPrincipal).Scan(&draft.OwnerPrincipal, &draft.Content, &updatedStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MemoryDraft{}, false, nil
+	}
+	if err != nil {
+		return MemoryDraft{}, false, classifyDBError("get memory draft", err)
+	}
+	updatedAt, err := parseUTCTime(updatedStr)
+	if err != nil {
+		return MemoryDraft{}, false, fmt.Errorf("parse memory draft updated_at: %w", err)
+	}
+	draft.UpdatedAt = updatedAt
+	return draft, true, nil
+}
+
+// UpsertMemoryDraft durably writes ownerPrincipal's personal memory draft in control.db.
+func (s *Store) UpsertMemoryDraft(ctx context.Context, ownerPrincipal, content string) (MemoryDraft, error) {
+	if !IsValidPrincipalID(ownerPrincipal) {
+		return MemoryDraft{}, ErrInvalidPrincipal
+	}
+	if len(content) > 262144 || !utf8.ValidString(content) || strings.IndexByte(content, 0) >= 0 {
+		return MemoryDraft{}, fmt.Errorf("%w: invalid memory draft content", ErrInvalidInput)
+	}
+	now := s.now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO memory_drafts (owner_principal, content, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(owner_principal) DO UPDATE SET
+			content = excluded.content,
+			updated_at = excluded.updated_at
+	`, ownerPrincipal, content, formatUTCTime(now))
+	if err != nil {
+		var sqlErr *sqlite.Error
+		if errors.As(err, &sqlErr) && sqlErr.Code() == 787 { // SQLITE_CONSTRAINT_FOREIGNKEY
+			return MemoryDraft{}, fmt.Errorf("upsert memory draft: %w: unknown owner principal", ErrNotFound)
+		}
+		return MemoryDraft{}, classifyDBError("upsert memory draft", err)
+	}
+	return MemoryDraft{
+		OwnerPrincipal: ownerPrincipal,
+		Content:        content,
+		UpdatedAt:      now,
+	}, nil
 }
 
 // AppendAuditEvent scrubs secrets from event fields and details and appends an immutable UTC RFC3339 audit record.

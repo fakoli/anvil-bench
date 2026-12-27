@@ -178,12 +178,15 @@ func (m *mockBenchService) SubscribeBenchEvents(ctx context.Context, caller Call
 	return m.SubscribeBenchEventsForBench(ctx, caller, caller.Username, lastEventID)
 }
 
-func (m *mockBenchService) SubscribeBenchEventsForBench(ctx context.Context, _ Caller, benchID, lastEventID string) (<-chan BenchEvent, error) {
+func (m *mockBenchService) SubscribeBenchEventsForBench(ctx context.Context, caller Caller, benchID, lastEventID string) (<-chan BenchEvent, error) {
 	m.mu.Lock()
 	m.lastEventIDGot = lastEventID
 	m.lastEventBenchGot = benchID
 	factory := m.eventChFactory
 	m.mu.Unlock()
+	if benchID != "" && benchID != caller.Username && benchID != "bob" {
+		return nil, ErrForbidden
+	}
 	if factory != nil {
 		return factory(ctx, lastEventID), nil
 	}
@@ -2054,7 +2057,7 @@ func TestEmbeddedWebDistSPAFallbackAndNonceCSP(t *testing.T) {
 		csrf:          h.server.csrf,
 	}
 	rrEsc := httptest.NewRecorder()
-	escapeSrv.writeHTMLWithNonceCSP(
+	escapeSrv.writeHTMLWithCSP(
 		rrEsc,
 		httptest.NewRequest(http.MethodGet, "/", nil),
 		nil,
@@ -2518,12 +2521,13 @@ func TestBenchIDScopingAndVerifiedTargetCookieFallback(t *testing.T) {
 		}
 	}
 
-	// 4. Verified __Host-roam-target (hrt1) cookie falls back to bob on /me/bench, /me/bench/events, /me/benches, /me/state/prds, /me/swarms.
+	// 4. Verified __Host-roam-target (hrt1) cookie falls back to bob when TargetCookieCodec is configured;
+	// when TargetCookieCodec is nil, cookie fallback fails closed and stays on caller's own bench (F4).
 	bobCookie := signTargetCookie(testAlicePrincipal, "bob", 1, time.Hour)
-	for _, srv := range []*testHarness{hVerified, h} {
-		reqB := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")
+	{
+		reqB := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")
 		reqB.AddCookie(bobCookie)
-		rrB := srv.do(reqB)
+		rrB := hVerified.do(reqB)
 		if rrB.Code != http.StatusOK {
 			t.Fatalf("cookie fallback /me/bench status=%d body=%s", rrB.Code, rrB.Body.String())
 		}
@@ -2535,9 +2539,9 @@ func TestBenchIDScopingAndVerifiedTargetCookieFallback(t *testing.T) {
 			t.Fatalf("expected cookie fallback sandbox_id=bob, got %q", bResp.SandboxID)
 		}
 
-		reqList := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/benches", "")
+		reqList := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/benches", "")
 		reqList.AddCookie(bobCookie)
-		rrList := srv.do(reqList)
+		rrList := hVerified.do(reqList)
 		if rrList.Code != http.StatusOK {
 			t.Fatalf("cookie fallback /me/benches status=%d", rrList.Code)
 		}
@@ -2549,17 +2553,48 @@ func TestBenchIDScopingAndVerifiedTargetCookieFallback(t *testing.T) {
 			t.Fatalf("expected active_sandbox_id=bob from verified cookie, got %q", listResp.ActiveSandboxID)
 		}
 
-		reqSw := srv.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/swarms", "")
+		reqSw := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/swarms", "")
 		reqSw.AddCookie(bobCookie)
-		if rrSw := srv.do(reqSw); rrSw.Code != http.StatusOK {
+		if rrSw := hVerified.do(reqSw); rrSw.Code != http.StatusOK {
 			t.Fatalf("cookie fallback /me/swarms status=%d", rrSw.Code)
 		}
-		srv.hdrMu.Lock()
-		gotBridge := srv.lastBridgeBench
-		srv.hdrMu.Unlock()
+		hVerified.hdrMu.Lock()
+		gotBridge := hVerified.lastBridgeBench
+		hVerified.hdrMu.Unlock()
 		if gotBridge != "bob" {
 			t.Fatalf("cookie fallback /me/swarms resolved=%q, want bob", gotBridge)
 		}
+
+		// Without TargetCookieCodec, cookie MUST NOT be trusted (fail closed to alice's own bench).
+		reqNoCodec := h.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")
+		reqNoCodec.AddCookie(bobCookie)
+		rrNoCodec := h.do(reqNoCodec)
+		if rrNoCodec.Code != http.StatusOK {
+			t.Fatalf("no-codec /me/bench status=%d", rrNoCodec.Code)
+		}
+		var noCodecResp BenchResponse
+		if err := json.Unmarshal(rrNoCodec.Body.Bytes(), &noCodecResp); err != nil {
+			t.Fatal(err)
+		}
+		if noCodecResp.SandboxID != "alice" {
+			t.Fatalf("without TargetCookieCodec, cookie must fail closed to alice, got %q", noCodecResp.SandboxID)
+		}
+	}
+
+	// 4b. When BenchService is nil, explicit ?bench_id= on swarmbridge routes MUST fail closed with 503 (F5).
+	hNoBenchSvc := newTestHarness(t, 1000, func(cfg *Config) {
+		cfg.BenchService = nil
+	})
+	rrNoBench := hNoBenchSvc.do(hNoBenchSvc.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/swarms?bench_id=bob", ""))
+	if rrNoBench.Code != http.StatusServiceUnavailable {
+		t.Fatalf("swarmbridge with nil BenchService and ?bench_id= status=%d, want 503 (body=%s)", rrNoBench.Code, rrNoBench.Body.String())
+	}
+
+	// 4c. findAuthorizedBenchSummary fails closed when Owned entry omits OwnerPrincipal (F9).
+	if _, ok := findAuthorizedBenchSummary(BenchesResponse{
+		Owned: []BenchSummary{{SandboxID: "alice", OwnerPrincipal: ""}},
+	}, Caller{Principal: testAlicePrincipal, Role: "member"}, "alice"); ok {
+		t.Fatalf("findAuthorizedBenchSummary must reject Owned entry with empty OwnerPrincipal")
 	}
 
 	// 5. Raw unverified cookie, forged MAC cookie, wrong-principal cookie, expired cookie, and unauthorized target cookie are NEVER trusted.

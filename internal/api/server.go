@@ -5,7 +5,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -673,7 +672,7 @@ func (s *Server) ActiveSSEStreams() int64 {
 
 // ServeHTTP authenticates every request via acai1, enforces CSRF on all mutations,
 // enforces server-side admin authorization on /api/v1/admin/*, routes Control API
-// and swarmbridge endpoints, and serves embedded web/dist/ with strict per-response nonce CSP.
+// and swarmbridge endpoints, and serves embedded web/dist/ with strict single-origin CSP.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Require exact public Host match before touching the replay cache.
 	if r.Host != s.publicHost {
@@ -1350,7 +1349,7 @@ func (s *Server) handleMeCreateRouterKey(w http.ResponseWriter, r *http.Request,
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models "+err.Error())
 		return
 	}
-	if err := validateModelList("allowed_models", models, true); err != nil {
+	if err := ValidateModelList("allowed_models", models, true); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -1398,7 +1397,7 @@ func (s *Server) handleMeUpdateRouterKeyModels(w http.ResponseWriter, r *http.Re
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "allowed_models "+err.Error())
 		return
 	}
-	if err := validateModelList("allowed_models", models, true); err != nil {
+	if err := ValidateModelList("allowed_models", models, true); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -1564,16 +1563,18 @@ func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, calle
 	})
 
 	if explicitBenchID != "" {
-		if s.benchService != nil {
-			benches, err := s.benchService.ListMyBenches(r.Context(), caller)
-			if err != nil {
-				s.writeBackendError(w, err)
-				return
-			}
-			if _, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID); !authorized {
-				writeAPIError(w, http.StatusForbidden, "forbidden", "not authorized for target bench")
-				return
-			}
+		if s.benchService == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "bench service is not configured")
+			return
+		}
+		benches, err := s.benchService.ListMyBenches(r.Context(), caller)
+		if err != nil {
+			s.writeBackendError(w, err)
+			return
+		}
+		if _, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID); !authorized {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "not authorized for target bench")
+			return
 		}
 	} else if !hasQuerySelector {
 		if cookieBench := s.extractTargetCookieBenchID(r, caller); cookieBench != "" && s.benchService != nil {
@@ -1613,7 +1614,7 @@ func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, calle
 	})
 }
 
-// serveStatic serves embedded web/dist/ assets with strict per-response nonce CSP
+// serveStatic serves embedded web/dist/ assets with strict single-origin CSP
 // and SPA fallback to index.html for extensionless client-side routes.
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1634,7 +1635,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, claims *cry
 	// Attempt to open exact static asset inside webFS.
 	if data, ok := s.readStaticFile(relPath); ok {
 		if strings.HasSuffix(strings.ToLower(relPath), ".html") {
-			s.writeHTMLWithNonceCSP(w, r, claims, data)
+			s.writeHTMLWithCSP(w, r, claims, data)
 			return
 		}
 		s.setStaticAssetHeaders(w, relPath)
@@ -1667,10 +1668,10 @@ func (s *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, claims *
 		writeAPIError(w, http.StatusServiceUnavailable, "frontend_unavailable", "embedded frontend index.html is unavailable")
 		return
 	}
-	s.writeHTMLWithNonceCSP(w, r, claims, data)
+	s.writeHTMLWithCSP(w, r, claims, data)
 }
 
-func (s *Server) writeHTMLWithNonceCSP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, htmlBytes []byte) {
+func (s *Server) writeHTMLWithCSP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, htmlBytes []byte) {
 	// Never emit a CSP nonce into the DOM; strip legacy placeholder if present in web/dist/index.html.
 	rendered := bytes.ReplaceAll(htmlBytes, []byte(cspNoncePlaceholder), []byte(""))
 	rendered = bytes.ReplaceAll(rendered, []byte(runtimeOriginPlaceholder), []byte(html.EscapeString(s.runtimeOrigin)))
@@ -1757,6 +1758,11 @@ func (s *Server) resolveAuthorizedTargetBench(
 	}
 
 	if explicitBenchID != "" {
+		// When ScopedBenchService is wired, delegate authorization directly to
+		// GetBenchByID / SubscribeBenchEventsForBench (avoiding a redundant ListMyBenches RPC).
+		if s.scopedBenchService != nil {
+			return explicitBenchID, nil, true
+		}
 		benches, err := s.benchService.ListMyBenches(r.Context(), caller)
 		if err != nil {
 			s.writeBackendError(w, err)
@@ -1843,20 +1849,12 @@ func isStrictBenchID(id string) bool {
 	return true
 }
 
-var allowedHRT1CookieKeys = map[string]struct{}{
-	"sub":               {},
-	"epoch":             {},
-	"pg":                {},
-	"target_sandbox_id": {},
-	"exp":               {},
-}
-
-// extractTargetCookieBenchID reads __Host-roam-target, strictly validating it via
-// HRT1Codec (when configured) or strict hrt1 structural + caller-session binding
-// (never accepting raw unverified cookie values). Callers MUST still authorize the
+// extractTargetCookieBenchID reads __Host-roam-target and cryptographically verifies it
+// via TargetCookieCodec (HMAC-SHA256 + sub/epoch/pg/exp bindings). When TargetCookieCodec
+// is not configured, it fails closed returning "". Callers MUST still authorize the
 // returned sandbox_id against ListMyBenches before routing.
 func (s *Server) extractTargetCookieBenchID(r *http.Request, caller Caller) string {
-	if r == nil || !db.IsValidPrincipalID(caller.Principal) {
+	if r == nil || s.targetCookieCodec == nil || !db.IsValidPrincipalID(caller.Principal) {
 		return ""
 	}
 	var values []string
@@ -1873,62 +1871,15 @@ func (s *Server) extractTargetCookieBenchID(r *http.Request, caller Caller) stri
 		return ""
 	}
 
-	if s.targetCookieCodec != nil {
-		claims, err := s.targetCookieCodec.Verify(raw, crypto.HRT1Binding{
-			Sub:   caller.Principal,
-			Epoch: caller.Epoch,
-			PG:    caller.PG,
-		})
-		if err != nil || !isStrictBenchID(claims.TargetSandboxID) {
-			return ""
-		}
-		return claims.TargetSandboxID
-	}
-
-	// Without an HRT1Codec (e.g. UID bench-api without bench-proxy's hrt1 secret),
-	// strictly require canonical hrt1.<b64-json>.<b64-sig-43> format bound to the
-	// verified acai1 caller's sub, epoch, pg, and unexpired exp — rejecting any raw
-	// cookie value — and rely on mandatory ListMyBenches authorization next.
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 || parts[0] != crypto.HRT1Prefix || parts[1] == "" || len(parts[2]) != 43 {
+	claims, err := s.targetCookieCodec.Verify(raw, crypto.HRT1Binding{
+		Sub:   caller.Principal,
+		Epoch: caller.Epoch,
+		PG:    caller.PG,
+	})
+	if err != nil || !isStrictBenchID(claims.TargetSandboxID) {
 		return ""
 	}
-	if sig, err := decodeStrictBase64URL(parts[2]); err != nil || len(sig) != 32 {
-		return ""
-	}
-	payloadJSON, err := decodeStrictBase64URL(parts[1])
-	if err != nil {
-		return ""
-	}
-	fields, err := decodeStrictJSONObject(payloadJSON, allowedHRT1CookieKeys)
-	if err != nil || len(fields) != len(allowedHRT1CookieKeys) {
-		return ""
-	}
-	sub, err := decodeStrictString(fields["sub"])
-	if err != nil || subtle.ConstantTimeCompare([]byte(sub), []byte(caller.Principal)) != 1 {
-		return ""
-	}
-	epoch, err := decodeStrictString(fields["epoch"])
-	if err != nil || subtle.ConstantTimeCompare([]byte(epoch), []byte(caller.Epoch)) != 1 {
-		return ""
-	}
-	pg, err := decodeStrictInt64(fields["pg"])
-	if err != nil || pg != caller.PG {
-		return ""
-	}
-	exp, err := decodeStrictInt64(fields["exp"])
-	if err != nil || exp <= 0 || exp > 253402300799 {
-		return ""
-	}
-	now := s.now().UTC()
-	if !now.Before(time.Unix(exp, 0).UTC().Add(crypto.DefaultMaxClockSkew)) {
-		return ""
-	}
-	targetID, err := decodeStrictString(fields["target_sandbox_id"])
-	if err != nil || !isStrictBenchID(targetID) {
-		return ""
-	}
-	return targetID
+	return claims.TargetSandboxID
 }
 
 func findAuthorizedBenchSummary(benches BenchesResponse, caller Caller, targetBenchID string) (*BenchSummary, bool) {
@@ -1937,7 +1888,7 @@ func findAuthorizedBenchSummary(benches BenchesResponse, caller Caller, targetBe
 		if b.SandboxID != targetBenchID {
 			continue
 		}
-		if b.OwnerPrincipal != "" && b.OwnerPrincipal != caller.Principal {
+		if b.OwnerPrincipal != caller.Principal {
 			continue
 		}
 		if b.Track == "operator" && caller.Role != "admin" {
@@ -2011,15 +1962,12 @@ func (s *Server) benchResponseFromSummary(caller Caller, summary BenchSummary) B
 }
 
 func validateOptionalHTTPSURL(field, raw string) (string, error) {
+	if hasControlChars(raw) {
+		return "", fmt.Errorf("invalid %s: contains control characters", field)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		if hasControlChars(raw) {
-			return "", fmt.Errorf("invalid %s: contains control characters", field)
-		}
 		return "", nil
-	}
-	if hasControlChars(trimmed) {
-		return "", fmt.Errorf("invalid %s: contains control characters", field)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {

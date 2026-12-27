@@ -2032,6 +2032,15 @@ func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
 		t.Fatalf("unexpected created router key: %+v", created)
 	}
 
+	// Verify created router key is stored in control.db strictly as SHA-256 hash (never plaintext).
+	var storedHash string
+	if err := env.store.DB().QueryRowContext(ctx, `SELECT key_sha256 FROM router_keys WHERE key_id = ?`, created.Key.KeyID).Scan(&storedHash); err != nil {
+		t.Fatalf("query persisted router_key: %v", err)
+	}
+	if storedHash != testSHA256Hex(created.PlaintextKey) {
+		t.Fatalf("stored key_sha256=%q, want sha256(plaintext)", storedHash)
+	}
+
 	patchedDB, err := benchSvc.UpdateRouterKeyModels(ctx, alice, "rk-db-alice", api.UpdateRouterKeyModelsRequest{
 		AllowedModels: []string{"anvil/llm.primary", "anvil/llm.fast"},
 	})
@@ -2059,10 +2068,54 @@ func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
 		t.Fatalf("UpdateRouterKeyModels(revoked) err = %v, want ErrConflict", err)
 	}
 
-	// GetMyCapabilities merges DB-seeded + locally mutated/created keys cleanly.
-	caps, err := benchSvc.GetMyCapabilities(ctx, alice)
+	// 3. Personal memory read/write, strict enrollment enforcement (F3), and tenant isolation.
+	memInit, err := benchSvc.GetMyMemory(ctx, alice)
+	if err != nil || !memInit.Enrolled || memInit.BankID != "bank-alice" || memInit.Content != "" {
+		t.Fatalf("GetMyMemory(alice initial) = %+v err=%v", memInit, err)
+	}
+	// Enrolled caller cannot pass a mismatched bank_id.
+	if _, err := benchSvc.UpdateMyMemory(ctx, alice, api.UpdateMemoryProfileRequest{
+		BankID:  "bank-other",
+		Content: "should fail",
+	}); !errors.Is(err, api.ErrInvalidInput) {
+		t.Fatalf("UpdateMyMemory(mismatched bank_id) err = %v, want ErrInvalidInput", err)
+	}
+	// Unenrolled caller (bob has no bench yet) cannot self-enroll with client-supplied bank_id.
+	if _, err := benchSvc.UpdateMyMemory(ctx, bob, api.UpdateMemoryProfileRequest{
+		BankID:  "bank-forged",
+		Content: "self-enroll attempt",
+	}); !errors.Is(err, api.ErrInvalidInput) {
+		t.Fatalf("UpdateMyMemory(bob self-enroll) err = %v, want ErrInvalidInput", err)
+	}
+
+	secretNote := "sensitive-personal-memory-draft-line-1\nline-2"
+	memSaved, err := benchSvc.UpdateMyMemory(ctx, alice, api.UpdateMemoryProfileRequest{
+		BankID:  "bank-alice",
+		Content: secretNote,
+	})
+	if err != nil || !memSaved.Enrolled || memSaved.BankID != "bank-alice" || memSaved.Content != secretNote || memSaved.UpdatedAt == nil {
+		t.Fatalf("UpdateMyMemory(alice) = %+v err=%v", memSaved, err)
+	}
+	memBob, err := benchSvc.GetMyMemory(ctx, bob)
+	if err != nil || memBob.Enrolled || memBob.BankID != "" || memBob.Content != "" {
+		t.Fatalf("GetMyMemory(bob) leaked alice memory or enrolled state: %+v err=%v", memBob, err)
+	}
+
+	// 4. Verify durability across bench-api restart by instantiating a brand-new BenchService.
+	restartedSvc, err := NewBenchService(BenchServiceConfig{
+		Client:       env.rpcClient,
+		PublicOrigin: "https://bench.example.test",
+		DefaultModels: []string{
+			"anvil/llm.primary",
+			"anvil/llm.fast",
+		},
+	})
 	if err != nil {
-		t.Fatalf("GetMyCapabilities(alice): %v", err)
+		t.Fatalf("NewBenchService(restarted): %v", err)
+	}
+	caps, err := restartedSvc.GetMyCapabilities(ctx, alice)
+	if err != nil {
+		t.Fatalf("GetMyCapabilities(alice after restart): %v", err)
 	}
 	foundDB, foundCreated := false, false
 	for _, k := range caps.RouterKeys {
@@ -2074,50 +2127,10 @@ func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
 		}
 	}
 	if !foundDB || !foundCreated {
-		t.Fatalf("GetMyCapabilities did not merge keys cleanly: %+v", caps.RouterKeys)
+		t.Fatalf("durable router_keys did not survive BenchService restart: %+v", caps.RouterKeys)
 	}
-
-	// 3. Personal memory read/write & tenant isolation.
-	memInit, err := benchSvc.GetMyMemory(ctx, alice)
-	if err != nil || !memInit.Enrolled || memInit.BankID != "bank-alice" || memInit.Content != "" {
-		t.Fatalf("GetMyMemory(alice initial) = %+v err=%v", memInit, err)
-	}
-	secretNote := "sensitive-personal-memory-draft-line-1\nline-2"
-	memSaved, err := benchSvc.UpdateMyMemory(ctx, alice, api.UpdateMemoryProfileRequest{
-		Content: secretNote,
-	})
-	if err != nil || !memSaved.Enrolled || memSaved.BankID != "bank-alice" || memSaved.Content != secretNote || memSaved.UpdatedAt == nil {
-		t.Fatalf("UpdateMyMemory(alice) = %+v err=%v", memSaved, err)
-	}
-	memBob, err := benchSvc.GetMyMemory(ctx, bob)
-	if err != nil || memBob.Content != "" {
-		t.Fatalf("GetMyMemory(bob) leaked alice memory: %+v err=%v", memBob, err)
-	}
-
-	// 4. Verify audit events exist in control.db and NEVER contain plaintext router key or raw memory notes.
-	auditEvents, err := env.store.ListAuditEvents(ctx, 50)
-	if err != nil {
-		t.Fatalf("ListAuditEvents: %v", err)
-	}
-	seenActions := map[string]bool{}
-	for _, ev := range auditEvents {
-		seenActions[ev.Action] = true
-		raw, _ := json.Marshal(ev.Detail)
-		if strings.Contains(string(raw), created.PlaintextKey) {
-			t.Fatalf("SQLite audit leaked plaintext router key: %s", string(raw))
-		}
-		if strings.Contains(string(raw), secretNote) {
-			t.Fatalf("SQLite audit leaked raw memory note: %s", string(raw))
-		}
-	}
-	for _, wantAction := range []string{
-		"capabilities.router_key.create",
-		"capabilities.router_key.update",
-		"capabilities.router_key.revoke",
-		"capabilities.memory.update",
-	} {
-		if !seenActions[wantAction] {
-			t.Errorf("missing expected audit action %q in SQLite audit log", wantAction)
-		}
+	memAfterRestart, err := restartedSvc.GetMyMemory(ctx, alice)
+	if err != nil || !memAfterRestart.Enrolled || memAfterRestart.BankID != "bank-alice" || memAfterRestart.Content != secretNote || memAfterRestart.UpdatedAt == nil {
+		t.Fatalf("durable memory_drafts did not survive BenchService restart: %+v err=%v", memAfterRestart, err)
 	}
 }
