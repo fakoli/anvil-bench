@@ -1730,9 +1730,11 @@ func (b *ProgressBroker) Subscribe(ctx context.Context, principalID, lastEventID
 	}
 	b.mu.Unlock()
 
+	done := make(chan struct{})
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
+			close(done)
 			b.mu.Lock()
 			if sub, ok := b.subs[subID]; ok {
 				delete(b.subs, subID)
@@ -1743,8 +1745,11 @@ func (b *ProgressBroker) Subscribe(ctx context.Context, principalID, lastEventID
 	}
 	if ctx != nil {
 		go func() {
-			<-ctx.Done()
-			unsub()
+			select {
+			case <-ctx.Done():
+				unsub()
+			case <-done:
+			}
 		}()
 	}
 	return ch, unsub
@@ -2785,7 +2790,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		InodeLimit:     p.cfg.VolumeInodeLimit,
 	})
 	if err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, false, err)
 		return fmt.Errorf("ensure volume for %q: %w", sandboxID, err)
 	}
 	volName := strings.TrimSpace(volInfo.VolumeName)
@@ -2820,12 +2825,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		}
 		if err := p.cfg.Store.RecordVolumeReceipt(ctx, rec); err != nil {
 			if !errors.Is(err, db.ErrConflict) {
-				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, err)
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, false, err)
 				return fmt.Errorf("record volume receipt for %q: %w", sandboxID, err)
 			}
 			existingRec, getErr := p.cfg.Store.GetVolumeReceipt(ctx, sandboxID)
 			if getErr != nil {
-				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, getErr)
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, false, getErr)
 				return fmt.Errorf("%w: volume receipt conflict for %q: %v", ErrOwnershipConflict, sandboxID, getErr)
 			}
 			if existingRec.OwnerPrincipal != grant.PrincipalID ||
@@ -2835,7 +2840,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 					"%w: volume receipt conflict for %q (existing owner=%s vol=%q img=%q)",
 					ErrOwnershipConflict, sandboxID, existingRec.OwnerPrincipal, existingRec.VolumeName, existingRec.ImagePath,
 				)
-				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, conflictErr)
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, false, conflictErr)
 				return conflictErr
 			}
 		}
@@ -2857,7 +2862,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 			AdminOnly:      false,
 		})
 		if err != nil {
-			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, err)
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, false, err)
 			return fmt.Errorf("ensure identity layer for %q: %w", sandboxID, err)
 		}
 		if strings.TrimSpace(layerRes.ImageRef) != "" {
@@ -2870,7 +2875,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 
 	runDirHostPath, err := p.ensureSandboxRunDir(sandboxID)
 	if err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, false, err)
 		return fmt.Errorf("ensure sandbox run dir for %q: %w", sandboxID, err)
 	}
 	extraMounts := p.buildGuestExtraMounts(runDirHostPath)
@@ -2879,12 +2884,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageAttachingCapabilities, 4,
 		"Minting scoped router key and attaching L7 inference/memory policy")
 	if err := ValidateRuntimeCredential(p.cred); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, false, err)
 		return err
 	}
 	routerKey, err := p.cfg.RouterKeys.EnsureRouterKey(ctx, sandboxID, grant.PrincipalID, p.cred)
 	if err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, false, err)
 		return fmt.Errorf("ensure router key for %q: %w", sandboxID, err)
 	}
 	providers := []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
@@ -2961,16 +2966,17 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 
 	sandboxStarted := false
 	forwardStarted := false
+	routeAdded := false
 
 	ensureRes, err := p.cfg.Sandbox.Ensure(ctx, spec)
 	if err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, false, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, false, false, false, err)
 		return fmt.Errorf("ensure sandbox %q: %w", sandboxID, err)
 	}
 	sandboxStarted = true
 	if ensureRes.Status.State != sandbox.StateRunning {
 		if err := p.cfg.Sandbox.Start(ctx, sandboxID); err != nil {
-			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, err)
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
 			return fmt.Errorf("start sandbox %q: %w", sandboxID, err)
 		}
 	}
@@ -2980,7 +2986,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 
 	// Start loopback forward unit under dropped UID/GID 1000.
 	if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, sandboxID, workspaceName, port, p.cred); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
 		return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
 	}
 	forwardStarted = true
@@ -3000,11 +3006,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		AdminOnly:      false,
 	}
 	if _, err := p.upsertRoute(ctx, route); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, false, err)
 		return err
 	}
+	routeAdded = true
 	if err := p.reloadProxy(ctx); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, routeAdded, err)
 		return err
 	}
 
@@ -3021,7 +3028,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		UpdatedAt:      p.now(),
 	}
 	if err := p.updateBench(ctx, updatedBench); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, routeAdded, err)
 		return err
 	}
 
@@ -3050,15 +3057,15 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 	return nil
 }
 
-// failGuestProvision tears down any started forward unit and sandbox container using a
-// detached bounded cleanup context (zero container leak on PhaseError), records PhaseError,
-// and publishes a structured SSE error event.
+// failGuestProvision tears down any started forward unit, sandbox container, and
+// newly published route using a detached bounded cleanup context (zero container or
+// stale-route leak on PhaseError), records PhaseError, and publishes a structured SSE error event.
 func (p *Provisioner) failGuestProvision(
 	ctx context.Context,
 	sandboxID, principalID string,
 	step int,
 	stage string,
-	sandboxStarted, forwardStarted bool,
+	sandboxStarted, forwardStarted, routeAdded bool,
 	cause error,
 ) {
 	base := ctx
@@ -3068,6 +3075,15 @@ func (p *Provisioner) failGuestProvision(
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), cleanupStopTimeout)
 	defer cancel()
 
+	if routeAdded {
+		if removed, err := p.removeRouteByOwner(cleanupCtx, principalID); err != nil {
+			p.logger.Warn("best-effort route removal on PhaseError failed", "sandbox_id", sandboxID, "error", err)
+		} else if removed && p.cfg.Control != nil {
+			if err := p.reloadProxy(cleanupCtx); err != nil {
+				p.logger.Warn("best-effort proxy reload on PhaseError failed", "sandbox_id", sandboxID, "error", err)
+			}
+		}
+	}
 	if forwardStarted && p.cfg.ForwardUnits != nil {
 		if err := p.cfg.ForwardUnits.StopForwardUnit(cleanupCtx, sandboxID, p.cred); err != nil {
 			p.logger.Warn("best-effort forward unit stop on PhaseError failed", "sandbox_id", sandboxID, "error", err)
@@ -3093,7 +3109,7 @@ func (p *Provisioner) EnsureSandboxRunDir(sandboxID string) (string, error) {
 	return p.ensureSandboxRunDir(sandboxID)
 }
 
-func (p *Provisioner) ensureSandboxRunDir(sandboxID string) (string, error) {
+func (p *Provisioner) ensureSandboxRunDir(sandboxID string) (runDir string, retErr error) {
 	if err := sandbox.ValidateSandboxID(sandboxID); err != nil {
 		return "", err
 	}
@@ -3131,6 +3147,12 @@ func (p *Provisioner) ensureSandboxRunDir(sandboxID string) (string, error) {
 	}
 
 	child := filepath.Join(parent, sandboxID)
+	createdChild := false
+	defer func() {
+		if createdChild && retErr != nil {
+			_ = os.Remove(child)
+		}
+	}()
 	if fi, err := os.Lstat(child); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("%w: sandbox run dir %q is a symlink", ErrSymlinkPath, child)
@@ -3142,6 +3164,7 @@ func (p *Provisioner) ensureSandboxRunDir(sandboxID string) (string, error) {
 		if err := os.Mkdir(child, 0o770); err != nil {
 			return "", fmt.Errorf("create sandbox run dir %q: %w", child, err)
 		}
+		createdChild = true
 	} else {
 		return "", fmt.Errorf("lstat sandbox run dir %q: %w", child, err)
 	}

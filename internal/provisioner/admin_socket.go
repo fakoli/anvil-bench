@@ -16,7 +16,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -104,7 +103,6 @@ type AdminRequest struct {
 	Decision               string         `json:"decision,omitempty"`
 	ApprovedModels         []string       `json:"approved_models,omitempty"`
 	Reason                 string         `json:"reason,omitempty"`
-	Confirm                bool           `json:"confirm,omitempty"`
 	Async                  bool           `json:"async,omitempty"`
 	LastEventID            string         `json:"last_event_id,omitempty"`
 	AuditAction            string         `json:"audit_action,omitempty"`
@@ -186,6 +184,7 @@ type AdminApprovalRecord struct {
 	PrincipalID     string     `json:"principal_id"`
 	Username        string     `json:"username,omitempty"`
 	RequestedModels []string   `json:"requested_models"`
+	ApprovedModels  []string   `json:"approved_models,omitempty"`
 	Status          string     `json:"status"`
 	RequestedAt     time.Time  `json:"requested_at"`
 	DecidedBy       string     `json:"decided_by,omitempty"`
@@ -860,11 +859,7 @@ func (s *AdminSocketServer) handleListBenches(ctx context.Context, req AdminRequ
 		return AdminResponse{OK: false, Action: "list_benches", Error: "internal_error", Message: err.Error()}
 	}
 
-	routes, _ := s.provisioner.cfg.Routes.ReadRoutes(ctx)
-	routeByOwner := make(map[string]proxy.Route, len(routes))
-	for _, r := range routes {
-		routeByOwner[r.OwnerPrincipal] = r
-	}
+	routeByOwner := s.readRouteByOwner(ctx)
 
 	out := make([]AdminBenchRecord, 0, len(benches))
 	for _, b := range benches {
@@ -1147,7 +1142,12 @@ func (s *AdminSocketServer) handleRevokeGrant(ctx context.Context, req AdminRequ
 	if !db.IsValidPrincipalID(req.PrincipalID) {
 		return AdminResponse{OK: false, Action: "revoke_grant", Error: "invalid_request", Message: "valid principal_id is required"}
 	}
-	if s.isProtectedPrincipal(ctx, req.PrincipalID) {
+	if req.Service != "" && (len(req.Service) > 128 || strings.ContainsAny(req.Service, "\x00\r\n ")) {
+		return AdminResponse{OK: false, Action: "revoke_grant", Error: "invalid_request", Message: "invalid grant service name"}
+	}
+
+	revokesBenchAccess := req.Service == "" || req.Service == "bench"
+	if revokesBenchAccess && s.isProtectedPrincipal(ctx, req.PrincipalID) {
 		return AdminResponse{OK: false, Action: "revoke_grant", Error: "forbidden", Message: "cannot revoke protected operator principal"}
 	}
 
@@ -1169,6 +1169,19 @@ func (s *AdminSocketServer) handleRevokeGrant(ctx context.Context, req AdminRequ
 	if reason == "" {
 		reason = "admin grant revoked"
 	}
+
+	// Only trigger full principal teardown (dual control.sock revokes, container/forward stop,
+	// route removal, principals.disabled=1) when revoking all grants or revoking bench access
+	// (or when zero bench grants remain after a bench-scoped deletion).
+	if !revokesBenchAccess {
+		s.provisioner.recordAudit(ctx, s.actorOrDefault(req.Actor), "revoke_grant", "", "ok", map[string]any{
+			"principal_id": req.PrincipalID,
+			"service":      req.Service,
+			"reason":       reason,
+		})
+		return AdminResponse{OK: true, Action: "revoke_grant"}
+	}
+
 	if err := s.provisioner.revokePrincipal(ctx, req.PrincipalID, reason); err != nil {
 		return AdminResponse{OK: false, Action: "revoke_grant", Error: "internal_error", Message: err.Error()}
 	}
@@ -1275,6 +1288,7 @@ func (s *AdminSocketServer) handleRestartBench(ctx context.Context, req AdminReq
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.cfg.Sandbox.Stop(ctx, bench.SandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.cfg.Sandbox.Start(ctx, bench.SandboxID); err != nil {
@@ -1335,20 +1349,25 @@ func (s *AdminSocketServer) handleStopBench(ctx context.Context, req AdminReques
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.cfg.ForwardUnits.StopForwardUnit(ctx, bench.SandboxID, s.provisioner.cred); err != nil {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.cfg.Sandbox.Stop(ctx, bench.SandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if _, err := s.provisioner.removeRouteByOwner(ctx, bench.OwnerPrincipal); err != nil {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.reloadProxy(ctx); err != nil {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	bench.Phase = PhaseRevoked
 	bench.UpdatedAt = s.provisioner.now()
 	if err := s.provisioner.updateBench(ctx, bench); err != nil {
+		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
 	s.provisioner.recordAudit(ctx, s.actorOrDefault(req.Actor), "stop_bench", bench.SandboxID, "ok", map[string]any{
@@ -1419,15 +1438,8 @@ func (s *AdminSocketServer) handleListBackups(ctx context.Context, req AdminRequ
 		if err := rows.Scan(&r.SnapshotID, &r.SandboxID, &r.Method, &createdStr, &verStr, &r.SizeBytes, &r.Checksum, &r.Status); err != nil {
 			return AdminResponse{OK: false, Action: "list_backups", Error: "internal_error", Message: err.Error()}
 		}
-		if t, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
-			r.CreatedAt = t.UTC()
-		}
-		if verStr.Valid {
-			if t, err := time.Parse(time.RFC3339Nano, verStr.String); err == nil {
-				tu := t.UTC()
-				r.VerifiedAt = &tu
-			}
-		}
+		r.CreatedAt = parseTimeOrZero(createdStr)
+		r.VerifiedAt = parseOptionalTime(verStr)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1474,24 +1486,73 @@ func (s *AdminSocketServer) handleUpsertUser(ctx context.Context, req AdminReque
 	if req.Email != "" {
 		email = req.Email
 	}
-	protectedInt := 0
+
+	sqlDB := s.provisioner.cfg.Store.DB()
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return AdminResponse{OK: false, Action: "upsert_user", Error: "internal_error", Message: err.Error()}
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Inspect existing row inside the transaction so omitted pointer fields preserve
+	// existing state and existing DB protected=1 cannot be bypassed on upsert.
+	var (
+		existingProtected int
+		existingPWSetup   int
+		existingDisabled  int
+		rowExists         bool
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT protected, password_setup_requested, disabled
+		FROM principals
+		WHERE principal_id = ?
+	`, req.PrincipalID).Scan(&existingProtected, &existingPWSetup, &existingDisabled)
+	switch {
+	case err == nil:
+		rowExists = true
+	case errors.Is(err, sql.ErrNoRows):
+		rowExists = false
+	default:
+		return AdminResponse{OK: false, Action: "upsert_user", Error: "internal_error", Message: err.Error()}
+	}
+
+	protectedInt := existingProtected
 	if (req.Protected != nil && *req.Protected) || (s.provisioner.cfg.AdminHostPrincipal != "" && req.PrincipalID == s.provisioner.cfg.AdminHostPrincipal) {
 		protectedInt = 1
 	}
-	pwSetupInt := 0
-	if req.PasswordSetupRequested != nil && *req.PasswordSetupRequested {
-		pwSetupInt = 1
+
+	pwSetupInt := existingPWSetup
+	if !rowExists {
+		pwSetupInt = 0
 	}
-	disabledInt := 0
-	if req.Disabled != nil && *req.Disabled {
-		if protectedInt == 1 {
-			return AdminResponse{OK: false, Action: "upsert_user", Error: "forbidden", Message: "cannot disable protected operator principal"}
+	if req.PasswordSetupRequested != nil {
+		if *req.PasswordSetupRequested {
+			pwSetupInt = 1
+		} else {
+			pwSetupInt = 0
 		}
-		disabledInt = 1
+	}
+
+	disabledInt := existingDisabled
+	if !rowExists {
+		disabledInt = 0
+	}
+	if req.Disabled != nil {
+		if *req.Disabled {
+			if protectedInt == 1 {
+				return AdminResponse{OK: false, Action: "upsert_user", Error: "forbidden", Message: "cannot disable protected operator principal"}
+			}
+			disabledInt = 1
+		} else {
+			disabledInt = 0
+		}
+	}
+	if protectedInt == 1 && role != "admin" {
+		return AdminResponse{OK: false, Action: "upsert_user", Error: "forbidden", Message: "cannot demote protected operator principal"}
 	}
 
 	nowStr := s.provisioner.now().UTC().Format(canonicalSQLiteTimeFmt)
-	if _, err := s.provisioner.cfg.Store.DB().ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO principals (principal_id, username, email, role, protected, password_setup_requested, disabled, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(principal_id) DO UPDATE SET
@@ -1506,10 +1567,14 @@ func (s *AdminSocketServer) handleUpsertUser(ctx context.Context, req AdminReque
 	}
 
 	if req.HasGrants || len(req.Grants) > 0 {
-		if err := s.replacePrincipalGrants(ctx, req.PrincipalID, role, req.Grants); err != nil {
+		if err := s.replacePrincipalGrantsTx(ctx, tx, req.PrincipalID, role, req.Grants); err != nil {
 			return AdminResponse{OK: false, Action: "upsert_user", Error: "internal_error", Message: err.Error()}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return AdminResponse{OK: false, Action: "upsert_user", Error: "internal_error", Message: err.Error()}
+	}
+
 	s.provisioner.recordAudit(ctx, s.actorOrDefault(req.Actor), "upsert_user", "", "ok", map[string]any{
 		"principal_id": req.PrincipalID,
 		"username":     req.Username,
@@ -1554,17 +1619,28 @@ func (s *AdminSocketServer) handleUpdateUser(ctx context.Context, req AdminReque
 	if newDisabled {
 		disabledInt = 1
 	}
-	if _, err := s.provisioner.cfg.Store.DB().ExecContext(ctx, `
+
+	sqlDB := s.provisioner.cfg.Store.DB()
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return AdminResponse{OK: false, Action: "update_user", Error: "internal_error", Message: err.Error()}
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE principals SET role = ?, disabled = ? WHERE principal_id = ?
 	`, newRole, disabledInt, req.PrincipalID); err != nil {
 		return AdminResponse{OK: false, Action: "update_user", Error: "internal_error", Message: err.Error()}
 	}
-
 	if req.HasGrants {
-		if err := s.replacePrincipalGrants(ctx, req.PrincipalID, newRole, req.Grants); err != nil {
+		if err := s.replacePrincipalGrantsTx(ctx, tx, req.PrincipalID, newRole, req.Grants); err != nil {
 			return AdminResponse{OK: false, Action: "update_user", Error: "internal_error", Message: err.Error()}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return AdminResponse{OK: false, Action: "update_user", Error: "internal_error", Message: err.Error()}
+	}
+
 	if newDisabled {
 		if err := s.provisioner.revokePrincipal(ctx, req.PrincipalID, "user disabled by admin"); err != nil {
 			return AdminResponse{OK: false, Action: "update_user", Error: "internal_error", Message: err.Error()}
@@ -1620,31 +1696,9 @@ func (s *AdminSocketServer) handleListApprovals(ctx context.Context) AdminRespon
 
 	out := make([]AdminApprovalRecord, 0)
 	for rows.Next() {
-		var (
-			r          AdminApprovalRecord
-			modelsJSON string
-			reqAt      string
-			decBy      sql.NullString
-			decAt      sql.NullString
-		)
-		if err := rows.Scan(&r.ApprovalID, &r.PrincipalID, &r.Username, &modelsJSON, &r.Status, &reqAt, &decBy, &decAt); err != nil {
+		r, err := scanApprovalRow(rows)
+		if err != nil {
 			return AdminResponse{OK: false, Action: "list_approvals", Error: "internal_error", Message: err.Error()}
-		}
-		_ = json.Unmarshal([]byte(modelsJSON), &r.RequestedModels)
-		if r.RequestedModels == nil {
-			r.RequestedModels = []string{}
-		}
-		if t, err := time.Parse(time.RFC3339Nano, reqAt); err == nil {
-			r.RequestedAt = t.UTC()
-		}
-		if decBy.Valid {
-			r.DecidedBy = decBy.String
-		}
-		if decAt.Valid {
-			if t, err := time.Parse(time.RFC3339Nano, decAt.String); err == nil {
-				tu := t.UTC()
-				r.DecidedAt = &tu
-			}
 		}
 		out = append(out, r)
 	}
@@ -1652,6 +1706,26 @@ func (s *AdminSocketServer) handleListApprovals(ctx context.Context) AdminRespon
 		return AdminResponse{OK: false, Action: "list_approvals", Error: "internal_error", Message: err.Error()}
 	}
 	return AdminResponse{OK: true, Action: "list_approvals", Approvals: out}
+}
+
+func validateModelList(models []string) ([]string, error) {
+	if len(models) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(models))
+	out := make([]string, 0, len(models))
+	for _, raw := range models {
+		m := strings.TrimSpace(raw)
+		if m == "" || len(m) > 128 || strings.ContainsAny(m, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid model identifier %q", raw)
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 func (s *AdminSocketServer) handleDecideApproval(ctx context.Context, req AdminRequest) AdminResponse {
@@ -1671,8 +1745,23 @@ func (s *AdminSocketServer) handleDecideApproval(ctx context.Context, req AdminR
 		return AdminResponse{OK: false, Action: "decide_approval", Error: "invalid_request", Message: "decision must be \"approve\" or \"deny\""}
 	}
 
+	if newStatus == "denied" && len(req.ApprovedModels) > 0 {
+		return AdminResponse{OK: false, Action: "decide_approval", Error: "invalid_request", Message: "approved_models cannot be specified when denying an approval"}
+	}
+	approvedModels, mErr := validateModelList(req.ApprovedModels)
+	if mErr != nil {
+		return AdminResponse{OK: false, Action: "decide_approval", Error: "invalid_request", Message: mErr.Error()}
+	}
+
+	sqlDB := s.provisioner.cfg.Store.DB()
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return AdminResponse{OK: false, Action: "decide_approval", Error: "internal_error", Message: err.Error()}
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	nowStr := s.provisioner.now().UTC().Format(canonicalSQLiteTimeFmt)
-	res, err := s.provisioner.cfg.Store.DB().ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE router_approvals
 		SET status = ?, decided_by = ?, decided_at = ?
 		WHERE approval_id = ? AND status = 'pending'
@@ -1683,45 +1772,53 @@ func (s *AdminSocketServer) handleDecideApproval(ctx context.Context, req AdminR
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		var curStatus string
-		if qErr := s.provisioner.cfg.Store.DB().QueryRowContext(ctx, `SELECT status FROM router_approvals WHERE approval_id = ?`, req.ApprovalID).Scan(&curStatus); errors.Is(qErr, sql.ErrNoRows) {
+		if qErr := tx.QueryRowContext(ctx, `SELECT status FROM router_approvals WHERE approval_id = ?`, req.ApprovalID).Scan(&curStatus); errors.Is(qErr, sql.ErrNoRows) {
 			return AdminResponse{OK: false, Action: "decide_approval", Error: "not_found", Message: "approval request not found"}
 		}
 		return AdminResponse{OK: false, Action: "decide_approval", Error: "conflict", Message: "approval request has already been decided"}
 	}
-	s.provisioner.recordAudit(ctx, req.Actor, "decide_approval", "", "ok", map[string]any{
-		"approval_id": req.ApprovalID,
-		"decision":    newStatus,
-	})
 
-	var (
-		rec        AdminApprovalRecord
-		modelsJSON string
-		reqAt      string
-		decBy      sql.NullString
-		decAt      sql.NullString
-	)
-	if err := s.provisioner.cfg.Store.DB().QueryRowContext(ctx, `
+	rec, err := scanApprovalRow(tx.QueryRowContext(ctx, `
 		SELECT a.approval_id, a.principal_id, p.username, a.requested_models_json,
 		       a.status, a.requested_at, a.decided_by, a.decided_at
 		FROM router_approvals a
 		JOIN principals p ON p.principal_id = a.principal_id
 		WHERE a.approval_id = ?
-	`, req.ApprovalID).Scan(&rec.ApprovalID, &rec.PrincipalID, &rec.Username, &modelsJSON, &rec.Status, &reqAt, &decBy, &decAt); err != nil {
+	`, req.ApprovalID))
+	if err != nil {
 		return AdminResponse{OK: false, Action: "decide_approval", Error: "internal_error", Message: err.Error()}
 	}
-	_ = json.Unmarshal([]byte(modelsJSON), &rec.RequestedModels)
-	if t, err := time.Parse(time.RFC3339Nano, reqAt); err == nil {
-		rec.RequestedAt = t.UTC()
-	}
-	if decBy.Valid {
-		rec.DecidedBy = decBy.String
-	}
-	if decAt.Valid {
-		if t, err := time.Parse(time.RFC3339Nano, decAt.String); err == nil {
-			tu := t.UTC()
-			rec.DecidedAt = &tu
+
+	if newStatus == "approved" {
+		if len(approvedModels) == 0 {
+			approvedModels = append([]string(nil), rec.RequestedModels...)
+		}
+		rec.ApprovedModels = approvedModels
+		modelsJSON, jErr := json.Marshal(approvedModels)
+		if jErr != nil {
+			return AdminResponse{OK: false, Action: "decide_approval", Error: "internal_error", Message: jErr.Error()}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE router_keys
+			SET allowed_models_json = ?
+			WHERE owner_principal = ? AND revoked_at IS NULL
+		`, string(modelsJSON), rec.PrincipalID); err != nil {
+			return AdminResponse{OK: false, Action: "decide_approval", Error: "internal_error", Message: err.Error()}
 		}
 	}
+
+	if err := tx.Commit(); err != nil {
+		return AdminResponse{OK: false, Action: "decide_approval", Error: "internal_error", Message: err.Error()}
+	}
+
+	detail := map[string]any{
+		"approval_id": req.ApprovalID,
+		"decision":    newStatus,
+	}
+	if len(rec.ApprovedModels) > 0 {
+		detail["approved_models"] = rec.ApprovedModels
+	}
+	s.provisioner.recordAudit(ctx, req.Actor, "decide_approval", "", "ok", detail)
 	return AdminResponse{OK: true, Action: "decide_approval", Approval: &rec}
 }
 
@@ -1755,15 +1852,8 @@ func (s *AdminSocketServer) handleListRouterKeys(ctx context.Context, req AdminR
 		if r.AllowedModels == nil {
 			r.AllowedModels = []string{}
 		}
-		if t, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
-			r.CreatedAt = t.UTC()
-		}
-		if revStr.Valid {
-			if t, err := time.Parse(time.RFC3339Nano, revStr.String); err == nil {
-				tu := t.UTC()
-				r.RevokedAt = &tu
-			}
-		}
+		r.CreatedAt = parseTimeOrZero(createdStr)
+		r.RevokedAt = parseOptionalTime(revStr)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1823,19 +1913,68 @@ func (s *AdminSocketServer) handleAppendAudit(ctx context.Context, req AdminRequ
 
 // --- Internal helpers for admin_socket.go ---
 
-func (s *AdminSocketServer) buildBenchRecordByOwner(ctx context.Context, ownerPrincipal string) (AdminBenchRecord, error) {
-	b, err := s.provisioner.getBenchByOwner(ctx, ownerPrincipal)
-	if err != nil {
-		return AdminBenchRecord{}, err
+func parseTimeOrZero(raw string) time.Time {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
 	}
+	return time.Time{}
+}
+
+func parseOptionalTime(ns sql.NullString) *time.Time {
+	if !ns.Valid {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, ns.String); err == nil {
+		tu := t.UTC()
+		return &tu
+	}
+	return nil
+}
+
+func scanApprovalRow(scanner interface{ Scan(dest ...any) error }) (AdminApprovalRecord, error) {
+	var (
+		r          AdminApprovalRecord
+		modelsJSON string
+		reqAt      string
+		decBy      sql.NullString
+		decAt      sql.NullString
+	)
+	if err := scanner.Scan(&r.ApprovalID, &r.PrincipalID, &r.Username, &modelsJSON, &r.Status, &reqAt, &decBy, &decAt); err != nil {
+		return AdminApprovalRecord{}, err
+	}
+	_ = json.Unmarshal([]byte(modelsJSON), &r.RequestedModels)
+	if r.RequestedModels == nil {
+		r.RequestedModels = []string{}
+	}
+	r.RequestedAt = parseTimeOrZero(reqAt)
+	if decBy.Valid {
+		r.DecidedBy = decBy.String
+	}
+	r.DecidedAt = parseOptionalTime(decAt)
+	return r, nil
+}
+
+func (s *AdminSocketServer) readRouteByOwner(ctx context.Context) map[string]proxy.Route {
 	routes, _ := s.provisioner.cfg.Routes.ReadRoutes(ctx)
 	routeByOwner := make(map[string]proxy.Route, len(routes))
 	for _, r := range routes {
 		routeByOwner[r.OwnerPrincipal] = r
 	}
-	rec := s.enrichBenchRecord(ctx, b, routeByOwner)
+	return routeByOwner
+}
+
+func (s *AdminSocketServer) buildBenchRecord(ctx context.Context, b db.Bench) AdminBenchRecord {
+	rec := s.enrichBenchRecord(ctx, b, s.readRouteByOwner(ctx))
 	rec.Invites, _ = s.listInvitesForSandbox(ctx, b.SandboxID)
-	return rec, nil
+	return rec
+}
+
+func (s *AdminSocketServer) buildBenchRecordByOwner(ctx context.Context, ownerPrincipal string) (AdminBenchRecord, error) {
+	b, err := s.provisioner.getBenchByOwner(ctx, ownerPrincipal)
+	if err != nil {
+		return AdminBenchRecord{}, err
+	}
+	return s.buildBenchRecord(ctx, b), nil
 }
 
 func (s *AdminSocketServer) buildBenchRecordBySandboxID(ctx context.Context, sandboxID string) (AdminBenchRecord, error) {
@@ -1854,14 +1993,7 @@ func (s *AdminSocketServer) buildBenchRecordBySandboxID(ctx context.Context, san
 		}
 		return AdminBenchRecord{}, err
 	}
-	routes, _ := s.provisioner.cfg.Routes.ReadRoutes(ctx)
-	routeByOwner := make(map[string]proxy.Route, len(routes))
-	for _, r := range routes {
-		routeByOwner[r.OwnerPrincipal] = r
-	}
-	rec := s.enrichBenchRecord(ctx, b, routeByOwner)
-	rec.Invites, _ = s.listInvitesForSandbox(ctx, b.SandboxID)
-	return rec, nil
+	return s.buildBenchRecord(ctx, b), nil
 }
 
 func (s *AdminSocketServer) enrichBenchRecord(ctx context.Context, b db.Bench, routeByOwner map[string]proxy.Route) AdminBenchRecord {
@@ -1949,18 +2081,9 @@ func (s *AdminSocketServer) listInvitesForSandbox(ctx context.Context, sandboxID
 		if err := rows.Scan(&r.InviteID, &r.SandboxID, &r.Label, &createdStr, &expStr, &r.MaxUses, &r.Uses, &revStr); err != nil {
 			return nil, err
 		}
-		if t, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
-			r.CreatedAt = t.UTC()
-		}
-		if t, err := time.Parse(time.RFC3339Nano, expStr); err == nil {
-			r.ExpiresAt = t.UTC()
-		}
-		if revStr.Valid {
-			if t, err := time.Parse(time.RFC3339Nano, revStr.String); err == nil {
-				tu := t.UTC()
-				r.RevokedAt = &tu
-			}
-		}
+		r.CreatedAt = parseTimeOrZero(createdStr)
+		r.ExpiresAt = parseTimeOrZero(expStr)
+		r.RevokedAt = parseOptionalTime(revStr)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -2011,14 +2134,7 @@ func (s *AdminSocketServer) isProtectedPrincipal(ctx context.Context, principalI
 	return false
 }
 
-func (s *AdminSocketServer) replacePrincipalGrants(ctx context.Context, principalID, role string, grants []string) error {
-	sqlDB := s.provisioner.cfg.Store.DB()
-	tx, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
+func (s *AdminSocketServer) replacePrincipalGrantsTx(ctx context.Context, tx *sql.Tx, principalID, role string, grants []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM grants WHERE principal_id = ?`, principalID); err != nil {
 		return err
 	}
@@ -2040,7 +2156,7 @@ func (s *AdminSocketServer) replacePrincipalGrants(ctx context.Context, principa
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *AdminSocketServer) listUserRecords(ctx context.Context) ([]AdminUserRecord, error) {
@@ -2073,9 +2189,7 @@ func (s *AdminSocketServer) listUserRecords(ctx context.Context) ([]AdminUserRec
 		u.Protected = prot != 0 || (s.provisioner.cfg.AdminHostPrincipal != "" && u.PrincipalID == s.provisioner.cfg.AdminHostPrincipal)
 		u.PasswordSetupRequested = pwSetup != 0
 		u.Disabled = disabled != 0
-		if t, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
-			u.CreatedAt = t.UTC()
-		}
+		u.CreatedAt = parseTimeOrZero(createdStr)
 		out = append(out, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -2084,7 +2198,11 @@ func (s *AdminSocketServer) listUserRecords(ctx context.Context) ([]AdminUserRec
 
 	// Enrich grants and bench metadata outside the principal rows cursor.
 	for i := range out {
-		out[i].Grants = s.listGrantsForPrincipal(ctx, out[i].PrincipalID)
+		grants, err := s.listGrantsForPrincipal(ctx, out[i].PrincipalID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Grants = grants
 		if b, ok, err := s.provisioner.findBenchByOwner(ctx, out[i].PrincipalID); err == nil && ok {
 			out[i].Track = b.Track
 			out[i].SandboxID = b.SandboxID
@@ -2098,12 +2216,16 @@ func (s *AdminSocketServer) getUserRecord(ctx context.Context, principalID strin
 	if err != nil {
 		return AdminUserRecord{}, err
 	}
+	grants, err := s.listGrantsForPrincipal(ctx, p.PrincipalID)
+	if err != nil {
+		return AdminUserRecord{}, err
+	}
 	u := AdminUserRecord{
 		PrincipalID:            p.PrincipalID,
 		Username:               p.Username,
 		Email:                  p.Email,
 		Role:                   p.Role,
-		Grants:                 s.listGrantsForPrincipal(ctx, p.PrincipalID),
+		Grants:                 grants,
 		Disabled:               p.Disabled,
 		Protected:              p.Protected || (s.provisioner.cfg.AdminHostPrincipal != "" && p.PrincipalID == s.provisioner.cfg.AdminHostPrincipal),
 		PasswordSetupRequested: p.PasswordSetupRequested,
@@ -2116,23 +2238,26 @@ func (s *AdminSocketServer) getUserRecord(ctx context.Context, principalID strin
 	return u, nil
 }
 
-func (s *AdminSocketServer) listGrantsForPrincipal(ctx context.Context, principalID string) []string {
+func (s *AdminSocketServer) listGrantsForPrincipal(ctx context.Context, principalID string) ([]string, error) {
 	rows, err := s.provisioner.cfg.Store.DB().QueryContext(ctx, `
 		SELECT service FROM grants WHERE principal_id = ? ORDER BY service ASC
 	`, principalID)
 	if err != nil {
-		return []string{}
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	out := make([]string, 0)
 	for rows.Next() {
 		var svc string
-		if err := rows.Scan(&svc); err == nil {
-			out = append(out, svc)
+		if err := rows.Scan(&svc); err != nil {
+			return nil, err
 		}
+		out = append(out, svc)
 	}
-	sort.Strings(out)
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func mapProvisionerError(action string, err error) AdminResponse {

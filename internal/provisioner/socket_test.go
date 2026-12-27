@@ -495,3 +495,283 @@ func TestAdminSocketSubscribeEventsStreaming(t *testing.T) {
 	}
 	cancel()
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestAdminSocketUpsertUserPreservesFlagsAndProtectedGuard(t *testing.T) {
+	h := newTestHarness(t, nil)
+	dir := shortTempSocketDir(t)
+	sockPath := filepath.Join(dir, "admin.sock")
+	srv, err := StartAdminSocketServer(AdminSocketConfig{
+		SocketPath:  sockPath,
+		Provisioner: h.prov,
+	})
+	if err != nil {
+		t.Fatalf("StartAdminSocketServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	client := NewUnixAdminClient(sockPath, 5*time.Second)
+	ctx := context.Background()
+
+	// Create disabled user with password_setup_requested=true.
+	resp, err := client.Call(ctx, AdminRequest{
+		Action:                 "upsert_user",
+		Actor:                  principalOperator,
+		PrincipalID:            principalAlice,
+		Username:               "alice",
+		Email:                  "alice@example.test",
+		Role:                   "member",
+		Disabled:               boolPtr(true),
+		PasswordSetupRequested: boolPtr(true),
+		Grants:                 []string{"bench"},
+	})
+	if err != nil || !resp.OK || resp.User == nil || !resp.User.Disabled || !resp.User.PasswordSetupRequested {
+		t.Fatalf("initial upsert_user(alice) = %+v err=%v", resp, err)
+	}
+
+	// Partial upsert omitting Disabled and PasswordSetupRequested must PRESERVE existing flags.
+	resp2, err := client.Call(ctx, AdminRequest{
+		Action:      "upsert_user",
+		Actor:       principalOperator,
+		PrincipalID: principalAlice,
+		Username:    "alice-renamed",
+		Role:        "member",
+	})
+	if err != nil || !resp2.OK || resp2.User == nil {
+		t.Fatalf("partial upsert_user(alice) = %+v err=%v", resp2, err)
+	}
+	if !resp2.User.Disabled || !resp2.User.PasswordSetupRequested || resp2.User.Username != "alice-renamed" {
+		t.Fatalf("partial upsert clobbered flags: %+v", resp2.User)
+	}
+
+	// Create DB-protected admin (not AdminHostPrincipal), then attempt upsert with Disabled=true omitting Protected.
+	protResp, err := client.Call(ctx, AdminRequest{
+		Action:      "upsert_user",
+		Actor:       principalOperator,
+		PrincipalID: principalBob,
+		Username:    "bob-admin",
+		Role:        "admin",
+		Protected:   boolPtr(true),
+	})
+	if err != nil || !protResp.OK || protResp.User == nil || !protResp.User.Protected {
+		t.Fatalf("upsert protected admin = %+v err=%v", protResp, err)
+	}
+	denyResp, err := client.Call(ctx, AdminRequest{
+		Action:      "upsert_user",
+		Actor:       principalOperator,
+		PrincipalID: principalBob,
+		Username:    "bob-admin",
+		Role:        "admin",
+		Disabled:    boolPtr(true),
+	})
+	if err != nil || denyResp.OK || denyResp.Error != "forbidden" {
+		t.Fatalf("expected forbidden disabling DB-protected user via upsert, got %+v err=%v", denyResp, err)
+	}
+}
+
+func TestAdminSocketRevokeGrantNonBenchServicePreservesBench(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+
+	dir := shortTempSocketDir(t)
+	sockPath := filepath.Join(dir, "admin.sock")
+	srv, err := StartAdminSocketServer(AdminSocketConfig{
+		SocketPath:  sockPath,
+		Provisioner: h.prov,
+	})
+	if err != nil {
+		t.Fatalf("StartAdminSocketServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	client := NewUnixAdminClient(sockPath, 5*time.Second)
+	ctx := context.Background()
+
+	// Provision Alice and grant both "bench" and "router" services.
+	if resp, err := client.Call(ctx, AdminRequest{
+		Action:      "upsert_user",
+		Actor:       principalOperator,
+		PrincipalID: principalAlice,
+		Username:    "alice",
+		Role:        "member",
+		Grants:      []string{"bench", "router"},
+	}); err != nil || !resp.OK {
+		t.Fatalf("upsert_user: %+v err=%v", resp, err)
+	}
+	if resp, err := client.Call(ctx, AdminRequest{Action: "ensure_bench", PrincipalID: principalAlice}); err != nil || !resp.OK {
+		t.Fatalf("ensure_bench: %+v err=%v", resp, err)
+	}
+
+	// Revoke ONLY "router" service -> must NOT disable user, emit control revoke, or stop bench.
+	h.control.mu.Lock()
+	h.control.revokeReqs = nil
+	h.control.mu.Unlock()
+	if resp, err := client.Call(ctx, AdminRequest{
+		Action:      "revoke_grant",
+		Actor:       principalOperator,
+		PrincipalID: principalAlice,
+		Service:     "router",
+	}); err != nil || !resp.OK {
+		t.Fatalf("revoke_grant(router): %+v err=%v", resp, err)
+	}
+	if len(h.control.revokeReqs) != 0 {
+		t.Fatalf("non-bench service revoke must not emit control.sock revoke, got %+v", h.control.revokeReqs)
+	}
+	bMid, err := h.store.GetBench(ctx, "alice")
+	if err != nil || bMid.Phase != PhaseRunning {
+		t.Fatalf("non-bench service revoke must keep bench PhaseRunning, got %+v err=%v", bMid, err)
+	}
+	uMid, err := client.Call(ctx, AdminRequest{Action: "get_user", PrincipalID: principalAlice})
+	if err != nil || !uMid.OK || uMid.User == nil || uMid.User.Disabled || len(uMid.User.Grants) != 1 || uMid.User.Grants[0] != "bench" {
+		t.Fatalf("expected user enabled with only [bench] grant, got %+v err=%v", uMid, err)
+	}
+
+	// Now revoke "bench" service -> triggers full revokePrincipal teardown.
+	if resp, err := client.Call(ctx, AdminRequest{
+		Action:      "revoke_grant",
+		Actor:       principalOperator,
+		PrincipalID: principalAlice,
+		Service:     "bench",
+	}); err != nil || !resp.OK {
+		t.Fatalf("revoke_grant(bench): %+v err=%v", resp, err)
+	}
+	if len(h.control.revokeReqs) != 2 {
+		t.Fatalf("bench service revoke must emit dual control.sock revokes, got %+v", h.control.revokeReqs)
+	}
+	bEnd, err := h.store.GetBench(ctx, "alice")
+	if err != nil || bEnd.Phase != PhaseRevoked {
+		t.Fatalf("expected PhaseRevoked after bench revoke, got %+v err=%v", bEnd, err)
+	}
+}
+
+func TestAdminSocketPartialRestartAndStopMarkPhaseError(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+
+	dir := shortTempSocketDir(t)
+	sockPath := filepath.Join(dir, "admin.sock")
+	srv, err := StartAdminSocketServer(AdminSocketConfig{
+		SocketPath:  sockPath,
+		Provisioner: h.prov,
+	})
+	if err != nil {
+		t.Fatalf("StartAdminSocketServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	client := NewUnixAdminClient(sockPath, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := h.prov.EnsureNow(ctx, principalAlice); err != nil {
+		t.Fatalf("EnsureNow: %v", err)
+	}
+
+	// Fail Sandbox.Stop after StopForwardUnit in restart_bench -> PhaseError.
+	h.backend.mu.Lock()
+	h.backend.stopErr = errors.New("injected stop error")
+	h.backend.mu.Unlock()
+	if resp, err := client.Call(ctx, AdminRequest{Action: "restart_bench", SandboxID: "alice"}); err != nil || resp.OK {
+		t.Fatalf("expected restart_bench failure, got %+v err=%v", resp, err)
+	}
+	if b, err := h.store.GetBench(ctx, "alice"); err != nil || b.Phase != PhaseError {
+		t.Fatalf("expected PhaseError after partial restart failure, got %+v err=%v", b, err)
+	}
+
+	// Restore PhaseRunning, then fail StopForwardUnit after sendControlRevoke in stop_bench -> PhaseError.
+	h.backend.mu.Lock()
+	h.backend.stopErr = nil
+	h.backend.mu.Unlock()
+	h.prov.markBenchPhaseBestEffort(ctx, "alice", PhaseRunning)
+	h.forwards.mu.Lock()
+	h.forwards.stopErr = errors.New("injected forward stop error")
+	h.forwards.mu.Unlock()
+
+	if resp, err := client.Call(ctx, AdminRequest{Action: "stop_bench", SandboxID: "alice"}); err != nil || resp.OK {
+		t.Fatalf("expected stop_bench failure, got %+v err=%v", resp, err)
+	}
+	if b, err := h.store.GetBench(ctx, "alice"); err != nil || b.Phase != PhaseError {
+		t.Fatalf("expected PhaseError after partial stop failure, got %+v err=%v", b, err)
+	}
+}
+
+func TestAdminSocketDecideApprovalApprovedModelsAndStrictFields(t *testing.T) {
+	h := newTestHarness(t, nil)
+	dir := shortTempSocketDir(t)
+	sockPath := filepath.Join(dir, "admin.sock")
+	srv, err := StartAdminSocketServer(AdminSocketConfig{
+		SocketPath:  sockPath,
+		Provisioner: h.prov,
+	})
+	if err != nil {
+		t.Fatalf("StartAdminSocketServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	client := NewUnixAdminClient(sockPath, 5*time.Second)
+	ctx := context.Background()
+
+	if _, err := h.store.EnsurePrincipal(ctx, principalAlice, "alice"); err != nil {
+		t.Fatalf("EnsurePrincipal(alice): %v", err)
+	}
+	if _, err := h.store.EnsurePrincipal(ctx, principalOperator, "operator"); err != nil {
+		t.Fatalf("EnsurePrincipal(operator): %v", err)
+	}
+	nowStr := time.Now().UTC().Format(canonicalSQLiteTimeFmt)
+	if _, err := h.store.DB().ExecContext(ctx, `
+		INSERT INTO router_keys (key_id, owner_principal, prefix, key_sha256, allowed_models_json, created_at)
+		VALUES ('rk-1', ?, 'anvil_rk', ?, '[]', ?)
+	`, principalAlice, sha256Hex("rk-1"), nowStr); err != nil {
+		t.Fatalf("insert router_key: %v", err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx, `
+		INSERT INTO router_approvals (approval_id, principal_id, requested_models_json, status, requested_at)
+		VALUES ('appr-1', ?, '["anvil/llm.primary","anvil/llm.large"]', 'pending', ?)
+	`, principalAlice, nowStr); err != nil {
+		t.Fatalf("insert router_approval: %v", err)
+	}
+
+	// Reject approved_models on deny.
+	denyBad, err := client.Call(ctx, AdminRequest{
+		Action:         "decide_approval",
+		Actor:          principalOperator,
+		ApprovalID:     "appr-1",
+		Decision:       "deny",
+		ApprovedModels: []string{"anvil/llm.primary"},
+	})
+	if err != nil || denyBad.OK || denyBad.Error != "invalid_request" {
+		t.Fatalf("expected invalid_request for approved_models on deny, got %+v err=%v", denyBad, err)
+	}
+
+	// Approve with narrowed approved_models -> persists to active router_keys and returns ApprovedModels.
+	okResp, err := client.Call(ctx, AdminRequest{
+		Action:         "decide_approval",
+		Actor:          principalOperator,
+		ApprovalID:     "appr-1",
+		Decision:       "approve",
+		ApprovedModels: []string{"anvil/llm.primary"},
+	})
+	if err != nil || !okResp.OK || okResp.Approval == nil || len(okResp.Approval.ApprovedModels) != 1 || okResp.Approval.ApprovedModels[0] != "anvil/llm.primary" {
+		t.Fatalf("decide_approval(approve) = %+v err=%v", okResp, err)
+	}
+
+	keysResp, err := client.Call(ctx, AdminRequest{Action: "list_router_keys", PrincipalID: principalAlice})
+	if err != nil || !keysResp.OK || len(keysResp.RouterKeys) != 1 || len(keysResp.RouterKeys[0].AllowedModels) != 1 || keysResp.RouterKeys[0].AllowedModels[0] != "anvil/llm.primary" {
+		t.Fatalf("expected router_keys.allowed_models_json updated to [anvil/llm.primary], got %+v err=%v", keysResp, err)
+	}
+
+	// Removed unused Confirm field must be rejected by strict JSON decoder.
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial admin.sock: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte(`{"action":"status","confirm":true}` + "\n"))
+	var rawResp AdminResponse
+	if err := json.NewDecoder(conn).Decode(&rawResp); err != nil {
+		t.Fatalf("decode confirm rejection: %v", err)
+	}
+	if rawResp.OK || rawResp.Error != "invalid_request" {
+		t.Fatalf("expected invalid_request for removed confirm field, got %+v", rawResp)
+	}
+}

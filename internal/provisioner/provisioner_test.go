@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2909,4 +2910,82 @@ func TestReservedLoopbackPortsAndManifestTmpSizeDefaultModel(t *testing.T) {
 	if spec.TmpfsBytes != 128<<20 || spec.Env["ANVIL_DEFAULT_MODEL"] != "anvil/llm.custom" {
 		t.Fatalf("unexpected spec TmpfsBytes=%d Env=%+v", spec.TmpfsBytes, spec.Env)
 	}
+}
+
+func TestFailGuestProvisionRemovesRouteAndReloadsProxy(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	ctx := context.Background()
+
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	reloadsBefore := h.control.reloadCount
+
+	// Simulate post-reload failure (e.g. updateBench error after upsertRoute + reloadProxy).
+	h.prov.failGuestProvision(ctx, "alice", principalAlice, 5, ProvisionStageStartingSandbox, true, true, true, errors.New("simulated db commit failure"))
+
+	table, err := proxy.LoadRouteTable(h.routesPath)
+	if err != nil {
+		t.Fatalf("LoadRouteTable after rollback: %v", err)
+	}
+	if _, ok := table.ByOwner(principalAlice); ok {
+		t.Fatal("stale route for alice must be removed from routes.json on PhaseError")
+	}
+	if h.control.reloadCount <= reloadsBefore {
+		t.Fatalf("expected proxy reload after route rollback on PhaseError (before=%d after=%d)", reloadsBefore, h.control.reloadCount)
+	}
+	st, err := h.backend.Inspect(ctx, "alice")
+	if err != nil || st.State != sandbox.StateStopped {
+		t.Fatalf("expected sandbox stopped on PhaseError, got %+v err=%v", st, err)
+	}
+	bench, err := h.store.GetBench(ctx, "alice")
+	if err != nil || bench.Phase != PhaseError {
+		t.Fatalf("expected PhaseError in DB, got %+v err=%v", bench, err)
+	}
+}
+
+func TestEnsureSandboxRunDirCleansUpChildOnPostMkdirFailure(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "run", "sandboxes")
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.SandboxRunDirParent = parentDir
+		cfg.GroupLookupFunc = func(string) (int, error) { return 955, nil }
+		cfg.ChownFunc = func(path string, uid, gid int) error {
+			if strings.HasSuffix(path, "/alice") {
+				return errors.New("injected chown failure")
+			}
+			return nil
+		}
+	})
+
+	if _, err := h.prov.EnsureSandboxRunDir("alice"); err == nil {
+		t.Fatal("expected EnsureSandboxRunDir to fail when child chown fails")
+	}
+	if _, err := os.Lstat(filepath.Join(parentDir, "alice")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("newly created child dir should have been removed on post-Mkdir failure, stat err=%v", err)
+	}
+}
+
+func TestProgressBrokerSubscribeUnsubNoGoroutineLeak(t *testing.T) {
+	broker := newProgressBroker()
+	defer broker.Close()
+
+	// Warm up runtime then verify repeated Subscribe + unsub with non-cancelled ctx does not leak goroutines.
+	baseGoroutines := runtime.NumGoroutine()
+	longCtx := context.Background()
+	for i := 0; i < 40; i++ {
+		_, unsub := broker.Subscribe(longCtx, principalAlice, "")
+		unsub()
+	}
+	// Give scheduler a brief moment to reap exited watcher goroutines.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		runtime.Gosched()
+		if runtime.NumGoroutine() <= baseGoroutines+4 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("ProgressBroker.Subscribe leaked watcher goroutines: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 }
