@@ -3,6 +3,8 @@
  * Vellum Drafting (daylight) & Blueprint Night semantic CSS overrides.
  *
  * Strictly self-hosted: zero external CDNs, zero external webfonts, zero inline <style>.
+ * All button and control rules are strictly class-scoped (never bare `button` selectors)
+ * so third-party embedded controls are never clobbered.
  */
 
 :root,
@@ -26,9 +28,14 @@
   --anvil-drafting-red: #b83226;
   --anvil-drafting-red-hover: #96271d;
   --anvil-signal-teal: #0f766e;
-  --anvil-signal-amber: #a86408;
+  --anvil-signal-amber: #8a5000;
   --anvil-signal-cobalt: #1d4ed8;
   --anvil-focus-amber: #f5ad35;
+
+  --anvil-primary-bg: #0e1b2a;
+  --anvil-primary-hover: #152538;
+  --anvil-primary-border: #0e1b2a;
+  --anvil-primary-ink: #ffffff;
 
   /* Elanor semantic CSS variable overrides */
   --semantic-color-bg-canvas: var(--anvil-ground);
@@ -43,15 +50,16 @@
   --semantic-color-text-secondary: var(--anvil-ink-muted);
   --semantic-color-text-muted: var(--anvil-ink-muted);
   --semantic-color-text-on-frame: var(--anvil-prussian-ink);
-  --semantic-color-text-on-accent: var(--anvil-prussian-ink);
+  --semantic-color-text-on-accent: var(--anvil-primary-ink);
   --semantic-color-text-on-danger: var(--anvil-plate);
 
   --semantic-color-border-subtle: var(--anvil-hairline);
   --semantic-color-border-default: var(--anvil-strong);
   --semantic-color-border-strong: var(--anvil-prussian-line);
 
-  --semantic-color-accent-primary: var(--anvil-prussian-frame);
-  --semantic-color-accent-primary-hover: var(--anvil-prussian-elevated);
+  --semantic-color-accent-primary: var(--anvil-primary-bg);
+  --semantic-color-accent-primary-hover: var(--anvil-primary-hover);
+  --semantic-color-accent-primary-border: var(--anvil-primary-border);
   --semantic-color-accent-danger: var(--anvil-drafting-red);
   --semantic-color-accent-danger-hover: var(--anvil-drafting-red-hover);
 
@@ -103,6 +111,16 @@
   --anvil-signal-cobalt: #60a5fa;
   --anvil-focus-amber: #f5ad35;
 
+  /* Blueprint Night primary button tokens:
+   * #ffffff on #26486e = 9.40:1 (>= 4.5:1 WCAG AA)
+   * #ffffff on #305885 = 7.34:1 (>= 4.5:1 WCAG AA hover)
+   * #3f6ea3 border on #122133 plate = 3.08:1 (>= 3.0:1 non-text UI contrast)
+   */
+  --anvil-primary-bg: #26486e;
+  --anvil-primary-hover: #305885;
+  --anvil-primary-border: #3f6ea3;
+  --anvil-primary-ink: #ffffff;
+
   --semantic-color-bg-canvas: var(--anvil-ground);
   --semantic-color-bg-primary: var(--anvil-ground);
   --semantic-color-bg-secondary: var(--anvil-alt);
@@ -115,15 +133,16 @@
   --semantic-color-text-secondary: var(--anvil-ink-muted);
   --semantic-color-text-muted: var(--anvil-ink-muted);
   --semantic-color-text-on-frame: var(--anvil-prussian-ink);
-  --semantic-color-text-on-accent: var(--anvil-prussian-ink);
+  --semantic-color-text-on-accent: var(--anvil-primary-ink);
   --semantic-color-text-on-danger: var(--anvil-prussian-frame);
 
   --semantic-color-border-subtle: var(--anvil-hairline);
   --semantic-color-border-default: var(--anvil-strong);
   --semantic-color-border-strong: var(--anvil-strong);
 
-  --semantic-color-accent-primary: var(--anvil-prussian-elevated);
-  --semantic-color-accent-primary-hover: var(--anvil-alt);
+  --semantic-color-accent-primary: var(--anvil-primary-bg);
+  --semantic-color-accent-primary-hover: var(--anvil-primary-hover);
+  --semantic-color-accent-primary-border: var(--anvil-primary-border);
   --semantic-color-accent-danger: var(--anvil-drafting-red);
   --semantic-color-accent-danger-hover: var(--anvil-drafting-red-hover);
 
@@ -167,15 +186,20 @@ samp,
   font-variant-numeric: tabular-nums;
 }
 
-/* Architectural 0px drafting geometry */
-button,
-input,
-select,
-textarea,
-dialog,
-[role="dialog"],
+/* Architectural 0px drafting geometry (strictly class-scoped for shell & Pi Roam controls) */
+.anvil-btn,
+.pi-roam-btn,
+.anvil-input,
+.pi-roam-input,
+.anvil-select,
+.pi-roam-select,
+.anvil-textarea,
+.pi-roam-textarea,
+.anvil-dialog,
+.pi-roam-dialog,
 .anvil-surface,
-.anvil-card {
+.anvil-card,
+.pi-roam-surface {
   border-radius: var(--semantic-radius-none);
 }
 
@@ -183,9 +207,9 @@ dialog,
   border-radius: var(--semantic-radius-pill);
 }
 
-/* Interactive controls with explicit >= 4.5:1 :hover text contrast */
-button,
-.anvil-btn {
+/* Scoped interactive controls with explicit >= 4.5:1 :hover text contrast */
+.anvil-btn,
+.pi-roam-btn {
   min-height: 44px;
   font-size: var(--semantic-font-size-label);
   font-weight: 650;
@@ -194,35 +218,43 @@ button,
   color: var(--semantic-color-text-primary);
 }
 
-button:hover:not(:disabled),
-.anvil-btn:hover:not(:disabled) {
+.anvil-btn:hover:not(:disabled),
+.pi-roam-btn:hover:not(:disabled) {
   background-color: var(--semantic-color-bg-secondary);
   color: var(--semantic-color-text-primary);
 }
 
 .anvil-btn-primary,
-button[data-variant="primary"] {
+.pi-roam-btn-primary,
+.anvil-btn[data-variant="primary"],
+.pi-roam-btn[data-variant="primary"] {
   background-color: var(--semantic-color-accent-primary);
-  border-color: var(--semantic-color-accent-primary);
+  border-color: var(--semantic-color-accent-primary-border);
   color: var(--semantic-color-text-on-accent);
 }
 
 .anvil-btn-primary:hover:not(:disabled),
-button[data-variant="primary"]:hover:not(:disabled) {
+.pi-roam-btn-primary:hover:not(:disabled),
+.anvil-btn[data-variant="primary"]:hover:not(:disabled),
+.pi-roam-btn[data-variant="primary"]:hover:not(:disabled) {
   background-color: var(--semantic-color-accent-primary-hover);
-  border-color: var(--semantic-color-accent-primary-hover);
+  border-color: var(--semantic-color-accent-primary-border);
   color: var(--semantic-color-text-on-accent);
 }
 
 .anvil-btn-danger,
-button[data-variant="danger"] {
+.pi-roam-btn-danger,
+.anvil-btn[data-variant="danger"],
+.pi-roam-btn[data-variant="danger"] {
   background-color: var(--semantic-color-accent-danger);
   border-color: var(--semantic-color-accent-danger);
   color: var(--semantic-color-text-on-danger);
 }
 
 .anvil-btn-danger:hover:not(:disabled),
-button[data-variant="danger"]:hover:not(:disabled) {
+.pi-roam-btn-danger:hover:not(:disabled),
+.anvil-btn[data-variant="danger"]:hover:not(:disabled),
+.pi-roam-btn[data-variant="danger"]:hover:not(:disabled) {
   background-color: var(--semantic-color-accent-danger-hover);
   border-color: var(--semantic-color-accent-danger-hover);
   color: var(--semantic-color-text-on-danger);

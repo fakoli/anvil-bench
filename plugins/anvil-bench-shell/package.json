@@ -4,15 +4,22 @@
   "private": true,
   "type": "module",
   "description": "Zero-fork Pi Roam 1.11.0 reskin and origin-pinned postMessage bridge plugin (anvil.bench-shell)",
-  "main": "./web.tsx",
+  "main": "./dist/web.js",
   "exports": {
-    ".": "./web.tsx",
+    ".": "./dist/web.js",
+    "./plugin.json": "./plugin.json",
     "./theme.css": "./theme.css"
   },
+  "files": [
+    "plugin.json",
+    "dist/web.js",
+    "theme.css"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
+    "build": "esbuild_bin=../../web/node_modules/.bin/esbuild; if [ ! -x \"$esbuild_bin\" ]; then npm --prefix ../../web ci --no-audit --no-fund --prefer-offline; fi && \"$esbuild_bin\" web.tsx --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/web.js",
     "test": "node --test web.test.ts"
   }
 }
