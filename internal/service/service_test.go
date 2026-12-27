@@ -1570,6 +1570,30 @@ func TestHTTPMemoryEnrollerRejectsArbitraryCredentialFile(t *testing.T) {
 	if err != nil || got.CredentialFile != containedTarget {
 		t.Fatalf("expected contained credential_file %q, got %+v err=%v", containedTarget, got, err)
 	}
+
+	// F1d: Symlink inside KeyDir pointing outside KeyDir -> MUST fail closed with ErrMemoryDeferred.
+	outsideSecret := filepath.Join(outsideDir, "outside.key")
+	if err := os.WriteFile(outsideSecret, []byte("secret\n"), 0o600); err != nil {
+		t.Fatalf("write outside.key: %v", err)
+	}
+	symlinkLeaf := filepath.Join(keyDir, "escaped.memory.key")
+	if err := os.Symlink(outsideSecret, symlinkLeaf); err != nil {
+		t.Fatalf("os.Symlink leaf: %v", err)
+	}
+	respBody.Store(fmt.Sprintf(`{"bank_id":"mem-alice-01","credential_file":%q}`, symlinkLeaf))
+	if _, err := enrollerWithDir.EnrollMemory(context.Background(), testPrincipalAlice, "alice", "alice"); !errors.Is(err, provisioner.ErrMemoryDeferred) {
+		t.Fatalf("expected ErrMemoryDeferred for symlink leaf inside KeyDir, got %v", err)
+	}
+
+	// Symlink directory inside KeyDir escaping outside -> MUST also fail closed.
+	symlinkSubdir := filepath.Join(keyDir, "sub")
+	if err := os.Symlink(outsideDir, symlinkSubdir); err != nil {
+		t.Fatalf("os.Symlink subdir: %v", err)
+	}
+	respBody.Store(fmt.Sprintf(`{"bank_id":"mem-alice-01","credential_file":%q}`, filepath.Join(symlinkSubdir, "outside.key")))
+	if _, err := enrollerWithDir.EnrollMemory(context.Background(), testPrincipalAlice, "alice", "alice"); !errors.Is(err, provisioner.ErrMemoryDeferred) {
+		t.Fatalf("expected ErrMemoryDeferred for symlink directory inside KeyDir, got %v", err)
+	}
 }
 
 func makeTestLoopbackTLSCert(t *testing.T) (tls.Certificate, *x509.CertPool) {

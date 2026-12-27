@@ -898,6 +898,7 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 		return api.AdminUser{}, fmt.Errorf("%w: failed to allocate opaque principal", api.ErrBackendUnavailable)
 	}
 
+	syncedIdentity := false
 	if s.identitySync != nil {
 		if err := s.identitySync.SyncUser(ctx, IdentityUserSync{
 			PrincipalID: principalID,
@@ -909,7 +910,14 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 		}); err != nil {
 			return api.AdminUser{}, fmt.Errorf("%w: identity sync failed", api.ErrBackendUnavailable)
 		}
+		syncedIdentity = true
 	}
+	persisted := false
+	defer func() {
+		if syncedIdentity && !persisted {
+			_ = s.identitySync.DeleteUser(context.WithoutCancel(ctx), principalID, req.Username)
+		}
+	}()
 
 	pwSetup := req.SendPasswordSetupEmail
 	disabled := false
@@ -926,23 +934,15 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 		PasswordSetupRequested: &pwSetup,
 	})
 	if err != nil {
-		if s.identitySync != nil {
-			_ = s.identitySync.DeleteUser(context.WithoutCancel(ctx), principalID, req.Username)
-		}
 		return api.AdminUser{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
 	}
 	if !resp.OK {
-		if s.identitySync != nil {
-			_ = s.identitySync.DeleteUser(context.WithoutCancel(ctx), principalID, req.Username)
-		}
 		return api.AdminUser{}, mapAdminRPCError(resp)
 	}
 	if resp.User == nil {
-		if s.identitySync != nil {
-			_ = s.identitySync.DeleteUser(context.WithoutCancel(ctx), principalID, req.Username)
-		}
 		return api.AdminUser{}, fmt.Errorf("%w: provisioner returned empty user record", api.ErrBackendUnavailable)
 	}
+	persisted = true
 
 	if req.SendPasswordSetupEmail && s.mailer != nil {
 		if err := s.mailer.SendPasswordSetup(ctx, setupMsg); err != nil {
@@ -1200,7 +1200,7 @@ func (s *AdminService) GetFleet(ctx context.Context, caller api.Caller) (api.Fle
 }
 
 // SandboxAction executes a confirmed operator lifecycle action (start, stop,
-// revoke, upgrade, restart) against sandboxID over admin.sock.
+// revoke, or upgrade) against sandboxID over admin.sock.
 func (s *AdminService) SandboxAction(ctx context.Context, caller api.Caller, sandboxID string, req api.SandboxActionRequest) (api.SandboxActionResponse, error) {
 	if err := s.requireAdmin(caller); err != nil {
 		return api.SandboxActionResponse{}, err

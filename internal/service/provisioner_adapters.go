@@ -1026,6 +1026,9 @@ func writeSecretKeyAtomically(targetPath, rawKey string, chownFn func(path strin
 }
 
 func validateContainedFilePath(rootDir, candidate string) (string, error) {
+	if strings.TrimSpace(rootDir) == "" || hasControlChars(rootDir) || !filepath.IsAbs(rootDir) {
+		return "", errors.New("KeyDir must be a clean absolute path")
+	}
 	if strings.TrimSpace(candidate) == "" || hasControlChars(candidate) || !filepath.IsAbs(candidate) {
 		return "", errors.New("credential_file must be a clean absolute path")
 	}
@@ -1034,6 +1037,31 @@ func validateContainedFilePath(rootDir, candidate string) (string, error) {
 	rel, err := filepath.Rel(cleanRoot, cleanCand)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", errors.New("credential_file escapes configured KeyDir")
+	}
+	if err := verifyNoSymlinkPath(cleanRoot); err != nil {
+		return "", fmt.Errorf("KeyDir symlink check failed: %w", err)
+	}
+	if err := verifyNoSymlinkPath(cleanCand); err != nil {
+		return "", fmt.Errorf("credential_file symlink check failed: %w", err)
+	}
+	if fi, err := os.Lstat(cleanCand); err == nil {
+		if !fi.Mode().IsRegular() {
+			return "", errors.New("credential_file must be a regular file")
+		}
+		evalRoot, rErr := filepath.EvalSymlinks(cleanRoot)
+		if rErr != nil {
+			return "", fmt.Errorf("resolve KeyDir: %w", rErr)
+		}
+		evalCand, cErr := filepath.EvalSymlinks(cleanCand)
+		if cErr != nil {
+			return "", fmt.Errorf("resolve credential_file: %w", cErr)
+		}
+		evalRel, relErr := filepath.Rel(evalRoot, evalCand)
+		if relErr != nil || evalRel == "." || evalRel == ".." || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) {
+			return "", errors.New("resolved credential_file escapes configured KeyDir")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat credential_file: %w", err)
 	}
 	return cleanCand, nil
 }
