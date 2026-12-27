@@ -214,7 +214,7 @@ export interface ChordKindDescriptor<T> {
   readonly assert: (value: unknown) => T;
 }
 
-function codePointLength(value: string): number {
+export function codePointLength(value: string): number {
   let count = 0;
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);

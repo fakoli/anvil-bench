@@ -802,7 +802,7 @@ export class SwarmStallMonitor {
    */
   tick(): StallCheckResult[] {
     const results: StallCheckResult[] = [];
-    for (const { boardId } of this.#store.listBoards()) {
+    for (const { boardId } of this.#store.listBoardSummaries()) {
       try {
         results.push(this.checkBoard(boardId));
       } catch (err) {

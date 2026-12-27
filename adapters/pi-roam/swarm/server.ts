@@ -24,6 +24,7 @@ import {
   assertRoleSpec,
   assertSwarmBoard,
   assertSwarmMember,
+  codePointLength,
 } from "./contract.ts";
 import type {
   AnvilStateLink,
@@ -387,21 +388,6 @@ function assertMemberName(name: string): void {
       `Member name "${MENTION_ALL}" is reserved for broadcast mentions`,
     );
   }
-}
-
-function codePointLength(value: string): number {
-  let count = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-      const next = value.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i += 1;
-      }
-    }
-    count += 1;
-  }
-  return count;
 }
 
 function assertRequestId(requestId: string): void {

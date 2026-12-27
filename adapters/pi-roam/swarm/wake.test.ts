@@ -909,9 +909,9 @@ describe("wake.ts — F-004..F-007 regressions", () => {
     assert.equal(monitorWakes[0].reason, "interval_stall");
     assert.equal(monitorWakes[0].alertPost, null);
 
-    // Restore postMessage, then force listBoards() to throw inside timer tick (F-007).
+    // Restore postMessage, then force listBoardSummaries() to throw inside timer tick (F-007).
     store.postMessage = origPostMessage;
-    store.listBoards = () => {
+    store.listBoardSummaries = () => {
       throw new Error("simulated store read failure");
     };
 
@@ -1126,21 +1126,33 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
     carrier.stop();
   });
 
-  it("avoids quadratic getBoard() post clones during SwarmWakeCarrier.processPost and SwarmStallMonitor.checkBoard", () => {
+  it("avoids quadratic getBoard()/listBoards() post clones during SwarmWakeCarrier.processPost, SwarmStallMonitor.checkBoard, and monitor.tick()", () => {
     const clock = new FakeClockAndScheduler();
     const store = setupStoreWithMembers(clock);
 
     let getBoardCalls = 0;
+    let listBoardsCalls = 0;
     let getBoardSummaryCalls = 0;
+    let listBoardSummariesCalls = 0;
     const origGetBoard = store.getBoard.bind(store);
+    const origListBoards = store.listBoards.bind(store);
     const origGetBoardSummary = store.getBoardSummary.bind(store);
+    const origListBoardSummaries = store.listBoardSummaries.bind(store);
     store.getBoard = (id: string) => {
       getBoardCalls += 1;
       return origGetBoard(id);
     };
+    store.listBoards = () => {
+      listBoardsCalls += 1;
+      return origListBoards();
+    };
     store.getBoardSummary = (id: string) => {
       getBoardSummaryCalls += 1;
       return origGetBoardSummary(id);
+    };
+    store.listBoardSummaries = () => {
+      listBoardSummariesCalls += 1;
+      return origListBoardSummaries();
     };
 
     const carrier = createSwarmWakeCarrier({ store, now: clock.now });
@@ -1155,10 +1167,13 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
       });
     }
     monitor.checkBoard("board-main");
+    monitor.tick();
     carrier.replayBoard("board-main");
 
     assert.equal(getBoardCalls, 0);
+    assert.equal(listBoardsCalls, 0);
     assert.ok(getBoardSummaryCalls >= 200);
+    assert.equal(listBoardSummariesCalls, 1);
 
     monitor.stop();
     carrier.stop();
@@ -1267,6 +1282,10 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
       'Unexpected token: "}"',
       "Unexpected token: '<'",
       "Unexpected token: EOF",
+      "Unexpected token: undefined",
+      "Unexpected token: null",
+      "Unexpected token: opaque_session_abc123",
+      "unexpected token=secret_assignment_xyz",
     ].join("\n");
 
     const scrubbed = scrubSecretsFromText(sample);
@@ -1288,6 +1307,8 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
       "deploy:secretpass",
       "user:sshpass",
       "real_secret_value_123",
+      "opaque_session_abc123",
+      "secret_assignment_xyz",
     ]) {
       assert.equal(
         scrubbed.includes(leaked),
@@ -1301,6 +1322,8 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
     assert.ok(scrubbed.includes(`git://${REDACTED_VALUE}@git.example.test/org/repo.git`));
     assert.ok(scrubbed.includes(`ssh://${REDACTED_VALUE}@git.example.test/org/repo.git`));
     assert.ok(scrubbed.includes(`token=${REDACTED_VALUE}`));
+    assert.ok(scrubbed.includes(`Unexpected token: ${REDACTED_VALUE}`));
+    assert.ok(scrubbed.includes(`unexpected token=${REDACTED_VALUE}`));
     assert.equal(scrubbed.includes(`${REDACTED_VALUE}=`), false);
 
     // Benign URLs and parser error messages must remain completely intact.
@@ -1317,7 +1340,9 @@ describe("T801 regressions — wake storm prevention, board purge, O(M) summary,
     assert.ok(scrubbed.includes("\nUnexpected token: ]\n"));
     assert.ok(scrubbed.includes('\nUnexpected token: "}"\n'));
     assert.ok(scrubbed.includes("\nUnexpected token: '<'\n"));
-    assert.ok(scrubbed.includes("\nUnexpected token: EOF"));
+    assert.ok(scrubbed.includes("\nUnexpected token: EOF\n"));
+    assert.ok(scrubbed.includes("\nUnexpected token: undefined\n"));
+    assert.ok(scrubbed.includes("\nUnexpected token: null\n"));
 
     // Idempotent on second pass.
     assert.equal(scrubSecretsFromText(scrubbed), scrubbed);

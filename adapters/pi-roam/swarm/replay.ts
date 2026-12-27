@@ -156,6 +156,12 @@ const INLINE_CREDENTIAL_ASSIGNMENT_PATTERN =
   /\b(api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|client[_-]?secret|hmac[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|password|passwd|x-api-key|x-anvil-csrf-token|x-anvil-connect-identity|acai1|ari1|hrt1|csrf1|secret|token)(\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"']+)/gi;
 
 const BENIGN_PARSER_TOKEN_PREFIX = /\bunexpected\s+$/i;
+const BENIGN_PARSER_TOKEN_SENTINELS = new Set([
+  "eof",
+  "eol",
+  "undefined",
+  "null",
+]);
 const PUNCTUATION_ONLY_VALUE = /^[{}[\]()<>,.;:!?\s]+$/;
 
 interface ScrubCounter {
@@ -236,12 +242,15 @@ function scrubTextWithCounter(text: string, counter: ScrubCounter): string {
       if (stripped === REDACTED_VALUE) {
         return `${key}${sep}${rawVal}`;
       }
-      if (key.toLowerCase() === "token") {
+      if (key.toLowerCase() === "token" && sep.trim() === ":") {
+        if (stripped.length === 0 || PUNCTUATION_ONLY_VALUE.test(stripped)) {
+          return match;
+        }
         const before = source.slice(Math.max(0, offset - 20), offset);
         if (
-          BENIGN_PARSER_TOKEN_PREFIX.test(before) ||
-          stripped.length === 0 ||
-          PUNCTUATION_ONLY_VALUE.test(stripped)
+          BENIGN_PARSER_TOKEN_PREFIX.test(before) &&
+          ([...stripped].length === 1 ||
+            BENIGN_PARSER_TOKEN_SENTINELS.has(stripped.toLowerCase()))
         ) {
           return match;
         }
