@@ -81,7 +81,7 @@ func NewDBGrantRoster(cfg DBGrantRosterConfig) (*DBGrantRoster, error) {
 	if svc == "" {
 		svc = DefaultGrantService
 	}
-	if len(svc) > 128 || hasControlChars(svc) || strings.ContainsAny(svc, " \t") {
+	if len(svc) > 128 || hasControlChars(svc) || strings.ContainsAny(svc, " \t%") {
 		return nil, fmt.Errorf("%w: invalid grant service name %q", provisioner.ErrInvalidConfig, cfg.Service)
 	}
 	return &DBGrantRoster{
@@ -93,6 +93,29 @@ func NewDBGrantRoster(cfg DBGrantRosterConfig) (*DBGrantRoster, error) {
 // ListGrants returns all active, enabled principals holding a valid bench grant.
 // Disabled principals, ungranted principals, and malformed rows are excluded fail-closed.
 func (r *DBGrantRoster) ListGrants(ctx context.Context) ([]provisioner.Grant, error) {
+	return r.queryGrants(ctx, "")
+}
+
+// CheckGrant verifies that principalID holds an active enabled grant directly via
+// an indexed SQL lookup, failing closed with provisioner.ErrNotGranted for ungranted,
+// disabled, or invalid principals.
+func (r *DBGrantRoster) CheckGrant(ctx context.Context, principalID string) (provisioner.Grant, error) {
+	if !db.IsValidPrincipalID(principalID) {
+		return provisioner.Grant{}, fmt.Errorf("%w: invalid principal", provisioner.ErrNotGranted)
+	}
+	grants, err := r.queryGrants(ctx, principalID)
+	if err != nil {
+		return provisioner.Grant{}, err
+	}
+	for _, g := range grants {
+		if g.PrincipalID == principalID && !g.Disabled {
+			return g, nil
+		}
+	}
+	return provisioner.Grant{}, fmt.Errorf("%w: principal %s has no active %q grant", provisioner.ErrNotGranted, principalID, r.service)
+}
+
+func (r *DBGrantRoster) queryGrants(ctx context.Context, principalFilter string) ([]provisioner.Grant, error) {
 	if r == nil || r.store == nil || r.store.DB() == nil {
 		return nil, fmt.Errorf("%w: DBGrantRoster not initialized", provisioner.ErrInvalidConfig)
 	}
@@ -100,16 +123,27 @@ func (r *DBGrantRoster) ListGrants(ctx context.Context) ([]provisioner.Grant, er
 		ctx = context.Background()
 	}
 
-	rows, err := r.store.DB().QueryContext(ctx, `
+	// Exact case-sensitive prefix check avoids SQLite LIKE '%'/'_' wildcards and case-folding.
+	baseQuery := `
 		SELECT p.principal_id, p.username, p.role, g.service, g.role, p.disabled
 		FROM grants g
 		JOIN principals p ON p.principal_id = g.principal_id
 		WHERE p.disabled = 0
-		  AND (g.service = ? OR g.service LIKE ? || ':%')
+		  AND (g.service = ? OR substr(g.service, 1, length(?) + 1) = ? || ':')
+	`
+	args := []any{r.service, r.service, r.service}
+	if principalFilter != "" {
+		baseQuery += " AND p.principal_id = ?\n"
+		args = append(args, principalFilter)
+	}
+	baseQuery += `
 		ORDER BY p.principal_id ASC,
 		         CASE WHEN g.service = ? THEN 0 ELSE 1 END ASC,
 		         g.service ASC
-	`, r.service, r.service, r.service)
+	`
+	args = append(args, r.service)
+
+	rows, err := r.store.DB().QueryContext(ctx, baseQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query active grants: %w", err)
 	}
@@ -164,24 +198,6 @@ func (r *DBGrantRoster) ListGrants(ctx context.Context) ([]provisioner.Grant, er
 		return nil, fmt.Errorf("iterate active grants: %w", err)
 	}
 	return out, nil
-}
-
-// CheckGrant verifies that principalID holds an active enabled grant, failing closed
-// with provisioner.ErrNotGranted for ungranted, disabled, or invalid principals.
-func (r *DBGrantRoster) CheckGrant(ctx context.Context, principalID string) (provisioner.Grant, error) {
-	if !db.IsValidPrincipalID(principalID) {
-		return provisioner.Grant{}, fmt.Errorf("%w: invalid principal", provisioner.ErrNotGranted)
-	}
-	grants, err := r.ListGrants(ctx)
-	if err != nil {
-		return provisioner.Grant{}, err
-	}
-	for _, g := range grants {
-		if g.PrincipalID == principalID && !g.Disabled {
-			return g, nil
-		}
-	}
-	return provisioner.Grant{}, fmt.Errorf("%w: principal %s has no active %q grant", provisioner.ErrNotGranted, principalID, r.service)
 }
 
 func resolveEffectiveGrantRole(principalRole, grantRole, grantService, targetService string) string {
@@ -497,15 +513,16 @@ func (b *OfflineIdentityLayerBuilder) EnsureIdentityLayer(ctx context.Context, s
 		return provisioner.IdentityLayerResult{}, fmt.Errorf("build offline identity layer for %q: %w", spec.SandboxID, err)
 	}
 
-	digest := "sha256:" + contentHash
-	if inspRes, inspErr := b.runner.Run(ctx, sandbox.CommandRequest{
+	inspRes, inspErr := b.runner.Run(ctx, sandbox.CommandRequest{
 		Name: b.dockerBinary,
 		Args: []string{"image", "inspect", "--format", "{{.Id}}", imageRef},
-	}); inspErr == nil {
-		cand := strings.TrimSpace(string(inspRes.Stdout))
-		if strings.HasPrefix(cand, "sha256:") && reSHA256Hex64.MatchString(strings.TrimPrefix(cand, "sha256:")) {
-			digest = cand
-		}
+	})
+	if inspErr != nil {
+		return provisioner.IdentityLayerResult{}, fmt.Errorf("inspect built identity layer %q: %w", imageRef, inspErr)
+	}
+	digest := strings.TrimSpace(string(inspRes.Stdout))
+	if !strings.HasPrefix(digest, "sha256:") || !reSHA256Hex64.MatchString(strings.TrimPrefix(digest, "sha256:")) {
+		return provisioner.IdentityLayerResult{}, fmt.Errorf("inspect built identity layer %q returned invalid digest %q", imageRef, digest)
 	}
 
 	return provisioner.IdentityLayerResult{
@@ -817,25 +834,30 @@ func (m *HTTPMemoryEnroller) EnrollMemory(ctx context.Context, principalID, user
 	}
 
 	var credFile string
-	if m.keyDir != "" {
-		credFile = filepath.Join(filepath.Clean(m.keyDir), sandboxID+".memory.key")
-	} else if cf := strings.TrimSpace(parsed.CredentialFile); cf != "" && filepath.IsAbs(cf) && !hasControlChars(cf) {
-		credFile = filepath.Clean(cf)
-	}
-
 	if rawKey != "" {
 		if strings.ContainsAny(rawKey, "\x00\r\n") {
 			return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: minted memory credential contains control characters", provisioner.ErrMemoryDeferred)
+		}
+		if m.keyDir == "" {
+			return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: KeyDir must be configured to persist minted memory credential", provisioner.ErrMemoryDeferred)
 		}
 		sum := sha256.Sum256([]byte(rawKey))
 		if digest == "" {
 			digest = hex.EncodeToString(sum[:])
 		}
-		if credFile != "" {
-			if err := writeSecretKeyAtomically(credFile, rawKey, m.chownFn); err != nil {
-				return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: persist memory credential: %v", provisioner.ErrMemoryDeferred, err)
-			}
+		credFile = filepath.Join(filepath.Clean(m.keyDir), sandboxID+".memory.key")
+		if err := writeSecretKeyAtomically(credFile, rawKey, m.chownFn); err != nil {
+			return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: persist memory credential: %v", provisioner.ErrMemoryDeferred, err)
 		}
+	} else if cf := strings.TrimSpace(parsed.CredentialFile); cf != "" {
+		if m.keyDir == "" {
+			return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: refusing server-supplied credential_file without configured KeyDir", provisioner.ErrMemoryDeferred)
+		}
+		contained, cErr := validateContainedFilePath(m.keyDir, cf)
+		if cErr != nil {
+			return provisioner.MemoryEnrollment{}, fmt.Errorf("%w: %v", provisioner.ErrMemoryDeferred, cErr)
+		}
+		credFile = contained
 	}
 
 	return provisioner.MemoryEnrollment{
@@ -1001,6 +1023,19 @@ func writeSecretKeyAtomically(targetPath, rawKey string, chownFn func(path strin
 		_ = d.Close()
 	}
 	return nil
+}
+
+func validateContainedFilePath(rootDir, candidate string) (string, error) {
+	if strings.TrimSpace(candidate) == "" || hasControlChars(candidate) || !filepath.IsAbs(candidate) {
+		return "", errors.New("credential_file must be a clean absolute path")
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	cleanCand := filepath.Clean(candidate)
+	rel, err := filepath.Rel(cleanRoot, cleanCand)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("credential_file escapes configured KeyDir")
+	}
+	return cleanCand, nil
 }
 
 func verifyNoSymlinkPath(dir string) error {

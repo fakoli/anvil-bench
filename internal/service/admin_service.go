@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/mail"
+	"net/netip"
 	"net/smtp"
 	"os/exec"
 	"regexp"
@@ -272,60 +274,9 @@ func ValidateEmailHeaderValue(field, val string) error {
 	return nil
 }
 
-// BuildPasswordSetupMessage validates every envelope and header field against CRLF/NUL
-// header injection and renders an RFC 5322 CRLF-delimited plain-text setup email.
-func BuildPasswordSetupMessage(msg PasswordSetupEmail) ([]byte, error) {
-	if err := ValidateEmailAddress(msg.From); err != nil {
-		return nil, fmt.Errorf("invalid From address: %w", err)
-	}
-	if err := ValidateEmailAddress(msg.To); err != nil {
-		return nil, fmt.Errorf("invalid To address: %w", err)
-	}
-
-	subject := msg.Subject
-	if subject == "" {
-		subject = DefaultPasswordSetupSubject
-	}
-	if err := ValidateEmailHeaderValue("Subject", subject); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(subject) == "" || utf8.RuneCountInString(subject) > maxEmailSubjectRunes {
-		return nil, fmt.Errorf("%w: Subject must be 1..%d printable characters", api.ErrInvalidInput, maxEmailSubjectRunes)
-	}
-
-	if err := ValidateEmailHeaderValue("Username", msg.Username); err != nil {
-		return nil, err
-	}
-	if !reAdminUsername.MatchString(msg.Username) {
-		return nil, fmt.Errorf("%w: Username must match ^[a-z0-9][a-z0-9-]{1,31}$", api.ErrInvalidInput)
-	}
-
-	authOrigin := msg.AuthOrigin
-	if authOrigin == "" {
-		authOrigin = DefaultAuthOrigin
-	}
-	if err := ValidateEmailHeaderValue("AuthOrigin", authOrigin); err != nil {
-		return nil, err
-	}
-	cleanAuthOrigin, err := validateHTTPSOrigin(authOrigin)
-	if err != nil {
-		return nil, fmt.Errorf("%w: AuthOrigin: %v", api.ErrInvalidInput, err)
-	}
-
-	publicOrigin := msg.PublicOrigin
-	if publicOrigin == "" {
-		publicOrigin = DefaultPublicOrigin
-	}
-	if err := ValidateEmailHeaderValue("PublicOrigin", publicOrigin); err != nil {
-		return nil, err
-	}
-	cleanPublicOrigin, err := validateHTTPSOrigin(publicOrigin)
-	if err != nil {
-		return nil, fmt.Errorf("%w: PublicOrigin: %v", api.ErrInvalidInput, err)
-	}
-
-	extraKeys := make([]string, 0, len(msg.ExtraHeaders))
-	for k, v := range msg.ExtraHeaders {
+func validateExtraEmailHeaders(extra map[string]string) ([]string, error) {
+	keys := make([]string, 0, len(extra))
+	for k, v := range extra {
 		if strings.ContainsAny(k, "\r\n\x00:") || hasControlChars(k) || !reHeaderName.MatchString(k) {
 			return nil, fmt.Errorf("%w: %w: invalid extra header name", ErrEmailHeaderInjection, api.ErrInvalidInput)
 		}
@@ -335,9 +286,78 @@ func BuildPasswordSetupMessage(msg PasswordSetupEmail) ([]byte, error) {
 		if err := ValidateEmailHeaderValue(k, v); err != nil {
 			return nil, err
 		}
-		extraKeys = append(extraKeys, k)
+		keys = append(keys, k)
 	}
-	sort.Strings(extraKeys)
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func validatePasswordSetupFields(msg PasswordSetupEmail, requireFrom bool) (subject, cleanAuthOrigin, cleanPublicOrigin string, extraKeys []string, err error) {
+	if requireFrom || msg.From != "" {
+		if err := ValidateEmailAddress(msg.From); err != nil {
+			return "", "", "", nil, fmt.Errorf("invalid From address: %w", err)
+		}
+	}
+	if err := ValidateEmailAddress(msg.To); err != nil {
+		return "", "", "", nil, fmt.Errorf("invalid To address: %w", err)
+	}
+
+	subject = msg.Subject
+	if subject == "" {
+		subject = DefaultPasswordSetupSubject
+	}
+	if err := ValidateEmailHeaderValue("Subject", subject); err != nil {
+		return "", "", "", nil, err
+	}
+	if strings.TrimSpace(subject) == "" || utf8.RuneCountInString(subject) > maxEmailSubjectRunes {
+		return "", "", "", nil, fmt.Errorf("%w: Subject must be 1..%d printable characters", api.ErrInvalidInput, maxEmailSubjectRunes)
+	}
+
+	if err := ValidateEmailHeaderValue("Username", msg.Username); err != nil {
+		return "", "", "", nil, err
+	}
+	if !reAdminUsername.MatchString(msg.Username) {
+		return "", "", "", nil, fmt.Errorf("%w: Username must match ^[a-z0-9][a-z0-9-]{1,31}$", api.ErrInvalidInput)
+	}
+
+	authOrigin := msg.AuthOrigin
+	if authOrigin == "" {
+		authOrigin = DefaultAuthOrigin
+	}
+	if err := ValidateEmailHeaderValue("AuthOrigin", authOrigin); err != nil {
+		return "", "", "", nil, err
+	}
+	cleanAuthOrigin, err = validateHTTPSOrigin(authOrigin)
+	if err != nil {
+		return "", "", "", nil, fmt.Errorf("%w: AuthOrigin: %v", api.ErrInvalidInput, err)
+	}
+
+	publicOrigin := msg.PublicOrigin
+	if publicOrigin == "" {
+		publicOrigin = DefaultPublicOrigin
+	}
+	if err := ValidateEmailHeaderValue("PublicOrigin", publicOrigin); err != nil {
+		return "", "", "", nil, err
+	}
+	cleanPublicOrigin, err = validateHTTPSOrigin(publicOrigin)
+	if err != nil {
+		return "", "", "", nil, fmt.Errorf("%w: PublicOrigin: %v", api.ErrInvalidInput, err)
+	}
+
+	extraKeys, err = validateExtraEmailHeaders(msg.ExtraHeaders)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	return subject, cleanAuthOrigin, cleanPublicOrigin, extraKeys, nil
+}
+
+// BuildPasswordSetupMessage validates every envelope and header field against CRLF/NUL
+// header injection and renders an RFC 5322 CRLF-delimited plain-text setup email.
+func BuildPasswordSetupMessage(msg PasswordSetupEmail) ([]byte, error) {
+	subject, cleanAuthOrigin, cleanPublicOrigin, extraKeys, err := validatePasswordSetupFields(msg, true)
+	if err != nil {
+		return nil, err
+	}
 
 	var buf bytes.Buffer
 	writeHeader := func(name, value string) {
@@ -379,6 +399,8 @@ type SMTPPasswordSetupMailerConfig struct {
 	Username     string
 	PasswordFile string
 	ExtraHeaders map[string]string
+	TLSConfig    *tls.Config
+	ImplicitTLS  bool
 	Timeout      time.Duration
 	SendFunc     SMTPSendFunc
 }
@@ -394,6 +416,8 @@ type SMTPPasswordSetupMailer struct {
 	username     string
 	passwordFile string
 	extraHeaders map[string]string
+	tlsConfig    *tls.Config
+	implicitTLS  bool
 	timeout      time.Duration
 	sendFn       SMTPSendFunc
 }
@@ -437,23 +461,23 @@ func NewSMTPPasswordSetupMailer(cfg SMTPPasswordSetupMailerConfig) (*SMTPPasswor
 		return nil, fmt.Errorf("%w: mailer PublicOrigin: %v", api.ErrInvalidConfig, err)
 	}
 
-	extra := make(map[string]string, len(cfg.ExtraHeaders))
-	for k, v := range cfg.ExtraHeaders {
-		if strings.ContainsAny(k, "\r\n\x00:") || hasControlChars(k) || !reHeaderName.MatchString(k) {
-			return nil, fmt.Errorf("%w: %w: invalid extra header name", ErrEmailHeaderInjection, api.ErrInvalidConfig)
-		}
-		if _, reserved := reservedEmailHeaders[strings.ToLower(k)]; reserved {
-			return nil, fmt.Errorf("%w: extra header %q cannot override reserved header", api.ErrInvalidConfig, k)
-		}
-		if err := ValidateEmailHeaderValue(k, v); err != nil {
-			return nil, fmt.Errorf("%w: %v", api.ErrInvalidConfig, err)
-		}
-		extra[k] = v
+	extraKeys, err := validateExtraEmailHeaders(cfg.ExtraHeaders)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", api.ErrInvalidConfig, err)
+	}
+	extra := make(map[string]string, len(extraKeys))
+	for _, k := range extraKeys {
+		extra[k] = cfg.ExtraHeaders[k]
 	}
 
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultSMTPTimeout
+	}
+
+	var tlsCfg *tls.Config
+	if cfg.TLSConfig != nil {
+		tlsCfg = cfg.TLSConfig.Clone()
 	}
 
 	return &SMTPPasswordSetupMailer{
@@ -466,6 +490,8 @@ func NewSMTPPasswordSetupMailer(cfg SMTPPasswordSetupMailerConfig) (*SMTPPasswor
 		username:     strings.TrimSpace(cfg.Username),
 		passwordFile: strings.TrimSpace(cfg.PasswordFile),
 		extraHeaders: extra,
+		tlsConfig:    tlsCfg,
+		implicitTLS:  cfg.ImplicitTLS || port == "465",
 		timeout:      timeout,
 		sendFn:       cfg.SendFunc,
 	}, nil
@@ -538,22 +564,61 @@ func (m *SMTPPasswordSetupMailer) SendPasswordSetup(ctx context.Context, msg Pas
 		return nil
 	}
 
-	if err := sendSMTPWithContext(sendCtx, m.addr, auth, effective.From, []string{effective.To}, rawMsg); err != nil {
+	if err := sendSMTPWithContext(sendCtx, m.addr, auth, m.tlsConfig, m.implicitTLS, effective.From, []string{effective.To}, rawMsg); err != nil {
 		return fmt.Errorf("%w: password setup email dispatch failed", api.ErrBackendUnavailable)
 	}
 	return nil
 }
 
-func sendSMTPWithContext(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
+func buildSMTPTLSConfig(host string, base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = host
+	}
+	if cfg.MinVersion < tls.VersionTLS12 {
+		cfg.MinVersion = tls.VersionTLS12
+	}
+	return cfg
+}
+
+func isLoopbackSMTPHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback()
+	}
+	return false
+}
+
+func sendSMTPWithContext(ctx context.Context, addr string, auth smtp.Auth, baseTLS *tls.Config, implicitTLS bool, from string, to []string, msg []byte) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	tlsCfg := buildSMTPTLSConfig(host, baseTLS)
+	useImplicitTLS := implicitTLS || port == "465"
+
+	var conn net.Conn
+	if useImplicitTLS {
+		d := &tls.Dialer{
+			NetDialer: &net.Dialer{},
+			Config:    tlsCfg,
+		}
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	} else {
+		var d net.Dialer
+		conn, err = d.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	host, _, _ := net.SplitHostPort(addr)
+
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
@@ -561,11 +626,23 @@ func sendSMTPWithContext(ctx context.Context, addr string, auth smtp.Auth, from 
 	}
 	defer func() { _ = c.Close() }()
 
-	if auth != nil {
-		if ok, _ := c.Extension("AUTH"); ok {
-			if err := c.Auth(auth); err != nil {
+	if !useImplicitTLS {
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(tlsCfg); err != nil {
 				return err
 			}
+		} else if auth != nil && !isLoopbackSMTPHost(host) {
+			return errors.New("SMTP server does not advertise STARTTLS for authenticated delivery")
+		}
+	}
+
+	if auth != nil {
+		ok, _ := c.Extension("AUTH")
+		if !ok {
+			return errors.New("SMTP server does not advertise AUTH extension")
+		}
+		if err := c.Auth(auth); err != nil {
+			return err
 		}
 	}
 	if err := c.Mail(from); err != nil {
@@ -800,12 +877,10 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 
 	var setupMsg PasswordSetupEmail
 	if req.SendPasswordSetupEmail {
-		from := s.mailFrom
-		if from == "" {
-			from = "noreply@example.test"
-		}
+		// Leave From empty when AdminServiceConfig.MailFrom is unset so
+		// SMTPPasswordSetupMailer uses its own configured From address.
 		setupMsg = PasswordSetupEmail{
-			From:         from,
+			From:         s.mailFrom,
 			To:           req.Email,
 			Subject:      s.mailSubject,
 			Username:     req.Username,
@@ -813,7 +888,7 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 			PublicOrigin: s.publicOrigin,
 		}
 		// Pre-validate every email header/body field fail-closed BEFORE any state mutation.
-		if _, err := BuildPasswordSetupMessage(setupMsg); err != nil {
+		if _, _, _, _, err := validatePasswordSetupFields(setupMsg, s.mailFrom != ""); err != nil {
 			return api.AdminUser{}, err
 		}
 	}
@@ -863,6 +938,9 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 		return api.AdminUser{}, mapAdminRPCError(resp)
 	}
 	if resp.User == nil {
+		if s.identitySync != nil {
+			_ = s.identitySync.DeleteUser(context.WithoutCancel(ctx), principalID, req.Username)
+		}
 		return api.AdminUser{}, fmt.Errorf("%w: provisioner returned empty user record", api.ErrBackendUnavailable)
 	}
 
@@ -1009,7 +1087,7 @@ func (s *AdminService) ListApprovals(ctx context.Context, caller api.Caller) (ap
 	}
 	out := make([]api.RouterApprovalRequest, 0, len(resp.Approvals))
 	for _, a := range resp.Approvals {
-		out = append(out, toAPIApproval(a, ""))
+		out = append(out, toAPIApproval(a))
 	}
 	return api.AdminApprovalsResponse{Approvals: out}, nil
 }
@@ -1051,7 +1129,7 @@ func (s *AdminService) DecideApproval(ctx context.Context, caller api.Caller, ap
 	if resp.Approval == nil {
 		return api.RouterApprovalRequest{}, fmt.Errorf("%w: provisioner returned empty approval record", api.ErrBackendUnavailable)
 	}
-	return toAPIApproval(*resp.Approval, strings.TrimSpace(req.Reason)), nil
+	return toAPIApproval(*resp.Approval), nil
 }
 
 // GetFleet aggregates global capacity, edge health, and per-sandbox telemetry over admin.sock.
@@ -1093,31 +1171,17 @@ func (s *AdminService) GetFleet(ctx context.Context, caller api.Caller) (api.Fle
 	sandboxes := make([]api.FleetSandbox, 0, len(benchesResp.Benches))
 	for i := range benchesResp.Benches {
 		b := &benchesResp.Benches[i]
-		diskLimit := b.VolumeSizeBytes
-		inodeLimit := b.VolumeInodeLimit
-		var diskUsed, inodesUsed int64
-		if s.diskStat != nil && strings.TrimSpace(b.MountTarget) != "" {
-			if ub, lb, ui, li, ok := s.diskStat(b.MountTarget); ok {
-				diskUsed = ub
-				if lb > 0 {
-					diskLimit = lb
-				}
-				inodesUsed = ui
-				if li > 0 {
-					inodeLimit = li
-				}
-			}
-		}
+		metrics := computeStorageMetrics(b, 0, 0, s.diskStat)
 		sandboxes = append(sandboxes, api.FleetSandbox{
 			SandboxID:      effectiveSandboxID(b),
 			Username:       b.OwnerUsername,
 			Role:           b.OwnerRole,
 			Phase:          b.Phase,
 			Port:           b.Port,
-			DiskUsedBytes:  diskUsed,
-			DiskLimitBytes: diskLimit,
-			InodesUsed:     inodesUsed,
-			InodesLimit:    inodeLimit,
+			DiskUsedBytes:  metrics.UsedBytes,
+			DiskLimitBytes: metrics.LimitBytes,
+			InodesUsed:     metrics.UsedInodes,
+			InodesLimit:    metrics.LimitInodes,
 			MemoryAttached: b.MemoryAttached,
 			ImageCurrent:   b.ImageCurrent,
 		})
@@ -1197,29 +1261,6 @@ func (s *AdminService) SandboxAction(ctx context.Context, caller api.Caller, san
 			Message:   "sandbox stopped; persistent volume preserved",
 		}, nil
 
-	case "restart":
-		resp, err := s.client.Call(ctx, provisioner.AdminRequest{
-			Action:    "restart_bench",
-			Actor:     caller.Principal,
-			SandboxID: sandboxID,
-		})
-		if err != nil {
-			return api.SandboxActionResponse{}, fmt.Errorf("%w: %v", api.ErrBackendUnavailable, err)
-		}
-		if !resp.OK {
-			return api.SandboxActionResponse{}, mapAdminRPCError(resp)
-		}
-		status := provisioner.PhaseRunning
-		if resp.Bench != nil && resp.Bench.Phase != "" {
-			status = resp.Bench.Phase
-		}
-		return api.SandboxActionResponse{
-			SandboxID: sandboxID,
-			Action:    "restart",
-			Status:    status,
-			Message:   "sandbox restarted",
-		}, nil
-
 	case "upgrade":
 		resp, err := s.client.Call(ctx, provisioner.AdminRequest{
 			Action:    "upgrade_bench",
@@ -1232,11 +1273,26 @@ func (s *AdminService) SandboxAction(ctx context.Context, caller api.Caller, san
 		if !resp.OK {
 			return api.SandboxActionResponse{}, mapAdminRPCError(resp)
 		}
+		status := "upgraded"
+		msg := "sandbox upgraded; persistent volume preserved"
+		if resp.Upgrade != nil {
+			switch {
+			case containsString(resp.Upgrade.Upgraded, sandboxID):
+				status = "upgraded"
+				msg = "sandbox upgraded; persistent volume preserved"
+			case containsString(resp.Upgrade.UpToDate, sandboxID):
+				status = "up_to_date"
+				msg = "sandbox already running desired image"
+			case containsString(resp.Upgrade.Skipped, sandboxID):
+				status = "skipped"
+				msg = "sandbox upgrade skipped"
+			}
+		}
 		return api.SandboxActionResponse{
 			SandboxID: sandboxID,
 			Action:    "upgrade",
-			Status:    "upgraded",
-			Message:   "sandbox upgraded; persistent volume preserved",
+			Status:    status,
+			Message:   msg,
 		}, nil
 
 	case "revoke":
@@ -1299,7 +1355,7 @@ func (s *AdminService) toAPIAdminUser(u provisioner.AdminUserRecord) api.AdminUs
 	}
 }
 
-func toAPIApproval(a provisioner.AdminApprovalRecord, reason string) api.RouterApprovalRequest {
+func toAPIApproval(a provisioner.AdminApprovalRecord) api.RouterApprovalRequest {
 	reqModels := cloneStrings(a.RequestedModels)
 	if reqModels == nil {
 		reqModels = []string{}
@@ -1310,7 +1366,6 @@ func toAPIApproval(a provisioner.AdminApprovalRecord, reason string) api.RouterA
 		Username:        a.Username,
 		RequestedModels: reqModels,
 		ApprovedModels:  cloneStrings(a.ApprovedModels),
-		Reason:          reason,
 		Status:          a.Status,
 		CreatedAt:       a.RequestedAt,
 		DecidedAt:       a.DecidedAt,

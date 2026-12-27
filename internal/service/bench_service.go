@@ -158,10 +158,23 @@ func NewBenchService(cfg BenchServiceConfig) (*BenchService, error) {
 	if embedURL == "" {
 		embedURL = publicOrigin + "/_runtime/"
 	} else {
-		u, uErr := url.Parse(embedURL)
-		if uErr != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || hasControlChars(embedURL) {
-			return nil, fmt.Errorf("%w: invalid EmbedURL %q", api.ErrInvalidConfig, cfg.EmbedURL)
+		embedURL, err = validateHTTPSURL("EmbedURL", embedURL)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", api.ErrInvalidConfig, err)
 		}
+	}
+
+	deviceLoginURL, err := validateOptionalHTTPSURL("DeviceLoginURL", cfg.DeviceLoginURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", api.ErrInvalidConfig, err)
+	}
+	accountURL, err := validateOptionalHTTPSURL("AccountURL", cfg.AccountURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", api.ErrInvalidConfig, err)
+	}
+	cliDownloadURL, err := validateOptionalHTTPSURL("CLIDownloadURL", cfg.CLIDownloadURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", api.ErrInvalidConfig, err)
 	}
 
 	adapter := strings.TrimSpace(cfg.RuntimeAdapter)
@@ -202,9 +215,9 @@ func NewBenchService(cfg BenchServiceConfig) (*BenchService, error) {
 		defaultModels:         cloneStrings(cfg.DefaultModels),
 		internetEgressEnabled: cfg.InternetEgressEnabled,
 		autoProvisionOnGet:    cfg.AutoProvisionOnGet,
-		deviceLoginURL:        strings.TrimSpace(cfg.DeviceLoginURL),
-		accountURL:            strings.TrimSpace(cfg.AccountURL),
-		cliDownloadURL:        strings.TrimSpace(cfg.CLIDownloadURL),
+		deviceLoginURL:        deviceLoginURL,
+		accountURL:            accountURL,
+		cliDownloadURL:        cliDownloadURL,
 		volumeSizeBytes:       volSize,
 		volumeInodeLimit:      volInodes,
 		diskStat:              cfg.DiskStat,
@@ -721,20 +734,24 @@ func (s *BenchService) buildRuntimeInfo(imageCurrent, guestInvites bool) api.Run
 }
 
 func (s *BenchService) buildStorageMetrics(b *provisioner.AdminBenchRecord) api.StorageMetrics {
+	return computeStorageMetrics(b, s.volumeSizeBytes, s.volumeInodeLimit, s.diskStat)
+}
+
+func computeStorageMetrics(b *provisioner.AdminBenchRecord, defaultBytes, defaultInodes int64, diskStat DiskStatFunc) api.StorageMetrics {
 	limitBytes := b.VolumeSizeBytes
 	if limitBytes <= 0 {
-		limitBytes = s.volumeSizeBytes
+		limitBytes = defaultBytes
 	}
 	limitInodes := b.VolumeInodeLimit
 	if limitInodes <= 0 {
-		limitInodes = s.volumeInodeLimit
+		limitInodes = defaultInodes
 	}
 	m := api.StorageMetrics{
 		LimitBytes:  limitBytes,
 		LimitInodes: limitInodes,
 	}
-	if s.diskStat != nil && strings.TrimSpace(b.MountTarget) != "" {
-		if ub, lb, ui, li, ok := s.diskStat(b.MountTarget); ok {
+	if diskStat != nil && strings.TrimSpace(b.MountTarget) != "" {
+		if ub, lb, ui, li, ok := diskStat(b.MountTarget); ok {
 			m.UsedBytes = ub
 			if lb > 0 {
 				m.LimitBytes = lb
@@ -826,6 +843,31 @@ func effectiveSandboxID(b *provisioner.AdminBenchRecord) string {
 		return strings.TrimSpace(b.RouteSandboxID)
 	}
 	return strings.TrimSpace(b.SandboxID)
+}
+
+func validateHTTPSURL(field, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasControlChars(trimmed) {
+		return "", fmt.Errorf("invalid %s: must be a non-empty HTTPS URL without control characters", field)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("invalid %s: must be an https:// URL without userinfo", field)
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		return "", fmt.Errorf("invalid %s: must not use localhost", field)
+	}
+	return trimmed, nil
+}
+
+func validateOptionalHTTPSURL(field, raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		if hasControlChars(raw) {
+			return "", fmt.Errorf("invalid %s: contains forbidden control characters", field)
+		}
+		return "", nil
+	}
+	return validateHTTPSURL(field, raw)
 }
 
 func validateHTTPSOrigin(raw string) (string, error) {

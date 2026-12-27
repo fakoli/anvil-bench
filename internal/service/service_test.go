@@ -1,17 +1,24 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/smtp"
@@ -778,7 +785,7 @@ func TestAdminServiceRoundTripsAndSecurityGuards(t *testing.T) {
 		Decision: "decline",
 		Reason:   "policy",
 	})
-	if err != nil || decDeclined.Status != "denied" {
+	if err != nil || decDeclined.Status != "denied" || decDeclined.Reason != "" {
 		t.Fatalf("DecideApproval(decline) = %+v err=%v", decDeclined, err)
 	}
 
@@ -788,9 +795,12 @@ func TestAdminServiceRoundTripsAndSecurityGuards(t *testing.T) {
 		t.Fatalf("GetFleet = %+v err=%v", fleet, err)
 	}
 
-	// SandboxAction: confirm=false fails closed; stop/start/upgrade/revoke succeed; operator revoke forbidden.
+	// SandboxAction: confirm=false fails closed; restart rejected (not in control-api contract); stop/start/upgrade/revoke succeed; operator revoke forbidden.
 	if _, err := adminSvc.SandboxAction(ctx, adminCaller, "alice", api.SandboxActionRequest{Action: "stop", Confirm: false}); !errors.Is(err, api.ErrInvalidInput) {
 		t.Fatalf("SandboxAction(confirm=false) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := adminSvc.SandboxAction(ctx, adminCaller, "alice", api.SandboxActionRequest{Action: "restart", Confirm: true}); !errors.Is(err, api.ErrInvalidInput) {
+		t.Fatalf("SandboxAction(restart) err = %v, want ErrInvalidInput", err)
 	}
 	if _, err := adminSvc.SandboxAction(ctx, adminCaller, "operator", api.SandboxActionRequest{Action: "revoke", Confirm: true}); !errors.Is(err, api.ErrForbidden) {
 		t.Fatalf("SandboxAction(revoke operator) err = %v, want ErrForbidden", err)
@@ -802,6 +812,10 @@ func TestAdminServiceRoundTripsAndSecurityGuards(t *testing.T) {
 	startRes, err := adminSvc.SandboxAction(ctx, adminCaller, "alice", api.SandboxActionRequest{Action: "start", Confirm: true})
 	if err != nil || startRes.Status != provisioner.PhaseRunning {
 		t.Fatalf("SandboxAction(start) = %+v err=%v", startRes, err)
+	}
+	upRes, err := adminSvc.SandboxAction(ctx, adminCaller, "alice", api.SandboxActionRequest{Action: "upgrade", Confirm: true})
+	if err != nil || upRes.Status != "up_to_date" {
+		t.Fatalf("SandboxAction(upgrade current) = %+v err=%v", upRes, err)
 	}
 	revRes, err := adminSvc.SandboxAction(ctx, adminCaller, "alice", api.SandboxActionRequest{Action: "revoke", Confirm: true})
 	if err != nil || revRes.Status != provisioner.PhaseRevoked || !env.volumes.HasVolume("alice") {
@@ -1507,5 +1521,403 @@ func TestHTTPMemoryEnrollerLoopbackValidationAndKeyPersistence(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), adminTokSecret) {
 		t.Fatalf("error leaked secret from upstream body: %v", err)
+	}
+}
+
+// ============================================================================
+// 5. Round-1 anvil-review regression tests (F1-F12)
+// ============================================================================
+
+func TestHTTPMemoryEnrollerRejectsArbitraryCredentialFile(t *testing.T) {
+	outsideDir := t.TempDir()
+	evilTarget := filepath.Join(outsideDir, "should-not-exist.key")
+	keyDir := t.TempDir()
+	containedTarget := filepath.Join(keyDir, "alice.memory.key")
+
+	var respBody atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(respBody.Load().(string)))
+	}))
+	defer srv.Close()
+
+	// F1a: KeyDir empty + server returns raw api_key and arbitrary credential_file -> MUST fail closed and NOT write file.
+	respBody.Store(fmt.Sprintf(`{"bank_id":"mem-alice-01","api_key":"minted-key-123","credential_file":%q}`, evilTarget))
+	enrollerNoDir, err := NewHTTPMemoryEnroller(HTTPMemoryEnrollerConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPMemoryEnroller(no keyDir): %v", err)
+	}
+	if _, err := enrollerNoDir.EnrollMemory(context.Background(), testPrincipalAlice, "alice", "alice"); !errors.Is(err, provisioner.ErrMemoryDeferred) {
+		t.Fatalf("expected ErrMemoryDeferred without KeyDir, got %v", err)
+	}
+	if _, statErr := os.Stat(evilTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("arbitrary server-supplied file must NEVER be created, statErr=%v", statErr)
+	}
+
+	// F1b: KeyDir set + rawKey empty + server returns credential_file outside KeyDir -> MUST fail closed.
+	respBody.Store(fmt.Sprintf(`{"bank_id":"mem-alice-01","credential_file":%q}`, evilTarget))
+	enrollerWithDir, err := NewHTTPMemoryEnroller(HTTPMemoryEnrollerConfig{BaseURL: srv.URL, KeyDir: keyDir})
+	if err != nil {
+		t.Fatalf("NewHTTPMemoryEnroller(keyDir): %v", err)
+	}
+	if _, err := enrollerWithDir.EnrollMemory(context.Background(), testPrincipalAlice, "alice", "alice"); !errors.Is(err, provisioner.ErrMemoryDeferred) {
+		t.Fatalf("expected ErrMemoryDeferred for uncontained credential_file, got %v", err)
+	}
+
+	// F1c: KeyDir set + rawKey empty + server returns credential_file strictly inside KeyDir -> succeeds.
+	respBody.Store(fmt.Sprintf(`{"bank_id":"mem-alice-01","credential_file":%q}`, containedTarget))
+	got, err := enrollerWithDir.EnrollMemory(context.Background(), testPrincipalAlice, "alice", "alice")
+	if err != nil || got.CredentialFile != containedTarget {
+		t.Fatalf("expected contained credential_file %q, got %+v err=%v", containedTarget, got, err)
+	}
+}
+
+func makeTestLoopbackTLSCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, pool
+}
+
+func startFakeSMTPServer(t *testing.T, serverTLS *tls.Config, advertiseStartTLS, advertiseAuth bool) (string, *atomic.Bool, *atomic.Bool, *atomic.Bool) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	sawStartTLS := &atomic.Bool{}
+	sawAuth := &atomic.Bool{}
+	sawMailFrom := &atomic.Bool{}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				writeLine := func(s string) { _, _ = c.Write([]byte(s + "\r\n")) }
+				writeLine("220 smtp.example.test ESMTP")
+				inTLS := false
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					cmd := strings.TrimSpace(line)
+					upper := strings.ToUpper(cmd)
+					switch {
+					case strings.HasPrefix(upper, "EHLO "):
+						if advertiseStartTLS && !inTLS {
+							writeLine("250-smtp.example.test")
+							writeLine("250 STARTTLS")
+						} else if advertiseAuth {
+							writeLine("250-smtp.example.test")
+							writeLine("250 AUTH PLAIN")
+						} else {
+							writeLine("250 smtp.example.test")
+						}
+					case upper == "STARTTLS":
+						sawStartTLS.Store(true)
+						writeLine("220 Ready to start TLS")
+						tlsConn := tls.Server(c, serverTLS)
+						if err := tlsConn.Handshake(); err != nil {
+							return
+						}
+						c = tlsConn
+						br = bufio.NewReader(c)
+						inTLS = true
+					case strings.HasPrefix(upper, "AUTH "):
+						sawAuth.Store(true)
+						writeLine("235 Authentication successful")
+					case strings.HasPrefix(upper, "MAIL FROM:"):
+						sawMailFrom.Store(true)
+						writeLine("250 OK")
+					case strings.HasPrefix(upper, "RCPT TO:"):
+						writeLine("250 OK")
+					case upper == "DATA":
+						writeLine("354 End data with <CR><LF>.<CR><LF>")
+						for {
+							dl, dErr := br.ReadString('\n')
+							if dErr != nil {
+								return
+							}
+							if strings.TrimRight(dl, "\r\n") == "." {
+								break
+							}
+						}
+						writeLine("250 Queued")
+					case upper == "QUIT":
+						writeLine("221 Bye")
+						return
+					default:
+						writeLine("250 OK")
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), sawStartTLS, sawAuth, sawMailFrom
+}
+
+func TestSMTPStartTLSAndAuthFailClosed(t *testing.T) {
+	cert, pool := makeTestLoopbackTLSCert(t)
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	clientTLS := &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
+
+	pwPath := filepath.Join(t.TempDir(), "smtp.pass")
+	if err := os.WriteFile(pwPath, []byte("smtp-test-pass-42\n"), 0o600); err != nil {
+		t.Fatalf("write smtp.pass: %v", err)
+	}
+
+	// F2a: STARTTLS + post-STARTTLS AUTH PLAIN succeeds end-to-end.
+	addrOK, sawTLS, sawAuth, sawMail := startFakeSMTPServer(t, serverTLS, true, true)
+	mailerOK, err := NewSMTPPasswordSetupMailer(SMTPPasswordSetupMailerConfig{
+		Addr:         addrOK,
+		From:         "ops@example.test",
+		Username:     "mailer",
+		PasswordFile: pwPath,
+		TLSConfig:    clientTLS,
+		Timeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSMTPPasswordSetupMailer(OK): %v", err)
+	}
+	if err := mailerOK.SendPasswordSetup(context.Background(), PasswordSetupEmail{
+		To:       "alice@example.test",
+		Username: "alice",
+	}); err != nil {
+		t.Fatalf("SendPasswordSetup over STARTTLS+AUTH failed: %v", err)
+	}
+	if !sawTLS.Load() || !sawAuth.Load() || !sawMail.Load() {
+		t.Fatalf("expected STARTTLS (%v), AUTH (%v), MAIL (%v) all true", sawTLS.Load(), sawAuth.Load(), sawMail.Load())
+	}
+
+	// F2b: Server does NOT advertise AUTH when auth != nil -> MUST fail closed and never send MAIL FROM.
+	addrNoAuth, _, _, sawMailNoAuth := startFakeSMTPServer(t, serverTLS, true, false)
+	mailerNoAuth, err := NewSMTPPasswordSetupMailer(SMTPPasswordSetupMailerConfig{
+		Addr:         addrNoAuth,
+		From:         "ops@example.test",
+		Username:     "mailer",
+		PasswordFile: pwPath,
+		TLSConfig:    clientTLS,
+		Timeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSMTPPasswordSetupMailer(noAuth): %v", err)
+	}
+	if err := mailerNoAuth.SendPasswordSetup(context.Background(), PasswordSetupEmail{
+		To:       "alice@example.test",
+		Username: "alice",
+	}); !errors.Is(err, api.ErrBackendUnavailable) {
+		t.Fatalf("expected ErrBackendUnavailable when AUTH unadvertised, got %v", err)
+	}
+	if sawMailNoAuth.Load() {
+		t.Fatal("must NEVER send MAIL FROM when AUTH was required but unadvertised")
+	}
+}
+
+type stubAdminRPC struct {
+	callFn func(ctx context.Context, req provisioner.AdminRequest) (provisioner.AdminResponse, error)
+}
+
+func (s stubAdminRPC) Call(ctx context.Context, req provisioner.AdminRequest) (provisioner.AdminResponse, error) {
+	return s.callFn(ctx, req)
+}
+
+func (s stubAdminRPC) SubscribeEvents(context.Context, string, string) (<-chan provisioner.ProgressEvent, error) {
+	return nil, errors.New("unsupported")
+}
+
+func TestCreateUserMailerFromFallbackAndNilUserRollback(t *testing.T) {
+	// F3: AdminService with MailFrom=="" delegates From to SMTPPasswordSetupMailer's configured From.
+	env := newServiceTestEnv(t)
+	var capturedFrom string
+	mailer, err := NewSMTPPasswordSetupMailer(SMTPPasswordSetupMailerConfig{
+		Addr: "127.0.0.1:2525",
+		From: "ops-onboarding@example.test",
+		SendFunc: func(_ context.Context, _ string, _ smtp.Auth, from string, _ []string, _ []byte) error {
+			capturedFrom = from
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSMTPPasswordSetupMailer: %v", err)
+	}
+	adminSvc, err := NewAdminService(AdminServiceConfig{
+		Client: env.rpcClient,
+		Mailer: mailer,
+		// MailFrom intentionally omitted!
+		PrincipalIDGenerator: func() (string, error) { return testPrincipalAlice, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewAdminService: %v", err)
+	}
+	adminCaller := api.Caller{Principal: testPrincipalOperator, Username: "operator", Role: "admin"}
+	if _, err := adminSvc.CreateUser(context.Background(), adminCaller, api.CreateUserRequest{
+		Username:               "alice",
+		Email:                  "alice@example.test",
+		Role:                   "member",
+		Grants:                 []string{"bench"},
+		SendPasswordSetupEmail: true,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if capturedFrom != "ops-onboarding@example.test" {
+		t.Fatalf("expected mailer From %q, got %q", "ops-onboarding@example.test", capturedFrom)
+	}
+
+	// F4: resp.OK && resp.User == nil MUST trigger identitySync.DeleteUser rollback.
+	syncer := &fakeIdentitySyncer{}
+	nilUserSvc, err := NewAdminService(AdminServiceConfig{
+		Client: stubAdminRPC{callFn: func(_ context.Context, _ provisioner.AdminRequest) (provisioner.AdminResponse, error) {
+			return provisioner.AdminResponse{OK: true, Action: "upsert_user", User: nil}, nil
+		}},
+		IdentitySync:         syncer,
+		PrincipalIDGenerator: func() (string, error) { return testPrincipalBob, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewAdminService(nilUser): %v", err)
+	}
+	_, err = nilUserSvc.CreateUser(context.Background(), adminCaller, api.CreateUserRequest{
+		Username:               "bob",
+		Email:                  "bob@example.test",
+		Role:                   "member",
+		Grants:                 []string{"bench"},
+		SendPasswordSetupEmail: false,
+	})
+	if !errors.Is(err, api.ErrBackendUnavailable) {
+		t.Fatalf("expected ErrBackendUnavailable on nil User, got %v", err)
+	}
+	syncer.mu.Lock()
+	deleted := append([]string(nil), syncer.deleted...)
+	syncer.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != testPrincipalBob+":bob" {
+		t.Fatalf("expected identitySync rollback for bob on nil User response, got %v", deleted)
+	}
+}
+
+func TestNewBenchServiceRejectsUnsafeHelperURLs(t *testing.T) {
+	badURLs := []string{
+		"javascript:alert(1)",
+		"http://auth.example.test/device",
+		"https://user:pass@auth.example.test/device",
+		"https://auth.example.test/device\r\nX-Bad: 1",
+	}
+	for _, u := range badURLs {
+		for _, field := range []string{"DeviceLoginURL", "AccountURL", "CLIDownloadURL"} {
+			cfg := BenchServiceConfig{
+				SocketPath:   "/tmp/ab-nonexistent.sock",
+				PublicOrigin: "https://bench.example.test",
+			}
+			switch field {
+			case "DeviceLoginURL":
+				cfg.DeviceLoginURL = u
+			case "AccountURL":
+				cfg.AccountURL = u
+			case "CLIDownloadURL":
+				cfg.CLIDownloadURL = u
+			}
+			if _, err := NewBenchService(cfg); !errors.Is(err, api.ErrInvalidConfig) {
+				t.Errorf("NewBenchService(%s=%q) err = %v, want api.ErrInvalidConfig", field, u, err)
+			}
+		}
+	}
+}
+
+func TestDBGrantRosterWildcardAndCaseIsolation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := db.Open(
+		filepath.Join(dir, "control.db"),
+		db.WithMountDetector(func(string) (string, error) { return "ext4", nil }),
+	)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Reject '%' in service name fail-closed.
+	if _, err := NewDBGrantRoster(DBGrantRosterConfig{Store: store, Service: "bench%"}); err == nil {
+		t.Fatal("expected NewDBGrantRoster to reject '%' in service name")
+	}
+
+	seedPrincipalGrant(t, store, testPrincipalAlice, "alice", "alice@example.test", "member", []string{"bench_a:member"}, false, false)
+	seedPrincipalGrant(t, store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"benchXa:member"}, false, false)
+	seedPrincipalGrant(t, store, testPrincipalCharlie, "charlie", "charlie@example.test", "member", []string{"BENCH_A:member"}, false, false)
+
+	roster, err := NewDBGrantRoster(DBGrantRosterConfig{Store: store, Service: "bench_a"})
+	if err != nil {
+		t.Fatalf("NewDBGrantRoster(bench_a): %v", err)
+	}
+
+	grants, err := roster.ListGrants(context.Background())
+	if err != nil {
+		t.Fatalf("ListGrants: %v", err)
+	}
+	if len(grants) != 1 || grants[0].PrincipalID != testPrincipalAlice {
+		t.Fatalf("expected only alice (exact case-sensitive bench_a), got %+v", grants)
+	}
+	if _, err := roster.CheckGrant(context.Background(), testPrincipalAlice); err != nil {
+		t.Fatalf("CheckGrant(alice): %v", err)
+	}
+	if _, err := roster.CheckGrant(context.Background(), testPrincipalBob); !errors.Is(err, provisioner.ErrNotGranted) {
+		t.Fatalf("CheckGrant(bob with benchXa) err = %v, want ErrNotGranted", err)
+	}
+	if _, err := roster.CheckGrant(context.Background(), testPrincipalCharlie); !errors.Is(err, provisioner.ErrNotGranted) {
+		t.Fatalf("CheckGrant(charlie with BENCH_A) err = %v, want ErrNotGranted", err)
+	}
+}
+
+func TestOfflineIdentityLayerBuilderFailsOnInspectError(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
+
+	// Malformed inspect output must fail closed rather than silently substituting input hash.
+	badRunner := &recordingCmdRunner{inspectDigest: "not-a-sha256"}
+	builder, err := NewOfflineIdentityLayerBuilder(OfflineIdentityLayerBuilderConfig{
+		PublicKeyPEM: pubPEM,
+		Runner:       badRunner,
+		StageRoot:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewOfflineIdentityLayerBuilder: %v", err)
+	}
+	if _, err := builder.EnsureIdentityLayer(context.Background(), provisioner.IdentityLayerSpec{
+		SandboxID:      "alice",
+		OwnerPrincipal: testPrincipalAlice,
+		OwnerUsername:  "alice",
+		PublicOrigin:   "https://bench.example.test",
+		BaseImage:      "anvil-bench/pi-roam-guest:v1",
+	}); err == nil {
+		t.Fatal("expected EnsureIdentityLayer to fail closed on malformed docker image inspect digest")
 	}
 }
