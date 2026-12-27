@@ -14,7 +14,8 @@ import type {
 import type { WorkspaceSlotContext } from "../App";
 import "./ActiveBench.css";
 
-export const DEFAULT_RUNTIME_ORIGIN = "https://runtime.bench.example.test";
+export const DEFAULT_RUNTIME_ORIGIN = "https://bench.example.test";
+export const RUNTIME_PATH_PREFIX = "/_runtime";
 export const DEFAULT_RECONNECT_BASE_MS = 1000;
 export const DEFAULT_RECONNECT_MAX_MS = 30000;
 
@@ -132,9 +133,28 @@ function normalizeAllowedOrigin(raw: string): string | null {
   }
 }
 
+function resolveDefaultAllowedOrigins(): string[] {
+  if (typeof window !== "undefined") {
+    const windowOrigin = normalizeAllowedOrigin(window.location.origin);
+    if (windowOrigin) {
+      return [windowOrigin];
+    }
+  }
+  return [DEFAULT_RUNTIME_ORIGIN];
+}
+
+function isRuntimePath(pathname: string): boolean {
+  return (
+    pathname === RUNTIME_PATH_PREFIX ||
+    pathname.startsWith(`${RUNTIME_PATH_PREFIX}/`)
+  );
+}
+
 /**
- * Strictly validates runtime.ui.embed_url against an allowlist of exact HTTPS origins.
- * Rejects http://, javascript:, data:, wildcards, and userinfo credentials.
+ * Strictly validates runtime.ui.embed_url against an allowlist of exact HTTPS origins
+ * AND the single-origin /_runtime/ path prefix.
+ * Rejects http://, javascript:, data:, wildcards, userinfo credentials, cross-origin URLs,
+ * and non-/_runtime/ paths fail-closed.
  */
 export function validateEmbedUrl(
   rawUrl: string | undefined | null,
@@ -178,7 +198,9 @@ export function validateEmbedUrl(
   }
 
   const effectiveAllowed =
-    allowedOrigins === undefined ? [DEFAULT_RUNTIME_ORIGIN] : allowedOrigins;
+    allowedOrigins === undefined
+      ? resolveDefaultAllowedOrigins()
+      : allowedOrigins;
   const normalizedAllowed = new Set(
     effectiveAllowed
       .map(normalizeAllowedOrigin)
@@ -195,6 +217,13 @@ export function validateEmbedUrl(
     return {
       valid: false,
       reason: `Runtime origin ${parsed.origin} is not on the allowed origin list.`,
+    };
+  }
+
+  if (!isRuntimePath(parsed.pathname)) {
+    return {
+      valid: false,
+      reason: "Runtime embed URL must use the single-origin /_runtime/ path.",
     };
   }
 
@@ -551,6 +580,18 @@ export function ActiveBench({
   const [connectionState, setConnectionState] =
     useState<RuntimeConnectionState>("connecting");
 
+  // Live activity pulse samples (0..1) driven by runtime bridge & SSE events
+  const [pulseSamples, setPulseSamples] = useState<number[]>(() => [
+    0, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+  const [pulseEventCount, setPulseEventCount] = useState<number>(0);
+
+  const recordPulseActivity = useCallback((intensity: number) => {
+    const clamped = Math.max(0, Math.min(1, intensity));
+    setPulseSamples((prev) => [...prev.slice(1), clamped]);
+    setPulseEventCount((prev) => prev + 1);
+  }, []);
+
   const defaultSseFactory = useMemo(() => createFetchBenchEventStream(), []);
   const effectiveSseFactory = sseFactory ?? defaultSseFactory;
 
@@ -598,6 +639,25 @@ export function ActiveBench({
       ? runtimeReadyInfo
       : null;
 
+  const effectiveCapabilities = useMemo<RuntimeCapabilityFlags>(() => {
+    const staticCaps = bench?.runtime?.ui?.capabilities;
+    const liveCaps = activeRuntimeReady?.capabilities;
+    return {
+      embedded_viewport:
+        liveCaps?.embedded_viewport ?? staticCaps?.embedded_viewport ?? true,
+      deep_link_conversation:
+        liveCaps?.deep_link_conversation ??
+        staticCaps?.deep_link_conversation ??
+        true,
+      native_swarm_board:
+        liveCaps?.native_swarm_board ?? staticCaps?.native_swarm_board ?? true,
+      guest_invites:
+        liveCaps?.guest_invites ?? staticCaps?.guest_invites ?? true,
+      theme_sync:
+        liveCaps?.theme_sync ?? staticCaps?.theme_sync ?? true,
+    };
+  }, [bench?.runtime?.ui?.capabilities, activeRuntimeReady?.capabilities]);
+
   const resetProvisioningState = useCallback((initialStage?: string) => {
     lastEventIdRef.current = null;
     reconnectAttemptRef.current = 0;
@@ -608,6 +668,8 @@ export function ActiveBench({
     setStreamError(null);
     setNextRetrySeconds(null);
     setElapsedSeconds(0);
+    setPulseSamples([0, 0, 0, 0, 0, 0, 0, 0]);
+    setPulseEventCount(0);
   }, []);
 
   // Reset provisioning state when switching to a different sandboxId
@@ -710,17 +772,18 @@ export function ActiveBench({
 
   const sendThemeToRuntime = useCallback(
     (nextTheme: WorkspaceSlotContext["theme"]) => {
-      if (!expectedRuntimeOrigin) return;
+      if (!expectedRuntimeOrigin || !effectiveCapabilities.theme_sync) return;
       postBridgeMessageToRuntime(iframeRef.current, expectedRuntimeOrigin, {
         type: "anvil:theme",
         payload: { theme: toBridgeTheme(nextTheme) },
       });
     },
-    [expectedRuntimeOrigin]
+    [expectedRuntimeOrigin, effectiveCapabilities.theme_sync]
   );
 
   const sendOpenConversation = useCallback(
     (conversationKey: string): boolean => {
+      if (!effectiveCapabilities.deep_link_conversation) return false;
       const trimmed = conversationKey.trim();
       if (!trimmed || !expectedRuntimeOrigin) return false;
       const posted = postBridgeMessageToRuntime(
@@ -736,7 +799,11 @@ export function ActiveBench({
       }
       return posted;
     },
-    [expectedRuntimeOrigin, onOpenConversation]
+    [
+      effectiveCapabilities.deep_link_conversation,
+      expectedRuntimeOrigin,
+      onOpenConversation,
+    ]
   );
 
   const sendFocusWorktree = useCallback(
@@ -756,9 +823,21 @@ export function ActiveBench({
 
   // Sync anvil:theme whenever theme changes on an active embedded viewport
   useEffect(() => {
-    if (!effectiveReady || !embedValidation.valid) return;
+    if (
+      !effectiveReady ||
+      !embedValidation.valid ||
+      !effectiveCapabilities.theme_sync
+    ) {
+      return;
+    }
     sendThemeToRuntime(theme);
-  }, [effectiveReady, embedValidation.valid, theme, sendThemeToRuntime]);
+  }, [
+    effectiveReady,
+    embedValidation.valid,
+    effectiveCapabilities.theme_sync,
+    theme,
+    sendThemeToRuntime,
+  ]);
 
   // Queue & replay pending conversation / worktree deep-link requests once runtime:ready arrives
   useEffect(() => {
@@ -766,7 +845,8 @@ export function ActiveBench({
       !effectiveReady ||
       !embedValidation.valid ||
       !activeRuntimeReady ||
-      !pendingConversationKey
+      !pendingConversationKey ||
+      !effectiveCapabilities.deep_link_conversation
     ) {
       return;
     }
@@ -778,6 +858,7 @@ export function ActiveBench({
     embedValidation.valid,
     activeRuntimeReady,
     pendingConversationKey,
+    effectiveCapabilities.deep_link_conversation,
     sendOpenConversation,
     onPendingConversationConsumed,
   ]);
@@ -822,19 +903,38 @@ export function ActiveBench({
       }
 
       switch (parsed.type) {
-        case "runtime:ready":
+        case "runtime:ready": {
           setRuntimeReadyInfo({
             runtimeKey: currentRuntimeKey,
             ...parsed.payload,
           });
           setConnectionState("connected");
-          sendThemeToRuntime(theme);
+          recordPulseActivity(0.9);
+          const allowThemeSync =
+            parsed.payload.capabilities.theme_sync ??
+            bench?.runtime?.ui?.capabilities?.theme_sync ??
+            true;
+          if (allowThemeSync) {
+            postBridgeMessageToRuntime(iframeRef.current, expectedRuntimeOrigin, {
+              type: "anvil:theme",
+              payload: { theme: toBridgeTheme(theme) },
+            });
+          }
           break;
+        }
         case "runtime:active-context":
           setActiveContext(parsed.payload);
+          recordPulseActivity(0.75);
           break;
         case "runtime:connection":
           setConnectionState(parsed.payload.state);
+          recordPulseActivity(
+            parsed.payload.state === "connected"
+              ? 0.65
+              : parsed.payload.state === "reconnecting"
+                ? 0.35
+                : 0.15
+          );
           break;
       }
     };
@@ -845,7 +945,8 @@ export function ActiveBench({
     effectiveReady,
     expectedRuntimeOrigin,
     currentRuntimeKey,
-    sendThemeToRuntime,
+    bench?.runtime?.ui?.capabilities?.theme_sync,
+    recordPulseActivity,
     theme,
   ]);
 
@@ -884,7 +985,7 @@ export function ActiveBench({
       if (disposed) return;
 
       activeController = new AbortController();
-      const url = api.benchEventsUrl();
+      const url = api.benchEventsUrl(activeBenchId);
 
       activeSub = effectiveSseFactory({
         url,
@@ -926,12 +1027,22 @@ export function ActiveBench({
               evt.step > 0 ? evt.step : resolveStageStep(evt.stage);
 
             if (isErrorEvent) {
+              recordPulseActivity(0.95);
               setStreamError(
                 evt.message ||
                   "Provisioning reported an error. Retry connection or return to Benches."
               );
               return;
             }
+
+            recordPulseActivity(
+              isExplicitReady
+                ? 1
+                : Math.max(
+                    0.25,
+                    Math.min(0.95, resolvedStep / Math.max(1, evt.total_steps))
+                  )
+            );
 
             if (resolvedStep > 0) {
               setCurrentStep((prev) => Math.max(prev, resolvedStep));
@@ -1000,11 +1111,13 @@ export function ActiveBench({
     };
   }, [
     api,
+    activeBenchId,
     sandboxId,
     effectiveReady,
     effectiveSseFactory,
     reconnectBaseMs,
     reconnectMaxMs,
+    recordPulseActivity,
     refreshBench,
     streamGeneration,
   ]);
@@ -1078,6 +1191,18 @@ export function ActiveBench({
     return "teal";
   }, [viewportStateLabel]);
 
+  const pulsePolylinePoints = useMemo(() => {
+    const count = pulseSamples.length;
+    if (count === 0) return "2,14 62,14";
+    return pulseSamples
+      .map((sample, idx) => {
+        const x = Math.round(2 + (idx / Math.max(1, count - 1)) * 60);
+        const y = Math.round(14 - sample * 10);
+        return `${x},${y}`;
+      })
+      .join(" ");
+  }, [pulseSamples]);
+
   const progressPercent = Math.min(
     100,
     Math.round((currentStep / PROVISIONING_STAGES.length) * 100)
@@ -1122,13 +1247,22 @@ export function ActiveBench({
           <span className="tb-k">Linked PRD</span>
           <span className="tb-v" data-testid="tb-linked-prd">
             <span className="tb-v-mono">{linkedPrd ?? "None"}</span>
-            <button
-              type="button"
-              className="ab-link-btn"
-              onClick={() => navigate("swarm")}
-            >
-              Swarm
-            </button>
+            {effectiveCapabilities.native_swarm_board ? (
+              <button
+                type="button"
+                className="ab-link-btn"
+                onClick={() => navigate("swarm")}
+              >
+                Swarm
+              </button>
+            ) : (
+              <span
+                className="mono-muted"
+                data-testid="cap-notice-swarm-board"
+              >
+                Swarm unavailable
+              </span>
+            )}
           </span>
         </div>
 
@@ -1152,7 +1286,9 @@ export function ActiveBench({
                 className="ab-pulse-svg"
                 viewBox="0 0 64 22"
                 role="img"
-                aria-label={`Activity pulse: ${viewportStateLabel}`}
+                data-testid="activity-pulse-svg"
+                data-pulse-events={pulseEventCount}
+                aria-label={`Activity pulse: ${viewportStateLabel} (${pulseEventCount} live events)`}
               >
                 <line
                   className="ab-pulse-track"
@@ -1163,7 +1299,7 @@ export function ActiveBench({
                 />
                 <polyline
                   className={`ab-pulse-line ${pulseTone}`}
-                  points="2,14 12,14 17,6 23,17 29,4 35,14 44,14 49,9 54,14 62,14"
+                  points={pulsePolylinePoints}
                 />
               </svg>
             </div>
@@ -1351,7 +1487,7 @@ export function ActiveBench({
 
                 <div className="ab-prov-actions">
                   <span className="mono-muted">
-                    Stream: {api.benchEventsUrl()}
+                    Stream: {api.benchEventsUrl(activeBenchId)}
                   </span>
                   <div className="ab-action-group">
                     <button
@@ -1407,7 +1543,7 @@ export function ActiveBench({
                 </div>
               </div>
             </section>
-          ) : bench.runtime?.ui?.capabilities?.embedded_viewport === false ? (
+          ) : !effectiveCapabilities.embedded_viewport ? (
             <section className="ab-blocked-wrap">
               <div className="ab-blocked-card">
                 <div className="ab-prov-head">
@@ -1442,13 +1578,27 @@ export function ActiveBench({
             </section>
           ) : (
             <div className="ab-viewport-wrap">
+              {pendingConversationKey &&
+                !effectiveCapabilities.deep_link_conversation && (
+                  <div
+                    className="inline-alert warn"
+                    role="status"
+                    data-testid="cap-notice-deep-link"
+                  >
+                    Conversation deep links are not supported by{" "}
+                    {runtimeDisplayName}. Open conversation{" "}
+                    <code className="mono">{pendingConversationKey}</code>{" "}
+                    directly inside the runtime viewport.
+                  </div>
+                )}
               <iframe
                 key={currentRuntimeKey}
                 ref={iframeRef}
                 className="ab-iframe"
+                data-anvil-runtime="true"
                 src={embedValidation.url}
                 title={`${runtimeDisplayName} runtime viewport`}
-                sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-modals allow-popups-to-escape-sandbox"
                 allow="clipboard-read; clipboard-write"
                 referrerPolicy="no-referrer"
                 onLoad={() => sendThemeToRuntime(theme)}
@@ -1457,7 +1607,11 @@ export function ActiveBench({
                 <div className="ab-status-group">
                   <span>Origin: {embedValidation.origin}</span>
                   <span>
-                    Theme: {theme === "dark" ? "Blueprint Night" : "Vellum Drafting"}
+                    Theme:{" "}
+                    {theme === "dark" ? "Blueprint Night" : "Vellum Drafting"}
+                    {!effectiveCapabilities.theme_sync
+                      ? " (sync disabled)"
+                      : ""}
                   </span>
                 </div>
                 <div className="ab-status-group">
@@ -1541,24 +1695,61 @@ export function ActiveBench({
 
                     <section className="ab-drawer-section">
                       <h3>Quick Actions</h3>
-                      {activeContext?.conversationKey && (
+                      {activeContext?.conversationKey &&
+                        (effectiveCapabilities.deep_link_conversation ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              sendOpenConversation(
+                                activeContext.conversationKey
+                              )
+                            }
+                          >
+                            Focus active conversation
+                          </button>
+                        ) : (
+                          <p
+                            className="mono-muted"
+                            data-testid="cap-notice-drawer-deep-link"
+                          >
+                            Conversation deep linking is disabled by this
+                            runtime.
+                          </p>
+                        ))}
+                      {effectiveCapabilities.native_swarm_board ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => navigate("swarm")}
+                        >
+                          Open State &amp; Swarm Control Room
+                        </button>
+                      ) : (
+                        <p
+                          className="mono-muted"
+                          data-testid="cap-notice-drawer-swarm"
+                        >
+                          Native Swarm Board integration is disabled by this
+                          runtime.
+                        </p>
+                      )}
+                      {effectiveCapabilities.guest_invites ? (
                         <button
                           type="button"
                           className="btn"
-                          onClick={() =>
-                            sendOpenConversation(activeContext.conversationKey)
-                          }
+                          onClick={() => navigate("benches")}
                         >
-                          Focus active conversation
+                          Manage guest invites
                         </button>
+                      ) : (
+                        <p
+                          className="mono-muted"
+                          data-testid="cap-notice-guest-invites"
+                        >
+                          Guest invites are disabled for this runtime.
+                        </p>
                       )}
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => navigate("swarm")}
-                      >
-                        Open State &amp; Swarm Control Room
-                      </button>
                       <button
                         type="button"
                         className="btn"

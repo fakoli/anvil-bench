@@ -1362,12 +1362,12 @@ describe("Shell and pluggable App workspace slots", () => {
         <App
           skipBootstrap={true}
           initialSession={session}
-          initialBench={makeBench("https://pinned-rt.example.test/")}
+          initialBench={makeBench("https://pinned-rt.example.test/_runtime/")}
         />
       );
       const iframe = document.querySelector<HTMLIFrameElement>("iframe.ab-iframe");
       expect(iframe).not.toBeNull();
-      expect(iframe?.src).toBe("https://pinned-rt.example.test/");
+      expect(iframe?.src).toBe("https://pinned-rt.example.test/_runtime/");
     } finally {
       meta.remove();
     }

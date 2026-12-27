@@ -262,11 +262,29 @@ async function copyTextToClipboard(value: string): Promise<boolean> {
   return false;
 }
 
+function resolveBenchOrigin(): string {
+  if (typeof window !== "undefined") {
+    const rawOrigin = window.location?.origin;
+    if (rawOrigin && /^https:\/\//i.test(rawOrigin)) {
+      return rawOrigin;
+    }
+  }
+  return SYNTHETIC_BENCH_ORIGIN;
+}
+
+function resolveBenchHost(origin: string): string {
+  try {
+    return new URL(origin).host || "bench.example.test";
+  } catch {
+    return "bench.example.test";
+  }
+}
+
 export function Capabilities({
   context,
   initialTab = "router",
   memoryIdleTimeoutMs = DEFAULT_MEMORY_IDLE_TIMEOUT_MS,
-  initialMemoryDraft = "",
+  initialMemoryDraft,
   onCreateRouterKey,
   onUpdateRouterKeyModels,
   onRevokeRouterKey,
@@ -317,8 +335,16 @@ export function Capabilities({
   const revokeDialogRef = useRef<HTMLDialogElement | null>(null);
 
   // Personal Memory state (preserved verbatim across visibilitychange & blur-lock)
-  const [memoryDraft, setMemoryDraft] = useState<string>(initialMemoryDraft);
-  const [savedMemoryDraft, setSavedMemoryDraft] = useState<string>(initialMemoryDraft);
+  const [memoryDraft, setMemoryDraft] = useState<string>(
+    initialMemoryDraft ?? ""
+  );
+  const [savedMemoryDraft, setSavedMemoryDraft] = useState<string>(
+    initialMemoryDraft ?? ""
+  );
+  const memoryDraftRef = useRef<string>(initialMemoryDraft ?? "");
+  memoryDraftRef.current = memoryDraft;
+  const savedMemoryDraftRef = useRef<string>(initialMemoryDraft ?? "");
+  savedMemoryDraftRef.current = savedMemoryDraft;
   const [isMemoryLocked, setIsMemoryLocked] = useState<boolean>(false);
   const [memoryLockReason, setMemoryLockReason] = useState<
     "idle" | "manual" | "visibility" | null
@@ -352,6 +378,24 @@ export function Capabilities({
         const initialAllowed = normalizeModelSet(activeKey?.allowed_models);
         setBaselineModels(initialAllowed);
         setSelectedModels(initialAllowed);
+
+        // Load initial memory draft from Control API when no explicit initialMemoryDraft prop was provided
+        if (initialMemoryDraft === undefined) {
+          try {
+            const mem = await context.api.getMyMemory(signal);
+            if (
+              !signal?.aborted &&
+              mem &&
+              typeof mem.content === "string" &&
+              memoryDraftRef.current === savedMemoryDraftRef.current
+            ) {
+              setMemoryDraft(mem.content);
+              setSavedMemoryDraft(mem.content);
+            }
+          } catch {
+            // Non-fatal: keep Capabilities operational even if memory profile endpoint is unavailable.
+          }
+        }
       } catch (err) {
         if (signal?.aborted || isAbortError(err)) return;
         setLoadError(
@@ -366,7 +410,7 @@ export function Capabilities({
         }
       }
     },
-    [context.api]
+    [context.api, initialMemoryDraft]
   );
 
   useEffect(() => {
@@ -515,13 +559,6 @@ export function Capabilities({
     const targetKeyId = selectedKey.key_id;
     const normalized = normalizeModelSet(selectedModels);
 
-    if (!onUpdateRouterKeyModels) {
-      setRouterActionError(
-        "Saving model scope requires a connected router-key service."
-      );
-      return;
-    }
-
     const opId = ++scopeSaveOpRef.current;
     setSavingScopeKeyIds((prev) => {
       const next = new Set(prev);
@@ -530,12 +567,16 @@ export function Capabilities({
     });
 
     try {
-      const updatedRaw = await Promise.resolve(
-        onUpdateRouterKeyModels({
-          key_id: targetKeyId,
-          allowed_models: normalized,
-        })
-      );
+      const updatedRaw = onUpdateRouterKeyModels
+        ? await Promise.resolve(
+            onUpdateRouterKeyModels({
+              key_id: targetKeyId,
+              allowed_models: normalized,
+            })
+          )
+        : await context.api.updateRouterKeyModels(targetKeyId, {
+            allowed_models: normalized,
+          });
       const updated = updatedRaw ? normalizeRouterKey(updatedRaw) : null;
       const committed = updated ? updated.allowed_models : normalized;
 
@@ -597,22 +638,20 @@ export function Capabilities({
       if (!trimmedLabel || creatingKey || oneTimeReveal !== null) return;
       setRouterActionError(null);
 
-      if (!onCreateRouterKey) {
-        setRouterActionError(
-          "Creating a personal router API key requires a connected router-key service."
-        );
-        return;
-      }
-
       setCreatingKey(true);
       try {
         const normalized = normalizeModelSet(selectedModels);
-        const created = await Promise.resolve(
-          onCreateRouterKey({
-            label: trimmedLabel,
-            allowed_models: normalized,
-          })
-        );
+        const created = onCreateRouterKey
+          ? await Promise.resolve(
+              onCreateRouterKey({
+                label: trimmedLabel,
+                allowed_models: normalized,
+              })
+            )
+          : await context.api.createRouterKey({
+              label: trimmedLabel,
+              allowed_models: normalized,
+            });
         const normalizedKey = normalizeRouterKey(created.key);
         setRouterKeys((prev) => [normalizedKey, ...prev]);
         scopeSaveOpRef.current += 1;
@@ -670,13 +709,6 @@ export function Capabilities({
     if (revokingKeyIds.has(target.key_id)) return;
 
     setRouterActionError(null);
-    if (!onRevokeRouterKey) {
-      setRevokeTarget(null);
-      setRouterActionError(
-        "Revoking a router API key requires a connected router-key service."
-      );
-      return;
-    }
 
     setRevokingKeyIds((prev) => {
       const next = new Set(prev);
@@ -686,7 +718,11 @@ export function Capabilities({
     setRevokeTarget(null);
 
     try {
-      await Promise.resolve(onRevokeRouterKey(target.key_id));
+      if (onRevokeRouterKey) {
+        await Promise.resolve(onRevokeRouterKey(target.key_id));
+      } else {
+        await context.api.revokeRouterKey(target.key_id);
+      }
       const updatedKeys = routerKeysRef.current.map((item) =>
         item.key_id === target.key_id ? { ...item, status: "revoked" } : item
       );
@@ -734,20 +770,21 @@ export function Capabilities({
       return;
     }
     setMemoryError(null);
-    if (!onSaveMemoryDraft) {
-      setMemoryError(
-        "Saving personal memory notes requires a connected memory service."
-      );
-      return;
-    }
     setSavingMemory(true);
     try {
-      await Promise.resolve(
-        onSaveMemoryDraft({
+      if (onSaveMemoryDraft) {
+        await Promise.resolve(
+          onSaveMemoryDraft({
+            bank_id: capabilities?.memory_bank_id,
+            content: memoryDraft,
+          })
+        );
+      } else {
+        await context.api.updateMyMemory({
           bank_id: capabilities?.memory_bank_id,
           content: memoryDraft,
-        })
-      );
+        });
+      }
       setSavedMemoryDraft(memoryDraft);
       context.notify("Saved personal memory draft.", "ok");
     } catch (err) {
@@ -840,8 +877,10 @@ export function Capabilities({
   const identityPrincipal =
     context.session?.principal ?? context.bench?.principal;
 
-  const cliLoginSnippet = `anvil-bench login --origin ${SYNTHETIC_BENCH_ORIGIN} --device-code`;
-  const sshLoopbackSnippet = `ssh -L ${SYNTHETIC_LOOPBACK_ADDR}:${SYNTHETIC_LOOPBACK_ADDR} ${identityUsername}@bench.example.test\ncurl -fsS http://${SYNTHETIC_LOOPBACK_ADDR}/api/v1/me/capabilities`;
+  const benchOrigin = resolveBenchOrigin();
+  const benchHost = resolveBenchHost(benchOrigin);
+  const cliLoginSnippet = `anvil-bench init --origin ${benchOrigin}\nanvil-bench doctor`;
+  const sshLoopbackSnippet = `ssh -L ${SYNTHETIC_LOOPBACK_ADDR}:${SYNTHETIC_LOOPBACK_ADDR} ${identityUsername}@${benchHost}\ncurl -fsS http://${SYNTHETIC_LOOPBACK_ADDR}/api/v1/me/capabilities`;
 
   const isMemoryDirty = memoryDraft !== savedMemoryDraft;
 

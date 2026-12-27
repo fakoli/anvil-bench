@@ -66,6 +66,19 @@ export function isSafeJoinPath(path: string): boolean {
   return true;
 }
 
+export function buildInviteUrl(joinPath: string): string | null {
+  if (!isSafeJoinPath(joinPath)) {
+    return null;
+  }
+  const origin =
+    typeof window !== "undefined" &&
+    window.location?.origin &&
+    window.location.origin !== "null"
+      ? window.location.origin
+      : "https://bench.example.test";
+  return `${origin}${joinPath}`;
+}
+
 function formatGiB(bytes: number): string {
   const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   const gib = safe / BYTES_PER_GIB;
@@ -417,6 +430,9 @@ export function Benches({ context }: BenchesProps) {
   const currentActiveId =
     activeBenchId ?? benchesData?.active_sandbox_id ?? bench?.sandbox_id ?? null;
 
+  const guestInvitesEnabled =
+    bench?.runtime?.ui?.capabilities?.guest_invites !== false;
+
   const runtimeLabel = useMemo(() => {
     const ui = bench?.runtime?.ui;
     if (ui?.display_name) {
@@ -512,7 +528,8 @@ export function Benches({ context }: BenchesProps) {
 
   const copyJoinPath = useCallback(
     async (inviteId: string | null, joinPath: string) => {
-      if (!isSafeJoinPath(joinPath)) {
+      const fullUrl = buildInviteUrl(joinPath);
+      if (!fullUrl) {
         setInviteFeedback(
           inviteId,
           "Invite path failed safety validation and was not copied."
@@ -525,9 +542,9 @@ export function Benches({ context }: BenchesProps) {
         typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       if (clipboard && typeof clipboard.writeText === "function") {
         try {
-          await clipboard.writeText(joinPath);
-          setInviteFeedback(inviteId, `Copied ${joinPath}`);
-          notify(`Copied invite path ${joinPath}.`, "ok");
+          await clipboard.writeText(fullUrl);
+          setInviteFeedback(inviteId, `Copied ${fullUrl}`);
+          notify(`Copied invite URL ${fullUrl}.`, "ok");
           return;
         } catch {
           // Fall through to safe manual copy guidance
@@ -536,10 +553,10 @@ export function Benches({ context }: BenchesProps) {
 
       setInviteFeedback(
         inviteId,
-        "Clipboard access is unavailable in this browser. Select and copy the join path manually."
+        "Clipboard access is unavailable in this browser. Select and copy the invite URL manually."
       );
       notify(
-        "Clipboard unavailable. Copy the /_anvil/join/ path manually.",
+        "Clipboard unavailable. Copy the invite URL manually.",
         "warn"
       );
     },
@@ -547,6 +564,7 @@ export function Benches({ context }: BenchesProps) {
   );
 
   const openCreateDialog = () => {
+    if (!guestInvitesEnabled) return;
     setInviteLabel("");
     setInviteTtl(86400);
     setInviteMaxUses(1);
@@ -708,6 +726,12 @@ export function Benches({ context }: BenchesProps) {
             type="button"
             className="btn btn-primary"
             onClick={openCreateDialog}
+            disabled={!guestInvitesEnabled}
+            title={
+              guestInvitesEnabled
+                ? undefined
+                : "Guest invites are disabled by the active runtime adapter."
+            }
           >
             Create invite link
           </button>
@@ -893,6 +917,12 @@ export function Benches({ context }: BenchesProps) {
                           type="button"
                           className="btn"
                           onClick={openCreateDialog}
+                          disabled={!guestInvitesEnabled}
+                          title={
+                            guestInvitesEnabled
+                              ? undefined
+                              : "Guest invites are disabled by the active runtime adapter."
+                          }
                         >
                           Share bench
                         </button>
@@ -1069,7 +1099,20 @@ export function Benches({ context }: BenchesProps) {
             </span>
           </div>
 
-          {activeInvites.length === 0 ? (
+          {!guestInvitesEnabled ? (
+            <div
+              className="bench-empty-card"
+              role="status"
+              data-testid="guest-invites-disabled-notice"
+            >
+              <h3>Guest invites disabled by runtime</h3>
+              <p>
+                The active runtime adapter does not advertise{" "}
+                <code className="mono">guest_invites</code> support, so creating
+                or managing invite links is unavailable for this bench.
+              </p>
+            </div>
+          ) : activeInvites.length === 0 ? (
             <div className="bench-empty-card">
               <h3>No active invite links</h3>
               <p>
@@ -1091,7 +1134,7 @@ export function Benches({ context }: BenchesProps) {
                 <thead>
                   <tr>
                     <th scope="col">Label</th>
-                    <th scope="col">Join path</th>
+                    <th scope="col">Invite URL</th>
                     <th scope="col">Uses</th>
                     <th scope="col">Expires</th>
                     <th scope="col">Actions</th>
@@ -1100,6 +1143,7 @@ export function Benches({ context }: BenchesProps) {
                 <tbody>
                   {activeInvites.map((invite) => {
                     const safe = isSafeJoinPath(invite.join_path);
+                    const fullUrl = buildInviteUrl(invite.join_path);
                     const displayLabel =
                       invite.label?.trim() || invite.invite_id;
                     const feedback = copyFeedbackByInvite.get(invite.invite_id);
@@ -1112,11 +1156,9 @@ export function Benches({ context }: BenchesProps) {
                             <div className="mono-muted">{invite.invite_id}</div>
                           )}
                         </td>
-                        <td data-label="Join path">
-                          {safe ? (
-                            <code className="invite-path-code">
-                              {invite.join_path}
-                            </code>
+                        <td data-label="Invite URL">
+                          {safe && fullUrl ? (
+                            <code className="invite-path-code">{fullUrl}</code>
                           ) : (
                             <span className="stamp stamp-red">
                               Invalid invite path
@@ -1144,7 +1186,7 @@ export function Benches({ context }: BenchesProps) {
                               type="button"
                               className="btn btn-sm"
                               disabled={!safe}
-                              aria-label={`Copy invite link for ${displayLabel}`}
+                              aria-label={`Copy invite URL for ${displayLabel}`}
                               onClick={() =>
                                 void copyJoinPath(
                                   invite.invite_id,
@@ -1152,7 +1194,7 @@ export function Benches({ context }: BenchesProps) {
                                 )
                               }
                             >
-                              Copy
+                              Copy invite URL
                             </button>
                             <button
                               type="button"
@@ -1201,17 +1243,18 @@ export function Benches({ context }: BenchesProps) {
             <>
               <div className="dialog-body">
                 <div className="inline-alert ok" role="status">
-                  Invite link created. Share this same-origin path with your
+                  Invite link created. Share this single-origin URL with your
                   collaborator.
                 </div>
 
                 <div className="invite-path-preview">
                   <span className="bench-toolchains-label">
-                    Single-origin join path
+                    Single-origin invite URL
                   </span>
                   <div className="invite-path-row">
                     <code className="invite-path-code">
-                      {createdInvite.join_path}
+                      {buildInviteUrl(createdInvite.join_path) ??
+                        createdInvite.join_path}
                     </code>
                     <button
                       type="button"
@@ -1220,7 +1263,7 @@ export function Benches({ context }: BenchesProps) {
                         void copyJoinPath(null, createdInvite.join_path)
                       }
                     >
-                      Copy path
+                      Copy invite URL
                     </button>
                   </div>
                   {createdCopyFeedback && (
