@@ -514,7 +514,8 @@ function toBridgeTheme(theme: WorkspaceSlotContext["theme"]): "vellum" | "night"
 }
 
 function isReadyStatus(status?: string | null): boolean {
-  return (status ?? "").trim().toLowerCase() === "ready";
+  const normalized = (status ?? "").trim().toLowerCase();
+  return normalized === "ready" || normalized === "running";
 }
 
 function isErrorStatus(status?: string | null): boolean {
@@ -696,7 +697,7 @@ export function ActiveBench({
 
     if (
       normalizedBenchStatus !== prevStatus &&
-      (prevStatus === "ready" || localReadyState !== null)
+      (isReadyStatus(prevStatus) || localReadyState !== null)
     ) {
       resetProvisioningState(bench?.provisioning_stage);
     }

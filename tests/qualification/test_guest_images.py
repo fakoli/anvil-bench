@@ -20,6 +20,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "adapters" / "pi-roam" / "guest"
 PLUGIN_DIR = REPO_ROOT / "adapters" / "pi-roam" / "plugin"
 SWARM_PLUGIN_DIR = REPO_ROOT / "adapters" / "pi-roam" / "swarm"
+BENCH_SHELL_PLUGIN_DIR = REPO_ROOT / "plugins" / "anvil-bench-shell"
 
 DOCKERFILE_TOOLCHAIN = GUEST_DIR / "Dockerfile.toolchain"
 DOCKERFILE_RUNTIME = GUEST_DIR / "Dockerfile"
@@ -61,6 +62,12 @@ ANVIL_SWARM_PLUGIN_FILES = (
     "wake.ts",
     "worker.ts",
     "worktree.ts",
+)
+
+ANVIL_BENCH_SHELL_PLUGIN_FILES = (
+    "plugin.json",
+    "theme.css",
+    "dist/web.js",
 )
 
 EXPECTED_MCP_TOOLS = (
@@ -374,6 +381,11 @@ class TestGuestImagesContract(unittest.TestCase):
                 (SWARM_PLUGIN_DIR / filename).is_file(),
                 f"missing anvil.swarm plugin runtime file: {SWARM_PLUGIN_DIR / filename}",
             )
+        for filename in ANVIL_BENCH_SHELL_PLUGIN_FILES:
+            self.assertTrue(
+                (BENCH_SHELL_PLUGIN_DIR / filename).is_file(),
+                f"missing anvil.bench-shell plugin runtime file: {BENCH_SHELL_PLUGIN_DIR / filename}",
+            )
 
     def test_dockerfiles_have_valid_instruction_syntax(self) -> None:
         for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
@@ -570,20 +582,31 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertNotIn("> /opt/pi-roam/entrypoint.sh", non_comment)
         self.assertIn('ENTRYPOINT ["/opt/pi-roam/entrypoint.sh"]', non_comment)
 
-        # anvil.connect & anvil.swarm plugins copied into /etc/pi/plugins/ with root-owned immutable perms
+        # anvil.connect, anvil.swarm, and compiled anvil.bench-shell plugins copied into
+        # /etc/pi/plugins/ with root-owned immutable perms (zero .tsx / .test.ts source files)
         for plugin_file in ANVIL_CONNECT_PLUGIN_FILES:
             self.assertIn(f"adapters/pi-roam/plugin/{plugin_file}", non_comment)
         for swarm_file in ANVIL_SWARM_PLUGIN_FILES:
             self.assertIn(f"adapters/pi-roam/swarm/{swarm_file}", non_comment)
             self.assertIn(f"/etc/pi/plugins/anvil.swarm/{swarm_file}", non_comment)
+        for shell_file in ANVIL_BENCH_SHELL_PLUGIN_FILES:
+            self.assertIn(f"plugins/anvil-bench-shell/{shell_file}", non_comment)
+            self.assertIn(f"/etc/pi/plugins/anvil.bench-shell/{shell_file}", non_comment)
+        self.assertNotIn("plugins/anvil-bench-shell/web.tsx", non_comment)
+        self.assertNotIn("plugins/anvil-bench-shell/web.test.ts", non_comment)
         self.assertIn("/etc/pi/plugins/anvil.connect/", non_comment)
         self.assertIn("/etc/pi/plugins/anvil.swarm/", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.bench-shell/", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.bench-shell/dist/web.js", non_comment)
         self.assertIn("chown -R root:root /etc/pi", non_comment)
         self.assertIn(
-            "chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm",
+            "chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm /etc/pi/plugins/anvil.bench-shell /etc/pi/plugins/anvil.bench-shell/dist",
             non_comment,
         )
         self.assertIn("chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.bench-shell/plugin.json", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.bench-shell/theme.css", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.bench-shell/dist/web.js", non_comment)
 
         # UID 1000 passwd pw_dir must be /sandbox/data/h in both existing-user and new-user branches
         self.assertIn("usermod -g 1000 -d /sandbox/data/h", non_comment)
@@ -764,8 +787,14 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertFalse(pi_cfg.get("ownFolder"))
         self.assertEqual(pi_cfg.get("modelCatalog"), "disabled")
         self.assertEqual(pi_cfg["plugins"]["allowDir"], "/etc/pi/plugins")
-        # T805 phasing: anvil.connect + anvil.swarm are installed in the image; T907 appends anvil.bench-shell
-        self.assertEqual(pi_cfg["plugins"]["required"], ["anvil.connect", "anvil.swarm"])
+        self.assertEqual(
+            pi_cfg["plugins"]["required"],
+            ["anvil.connect", "anvil.swarm", "anvil.bench-shell"],
+        )
+        shell_manifest = json.loads((BENCH_SHELL_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(shell_manifest.get("id"), "anvil.bench-shell")
+        self.assertEqual(shell_manifest.get("web"), "./dist/web.js")
+        self.assertIn("./theme.css", shell_manifest.get("styles", []))
         self.assertEqual(pi_cfg["providers"]["pi.providers.model-provider"], "none")
         self.assertEqual(pi_cfg["workspace"]["root"], "/sandbox/data/workspace")
         for disabled_plugin in ("pi.radius", "pi.ssh", "pi.html-widgets"):
