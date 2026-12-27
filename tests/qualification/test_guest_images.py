@@ -19,6 +19,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GUEST_DIR = REPO_ROOT / "adapters" / "pi-roam" / "guest"
 PLUGIN_DIR = REPO_ROOT / "adapters" / "pi-roam" / "plugin"
+SWARM_PLUGIN_DIR = REPO_ROOT / "adapters" / "pi-roam" / "swarm"
 
 DOCKERFILE_TOOLCHAIN = GUEST_DIR / "Dockerfile.toolchain"
 DOCKERFILE_RUNTIME = GUEST_DIR / "Dockerfile"
@@ -43,6 +44,23 @@ ANVIL_CONNECT_PLUGIN_FILES = (
     "plugin.json",
     "plugin.ts",
     "server.ts",
+)
+
+ANVIL_SWARM_PLUGIN_FILES = (
+    "package.json",
+    "plugin.json",
+    "plugin.ts",
+    "contract.ts",
+    "mentions.ts",
+    "policy.ts",
+    "replay.ts",
+    "roles.ts",
+    "server.ts",
+    "sqlite-store.ts",
+    "http-server.ts",
+    "wake.ts",
+    "worker.ts",
+    "worktree.ts",
 )
 
 EXPECTED_MCP_TOOLS = (
@@ -326,6 +344,11 @@ class TestGuestImagesContract(unittest.TestCase):
                 (PLUGIN_DIR / filename).is_file(),
                 f"missing anvil.connect plugin runtime file: {PLUGIN_DIR / filename}",
             )
+        for filename in ANVIL_SWARM_PLUGIN_FILES:
+            self.assertTrue(
+                (SWARM_PLUGIN_DIR / filename).is_file(),
+                f"missing anvil.swarm plugin runtime file: {SWARM_PLUGIN_DIR / filename}",
+            )
 
     def test_dockerfiles_have_valid_instruction_syntax(self) -> None:
         for dockerfile in (DOCKERFILE_TOOLCHAIN, DOCKERFILE_RUNTIME):
@@ -522,12 +545,19 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertNotIn("> /opt/pi-roam/entrypoint.sh", non_comment)
         self.assertIn('ENTRYPOINT ["/opt/pi-roam/entrypoint.sh"]', non_comment)
 
-        # anvil.connect plugin copied into /etc/pi/plugins/anvil.connect with root-owned immutable perms
+        # anvil.connect & anvil.swarm plugins copied into /etc/pi/plugins/ with root-owned immutable perms
         for plugin_file in ANVIL_CONNECT_PLUGIN_FILES:
             self.assertIn(f"adapters/pi-roam/plugin/{plugin_file}", non_comment)
+        for swarm_file in ANVIL_SWARM_PLUGIN_FILES:
+            self.assertIn(f"adapters/pi-roam/swarm/{swarm_file}", non_comment)
+            self.assertIn(f"/etc/pi/plugins/anvil.swarm/{swarm_file}", non_comment)
         self.assertIn("/etc/pi/plugins/anvil.connect/", non_comment)
+        self.assertIn("/etc/pi/plugins/anvil.swarm/", non_comment)
         self.assertIn("chown -R root:root /etc/pi", non_comment)
-        self.assertIn("chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect", non_comment)
+        self.assertIn(
+            "chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm",
+            non_comment,
+        )
         self.assertIn("chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json", non_comment)
 
         # UID 1000 passwd pw_dir must be /sandbox/data/h in both existing-user and new-user branches
@@ -556,6 +586,8 @@ class TestGuestImagesContract(unittest.TestCase):
             "GOPATH=/sandbox/data/d/go",
             "ANVIL_RS_HOME=/sandbox/data/d/anvil-rs",
             "ANVIL_STATE_SOCKET=/.openshell/run/state.sock",
+            "ANVIL_SWARM_SOCKET=/.openshell/run/swarm.sock",
+            "ANVIL_SWARM_DB=/sandbox/data/d/anvil-swarm/swarm.db",
             "ANVIL_MEMORY_BASE_URL=http://127.0.0.1:8888/v1/memory/mcp",
         )
         for env_pair in required_envs:
@@ -707,8 +739,8 @@ class TestGuestImagesContract(unittest.TestCase):
         self.assertFalse(pi_cfg.get("ownFolder"))
         self.assertEqual(pi_cfg.get("modelCatalog"), "disabled")
         self.assertEqual(pi_cfg["plugins"]["allowDir"], "/etc/pi/plugins")
-        # T711 phasing: only anvil.connect is installed in the image; T805/T907 append swarm & bench-shell
-        self.assertEqual(pi_cfg["plugins"]["required"], ["anvil.connect"])
+        # T805 phasing: anvil.connect + anvil.swarm are installed in the image; T907 appends anvil.bench-shell
+        self.assertEqual(pi_cfg["plugins"]["required"], ["anvil.connect", "anvil.swarm"])
         self.assertEqual(pi_cfg["providers"]["pi.providers.model-provider"], "none")
         self.assertEqual(pi_cfg["workspace"]["root"], "/sandbox/data/workspace")
         for disabled_plugin in ("pi.radius", "pi.ssh", "pi.html-widgets"):
@@ -744,6 +776,10 @@ class TestGuestImagesContract(unittest.TestCase):
 
         self.assertIn('ANVIL_EGRESS_SOCKET="${ANVIL_EGRESS_SOCKET:-/.openshell/egress.sock}"', non_comment)
         self.assertIn('ANVIL_STATE_SOCKET="${ANVIL_STATE_SOCKET:-/.openshell/run/state.sock}"', non_comment)
+        self.assertIn('ANVIL_SWARM_SOCKET="${ANVIL_SWARM_SOCKET:-/.openshell/run/swarm.sock}"', non_comment)
+        self.assertIn('ANVIL_SWARM_DB="${ANVIL_SWARM_DB:-${SANDBOX_DATA_ROOT}/d/anvil-swarm/swarm.db}"', non_comment)
+        self.assertIn('ANVIL_SWARM_PLUGIN_ENTRY="${ANVIL_SWARM_PLUGIN_ENTRY:-/etc/pi/plugins/anvil.swarm/plugin.ts}"', non_comment)
+        self.assertIn("--healthcheck", non_comment)
         self.assertIn("umask 0007", non_comment)
         self.assertIn('UNIX-LISTEN:${ANVIL_STATE_SOCKET},mode=0660,reuseaddr,fork', non_comment)
         self.assertIn('TCP:127.0.0.1:${ANVIL_RS_WEB_PORT}', non_comment)
@@ -754,6 +790,8 @@ class TestGuestImagesContract(unittest.TestCase):
     def test_entrypoint_bridges_state_sock_0660_and_rejects_symlinks_and_non_sockets(self) -> None:
         if shutil.which("socat") is None:
             self.skipTest("socat not installed on test host")
+        if shutil.which("node") is None:
+            self.skipTest("node not installed on test host")
 
         short_tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-t711-", dir="/tmp"))
         try:
@@ -765,7 +803,9 @@ class TestGuestImagesContract(unittest.TestCase):
             _write_fake_anvil_rs(fake_bin, pid_file=web_pid_file)
 
             state_sock = run_dir / "state.sock"
-            # Pre-create a stale socket to verify safe unlink before bind
+            swarm_sock = run_dir / "swarm.sock"
+            swarm_db = data_root / "d" / "anvil-swarm" / "swarm.db"
+            # Pre-create stale sockets to verify safe unlink before bind
             stale_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             stale_srv.bind(str(state_sock))
             stale_srv.close()
@@ -781,30 +821,41 @@ class TestGuestImagesContract(unittest.TestCase):
                 "ANVIL_RS_WEB_PORT": str(port),
                 "ANVIL_EGRESS_SOCKET": str(short_tmp / "missing-egress.sock"),
                 "ANVIL_STATE_SOCKET": str(state_sock),
+                "ANVIL_SWARM_SOCKET": str(swarm_sock),
+                "ANVIL_SWARM_DB": str(swarm_db),
+                "ANVIL_SWARM_PLUGIN_ENTRY": str(SWARM_PLUGIN_DIR / "plugin.ts"),
             }
             probe_cmd = [
                 "python3",
                 "-c",
                 (
                     "import json, os, socket, stat, sys\n"
-                    "sock_path, out_path = sys.argv[1], sys.argv[2]\n"
-                    "st = os.lstat(sock_path)\n"
-                    "mode = stat.S_IMODE(st.st_mode)\n"
-                    "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
-                    "    s.settimeout(3.0)\n"
-                    "    s.connect(sock_path)\n"
-                    "    s.sendall(b'GET /api/v2/healthz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n')\n"
-                    "    chunks = []\n"
-                    "    while True:\n"
-                    "        data = s.recv(4096)\n"
-                    "        if not data:\n"
-                    "            break\n"
-                    "        chunks.append(data)\n"
-                    "resp = b''.join(chunks).decode('utf-8', 'replace')\n"
+                    "state_sock, swarm_sock, out_path = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                    "def probe(sock_path, req_path):\n"
+                    "    st = os.lstat(sock_path)\n"
+                    "    mode = stat.S_IMODE(st.st_mode)\n"
+                    "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+                    "        s.settimeout(3.0)\n"
+                    "        s.connect(sock_path)\n"
+                    "        req = f'GET {req_path} HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n'\n"
+                    "        s.sendall(req.encode('ascii'))\n"
+                    "        chunks = []\n"
+                    "        while True:\n"
+                    "            data = s.recv(4096)\n"
+                    "            if not data:\n"
+                    "                break\n"
+                    "            chunks.append(data)\n"
+                    "    resp = b''.join(chunks).decode('utf-8', 'replace')\n"
+                    "    return {'is_sock': stat.S_ISSOCK(st.st_mode), 'mode': mode, 'resp': resp}\n"
+                    "res = {\n"
+                    "    'state': probe(state_sock, '/api/v2/healthz'),\n"
+                    "    'swarm': probe(swarm_sock, '/healthz'),\n"
+                    "}\n"
                     "with open(out_path, 'w', encoding='utf-8') as fh:\n"
-                    "    json.dump({'is_sock': stat.S_ISSOCK(st.st_mode), 'mode': mode, 'resp': resp}, fh)\n"
+                    "    json.dump(res, fh)\n"
                 ),
                 str(state_sock),
+                str(swarm_sock),
                 str(probe_result),
             ]
             proc = subprocess.run(
@@ -812,75 +863,95 @@ class TestGuestImagesContract(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=20,
             )
             self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
             res = json.loads(probe_result.read_text(encoding="utf-8"))
-            self.assertTrue(res["is_sock"], "state.sock must be a Unix domain socket")
-            self.assertEqual(res["mode"], 0o660, f"state.sock must be 0660, got {oct(res['mode'])}")
-            self.assertIn("200 OK", res["resp"])
-            self.assertIn('{"status":"ok"}', res["resp"])
+            self.assertTrue(res["state"]["is_sock"], "state.sock must be a Unix domain socket")
+            self.assertEqual(res["state"]["mode"], 0o660, f"state.sock must be 0660, got {oct(res['state']['mode'])}")
+            self.assertIn("200 OK", res["state"]["resp"])
+            self.assertIn('{"status":"ok"}', res["state"]["resp"])
+            self.assertTrue(res["swarm"]["is_sock"], "swarm.sock must be a Unix domain socket")
+            self.assertEqual(res["swarm"]["mode"], 0o660, f"swarm.sock must be 0660, got {oct(res['swarm']['mode'])}")
+            self.assertIn("200 OK", res["swarm"]["resp"])
+            self.assertIn('"status":"ok"', res["swarm"]["resp"].replace(" ", ""))
             self.assertFalse(state_sock.exists(), "state.sock must be cleaned up on exit")
+            self.assertFalse(swarm_sock.exists(), "swarm.sock must be cleaned up on exit")
+            self.assertTrue(swarm_db.is_file(), "swarm.db must be created under data_root/d/anvil-swarm/")
             web_pid = int(web_pid_file.read_text(encoding="utf-8").strip())
             self.assertFalse(_pid_exists(web_pid), "anvil-rs web PID leaked after exit")
 
-            # Negative 1: symlink at ANVIL_STATE_SOCKET fails closed
+            # Negative 1: symlink at ANVIL_STATE_SOCKET or ANVIL_SWARM_SOCKET fails closed
             outside = short_tmp / "outside.txt"
             outside.write_text("keep", encoding="utf-8")
             sym_sock = run_dir / "sym.sock"
             sym_sock.symlink_to(outside)
-            p_sym = subprocess.run(
-                [str(ENTRYPOINT_SH), "true"],
-                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(sym_sock)),
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertNotEqual(p_sym.returncode, 0, "symlink ANVIL_STATE_SOCKET must fail closed")
-            self.assertTrue(outside.is_file(), "symlink target must not be unlinked")
-
-            # Negative 2: symlink parent or ancestor dir fails closed
-            sym_dir = short_tmp / "sym-dir"
-            sym_dir.symlink_to(run_dir)
-            nested_under_run = run_dir / "nested"
-            nested_under_run.mkdir(mode=0o770)
-            for bad_sock in (sym_dir / "state.sock", sym_dir / "nested" / "state.sock"):
-                p_sdir = subprocess.run(
+            for key in ("ANVIL_STATE_SOCKET", "ANVIL_SWARM_SOCKET"):
+                p_sym = subprocess.run(
                     [str(ENTRYPOINT_SH), "true"],
-                    env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(bad_sock)),
+                    env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), **{key: str(sym_sock)}),
                     capture_output=True,
                     text=True,
                     timeout=10,
                 )
-                self.assertNotEqual(
-                    p_sdir.returncode,
-                    0,
-                    f"symlink ancestor for ANVIL_STATE_SOCKET ({bad_sock}) must fail closed",
-                )
+                self.assertNotEqual(p_sym.returncode, 0, f"symlink {key} must fail closed")
+                self.assertTrue(outside.is_file(), f"symlink target must not be unlinked for {key}")
 
-            # Negative 3: regular file at ANVIL_STATE_SOCKET fails closed without deleting it
+            # Negative 2: symlink parent or ancestor dir fails closed for both sockets
+            sym_dir = short_tmp / "sym-dir"
+            sym_dir.symlink_to(run_dir)
+            nested_under_run = run_dir / "nested"
+            nested_under_run.mkdir(mode=0o770)
+            for key, name in (("ANVIL_STATE_SOCKET", "state.sock"), ("ANVIL_SWARM_SOCKET", "swarm.sock")):
+                for bad_sock in (sym_dir / name, sym_dir / "nested" / name):
+                    p_sdir = subprocess.run(
+                        [str(ENTRYPOINT_SH), "true"],
+                        env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), **{key: str(bad_sock)}),
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(
+                        p_sdir.returncode,
+                        0,
+                        f"symlink ancestor for {key} ({bad_sock}) must fail closed",
+                    )
+
+            # Negative 3: regular file at ANVIL_STATE_SOCKET or ANVIL_SWARM_SOCKET fails closed without deleting it
             reg_file = run_dir / "not-a-sock"
             reg_file.write_text("do-not-delete", encoding="utf-8")
-            p_reg = subprocess.run(
-                [str(ENTRYPOINT_SH), "true"],
-                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=str(reg_file)),
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertNotEqual(p_reg.returncode, 0, "non-socket ANVIL_STATE_SOCKET must fail closed")
-            self.assertEqual(reg_file.read_text(encoding="utf-8"), "do-not-delete")
+            for key in ("ANVIL_STATE_SOCKET", "ANVIL_SWARM_SOCKET"):
+                p_reg = subprocess.run(
+                    [str(ENTRYPOINT_SH), "true"],
+                    env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), **{key: str(reg_file)}),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(p_reg.returncode, 0, f"non-socket {key} must fail closed")
+                self.assertEqual(reg_file.read_text(encoding="utf-8"), "do-not-delete")
 
-            # Negative 4: >104-byte socket path fails closed
+            # Negative 4: >104-byte socket path fails closed for both sockets
             long_sock = "/" + ("a" * 105)
-            p_long = subprocess.run(
+            for key in ("ANVIL_STATE_SOCKET", "ANVIL_SWARM_SOCKET"):
+                p_long = subprocess.run(
+                    [str(ENTRYPOINT_SH), "true"],
+                    env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), **{key: long_sock}),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(p_long.returncode, 0, f"overlong {key} must fail closed")
+
+            # Negative 5: colliding state.sock and swarm.sock paths fail closed
+            p_collide = subprocess.run(
                 [str(ENTRYPOINT_SH), "true"],
-                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_STATE_SOCKET=long_sock),
+                env=dict(env, ANVIL_RS_WEB_PORT=str(_pick_free_port()), ANVIL_SWARM_SOCKET=str(state_sock)),
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            self.assertNotEqual(p_long.returncode, 0, "overlong ANVIL_STATE_SOCKET must fail closed")
+            self.assertNotEqual(p_collide.returncode, 0, "colliding state/swarm socket paths must fail closed")
         finally:
             shutil.rmtree(short_tmp, ignore_errors=True)
 
