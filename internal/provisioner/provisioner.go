@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -96,9 +97,44 @@ const (
 	DefaultRouterProviderName = "anvil-router"
 	DefaultMemoryProviderName = "anvil-pi-roam-memory"
 
-	// DefaultRouterCredentialEnv and DefaultMemoryCredentialEnv name host-injected L7 credential env vars.
-	DefaultRouterCredentialEnv = "ANVIL_ROUTER_API_KEY"
-	DefaultMemoryCredentialEnv = "ANVIL_MEMORY_API_KEY"
+	// DefaultRouterCredentialEnv and DefaultMemoryCredentialEnv name host-injected L7 credential env vars
+	// matching adapters/pi-roam/guest/policy.yaml, models.json, and mcp.json.
+	DefaultRouterCredentialEnv = "ANVIL_ROUTER_KEY"
+	DefaultMemoryCredentialEnv = "ANVIL_MEMORY_KEY"
+
+	// DefaultGuestNodeBinary is the exact guest Node binary path permitted on L7 providers.
+	DefaultGuestNodeBinary = "/opt/node/bin/node"
+
+	// DefaultModel is the default non-secret model identifier passed via ANVIL_DEFAULT_MODEL.
+	DefaultModel = "anvil/llm.primary"
+
+	// DefaultGuestPort is the in-container HTTP port targeted by anvil-bench-forward@.service.
+	DefaultGuestPort = 18471
+
+	// DefaultDroppedPath is the deterministic PATH populated for UID-1000 dropped commands.
+	DefaultDroppedPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+	// DefaultSandboxRunDirGroup is the Unix group granted setgid (02770 1000:bench-api) access
+	// to per-sandbox UDS directories under /run/anvil-bench/sandboxes/<sandbox_id>.
+	DefaultSandboxRunDirGroup = "bench-api"
+
+	// DefaultRoutesFileGroup is the Unix group granted 0640 read access to routes.json.
+	DefaultRoutesFileGroup = DefaultProvisionSocketGroup
+
+	// ProvisionTotalSteps is the canonical 6-step SSE progress count for guest provisioning.
+	ProvisionTotalSteps = 6
+
+	// Canonical provisioning stage identifiers matching web/src/views/ActiveBench.tsx.
+	ProvisionStageAllocatingSandbox     = "allocating_sandbox"
+	ProvisionStageCreatingVolume        = "creating_volume"
+	ProvisionStageMountingToolchains    = "mounting_toolchains"
+	ProvisionStageAttachingCapabilities = "attaching_capabilities"
+	ProvisionStageStartingSandbox       = "starting_sandbox"
+	ProvisionStageReady                 = "ready"
+
+	// ProvisionEventProgress and ProvisionEventError name SSE progress event types.
+	ProvisionEventProgress = "provisioning_progress"
+	ProvisionEventError    = "provisioning_error"
 
 	// ProviderStateSchemaVersion identifies provider-state/<sandbox_id>.json digest files.
 	ProviderStateSchemaVersion = "anvil-bench-provider-state/v1"
@@ -115,18 +151,23 @@ const (
 
 	canonicalSQLiteTimeFmt = "2006-01-02T15:04:05.000000Z"
 	maxSandboxIDLen        = 48
+	cleanupStopTimeout     = 15 * time.Second
+	progressHistoryLimit   = 32
 )
 
 // reservedLoopbackPorts are host service ports excluded from guest loopback allocation.
 var reservedLoopbackPorts = map[int]struct{}{
-	8799:  {},
 	8461:  {},
+	8799:  {},
+	9091:  {},
 	17670: {},
 	17671: {},
+	18468: {},
 	18469: {},
 	18470: {},
 	18471: {},
 	18472: {},
+	19443: {},
 	30345: {},
 }
 
@@ -225,43 +266,166 @@ type PrivilegeDropper interface {
 }
 
 // OSPrivilegeDropper executes commands via os/exec with syscall.SysProcAttr.Credential
-// set strictly to non-zero runtime UID/GID.
-type OSPrivilegeDropper struct{}
+// set strictly to non-zero runtime UID/GID, non-root supplementary groups, and a clean
+// UID-scoped environment (never inheriting root's HOME/USER/LOGNAME or clearing PATH).
+type OSPrivilegeDropper struct {
+	// LookupUserByUID optionally overrides os/user.LookupId for deterministic tests.
+	LookupUserByUID func(uid uint32) (*user.User, error)
+	// LookupGroupIDs optionally overrides (*user.User).GroupIds for deterministic tests.
+	LookupGroupIDs func(u *user.User) ([]string, error)
+}
 
-// RunAs validates non-root UID/GID fail-closed and runs cmd without invoking a shell.
-func (OSPrivilegeDropper) RunAs(ctx context.Context, req DroppedCommand) (sandbox.CommandResult, error) {
+func (d OSPrivilegeDropper) resolveUserIdentity(cred RuntimeCredential) (username, homeDir string, groups []uint32) {
+	lookup := d.LookupUserByUID
+	if lookup == nil {
+		lookup = func(uid uint32) (*user.User, error) {
+			return user.LookupId(strconv.FormatUint(uint64(uid), 10))
+		}
+	}
+
+	groupSet := map[uint32]struct{}{cred.GID: {}}
+	if u, err := lookup(cred.UID); err == nil && u != nil {
+		candUser := strings.TrimSpace(u.Username)
+		if candUser != "" && candUser != "root" && !strings.ContainsAny(candUser, "\x00\r\n") {
+			username = candUser
+		}
+		candHome := filepath.Clean(strings.TrimSpace(u.HomeDir))
+		if candHome != "" && filepath.IsAbs(candHome) && candHome != "/root" && !strings.HasPrefix(candHome, "/root/") && !strings.ContainsAny(candHome, "\x00\r\n") {
+			homeDir = candHome
+		}
+		var rawGroups []string
+		if d.LookupGroupIDs != nil {
+			rawGroups, _ = d.LookupGroupIDs(u)
+		} else {
+			rawGroups, _ = u.GroupIds()
+		}
+		for _, gs := range rawGroups {
+			parsed, pErr := strconv.ParseUint(strings.TrimSpace(gs), 10, 32)
+			if pErr != nil || parsed == 0 {
+				// Never retain root supplementary group (GID 0).
+				continue
+			}
+			groupSet[uint32(parsed)] = struct{}{}
+		}
+	}
+
+	if username == "" {
+		username = fmt.Sprintf("uid%d", cred.UID)
+	}
+	if homeDir == "" {
+		homeDir = fmt.Sprintf("/run/user/%d", cred.UID)
+	}
+
+	groups = make([]uint32, 0, len(groupSet))
+	for gid := range groupSet {
+		if gid == 0 {
+			continue
+		}
+		groups = append(groups, gid)
+	}
+	sort.Slice(groups, func(i, j int) bool { return groups[i] < groups[j] })
+	return username, homeDir, groups
+}
+
+func (d OSPrivilegeDropper) buildEnv(cred RuntimeCredential, extraEnv []string) (username, homeDir string, groups []uint32, env []string) {
+	username, homeDir, groups = d.resolveUserIdentity(cred)
+
+	envMap := map[string]string{
+		"HOME":                     homeDir,
+		"USER":                     username,
+		"LOGNAME":                  username,
+		"XDG_RUNTIME_DIR":          fmt.Sprintf("/run/user/%d", cred.UID),
+		"DBUS_SESSION_BUS_ADDRESS": fmt.Sprintf("unix:path=/run/user/%d/bus", cred.UID),
+		"PATH":                     DefaultDroppedPath,
+	}
+
+	for _, entry := range extraEnv {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := entry[:eq]
+		val := entry[eq+1:]
+		if strings.ContainsAny(key, "\x00\r\n") || strings.ContainsAny(val, "\x00\r\n") {
+			continue
+		}
+		switch key {
+		case "PATH":
+			// Never allow req.Env to clear PATH to empty.
+			if strings.TrimSpace(val) != "" {
+				envMap["PATH"] = val
+			}
+		case "HOME":
+			cleanHome := filepath.Clean(strings.TrimSpace(val))
+			if cleanHome != "" && filepath.IsAbs(cleanHome) && cleanHome != "/root" && !strings.HasPrefix(cleanHome, "/root/") {
+				envMap["HOME"] = cleanHome
+			}
+		case "USER", "LOGNAME":
+			trimmed := strings.TrimSpace(val)
+			if trimmed != "" && trimmed != "root" {
+				envMap[key] = trimmed
+			}
+		default:
+			envMap[key] = val
+		}
+	}
+
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	env = make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+envMap[k])
+	}
+	return username, homeDir, groups, env
+}
+
+func (d OSPrivilegeDropper) prepareCommand(ctx context.Context, req DroppedCommand) (*exec.Cmd, error) {
 	if ctx == nil {
-		return sandbox.CommandResult{}, fmt.Errorf("%w: nil context", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: nil context", ErrInvalidConfig)
 	}
 	if err := ValidateRuntimeCredential(req.Cred); err != nil {
-		return sandbox.CommandResult{}, err
+		return nil, err
 	}
 	if strings.TrimSpace(req.Name) == "" {
-		return sandbox.CommandResult{}, fmt.Errorf("%w: empty command binary", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: empty command binary", ErrInvalidConfig)
 	}
+
+	_, _, groups, env := d.buildEnv(req.Cred, req.Env)
 
 	cmd := exec.CommandContext(ctx, req.Name, req.Args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{
-			Uid: req.Cred.UID,
-			Gid: req.Cred.GID,
+			Uid:    req.Cred.UID,
+			Gid:    req.Cred.GID,
+			Groups: groups,
 		},
 	}
+	cmd.Env = env
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
 	}
-	if len(req.Env) > 0 {
-		cmd.Env = append([]string(nil), req.Env...)
-	}
 	if len(req.Stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(req.Stdin)
+	}
+	return cmd, nil
+}
+
+// RunAs validates non-root UID/GID fail-closed and runs cmd without invoking a shell.
+func (d OSPrivilegeDropper) RunAs(ctx context.Context, req DroppedCommand) (sandbox.CommandResult, error) {
+	cmd, err := d.prepareCommand(ctx, req)
+	if err != nil {
+		return sandbox.CommandResult{}, err
 	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	err := cmd.Run()
+	err = cmd.Run()
 	res := sandbox.CommandResult{
 		Stdout: stdout.Bytes(),
 		Stderr: stderr.Bytes(),
@@ -395,7 +559,9 @@ type RouterKeyClient interface {
 	EnsureRouterKey(ctx context.Context, sandboxID, ownerPrincipal string, cred RuntimeCredential) (RouterKeyResult, error)
 }
 
-// DroppedRouterKeyClient invokes `anvil-serving router keys create` via PrivilegeDropper.
+// DroppedRouterKeyClient invokes `anvil-serving router keys create` via PrivilegeDropper
+// as UID 1000, captures minted keys from stdout, and writes them atomically as 0600
+// root:root in the privileged parent (never writing directly into KeyDir as UID 1000).
 type DroppedRouterKeyClient struct {
 	Dropper       PrivilegeDropper
 	Binary        string
@@ -403,6 +569,8 @@ type DroppedRouterKeyClient struct {
 	KeyDir        string
 	ProviderName  string
 	CredentialEnv string
+	// ChownFunc optionally overrides os.Chown for deterministic unit tests.
+	ChownFunc func(path string, uid, gid int) error
 }
 
 // NewDroppedRouterKeyClient creates a privilege-dropping router-key CLI client.
@@ -426,7 +594,9 @@ func NewDroppedRouterKeyClient(dropper PrivilegeDropper, routerURL, keyDir strin
 	}, nil
 }
 
-// EnsureRouterKey runs the router-key command under non-root cred (failing closed on UID/GID 0).
+// EnsureRouterKey runs the router-key command under non-root cred (failing closed on UID/GID 0),
+// captures any minted key from stdout, and persists it atomically as 0600 root:root in the
+// privileged parent without ever passing KeyDir as an output path to the UID-1000 subprocess.
 func (c *DroppedRouterKeyClient) EnsureRouterKey(ctx context.Context, sandboxID, ownerPrincipal string, cred RuntimeCredential) (RouterKeyResult, error) {
 	if c == nil || c.Dropper == nil {
 		return RouterKeyResult{}, fmt.Errorf("%w: router key client not initialized", ErrInvalidConfig)
@@ -445,16 +615,18 @@ func (c *DroppedRouterKeyClient) EnsureRouterKey(ctx context.Context, sandboxID,
 	if bin == "" {
 		bin = "anvil-serving"
 	}
+	// Never pass a root-owned KeyDir path via --output-file to the UID-1000 child.
+	// Capture minted key JSON from stdout and persist atomically in the privileged parent.
 	args := []string{
 		"router", "keys", "create",
 		"--name", "bench-" + sandboxID,
 		"--owner", ownerPrincipal,
 		"--json",
 	}
+
 	var credFile string
 	if strings.TrimSpace(c.KeyDir) != "" {
 		credFile = filepath.Join(filepath.Clean(c.KeyDir), sandboxID+".router.key")
-		args = append(args, "--output-file", credFile)
 	}
 
 	res, err := c.Dropper.RunAs(ctx, DroppedCommand{
@@ -482,16 +654,27 @@ func (c *DroppedRouterKeyClient) EnsureRouterKey(ctx context.Context, sandboxID,
 		out.CredentialEnv = DefaultRouterCredentialEnv
 	}
 
-	// Parse optional JSON digest output (never storing raw secret values).
+	var rawKey string
 	trimmed := bytes.TrimSpace(res.Stdout)
 	if len(trimmed) > 0 {
 		var parsed struct {
+			Key              string `json:"key"`
+			APIKey           string `json:"api_key"`
+			RouterKey        string `json:"router_key"`
+			Token            string `json:"token"`
+			Secret           string `json:"secret"`
 			CredentialFile   string `json:"credential_file"`
 			CredentialDigest string `json:"credential_digest"`
 			SHA256           string `json:"sha256"`
 		}
 		if json.Unmarshal(trimmed, &parsed) == nil {
-			if strings.TrimSpace(parsed.CredentialFile) != "" {
+			for _, candidate := range []string{parsed.Key, parsed.APIKey, parsed.RouterKey, parsed.Token, parsed.Secret} {
+				if trimmedKey := strings.TrimSpace(candidate); trimmedKey != "" {
+					rawKey = trimmedKey
+					break
+				}
+			}
+			if credFile == "" && strings.TrimSpace(parsed.CredentialFile) != "" {
 				out.CredentialFile = strings.TrimSpace(parsed.CredentialFile)
 			}
 			digest := strings.TrimSpace(parsed.CredentialDigest)
@@ -503,7 +686,114 @@ func (c *DroppedRouterKeyClient) EnsureRouterKey(ctx context.Context, sandboxID,
 			}
 		}
 	}
+
+	if rawKey != "" {
+		if strings.ContainsAny(rawKey, "\x00\r\n") {
+			return RouterKeyResult{}, fmt.Errorf("ensure router key for %q: minted key contains control characters", sandboxID)
+		}
+		sum := sha256.Sum256([]byte(rawKey))
+		computedDigest := hex.EncodeToString(sum[:])
+		if out.CredentialDigest == "" {
+			out.CredentialDigest = computedDigest
+		}
+		if credFile != "" {
+			if err := c.writeKeyAtomically(credFile, rawKey); err != nil {
+				return RouterKeyResult{}, fmt.Errorf("persist router key for %q: %w", sandboxID, err)
+			}
+			out.CredentialFile = credFile
+		}
+	}
 	return out, nil
+}
+
+func (c *DroppedRouterKeyClient) writeKeyAtomically(targetPath, rawKey string) error {
+	absPath, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("resolve key path: %w", err)
+	}
+	dir := filepath.Dir(absPath)
+	if err := verifyNoSymlinkAncestors(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create key directory %q: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod key directory %q: %w", dir, err)
+	}
+	if err := verifyNoSymlinkFilePath(absPath); err != nil {
+		return err
+	}
+
+	chownFn := c.ChownFunc
+	shouldChown := os.Geteuid() == 0 || chownFn != nil
+	if chownFn == nil {
+		chownFn = os.Chown
+	}
+	if shouldChown {
+		if err := chownFn(dir, 0, 0); err != nil {
+			return fmt.Errorf("chown key directory %q to 0:0: %w", dir, err)
+		}
+	}
+
+	tmp, err := os.CreateTemp(dir, ".router.key.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp key file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	payload := []byte(rawKey + "\n")
+	defer func() {
+		for i := range payload {
+			payload[i] = 0
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp key file 0600: %w", err)
+	}
+	if shouldChown {
+		if err := chownFn(tmpPath, 0, 0); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chown temp key file to 0:0: %w", err)
+		}
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp key file: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("re-chmod temp key file 0600: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp key file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp key file: %w", err)
+	}
+
+	if err := verifyNoSymlinkFilePath(absPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, absPath); err != nil {
+		return fmt.Errorf("rename key file into place: %w", err)
+	}
+	cleanup = false
+
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // MemoryEnrollment holds non-secret L7 provider metadata for personal Hindsight memory.
@@ -529,11 +819,24 @@ type ForwardUnitManager interface {
 	StopForwardUnit(ctx context.Context, sandboxID string, cred RuntimeCredential) error
 }
 
-// DroppedForwardUnitManager executes `systemctl --user` via PrivilegeDropper with UID/GID 1000.
+// DroppedForwardUnitManager writes per-instance forward env files (0600 owned by UID 1000,
+// matching anvil-bench-forward@.service EnvironmentFile=%E/anvil-bench/forward-%i.env)
+// and executes `systemctl --user` via PrivilegeDropper with UID/GID 1000.
 type DroppedForwardUnitManager struct {
 	Dropper    PrivilegeDropper
 	Binary     string
 	UnitPrefix string
+	// ConfigDir optionally overrides the exact directory holding forward-<sandbox_id>.env
+	// (defaults to $XDG_CONFIG_HOME/anvil-bench or <uid-home>/.config/anvil-bench).
+	ConfigDir string
+	// XDGConfigHome optionally specifies %E ($XDG_CONFIG_HOME) for the UID-1000 user manager.
+	XDGConfigHome string
+	// GuestPort overrides ANVIL_BENCH_GUEST_PORT (defaults to DefaultGuestPort = 18471).
+	GuestPort int
+	// LookupUserByUID optionally overrides os/user.LookupId for deterministic unit tests.
+	LookupUserByUID func(uid uint32) (*user.User, error)
+	// ChownFunc optionally overrides os.Chown for deterministic unit tests.
+	ChownFunc func(path string, uid, gid int) error
 }
 
 // NewDroppedForwardUnitManager creates a privilege-dropping systemctl --user unit manager.
@@ -548,6 +851,7 @@ func NewDroppedForwardUnitManager(dropper PrivilegeDropper, cred RuntimeCredenti
 		Dropper:    dropper,
 		Binary:     "systemctl",
 		UnitPrefix: "anvil-bench-forward@",
+		GuestPort:  DefaultGuestPort,
 	}, nil
 }
 
@@ -559,7 +863,175 @@ func (m *DroppedForwardUnitManager) unitName(sandboxID string) string {
 	return prefix + sandboxID + ".service"
 }
 
-// EnsureForwardUnit starts the per-sandbox forward unit via `systemctl --user` as UID/GID 1000.
+func (m *DroppedForwardUnitManager) resolveEnvDir(cred RuntimeCredential) (string, error) {
+	if dir := strings.TrimSpace(m.ConfigDir); dir != "" {
+		clean := filepath.Clean(dir)
+		if !filepath.IsAbs(clean) || strings.ContainsAny(clean, "\x00\r\n") {
+			return "", fmt.Errorf("%w: invalid forward ConfigDir %q", ErrInvalidConfig, dir)
+		}
+		return clean, nil
+	}
+	if xdg := strings.TrimSpace(m.XDGConfigHome); xdg != "" {
+		clean := filepath.Clean(xdg)
+		if !filepath.IsAbs(clean) || clean == "/root" || strings.HasPrefix(clean, "/root/") || strings.ContainsAny(clean, "\x00\r\n") {
+			return "", fmt.Errorf("%w: invalid forward XDGConfigHome %q", ErrInvalidConfig, xdg)
+		}
+		return filepath.Join(clean, "anvil-bench"), nil
+	}
+	lookup := m.LookupUserByUID
+	if lookup == nil {
+		lookup = func(uid uint32) (*user.User, error) {
+			return user.LookupId(strconv.FormatUint(uint64(uid), 10))
+		}
+	}
+	u, err := lookup(cred.UID)
+	if err != nil || u == nil {
+		return "", fmt.Errorf("resolve home directory for runtime uid %d: %w", cred.UID, err)
+	}
+	home := filepath.Clean(strings.TrimSpace(u.HomeDir))
+	if home == "" || !filepath.IsAbs(home) || home == "/root" || strings.HasPrefix(home, "/root/") || strings.ContainsAny(home, "\x00\r\n") {
+		return "", fmt.Errorf("%w: unsafe runtime home directory %q for uid %d", ErrInvalidConfig, u.HomeDir, cred.UID)
+	}
+	return filepath.Join(home, ".config", "anvil-bench"), nil
+}
+
+// ForwardEnvPath returns the canonical per-instance EnvironmentFile path for sandboxID.
+func (m *DroppedForwardUnitManager) ForwardEnvPath(sandboxID string, cred RuntimeCredential) (string, error) {
+	if err := sandbox.ValidateSandboxID(sandboxID); err != nil {
+		return "", err
+	}
+	dir, err := m.resolveEnvDir(cred)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "forward-"+sandboxID+".env"), nil
+}
+
+func (m *DroppedForwardUnitManager) writeForwardEnvFile(sandboxID, workspaceName string, port int, cred RuntimeCredential) (string, error) {
+	if strings.TrimSpace(workspaceName) == "" || len(workspaceName) > sandbox.MaxWorkspaceNameLen || strings.ContainsAny(workspaceName, "\x00\r\n \t'\"\\$`") {
+		return "", fmt.Errorf("%w: invalid workspace name %q", ErrInvalidConfig, workspaceName)
+	}
+	envPath, err := m.ForwardEnvPath(sandboxID, cred)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(envPath)
+	if err := verifyNoSymlinkAncestors(dir); err != nil {
+		return "", err
+	}
+
+	chownFn := m.ChownFunc
+	shouldChown := os.Geteuid() == 0 || chownFn != nil
+	if chownFn == nil {
+		chownFn = os.Chown
+	}
+
+	// Track whether parent .config dir existed so newly created dirs get owned by UID 1000.
+	parentConfigDir := filepath.Dir(dir)
+	_, parentExistedErr := os.Lstat(parentConfigDir)
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create forward env directory %q: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", fmt.Errorf("chmod forward env directory %q: %w", dir, err)
+	}
+	if shouldChown {
+		if errors.Is(parentExistedErr, os.ErrNotExist) {
+			_ = chownFn(parentConfigDir, int(cred.UID), int(cred.GID))
+		}
+		if err := chownFn(dir, int(cred.UID), int(cred.GID)); err != nil {
+			return "", fmt.Errorf("chown forward env directory %q to %d:%d: %w", dir, cred.UID, cred.GID, err)
+		}
+	}
+	if err := verifyNoSymlinkFilePath(envPath); err != nil {
+		return "", err
+	}
+
+	guestPort := m.GuestPort
+	if guestPort <= 0 {
+		guestPort = DefaultGuestPort
+	}
+	content := fmt.Sprintf(
+		"ANVIL_BENCH_WORKSPACE=%s\nANVIL_BENCH_PORT=%d\nANVIL_BENCH_GUEST_PORT=%d\n",
+		workspaceName, port, guestPort,
+	)
+
+	tmp, err := os.CreateTemp(dir, ".forward.env.tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp forward env file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp forward env file: %w", err)
+	}
+	if shouldChown {
+		if err := chownFn(tmpPath, int(cred.UID), int(cred.GID)); err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("chown temp forward env file to %d:%d: %w", cred.UID, cred.GID, err)
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp forward env file 0600: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync temp forward env file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp forward env file: %w", err)
+	}
+	if err := verifyNoSymlinkFilePath(envPath); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, envPath); err != nil {
+		return "", fmt.Errorf("rename forward env file into place: %w", err)
+	}
+	cleanup = false
+
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return envPath, nil
+}
+
+func (m *DroppedForwardUnitManager) removeForwardEnvFile(sandboxID string, cred RuntimeCredential) error {
+	envPath, err := m.ForwardEnvPath(sandboxID, cred)
+	if err != nil {
+		return err
+	}
+	if err := verifyNoSymlinkFilePath(envPath); err != nil {
+		return err
+	}
+	if err := os.Remove(envPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove forward env file %q: %w", envPath, err)
+	}
+	return nil
+}
+
+func (m *DroppedForwardUnitManager) systemctlEnv(cred RuntimeCredential) []string {
+	env := []string{
+		fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", cred.UID),
+		fmt.Sprintf("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus", cred.UID),
+	}
+	if xdg := strings.TrimSpace(m.XDGConfigHome); xdg != "" {
+		env = append(env, "XDG_CONFIG_HOME="+filepath.Clean(xdg))
+	}
+	return env
+}
+
+// EnsureForwardUnit writes the per-instance forward-<sandbox_id>.env file (0600 owned by
+// UID 1000), reloads the user systemd daemon, and enables/starts the forward unit as UID/GID 1000.
 func (m *DroppedForwardUnitManager) EnsureForwardUnit(ctx context.Context, sandboxID, workspaceName string, port int, cred RuntimeCredential) error {
 	if m == nil || m.Dropper == nil {
 		return fmt.Errorf("%w: forward unit manager not initialized", ErrInvalidConfig)
@@ -573,20 +1045,40 @@ func (m *DroppedForwardUnitManager) EnsureForwardUnit(ctx context.Context, sandb
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("%w: invalid forward port %d", ErrInvalidConfig, port)
 	}
+
+	if _, err := m.writeForwardEnvFile(sandboxID, workspaceName, port, cred); err != nil {
+		return fmt.Errorf("write forward env file for %q: %w", sandboxID, err)
+	}
+
 	bin := strings.TrimSpace(m.Binary)
 	if bin == "" {
 		bin = "systemctl"
 	}
 	unit := m.unitName(sandboxID)
-	env := []string{
-		fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", cred.UID),
+	baseEnv := m.systemctlEnv(cred)
+
+	if _, err := m.Dropper.RunAs(ctx, DroppedCommand{
+		Name: bin,
+		Args: []string{"--user", "daemon-reload"},
+		Env:  baseEnv,
+		Cred: cred,
+	}); err != nil {
+		return fmt.Errorf("reload user systemd before starting %q: %w", unit, err)
+	}
+
+	guestPort := m.GuestPort
+	if guestPort <= 0 {
+		guestPort = DefaultGuestPort
+	}
+	startEnv := append(append([]string(nil), baseEnv...),
 		fmt.Sprintf("ANVIL_BENCH_WORKSPACE=%s", workspaceName),
 		fmt.Sprintf("ANVIL_BENCH_PORT=%d", port),
-	}
+		fmt.Sprintf("ANVIL_BENCH_GUEST_PORT=%d", guestPort),
+	)
 	if _, err := m.Dropper.RunAs(ctx, DroppedCommand{
 		Name: bin,
 		Args: []string{"--user", "enable", "--now", unit},
-		Env:  env,
+		Env:  startEnv,
 		Cred: cred,
 	}); err != nil {
 		return fmt.Errorf("start forward unit %q: %w", unit, err)
@@ -594,7 +1086,8 @@ func (m *DroppedForwardUnitManager) EnsureForwardUnit(ctx context.Context, sandb
 	return nil
 }
 
-// StopForwardUnit disables and stops the per-sandbox forward unit via `systemctl --user` as UID/GID 1000.
+// StopForwardUnit disables and stops the per-sandbox forward unit via `systemctl --user`
+// as UID/GID 1000 and removes its per-instance forward-<sandbox_id>.env file.
 func (m *DroppedForwardUnitManager) StopForwardUnit(ctx context.Context, sandboxID string, cred RuntimeCredential) error {
 	if m == nil || m.Dropper == nil {
 		return fmt.Errorf("%w: forward unit manager not initialized", ErrInvalidConfig)
@@ -610,9 +1103,7 @@ func (m *DroppedForwardUnitManager) StopForwardUnit(ctx context.Context, sandbox
 		bin = "systemctl"
 	}
 	unit := m.unitName(sandboxID)
-	env := []string{
-		fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", cred.UID),
-	}
+	env := m.systemctlEnv(cred)
 	if _, err := m.Dropper.RunAs(ctx, DroppedCommand{
 		Name: bin,
 		Args: []string{"--user", "disable", "--now", unit},
@@ -620,6 +1111,9 @@ func (m *DroppedForwardUnitManager) StopForwardUnit(ctx context.Context, sandbox
 		Cred: cred,
 	}); err != nil {
 		return fmt.Errorf("stop forward unit %q: %w", unit, err)
+	}
+	if err := m.removeForwardEnvFile(sandboxID, cred); err != nil {
+		return err
 	}
 	return nil
 }
@@ -682,11 +1176,16 @@ type RouteWriter interface {
 	WriteRoutes(ctx context.Context, routes []proxy.Route) error
 }
 
-// AtomicRouteFileWriter reads and atomically writes routes.json with symlink protection
-// and strict proxy.NewRouteTable validation prior to atomic rename.
+// AtomicRouteFileWriter reads and atomically writes routes.json with symlink protection,
+// 0640 root:bench-proxy ownership/permissions, and strict proxy.NewRouteTable validation
+// prior to atomic rename.
 type AtomicRouteFileWriter struct {
-	Path string
-	Mode os.FileMode
+	Path              string
+	Mode              os.FileMode
+	Group             string
+	RequireGroupChown bool
+	ChownFunc         func(path string, uid, gid int) error
+	GroupLookupFunc   func(name string) (int, error)
 }
 
 // ReadRoutes loads routes.json if present; returns an empty slice when the file does not yet exist.
@@ -788,6 +1287,28 @@ func (w *AtomicRouteFileWriter) WriteRoutes(_ context.Context, routes []proxy.Ro
 		mode = 0o640
 	}
 
+	chownFn := w.ChownFunc
+	shouldChown := w.RequireGroupChown || os.Geteuid() == 0 || chownFn != nil
+	if chownFn == nil {
+		chownFn = os.Chown
+	}
+	groupLookupFn := w.GroupLookupFunc
+	if groupLookupFn == nil {
+		groupLookupFn = lookupUnixGroupID
+	}
+	targetGID := -1
+	if shouldChown {
+		groupName := strings.TrimSpace(w.Group)
+		if groupName == "" {
+			groupName = DefaultRoutesFileGroup
+		}
+		gid, gErr := groupLookupFn(groupName)
+		if gErr != nil {
+			return fmt.Errorf("lookup routes group %q: %w", groupName, gErr)
+		}
+		targetGID = gid
+	}
+
 	tmp, err := os.CreateTemp(dir, ".routes.json.tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp routes file: %w", err)
@@ -803,6 +1324,12 @@ func (w *AtomicRouteFileWriter) WriteRoutes(_ context.Context, routes []proxy.Ro
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp routes file: %w", err)
+	}
+	if targetGID >= 0 {
+		if err := chownFn(tmpPath, 0, targetGID); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chown temp routes file 0:%d: %w", targetGID, err)
+		}
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
@@ -898,9 +1425,11 @@ type Config struct {
 	PortMin int
 	PortMax int
 
-	// CPUs and MemoryBytes configure guest sandbox resource ceilings (capped at 2 CPU / 4 GiB).
-	CPUs        int
-	MemoryBytes int64
+	// CPUs, MemoryBytes, and TmpSizeBytes configure guest sandbox resource ceilings
+	// (capped at 2 CPU / 4 GiB RAM, bounded /tmp tmpfs default 256 MiB).
+	CPUs         int
+	MemoryBytes  int64
+	TmpSizeBytes int64
 
 	// PublicOrigin is embedded in identity layer specs (default https://bench.example.test).
 	PublicOrigin string
@@ -912,9 +1441,31 @@ type Config struct {
 	BaseImageDigest string
 	PolicyPath      string
 
-	// RouterURL and MemoryURL configure host-local L7 provider endpoints.
-	RouterURL string
-	MemoryURL string
+	// RouterURL, MemoryURL, and DefaultModel configure host-local L7 provider endpoints
+	// and non-secret guest runtime env defaults.
+	RouterURL    string
+	MemoryURL    string
+	DefaultModel string
+
+	// EgressSocketPath overrides the host egress UDS bind source
+	// (default /run/anvil-bench/egress/egress.sock -> /.openshell/egress.sock).
+	EgressSocketPath string
+
+	// SandboxRunDirParent overrides the host parent directory holding per-sandbox UDS
+	// run directories (default /run/anvil-bench/sandboxes, mode 0711 root:root;
+	// child <sandbox_id> mode 02770 1000:bench-api -> /.openshell/run).
+	SandboxRunDirParent string
+
+	// SandboxRunDirGroup overrides the setgid group on per-sandbox UDS dirs (default "bench-api").
+	SandboxRunDirGroup string
+
+	// EnsureSandboxRunDir optionally overrides per-sandbox UDS directory creation for tests.
+	// When non-nil it returns the host path mounted at /.openshell/run.
+	EnsureSandboxRunDir func(sandboxID string, cred RuntimeCredential) (string, error)
+
+	// ChownFunc and GroupLookupFunc optionally override OS chown/group lookups in tests.
+	ChownFunc       func(path string, uid, gid int) error
+	GroupLookupFunc func(name string) (int, error)
 
 	// AutoEnrollMemory enables deferred personal Hindsight memory enrollment.
 	AutoEnrollMemory bool
@@ -929,8 +1480,13 @@ type Config struct {
 	// OperatorPort is the Track A loopback port recorded in SQLite (default 8799).
 	OperatorPort int
 
-	// OperatorSandboxID is the sandbox_id assigned to Track A operator benches (default "operator").
+	// OperatorSandboxID is the fallback sandbox_id assigned to Track A operator benches (default "operator").
 	OperatorSandboxID string
+
+	// OperatorSandboxConfigPath optionally points to the Track A operator sandbox.json
+	// (e.g. /etc/anvil-bench/operator/sandbox.json). When configured and present, Track A
+	// promotions and routes synchronize their sandbox_id with sandbox.json fail-closed.
+	OperatorSandboxConfigPath string
 
 	// RevocationTTLSeconds is sent to control.sock on grant revocation (default 300).
 	RevocationTTLSeconds int64
@@ -953,6 +1509,7 @@ func ConfigFromManifest(m *config.Manifest) Config {
 		DataRoot:           m.Storage.DataRoot,
 		VolumeSizeBytes:    m.Storage.VolumeSizeBytes,
 		VolumeInodeLimit:   m.Storage.VolumeInodeLimit,
+		TmpSizeBytes:       m.Storage.TmpSizeBytes,
 		MinHostFreeBytes:   m.Storage.MinHostFreeBytes,
 		MaxSandboxes:       m.Storage.MaxSandboxes,
 		PortMin:            m.Runtime.PortMin,
@@ -960,6 +1517,7 @@ func ConfigFromManifest(m *config.Manifest) Config {
 		CPUs:               m.Runtime.CPUs,
 		MemoryBytes:        m.Runtime.MemoryBytes,
 		RouterURL:          m.AIEngines.RouterURL,
+		DefaultModel:       m.AIEngines.DefaultModel,
 		AutoEnrollMemory:   m.AIEngines.AutoEnrollMemory,
 	}
 }
@@ -994,6 +1552,221 @@ type EnsureOutcome struct {
 	AdminOnly   bool   `json:"admin_only,omitempty"`
 }
 
+// ProgressEvent represents a single structured 6-step SSE progress event
+// emitted during bench provisioning or upgrade.
+type ProgressEvent struct {
+	ID         string    `json:"id"`
+	Principal  string    `json:"principal,omitempty"`
+	Event      string    `json:"event"`
+	SandboxID  string    `json:"sandbox_id"`
+	Stage      string    `json:"stage"`
+	Step       int       `json:"step"`
+	TotalSteps int       `json:"total_steps"`
+	Message    string    `json:"message"`
+	At         time.Time `json:"at"`
+}
+
+type progressSubscriber struct {
+	id        uint64
+	principal string
+	ch        chan ProgressEvent
+}
+
+// ProgressBroker broadcasts per-principal 6-step SSE provisioning progress events
+// with bounded history replay for Last-Event-ID reconnects.
+type ProgressBroker struct {
+	mu      sync.Mutex
+	closed  bool
+	nextSeq uint64
+	nextSub uint64
+	history map[string][]ProgressEvent
+	subs    map[uint64]*progressSubscriber
+}
+
+func newProgressBroker() *ProgressBroker {
+	return &ProgressBroker{
+		history: make(map[string][]ProgressEvent),
+		subs:    make(map[uint64]*progressSubscriber),
+	}
+}
+
+func (b *ProgressBroker) Publish(ev ProgressEvent) ProgressEvent {
+	if b == nil {
+		return ev
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ev
+	}
+	b.nextSeq++
+	ev.ID = fmt.Sprintf("evt-%d", b.nextSeq)
+	if ev.TotalSteps <= 0 {
+		ev.TotalSteps = ProvisionTotalSteps
+	}
+	if ev.Event == "" {
+		ev.Event = ProvisionEventProgress
+	}
+
+	hist := append(b.history[ev.Principal], ev)
+	if len(hist) > progressHistoryLimit {
+		hist = hist[len(hist)-progressHistoryLimit:]
+	}
+	b.history[ev.Principal] = hist
+
+	for _, sub := range b.subs {
+		if sub.principal != "" && sub.principal != ev.Principal {
+			continue
+		}
+		select {
+		case sub.ch <- ev:
+		default:
+			// Drop oldest unread event to avoid stalling provisioning on slow readers.
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- ev:
+			default:
+			}
+		}
+	}
+	b.mu.Unlock()
+	return ev
+}
+
+func (b *ProgressBroker) Latest(principalID string) (ProgressEvent, bool) {
+	if b == nil {
+		return ProgressEvent{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	hist := b.history[principalID]
+	if len(hist) == 0 {
+		return ProgressEvent{}, false
+	}
+	return hist[len(hist)-1], true
+}
+
+func (b *ProgressBroker) HistorySince(principalID, lastEventID string) []ProgressEvent {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.replayLocked(principalID, lastEventID)
+}
+
+func (b *ProgressBroker) replayLocked(principalID, lastEventID string) []ProgressEvent {
+	hist := b.history[principalID]
+	if len(hist) == 0 {
+		return nil
+	}
+	startIdx := 0
+	if trimmed := strings.TrimSpace(lastEventID); trimmed != "" {
+		lastSeq, ok := parseProgressEventSeq(trimmed)
+		if ok {
+			startIdx = len(hist)
+			for i, ev := range hist {
+				if seq, seqOK := parseProgressEventSeq(ev.ID); seqOK && seq > lastSeq {
+					startIdx = i
+					break
+				}
+			}
+		} else {
+			for i, ev := range hist {
+				if ev.ID == trimmed {
+					startIdx = i + 1
+					break
+				}
+			}
+		}
+	}
+	if startIdx >= len(hist) {
+		return nil
+	}
+	out := make([]ProgressEvent, len(hist)-startIdx)
+	copy(out, hist[startIdx:])
+	return out
+}
+
+func parseProgressEventSeq(id string) (uint64, bool) {
+	if !strings.HasPrefix(id, "evt-") {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimPrefix(id, "evt-"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func (b *ProgressBroker) Subscribe(ctx context.Context, principalID, lastEventID string) (<-chan ProgressEvent, func()) {
+	ch := make(chan ProgressEvent, 64)
+	if b == nil {
+		close(ch)
+		return ch, func() {}
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
+	replay := b.replayLocked(principalID, lastEventID)
+	for _, ev := range replay {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	b.nextSub++
+	subID := b.nextSub
+	b.subs[subID] = &progressSubscriber{
+		id:        subID,
+		principal: principalID,
+		ch:        ch,
+	}
+	b.mu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			if sub, ok := b.subs[subID]; ok {
+				delete(b.subs, subID)
+				close(sub.ch)
+			}
+			b.mu.Unlock()
+		})
+	}
+	if ctx != nil {
+		go func() {
+			<-ctx.Done()
+			unsub()
+		}()
+	}
+	return ch, unsub
+}
+
+func (b *ProgressBroker) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	for id, sub := range b.subs {
+		delete(b.subs, id)
+		close(sub.ch)
+	}
+	b.mu.Unlock()
+}
+
 // Provisioner coordinates authoritative Connect grant reconciliation, single-flight
 // provisioning, non-destructive revocation, and explicit upgrades.
 type Provisioner struct {
@@ -1022,6 +1795,8 @@ type Provisioner struct {
 	inFlightMu sync.Mutex
 	inFlight   map[string]bool // principalID -> true if Track B guest
 	closed     bool
+
+	progress *ProgressBroker
 
 	bgCtx     context.Context
 	bgCancel  context.CancelFunc
@@ -1103,6 +1878,12 @@ func New(cfg Config) (*Provisioner, error) {
 	if cfg.MemoryBytes > sandbox.MaxMemoryBytes {
 		cfg.MemoryBytes = sandbox.MaxMemoryBytes
 	}
+	if cfg.TmpSizeBytes <= 0 {
+		cfg.TmpSizeBytes = sandbox.DefaultTmpfsBytes
+	}
+	if cfg.TmpSizeBytes > cfg.MemoryBytes {
+		return nil, fmt.Errorf("%w: tmp_size_bytes %d exceeds memory_bytes %d", ErrInvalidConfig, cfg.TmpSizeBytes, cfg.MemoryBytes)
+	}
 	if strings.TrimSpace(cfg.PublicOrigin) == "" {
 		cfg.PublicOrigin = DefaultPublicOrigin
 	}
@@ -1114,6 +1895,18 @@ func New(cfg Config) (*Provisioner, error) {
 	}
 	if strings.TrimSpace(cfg.MemoryURL) == "" {
 		cfg.MemoryURL = DefaultMemoryURL
+	}
+	if strings.TrimSpace(cfg.DefaultModel) == "" {
+		cfg.DefaultModel = DefaultModel
+	}
+	if strings.TrimSpace(cfg.EgressSocketPath) == "" {
+		cfg.EgressSocketPath = sandbox.EgressSocketHostPath
+	}
+	if strings.TrimSpace(cfg.SandboxRunDirParent) == "" {
+		cfg.SandboxRunDirParent = sandbox.SandboxRunHostDirPrefix
+	}
+	if strings.TrimSpace(cfg.SandboxRunDirGroup) == "" {
+		cfg.SandboxRunDirGroup = DefaultSandboxRunDirGroup
 	}
 	if cfg.AdminHostPrincipal != "" && !db.IsValidPrincipalID(cfg.AdminHostPrincipal) {
 		return nil, fmt.Errorf("%w: invalid identity.admin_host_principal %q", ErrInvalidConfig, cfg.AdminHostPrincipal)
@@ -1163,6 +1956,7 @@ func New(cfg Config) (*Provisioner, error) {
 		reservedGuests:  make(map[string]struct{}),
 		reservedPorts:   make(map[int]string),
 		inFlight:        make(map[string]bool),
+		progress:        newProgressBroker(),
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
 	}, nil
@@ -1179,8 +1973,52 @@ func (p *Provisioner) Close() error {
 		p.bgCancel()
 		p.inFlightMu.Unlock()
 		p.bgWG.Wait()
+		p.progress.Close()
 	})
 	return nil
+}
+
+// SubscribeProgress subscribes to 6-step SSE progress events for principalID,
+// replaying buffered events strictly after lastEventID.
+func (p *Provisioner) SubscribeProgress(ctx context.Context, principalID, lastEventID string) (<-chan ProgressEvent, func()) {
+	if p == nil {
+		ch := make(chan ProgressEvent)
+		close(ch)
+		return ch, func() {}
+	}
+	return p.progress.Subscribe(ctx, principalID, lastEventID)
+}
+
+// LatestProgress returns the latest recorded provisioning progress event for principalID.
+func (p *Provisioner) LatestProgress(principalID string) (ProgressEvent, bool) {
+	if p == nil {
+		return ProgressEvent{}, false
+	}
+	return p.progress.Latest(principalID)
+}
+
+// ProgressSince returns buffered provisioning progress events for principalID after lastEventID.
+func (p *Provisioner) ProgressSince(principalID, lastEventID string) []ProgressEvent {
+	if p == nil {
+		return nil
+	}
+	return p.progress.HistorySince(principalID, lastEventID)
+}
+
+func (p *Provisioner) emitProgress(principalID, sandboxID, eventType, stage string, step int, message string) {
+	if p == nil || p.progress == nil {
+		return
+	}
+	p.progress.Publish(ProgressEvent{
+		Principal:  principalID,
+		Event:      eventType,
+		SandboxID:  sandboxID,
+		Stage:      stage,
+		Step:       step,
+		TotalSteps: ProvisionTotalSteps,
+		Message:    message,
+		At:         p.now().UTC(),
+	})
 }
 
 // WaitInFlight blocks until all currently queued asynchronous ensure jobs complete
@@ -1465,10 +2303,16 @@ func (p *Provisioner) EnsureNow(ctx context.Context, principalID string) (Ensure
 	if err != nil {
 		return EnsureOutcome{}, err
 	}
+	sandboxID := bench.SandboxID
+	if bench.Track == TrackOperator {
+		if resolvedID, rErr := p.resolveTrackASandboxID(); rErr == nil && resolvedID != "" {
+			sandboxID = resolvedID
+		}
+	}
 	created := len(report.Provisioned) > 0
 	return EnsureOutcome{
 		PrincipalID: principalID,
-		SandboxID:   bench.SandboxID,
+		SandboxID:   sandboxID,
 		Track:       bench.Track,
 		Port:        bench.Port,
 		Created:     created,
@@ -1648,6 +2492,13 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 		return err
 	}
 
+	// Synchronize Track A sandbox_id with sandbox.json when configured and present,
+	// falling back to Config.OperatorSandboxID ("operator") otherwise.
+	trackASandboxID, err := p.resolveTrackASandboxID()
+	if err != nil {
+		return err
+	}
+
 	if _, err := p.cfg.Store.EnsurePrincipal(ctx, grant.PrincipalID, grant.Username); err != nil {
 		return fmt.Errorf("ensure operator principal %q: %w", grant.PrincipalID, err)
 	}
@@ -1658,16 +2509,15 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 		return err
 	}
 
-	var sandboxID string
+	var benchRow db.Bench
 	var needRouteUpdate bool
 
 	if exists {
-		sandboxID = existing.SandboxID
 		// Transition: pinned operator promoted from member (guest) -> admin (Track A).
 		// Cut guest /chord sessions, stop guest forward unit + sandbox (preserving guest volume!),
 		// whenever a prior guest bench was not already cleanly revoked.
 		if existing.Track == TrackGuest && existing.Phase != PhaseRevoked {
-			if err := p.sendControlRevoke(ctx, grant.PrincipalID, existing.SandboxID, "operator switched to track A"); err != nil {
+			if err := p.sendControlRevoke(ctx, "", existing.SandboxID, "operator switched to track A"); err != nil {
 				return err
 			}
 			if err := p.cfg.ForwardUnits.StopForwardUnit(ctx, existing.SandboxID, p.cred); err != nil {
@@ -1678,14 +2528,38 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 			}
 		}
 
-		existing.Track = TrackOperator
-		existing.Port = p.cfg.OperatorPort
-		existing.Phase = PhaseRunning
-		existing.UpdatedAt = p.now()
-		if err := p.updateBench(ctx, existing); err != nil {
-			return err
+		// Verify trackASandboxID is not durably owned by another principal and mirror it in owners.json
+		// while preserving existing.SandboxID's guest volume ownership mapping.
+		p.stateMu.Lock()
+		owners, oErr := p.loadMergedOwnersLocked(ctx)
+		if oErr != nil {
+			p.stateMu.Unlock()
+			return oErr
 		}
-		needRouteUpdate = true
+		if owner, taken := owners[trackASandboxID]; taken && owner != grant.PrincipalID {
+			p.stateMu.Unlock()
+			return fmt.Errorf("%w: track A sandbox_id %q is durably owned by %s, not %s", ErrOwnershipConflict, trackASandboxID, owner, grant.PrincipalID)
+		}
+		owners[trackASandboxID] = grant.PrincipalID
+		if strings.TrimSpace(p.cfg.OwnersPath) != "" {
+			if err := db.WriteOwnersMirror(p.cfg.OwnersPath, owners); err != nil {
+				p.stateMu.Unlock()
+				return err
+			}
+		}
+		p.stateMu.Unlock()
+
+		benchRow = existing
+		benchRow.Track = TrackOperator
+		benchRow.Port = p.cfg.OperatorPort
+		if benchRow.Phase != PhaseRunning || existing.Track != TrackOperator || existing.Port != p.cfg.OperatorPort {
+			benchRow.Phase = PhaseProvisioning
+			benchRow.UpdatedAt = p.now()
+			if err := p.updateBench(ctx, benchRow); err != nil {
+				return err
+			}
+			needRouteUpdate = true
+		}
 	} else {
 		p.stateMu.Lock()
 		owners, err := p.loadMergedOwnersLocked(ctx)
@@ -1693,20 +2567,23 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 			p.stateMu.Unlock()
 			return err
 		}
-		sandboxID = allocateSandboxID(p.cfg.OperatorSandboxID, grant.PrincipalID, owners)
-		ws := sandbox.DeriveWorkspaceName(sandboxID)
-		bench := db.Bench{
-			SandboxID:      sandboxID,
+		if owner, taken := owners[trackASandboxID]; taken && owner != grant.PrincipalID {
+			p.stateMu.Unlock()
+			return fmt.Errorf("%w: track A sandbox_id %q is durably owned by %s, not %s", ErrOwnershipConflict, trackASandboxID, owner, grant.PrincipalID)
+		}
+		ws := sandbox.DeriveWorkspaceName(trackASandboxID)
+		benchRow = db.Bench{
+			SandboxID:      trackASandboxID,
 			OwnerPrincipal: grant.PrincipalID,
 			Track:          TrackOperator,
 			WorkspaceName:  ws,
 			Port:           p.cfg.OperatorPort,
-			Phase:          PhaseRunning,
+			Phase:          PhaseProvisioning,
 			UpdatedAt:      p.now(),
 		}
-		if err := p.cfg.Store.CreateBench(ctx, bench); err != nil {
+		if err := p.cfg.Store.CreateBench(ctx, benchRow); err != nil {
 			p.stateMu.Unlock()
-			return fmt.Errorf("create operator bench %q: %w", sandboxID, err)
+			return fmt.Errorf("create operator bench %q: %w", trackASandboxID, err)
 		}
 		if err := p.syncOwnersMirrorLocked(ctx); err != nil {
 			p.stateMu.Unlock()
@@ -1717,7 +2594,7 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 	}
 
 	desiredRoute := proxy.Route{
-		SandboxID:      sandboxID,
+		SandboxID:      trackASandboxID,
 		OwnerPrincipal: grant.PrincipalID,
 		OwnerUsername:  grant.Username,
 		Upstream:       p.cfg.OperatorUpstream,
@@ -1726,27 +2603,105 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 
 	changed, err := p.upsertRoute(ctx, desiredRoute)
 	if err != nil {
+		p.markBenchPhaseBestEffort(ctx, benchRow.SandboxID, PhaseError)
 		return err
 	}
-	if changed || needRouteUpdate {
-		if changed {
+	if changed || needRouteUpdate || benchRow.Phase != PhaseRunning {
+		if changed || benchRow.Phase != PhaseRunning {
 			if err := p.reloadProxy(ctx); err != nil {
+				p.markBenchPhaseBestEffort(ctx, benchRow.SandboxID, PhaseError)
 				return err
 			}
-			p.recordAudit(ctx, "provisioner", "track_a_pair", sandboxID, "ok", map[string]any{
-				"principal_id": grant.PrincipalID,
-				"admin_only":   true,
-				"upstream":     p.cfg.OperatorUpstream,
+		}
+		benchRow.Phase = PhaseRunning
+		benchRow.UpdatedAt = p.now()
+		if err := p.updateBench(ctx, benchRow); err != nil {
+			return err
+		}
+		if changed {
+			p.recordAudit(ctx, "provisioner", "track_a_pair", benchRow.SandboxID, "ok", map[string]any{
+				"principal_id":     grant.PrincipalID,
+				"admin_only":       true,
+				"route_sandbox_id": trackASandboxID,
+				"upstream":         p.cfg.OperatorUpstream,
 			})
 		}
 		if report != nil {
 			if !exists {
-				report.Provisioned = append(report.Provisioned, sandboxID)
+				report.Provisioned = append(report.Provisioned, trackASandboxID)
 			}
-			report.TrackARouted = append(report.TrackARouted, sandboxID)
+			report.TrackARouted = append(report.TrackARouted, trackASandboxID)
 		}
 	}
 	return nil
+}
+
+// resolveTrackASandboxID loads sandbox_id from OperatorSandboxConfigPath (sandbox.json)
+// when configured and present (verifying non-symlink, admin_only: true, and owner match
+// fail-closed), otherwise returning Config.OperatorSandboxID.
+func (p *Provisioner) resolveTrackASandboxID() (string, error) {
+	cfgPath := strings.TrimSpace(p.cfg.OperatorSandboxConfigPath)
+	if cfgPath == "" {
+		return p.cfg.OperatorSandboxID, nil
+	}
+	absPath, err := filepath.Abs(cfgPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve operator sandbox.json path: %w", err)
+	}
+	if err := verifyNoSymlinkFilePath(absPath); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return p.cfg.OperatorSandboxID, nil
+		}
+		return "", fmt.Errorf("open operator sandbox.json %q: %w", absPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat operator sandbox.json %q: %w", absPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: operator sandbox.json %q is not a regular file", ErrInvalidConfig, absPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 64*1024+1))
+	if err != nil {
+		return "", fmt.Errorf("read operator sandbox.json %q: %w", absPath, err)
+	}
+	if len(data) > 64*1024 {
+		return "", fmt.Errorf("%w: operator sandbox.json %q exceeds 64 KiB", ErrInvalidConfig, absPath)
+	}
+
+	var doc struct {
+		SandboxID      string `json:"sandbox_id"`
+		OwnerPrincipal string `json:"owner_principal"`
+		OwnerUsername  string `json:"owner_username"`
+		PublicOrigin   string `json:"public_origin"`
+		AdminOnly      bool   `json:"admin_only"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		return "", fmt.Errorf("%w: parse operator sandbox.json %q: %v", ErrInvalidConfig, absPath, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("%w: operator sandbox.json %q contains trailing JSON data", ErrInvalidConfig, absPath)
+	}
+	doc.SandboxID = strings.TrimSpace(doc.SandboxID)
+	if !reSafeSandboxID.MatchString(doc.SandboxID) {
+		return "", fmt.Errorf("%w: invalid sandbox_id %q in operator sandbox.json", ErrInvalidConfig, doc.SandboxID)
+	}
+	if !doc.AdminOnly {
+		return "", fmt.Errorf("%w: operator sandbox.json %q must set admin_only=true", ErrTrackADenied, absPath)
+	}
+	if p.cfg.AdminHostPrincipal != "" && doc.OwnerPrincipal != p.cfg.AdminHostPrincipal {
+		return "", fmt.Errorf("%w: operator sandbox.json owner_principal %q does not match configured admin_host_principal", ErrTrackADenied, doc.OwnerPrincipal)
+	}
+	return doc.SandboxID, nil
 }
 
 func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report *ReconcileReport) error {
@@ -1815,7 +2770,13 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 	}
 	defer p.releasePortReservation(port, grant.PrincipalID)
 
-	// 1. Ensure persistent 16 GiB volume and durable volume receipt.
+	// Step 1/6: Isolated sandbox identity & loopback port allocated.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageAllocatingSandbox, 1,
+		"Allocated isolated sandbox namespace and loopback port")
+
+	// Step 2/6: Ensure persistent 16 GiB volume and durable volume receipt.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageCreatingVolume, 2,
+		"Preparing persistent 16 GiB guest volume and ownership receipt")
 	volInfo, err := p.cfg.Volumes.EnsureVolume(ctx, VolumeSpec{
 		SandboxID:      sandboxID,
 		OwnerPrincipal: grant.PrincipalID,
@@ -1824,12 +2785,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		InodeLimit:     p.cfg.VolumeInodeLimit,
 	})
 	if err != nil {
-		p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, err)
 		return fmt.Errorf("ensure volume for %q: %w", sandboxID, err)
 	}
 	volName := strings.TrimSpace(volInfo.VolumeName)
 	if volName == "" {
-		volName = "vol-" + sandboxID
+		volName = "bench-" + sandboxID
 	}
 	if existingReceipt == nil {
 		rec := db.VolumeReceipt{
@@ -1859,24 +2820,30 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		}
 		if err := p.cfg.Store.RecordVolumeReceipt(ctx, rec); err != nil {
 			if !errors.Is(err, db.ErrConflict) {
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, err)
 				return fmt.Errorf("record volume receipt for %q: %w", sandboxID, err)
 			}
 			existingRec, getErr := p.cfg.Store.GetVolumeReceipt(ctx, sandboxID)
 			if getErr != nil {
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, getErr)
 				return fmt.Errorf("%w: volume receipt conflict for %q: %v", ErrOwnershipConflict, sandboxID, getErr)
 			}
 			if existingRec.OwnerPrincipal != grant.PrincipalID ||
 				existingRec.VolumeName != rec.VolumeName ||
 				existingRec.ImagePath != rec.ImagePath {
-				return fmt.Errorf(
+				conflictErr := fmt.Errorf(
 					"%w: volume receipt conflict for %q (existing owner=%s vol=%q img=%q)",
 					ErrOwnershipConflict, sandboxID, existingRec.OwnerPrincipal, existingRec.VolumeName, existingRec.ImagePath,
 				)
+				p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 2, ProvisionStageCreatingVolume, false, false, conflictErr)
+				return conflictErr
 			}
 		}
 	}
 
-	// 2. Build/resolve per-bench identity layer.
+	// Step 3/6: Build/resolve per-bench identity layer & prepare per-sandbox UDS run directory.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageMountingToolchains, 3,
+		"Preparing per-bench runtime image layer and isolated UDS mounts")
 	baseImg, baseDigest, policyPath := p.desiredImageConfig()
 	imageRef := baseImg
 	imageDigest := baseDigest
@@ -1890,7 +2857,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 			AdminOnly:      false,
 		})
 		if err != nil {
-			p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, err)
 			return fmt.Errorf("ensure identity layer for %q: %w", sandboxID, err)
 		}
 		if strings.TrimSpace(layerRes.ImageRef) != "" {
@@ -1901,13 +2868,23 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		}
 	}
 
-	// 3. Mint/ensure scoped router key under dropped UID/GID 1000.
+	runDirHostPath, err := p.ensureSandboxRunDir(sandboxID)
+	if err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 3, ProvisionStageMountingToolchains, false, false, err)
+		return fmt.Errorf("ensure sandbox run dir for %q: %w", sandboxID, err)
+	}
+	extraMounts := p.buildGuestExtraMounts(runDirHostPath)
+
+	// Step 4/6: Mint scoped router key under dropped UID/GID 1000 and attempt optional personal memory enrollment.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageAttachingCapabilities, 4,
+		"Minting scoped router key and attaching L7 inference/memory policy")
 	if err := ValidateRuntimeCredential(p.cred); err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, err)
 		return err
 	}
 	routerKey, err := p.cfg.RouterKeys.EnsureRouterKey(ctx, sandboxID, grant.PrincipalID, p.cred)
 	if err != nil {
-		p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, err)
 		return fmt.Errorf("ensure router key for %q: %w", sandboxID, err)
 	}
 	providers := []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
@@ -1916,9 +2893,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		providerDigests[providers[0].Name] = routerKey.CredentialDigest
 	}
 
-	// 4. Attempt optional personal Hindsight memory enrollment.
 	// Deferred enrollment NEVER blocks initial sandbox creation.
 	memoryAttached := exists && existing.MemoryAttached
+	memoryBankID := ""
+	if exists {
+		memoryBankID = existing.MemoryBankID
+	}
 	if p.cfg.AutoEnrollMemory && p.cfg.Memory != nil {
 		memEnroll, memErr := p.cfg.Memory.EnrollMemory(ctx, grant.PrincipalID, grant.Username, sandboxID)
 		if memErr != nil {
@@ -1942,13 +2922,18 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 				providerDigests[memSpec.Name] = memEnroll.CredentialDigest
 			}
 			memoryAttached = true
+			if strings.TrimSpace(memEnroll.BankID) != "" {
+				memoryBankID = strings.TrimSpace(memEnroll.BankID)
+			}
 			if report != nil {
 				report.MemoryAttached = append(report.MemoryAttached, sandboxID)
 			}
 		}
 	}
 
-	// 5. Ensure and start sandbox via pluggable SandboxBackend.
+	// Step 5/6: Ensure and start sandbox via pluggable SandboxBackend and start loopback forward unit.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageStartingSandbox, 5,
+		"Starting isolated container and loopback forward unit")
 	spec := sandbox.SandboxSpec{
 		SandboxID:  sandboxID,
 		Image:      imageRef,
@@ -1957,28 +2942,35 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 			VolumeName:  volName,
 			Destination: sandbox.DataMountDestination,
 		},
+		ExtraMounts: extraMounts,
 		Limits: sandbox.ResourceLimits{
 			CPUs:        p.cfg.CPUs,
 			MemoryBytes: p.cfg.MemoryBytes,
 			SwapBytes:   sandbox.MaxSwapBytes,
 			PidsLimit:   sandbox.DefaultPidsLimit,
 		},
-		Providers: providers,
+		TmpfsBytes: p.cfg.TmpSizeBytes,
+		Providers:  providers,
 		Labels: map[string]string{
 			"anvil.sandbox_id": sandboxID,
 			"anvil.track":      TrackGuest,
 			"anvil.managed":    "true",
 		},
+		Env: p.buildGuestEnv(),
 	}
+
+	sandboxStarted := false
+	forwardStarted := false
 
 	ensureRes, err := p.cfg.Sandbox.Ensure(ctx, spec)
 	if err != nil {
-		p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, false, false, err)
 		return fmt.Errorf("ensure sandbox %q: %w", sandboxID, err)
 	}
+	sandboxStarted = true
 	if ensureRes.Status.State != sandbox.StateRunning {
 		if err := p.cfg.Sandbox.Start(ctx, sandboxID); err != nil {
-			p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, err)
 			return fmt.Errorf("start sandbox %q: %w", sandboxID, err)
 		}
 	}
@@ -1986,18 +2978,36 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		imageDigest = ensureRes.Status.ImageDigest
 	}
 
-	// 6. Start loopback forward unit under dropped UID/GID 1000.
+	// Start loopback forward unit under dropped UID/GID 1000.
 	if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, sandboxID, workspaceName, port, p.cred); err != nil {
-		p.markBenchPhaseBestEffort(ctx, sandboxID, PhaseError)
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, err)
 		return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
 	}
+	forwardStarted = true
 
-	// 7. Record provider digest tracking (SHA-256 digests only, never raw secrets).
+	// Record provider digest tracking (SHA-256 digests only, never raw secrets).
 	if err := p.writeProviderDigestState(sandboxID, providerDigests); err != nil {
 		p.logger.Warn("failed to write provider digest state", "sandbox_id", sandboxID, "error", err)
 	}
 
-	// 8. Persist running bench state, update routes.json, and reload bench-proxy.
+	// Update routes.json and reload bench-proxy FIRST; commit PhaseRunning ONLY AFTER
+	// ControlClient.Reload succeeds so callers can never wedge in a 1s HTTP 202 loop.
+	route := proxy.Route{
+		SandboxID:      sandboxID,
+		OwnerPrincipal: grant.PrincipalID,
+		OwnerUsername:  grant.Username,
+		Upstream:       fmt.Sprintf("http://127.0.0.1:%d", port),
+		AdminOnly:      false,
+	}
+	if _, err := p.upsertRoute(ctx, route); err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
+		return err
+	}
+	if err := p.reloadProxy(ctx); err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
+		return err
+	}
+
 	updatedBench := db.Bench{
 		SandboxID:      sandboxID,
 		OwnerPrincipal: grant.PrincipalID,
@@ -2007,25 +3017,17 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		Phase:          PhaseRunning,
 		ImageDigest:    imageDigest,
 		MemoryAttached: memoryAttached,
+		MemoryBankID:   memoryBankID,
 		UpdatedAt:      p.now(),
 	}
 	if err := p.updateBench(ctx, updatedBench); err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, forwardStarted, err)
 		return err
 	}
 
-	route := proxy.Route{
-		SandboxID:      sandboxID,
-		OwnerPrincipal: grant.PrincipalID,
-		OwnerUsername:  grant.Username,
-		Upstream:       fmt.Sprintf("http://127.0.0.1:%d", port),
-		AdminOnly:      false,
-	}
-	if _, err := p.upsertRoute(ctx, route); err != nil {
-		return err
-	}
-	if err := p.reloadProxy(ctx); err != nil {
-		return err
-	}
+	// Step 6/6: Bench routed, reloaded, and persisted in PhaseRunning.
+	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageReady, 6,
+		"Bench routed and ready for active session")
 
 	action := "provision"
 	if !isNewBench {
@@ -2048,12 +3050,213 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 	return nil
 }
 
+// failGuestProvision tears down any started forward unit and sandbox container using a
+// detached bounded cleanup context (zero container leak on PhaseError), records PhaseError,
+// and publishes a structured SSE error event.
+func (p *Provisioner) failGuestProvision(
+	ctx context.Context,
+	sandboxID, principalID string,
+	step int,
+	stage string,
+	sandboxStarted, forwardStarted bool,
+	cause error,
+) {
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), cleanupStopTimeout)
+	defer cancel()
+
+	if forwardStarted && p.cfg.ForwardUnits != nil {
+		if err := p.cfg.ForwardUnits.StopForwardUnit(cleanupCtx, sandboxID, p.cred); err != nil {
+			p.logger.Warn("best-effort forward unit stop on PhaseError failed", "sandbox_id", sandboxID, "error", err)
+		}
+	}
+	if sandboxStarted && p.cfg.Sandbox != nil {
+		if err := p.cfg.Sandbox.Stop(cleanupCtx, sandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+			p.logger.Warn("best-effort sandbox stop on PhaseError failed", "sandbox_id", sandboxID, "error", err)
+		}
+	}
+	p.markBenchPhaseBestEffort(cleanupCtx, sandboxID, PhaseError)
+	msg := "Provisioning failed"
+	if cause != nil {
+		msg = fmt.Sprintf("Provisioning failed during %s: %v", stage, cause)
+	}
+	p.emitProgress(principalID, sandboxID, ProvisionEventError, stage, step, msg)
+}
+
+// EnsureSandboxRunDir creates /run/anvil-bench/sandboxes/<sandbox_id> with mode 02770
+// (setgid) owned by runtime UID 1000 : bench-api inside a 0711 root:root parent directory,
+// refusing any symlink along the path.
+func (p *Provisioner) EnsureSandboxRunDir(sandboxID string) (string, error) {
+	return p.ensureSandboxRunDir(sandboxID)
+}
+
+func (p *Provisioner) ensureSandboxRunDir(sandboxID string) (string, error) {
+	if err := sandbox.ValidateSandboxID(sandboxID); err != nil {
+		return "", err
+	}
+	if p.cfg.EnsureSandboxRunDir != nil {
+		return p.cfg.EnsureSandboxRunDir(sandboxID, p.cred)
+	}
+	parent := filepath.Clean(strings.TrimSpace(p.cfg.SandboxRunDirParent))
+	if parent == "" || !filepath.IsAbs(parent) || strings.ContainsAny(parent, "\x00\r\n") {
+		return "", fmt.Errorf("%w: invalid SandboxRunDirParent %q", ErrInvalidConfig, p.cfg.SandboxRunDirParent)
+	}
+	if err := verifyNoSymlinkAncestors(parent); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(parent, 0o711); err != nil {
+		return "", fmt.Errorf("create sandbox run parent dir %q: %w", parent, err)
+	}
+	if err := os.Chmod(parent, 0o711); err != nil {
+		return "", fmt.Errorf("chmod sandbox run parent dir %q 0711: %w", parent, err)
+	}
+
+	chownFn := p.cfg.ChownFunc
+	shouldChown := os.Geteuid() == 0 || chownFn != nil
+	if chownFn == nil {
+		chownFn = os.Chown
+	}
+	groupLookupFn := p.cfg.GroupLookupFunc
+	if groupLookupFn == nil {
+		groupLookupFn = lookupUnixGroupID
+	}
+
+	if shouldChown {
+		if err := chownFn(parent, 0, 0); err != nil {
+			return "", fmt.Errorf("chown sandbox run parent dir %q 0:0: %w", parent, err)
+		}
+	}
+
+	child := filepath.Join(parent, sandboxID)
+	if fi, err := os.Lstat(child); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: sandbox run dir %q is a symlink", ErrSymlinkPath, child)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("%w: sandbox run dir %q is not a directory", ErrInvalidConfig, child)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(child, 0o770); err != nil {
+			return "", fmt.Errorf("create sandbox run dir %q: %w", child, err)
+		}
+	} else {
+		return "", fmt.Errorf("lstat sandbox run dir %q: %w", child, err)
+	}
+
+	if shouldChown {
+		groupName := strings.TrimSpace(p.cfg.SandboxRunDirGroup)
+		if groupName == "" {
+			groupName = DefaultSandboxRunDirGroup
+		}
+		gid, gErr := groupLookupFn(groupName)
+		if gErr != nil {
+			return "", fmt.Errorf("lookup sandbox run dir group %q: %w", groupName, gErr)
+		}
+		// Chown BEFORE chmod 02770 so chown cannot strip the setgid bit.
+		if err := chownFn(child, int(p.cred.UID), gid); err != nil {
+			return "", fmt.Errorf("chown sandbox run dir %q %d:%d: %w", child, p.cred.UID, gid, err)
+		}
+	}
+
+	if err := os.Chmod(child, os.ModeSetgid|0o770); err != nil {
+		return "", fmt.Errorf("chmod sandbox run dir %q 02770: %w", child, err)
+	}
+	fi, err := os.Lstat(child)
+	if err != nil {
+		return "", fmt.Errorf("verify sandbox run dir %q: %w", child, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", fmt.Errorf("%w: sandbox run dir %q failed post-create check", ErrSymlinkPath, child)
+	}
+	return child, nil
+}
+
+func (p *Provisioner) buildGuestExtraMounts(runDirHostPath string) []sandbox.MountSpec {
+	egressSrc := strings.TrimSpace(p.cfg.EgressSocketPath)
+	if egressSrc == "" {
+		egressSrc = sandbox.EgressSocketHostPath
+	}
+	return []sandbox.MountSpec{
+		{
+			Type:        sandbox.MountTypeBind,
+			Source:      egressSrc,
+			Destination: sandbox.EgressSocketContainerPath,
+		},
+		{
+			Type:        sandbox.MountTypeBind,
+			Source:      runDirHostPath,
+			Destination: sandbox.SandboxRunContainerPath,
+		},
+	}
+}
+
+func (p *Provisioner) buildGuestEnv() map[string]string {
+	routerBase := strings.TrimRight(strings.TrimSpace(p.cfg.RouterURL), "/")
+	if routerBase == "" {
+		routerBase = DefaultRouterURL
+	}
+	if !strings.HasSuffix(routerBase, "/v1") {
+		routerBase += "/v1"
+	}
+
+	memBase := strings.TrimRight(strings.TrimSpace(p.cfg.MemoryURL), "/")
+	if memBase == "" {
+		memBase = DefaultMemoryURL
+	}
+	if !strings.HasSuffix(memBase, "/v1/memory/mcp") {
+		memBase += "/v1/memory/mcp"
+	}
+
+	model := strings.TrimSpace(p.cfg.DefaultModel)
+	if model == "" {
+		model = DefaultModel
+	}
+
+	return map[string]string{
+		"ANVIL_ROUTER_BASE_URL": routerBase,
+		"ANVIL_MEMORY_BASE_URL": memBase,
+		"ANVIL_DEFAULT_MODEL":   model,
+	}
+}
+
 func (p *Provisioner) reconcileRunningGuest(ctx context.Context, grant Grant, bench db.Bench, report *ReconcileReport) error {
 	// Never auto-upgrade running customer sandboxes during background 60s reconciliation!
 	_, desiredDigest, _ := p.desiredImageConfig()
 	if desiredDigest != "" && bench.ImageDigest != desiredDigest {
 		if report != nil {
 			report.SkippedUpgrades = append(report.SkippedUpgrades, bench.SandboxID)
+		}
+	}
+
+	// Inspect live runtime state and restart crashed running guests (WITHOUT auto-upgrading).
+	st, inspErr := p.cfg.Sandbox.Inspect(ctx, bench.SandboxID)
+	if inspErr != nil {
+		if errors.Is(inspErr, sandbox.ErrNotFound) {
+			p.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
+			return fmt.Errorf("running guest sandbox %q missing on inspect: %w", bench.SandboxID, inspErr)
+		}
+		return fmt.Errorf("inspect running guest sandbox %q: %w", bench.SandboxID, inspErr)
+	}
+	if st.State != sandbox.StateRunning {
+		if err := ValidateRuntimeCredential(p.cred); err != nil {
+			return err
+		}
+		if err := p.cfg.Sandbox.Start(ctx, bench.SandboxID); err != nil {
+			return fmt.Errorf("restart crashed guest sandbox %q: %w", bench.SandboxID, err)
+		}
+		if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port, p.cred); err != nil {
+			return fmt.Errorf("restart forward unit for crashed guest %q: %w", bench.SandboxID, err)
+		}
+		p.recordAudit(ctx, "provisioner", "restart", bench.SandboxID, "ok", map[string]any{
+			"principal_id": grant.PrincipalID,
+			"reason":       "crashed_guest_reconcile",
+			"prior_state":  string(st.State),
+		})
+		if report != nil {
+			report.Started = append(report.Started, bench.SandboxID)
 		}
 	}
 
@@ -2075,6 +3278,9 @@ func (p *Provisioner) reconcileRunningGuest(ctx context.Context, grant Grant, be
 				return fmt.Errorf("attach deferred memory provider to %q: %w", bench.SandboxID, err)
 			}
 			bench.MemoryAttached = true
+			if strings.TrimSpace(memEnroll.BankID) != "" {
+				bench.MemoryBankID = strings.TrimSpace(memEnroll.BankID)
+			}
 			bench.UpdatedAt = p.now()
 			if err := p.updateBench(ctx, bench); err != nil {
 				return err
@@ -2202,6 +3408,7 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 	}
 	providers := []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
 	memoryAttached := bench.MemoryAttached
+	memoryBankID := bench.MemoryBankID
 	if bench.MemoryAttached && p.cfg.AutoEnrollMemory && p.cfg.Memory != nil {
 		memEnroll, memErr := p.cfg.Memory.EnrollMemory(ctx, grant.PrincipalID, grant.Username, bench.SandboxID)
 		if memErr != nil {
@@ -2218,7 +3425,15 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 			})
 		} else {
 			providers = append(providers, p.buildMemoryProviderSpec(memEnroll))
+			if strings.TrimSpace(memEnroll.BankID) != "" {
+				memoryBankID = strings.TrimSpace(memEnroll.BankID)
+			}
 		}
+	}
+
+	runDirHostPath, err := p.ensureSandboxRunDir(bench.SandboxID)
+	if err != nil {
+		return fmt.Errorf("ensure sandbox run dir before upgrade %q: %w", bench.SandboxID, err)
 	}
 
 	upRes, err := p.cfg.Sandbox.Upgrade(ctx, sandbox.UpgradeSpec{
@@ -2229,18 +3444,21 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 			VolumeName:  rec.VolumeName,
 			Destination: sandbox.DataMountDestination,
 		},
+		ExtraMounts: p.buildGuestExtraMounts(runDirHostPath),
 		Limits: sandbox.ResourceLimits{
 			CPUs:        p.cfg.CPUs,
 			MemoryBytes: p.cfg.MemoryBytes,
 			SwapBytes:   sandbox.MaxSwapBytes,
 			PidsLimit:   sandbox.DefaultPidsLimit,
 		},
-		Providers: providers,
+		TmpfsBytes: p.cfg.TmpSizeBytes,
+		Providers:  providers,
 		Labels: map[string]string{
 			"anvil.sandbox_id": bench.SandboxID,
 			"anvil.track":      TrackGuest,
 			"anvil.managed":    "true",
 		},
+		Env: p.buildGuestEnv(),
 	})
 	if err != nil {
 		return fmt.Errorf("upgrade sandbox %q: %w", bench.SandboxID, err)
@@ -2258,6 +3476,7 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 	}
 	bench.ImageDigest = newDigest
 	bench.MemoryAttached = memoryAttached
+	bench.MemoryBankID = memoryBankID
 	bench.UpdatedAt = p.now()
 	if err := p.updateBench(ctx, bench); err != nil {
 		return err
@@ -2301,8 +3520,10 @@ func (p *Provisioner) revokePrincipal(ctx context.Context, principalID, reason s
 
 	var errs []error
 
-	// Step 1: control.sock revoke MUST run FIRST.
-	if err := p.sendControlRevoke(ctx, principalID, sandboxID, reason); err != nil {
+	// Step 1: Dual control.sock revokes MUST run FIRST:
+	//   (a) global principal revoke (sub=principalID, sandbox_id="") cuts caller sessions across all benches
+	//   (b) sandbox-wide revoke (sub="", sandbox_id=sandboxID) cuts all collaborator sessions targeting this bench
+	if err := p.sendDualControlRevoke(ctx, principalID, sandboxID, reason); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -2935,12 +4156,29 @@ func (p *Provisioner) sendControlRevoke(ctx context.Context, principalID, sandbo
 	}
 	resp, err := p.cfg.Control.Revoke(ctx, req)
 	if err != nil {
-		return fmt.Errorf("control.sock revoke %s: %w", principalID, err)
+		return fmt.Errorf("control.sock revoke (sub=%q sandbox_id=%q): %w", principalID, sandboxID, err)
 	}
 	if !resp.OK {
-		return fmt.Errorf("control.sock revoke %s rejected: %s (%s)", principalID, resp.Error, resp.Message)
+		return fmt.Errorf("control.sock revoke (sub=%q sandbox_id=%q) rejected: %s (%s)", principalID, sandboxID, resp.Error, resp.Message)
 	}
 	return nil
+}
+
+// sendDualControlRevoke emits BOTH a global principal revoke (sub=<principal>, sandbox_id="")
+// and a sandbox-wide revoke (sub="", sandbox_id=<sandbox_id>) over control.sock.
+func (p *Provisioner) sendDualControlRevoke(ctx context.Context, principalID, sandboxID, reason string) error {
+	var errs []error
+	if principalID != "" {
+		if err := p.sendControlRevoke(ctx, principalID, "", reason); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if sandboxID != "" {
+		if err := p.sendControlRevoke(ctx, "", sandboxID, reason); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (p *Provisioner) reloadProxy(ctx context.Context) error {
@@ -2975,6 +4213,15 @@ func (p *Provisioner) buildRouterProviderSpec(res RouterKeyResult) sandbox.Provi
 		CredentialEnv:    credEnv,
 		CredentialFile:   strings.TrimSpace(res.CredentialFile),
 		CredentialDigest: strings.TrimSpace(res.CredentialDigest),
+		Binaries:         []string{DefaultGuestNodeBinary},
+		AllowedPaths: []string{
+			"/v1/models",
+			"/v1/chat/completions",
+			"/v1/responses",
+		},
+		Headers: map[string]string{
+			"Authorization": "Bearer ${" + credEnv + "}",
+		},
 	}
 }
 
@@ -2999,6 +4246,14 @@ func (p *Provisioner) buildMemoryProviderSpec(res MemoryEnrollment) sandbox.Prov
 		CredentialEnv:    credEnv,
 		CredentialFile:   strings.TrimSpace(res.CredentialFile),
 		CredentialDigest: strings.TrimSpace(res.CredentialDigest),
+		Binaries:         []string{DefaultGuestNodeBinary},
+		AllowedPaths: []string{
+			"/v1/memory",
+			"/v1/memory/mcp",
+		},
+		Headers: map[string]string{
+			"Authorization": "Bearer ${" + credEnv + "}",
+		},
 	}
 }
 
@@ -3115,7 +4370,7 @@ func (p *Provisioner) writeProviderDigestState(sandboxID string, digests map[str
 func (p *Provisioner) listBenches(ctx context.Context) ([]db.Bench, error) {
 	rows, err := p.cfg.Store.DB().QueryContext(ctx, `
 		SELECT sandbox_id, owner_principal, track, workspace_name, port,
-		       phase, image_digest, memory_attached, updated_at
+		       phase, image_digest, memory_attached, memory_bank_id, updated_at
 		FROM benches
 		ORDER BY sandbox_id ASC
 	`)
@@ -3129,15 +4384,19 @@ func (p *Provisioner) listBenches(ctx context.Context) ([]db.Bench, error) {
 		var (
 			b              db.Bench
 			memoryAttached int
+			memoryBankID   sql.NullString
 			updatedAt      string
 		)
 		if err := rows.Scan(
 			&b.SandboxID, &b.OwnerPrincipal, &b.Track, &b.WorkspaceName, &b.Port,
-			&b.Phase, &b.ImageDigest, &memoryAttached, &updatedAt,
+			&b.Phase, &b.ImageDigest, &memoryAttached, &memoryBankID, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan bench: %w", err)
 		}
 		b.MemoryAttached = memoryAttached != 0
+		if memoryBankID.Valid {
+			b.MemoryBankID = memoryBankID.String
+		}
 		if parsed, err := time.Parse(time.RFC3339Nano, updatedAt); err == nil {
 			b.UpdatedAt = parsed.UTC()
 		}
@@ -3164,16 +4423,17 @@ func (p *Provisioner) getBenchByOwner(ctx context.Context, ownerPrincipal string
 	var (
 		b              db.Bench
 		memoryAttached int
+		memoryBankID   sql.NullString
 		updatedAt      string
 	)
 	err := p.cfg.Store.DB().QueryRowContext(ctx, `
 		SELECT sandbox_id, owner_principal, track, workspace_name, port,
-		       phase, image_digest, memory_attached, updated_at
+		       phase, image_digest, memory_attached, memory_bank_id, updated_at
 		FROM benches
 		WHERE owner_principal = ?
 	`, ownerPrincipal).Scan(
 		&b.SandboxID, &b.OwnerPrincipal, &b.Track, &b.WorkspaceName, &b.Port,
-		&b.Phase, &b.ImageDigest, &memoryAttached, &updatedAt,
+		&b.Phase, &b.ImageDigest, &memoryAttached, &memoryBankID, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return db.Bench{}, fmt.Errorf("%w: bench for %s", db.ErrNotFound, ownerPrincipal)
@@ -3182,6 +4442,9 @@ func (p *Provisioner) getBenchByOwner(ctx context.Context, ownerPrincipal string
 		return db.Bench{}, fmt.Errorf("get bench by owner %s: %w", ownerPrincipal, err)
 	}
 	b.MemoryAttached = memoryAttached != 0
+	if memoryBankID.Valid {
+		b.MemoryBankID = memoryBankID.String
+	}
 	if parsed, err := time.Parse(time.RFC3339Nano, updatedAt); err == nil {
 		b.UpdatedAt = parsed.UTC()
 	}
@@ -3197,10 +4460,14 @@ func (p *Provisioner) updateBench(ctx context.Context, b db.Bench) error {
 	if b.MemoryAttached {
 		memInt = 1
 	}
+	var memoryBankID any
+	if trimmed := strings.TrimSpace(b.MemoryBankID); trimmed != "" {
+		memoryBankID = trimmed
+	}
 	_, err := p.cfg.Store.DB().ExecContext(ctx, `
 		UPDATE benches
 		SET track = ?, workspace_name = ?, port = ?, phase = ?,
-		    image_digest = ?, memory_attached = ?, updated_at = ?
+		    image_digest = ?, memory_attached = ?, memory_bank_id = ?, updated_at = ?
 		WHERE sandbox_id = ?
 	`,
 		b.Track,
@@ -3209,6 +4476,7 @@ func (p *Provisioner) updateBench(ctx context.Context, b db.Bench) error {
 		b.Phase,
 		b.ImageDigest,
 		memInt,
+		memoryBankID,
 		updatedAt.UTC().Format(canonicalSQLiteTimeFmt),
 		b.SandboxID,
 	)
