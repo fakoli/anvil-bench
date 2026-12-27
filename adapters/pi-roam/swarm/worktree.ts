@@ -12,6 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -39,6 +40,7 @@ export type WorktreeErrorCode =
   | "SYMLINK_ESCAPE"
   | "PATH_OUTSIDE_BASE"
   | "NOT_A_GIT_REPO"
+  | "UNBORN_HEAD"
   | "WORKTREE_EXISTS"
   | "WORKTREE_NOT_FOUND"
   | "BRANCH_ALREADY_EXISTS"
@@ -82,7 +84,7 @@ export interface WorktreeInfo {
   path: string;
   branch: string | null;
   baseRef: string;
-  headSha: string;
+  headSha: string | null;
   managed: boolean;
 }
 
@@ -110,6 +112,7 @@ export interface RemoveWorktreeInput {
   worktreePath: string;
   mode?: WorkspaceMode;
   baseRef?: string;
+  branchName?: string;
   deleteBranch?: boolean;
   force?: boolean;
 }
@@ -125,6 +128,50 @@ export interface RemoveWorktreeResult {
 
 const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+const MAX_BOARD_ID_LEN = 128;
+
+/**
+ * Validates `boardId` (rejecting traversal/path-separator/control characters)
+ * and deterministically slugs long (`> 64`) or colon-containing identifiers
+ * into a safe single path segment & git ref component (`<= 64` chars).
+ */
+export function slugifyBoardId(boardId: string): string {
+  if (
+    typeof boardId !== "string" ||
+    boardId.trim().length === 0 ||
+    boardId.trim() !== boardId ||
+    boardId.length > MAX_BOARD_ID_LEN ||
+    boardId.includes("\0") ||
+    boardId === "." ||
+    boardId === ".." ||
+    boardId.includes("..") ||
+    boardId.includes("/") ||
+    boardId.includes("\\")
+  ) {
+    throw new WorktreeError(
+      "INVALID_IDENTIFIER",
+      `boardId "${String(boardId)}" must be a non-empty safe identifier without path traversal`,
+    );
+  }
+
+  if (
+    SAFE_SEGMENT_PATTERN.test(boardId) &&
+    !boardId.endsWith(".") &&
+    !boardId.endsWith(".lock")
+  ) {
+    return boardId;
+  }
+
+  const digest = createHash("sha256").update(boardId).digest("hex").slice(0, 16);
+  const prefix = boardId
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.+/g, "-")
+    .replace(/^[^a-z0-9]+|-+$/g, "")
+    .slice(0, 44)
+    .replace(/[-._]+$/g, "");
+  return prefix.length > 0 ? `${prefix}-${digest}` : `board-${digest}`;
+}
 
 function assertWorkspaceMode(mode: unknown): asserts mode is WorkspaceMode {
   if (
@@ -340,6 +387,7 @@ export class WorktreeManager {
   readonly #repoRoot: string;
   readonly #worktreesDir: string;
   readonly #defaultBaseRef: string;
+  readonly #managedBranches = new Map<string, string>();
 
   constructor(options: WorktreeManagerOptions) {
     if (
@@ -516,6 +564,76 @@ export class WorktreeManager {
     return runGitOrThrow(dir, ["rev-parse", "--verify", "HEAD"], "rev-parse HEAD").trim();
   }
 
+  #tryHeadSha(dir: string): string | null {
+    const res = runGit(dir, ["rev-parse", "--verify", "HEAD"]);
+    if (!res.ok) {
+      return null;
+    }
+    const sha = res.stdout.trim();
+    return sha.length > 0 ? sha : null;
+  }
+
+  #hasCommit(ref: string): boolean {
+    const res = runGit(this.#repoRoot, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `${ref}^{commit}`,
+    ]);
+    return res.ok;
+  }
+
+  #countUnmergedCommits(commitRef: string, baseRef: string): {
+    unmerged: boolean;
+    unmergedCommits: number;
+  } {
+    const baseSha = runGitOrThrow(
+      this.#repoRoot,
+      ["rev-parse", "--verify", `${baseRef}^{commit}`],
+      "rev-parse baseRef",
+    ).trim();
+    const targetSha = runGitOrThrow(
+      this.#repoRoot,
+      ["rev-parse", "--verify", `${commitRef}^{commit}`],
+      "rev-parse commitRef",
+    ).trim();
+
+    const ancestorCheck = runGit(this.#repoRoot, [
+      "merge-base",
+      "--is-ancestor",
+      targetSha,
+      baseSha,
+    ]);
+
+    if (ancestorCheck.ok) {
+      return { unmerged: false, unmergedCommits: 0 };
+    }
+    if (ancestorCheck.status === 1) {
+      const countOut = runGitOrThrow(
+        this.#repoRoot,
+        ["rev-list", "--count", `${baseSha}..${targetSha}`],
+        "rev-list --count",
+      ).trim();
+      const parsedCount = Number.parseInt(countOut, 10);
+      return {
+        unmerged: true,
+        unmergedCommits:
+          Number.isSafeInteger(parsedCount) && parsedCount > 0 ? parsedCount : 1,
+      };
+    }
+    throw new WorktreeError(
+      "GIT_COMMAND_FAILED",
+      `Failed to verify merge ancestry for "${commitRef}": ${ancestorCheck.stderr.trim()}`,
+    );
+  }
+
+  /**
+   * Prunes stale git worktree administrative metadata in `repoRoot`.
+   */
+  pruneWorktrees(): void {
+    runGitOrThrow(this.#repoRoot, ["worktree", "prune"], "worktree prune");
+  }
+
   #branchExists(branchName: string): boolean {
     const res = runGit(this.#repoRoot, [
       "show-ref",
@@ -565,7 +683,7 @@ export class WorktreeManager {
    */
   createWorktree(input: CreateWorktreeInput): WorktreeInfo {
     assertWorkspaceMode(input.mode);
-    const boardSlug = assertSafeSegment(input.boardId, "boardId");
+    const boardSlug = slugifyBoardId(input.boardId);
     const memberSlug = assertSafeSegment(input.memberName, "memberName");
     const baseRef = assertSafeGitRef(
       input.baseRef ?? this.#defaultBaseRef,
@@ -578,9 +696,16 @@ export class WorktreeManager {
         path: this.#repoRoot,
         branch: this.#currentBranch(this.#repoRoot),
         baseRef,
-        headSha: this.#headSha(this.#repoRoot),
+        headSha: this.#tryHeadSha(this.#repoRoot),
         managed: false,
       };
+    }
+
+    if (this.#tryHeadSha(this.#repoRoot) === null && !this.#hasCommit(baseRef)) {
+      throw new WorktreeError(
+        "UNBORN_HEAD",
+        `Cannot create "${input.mode}" worktree from unborn HEAD (repository "${this.#repoRoot}" has no commits for baseRef "${baseRef}")`,
+      );
     }
 
     const baseDir = this.#ensureWorktreesDir();
@@ -622,6 +747,7 @@ export class WorktreeManager {
         "worktree add -b",
       );
       const realWt = realpathSync(worktreePath);
+      this.#managedBranches.set(realWt, branchName);
       return {
         mode: "branch",
         path: realWt,
@@ -774,9 +900,74 @@ export class WorktreeManager {
     }
 
     const validatedPath = this.validateManagedPath(input.worktreePath);
+    const baseRef = assertSafeGitRef(
+      input.baseRef ?? this.#defaultBaseRef,
+      "baseRef",
+    );
+    const explicitBranch =
+      input.branchName !== undefined
+        ? assertSafeGitRef(input.branchName, "branchName")
+        : null;
+    const hasManagedTracking = this.#managedBranches.has(validatedPath);
+    const trackedBranch =
+      explicitBranch ?? this.#managedBranches.get(validatedPath) ?? null;
+
     const status = this.inspectWorktree(validatedPath, {
-      baseRef: input.baseRef,
+      baseRef,
     });
+    const branchToDelete = status.branch ?? trackedBranch;
+
+    if (!status.exists) {
+      if (!status.registered && !hasManagedTracking) {
+        throw new WorktreeError(
+          "WORKTREE_NOT_FOUND",
+          `Path "${validatedPath}" is not a registered git worktree of "${this.#repoRoot}"`,
+        );
+      }
+
+      if (
+        !force &&
+        deleteBranch &&
+        branchToDelete !== null &&
+        this.#branchExists(branchToDelete)
+      ) {
+        const branchMerge = this.#countUnmergedCommits(
+          `refs/heads/${branchToDelete}`,
+          baseRef,
+        );
+        if (branchMerge.unmerged) {
+          throw new WorktreeError(
+            "UNMERGED_COMMITS",
+            `Refusing to delete managed branch "${branchToDelete}" with ${branchMerge.unmergedCommits} unmerged commit(s) relative to "${baseRef}"; merge first or pass force: true`,
+          );
+        }
+      }
+
+      this.pruneWorktrees();
+
+      let branchDeleted = false;
+      if (
+        deleteBranch &&
+        branchToDelete !== null &&
+        this.#branchExists(branchToDelete)
+      ) {
+        runGitOrThrow(
+          this.#repoRoot,
+          ["branch", "-D", "--", branchToDelete],
+          "branch -D",
+        );
+        branchDeleted = true;
+      }
+
+      this.#managedBranches.delete(validatedPath);
+      return {
+        removed: true,
+        worktreePath: validatedPath,
+        branch: branchToDelete,
+        branchDeleted,
+        forced: force,
+      };
+    }
 
     if (!status.registered) {
       throw new WorktreeError(
@@ -795,32 +986,60 @@ export class WorktreeManager {
     if (!force && status.unmerged) {
       throw new WorktreeError(
         "UNMERGED_COMMITS",
-        `Refusing to remove worktree "${validatedPath}" with ${status.unmergedCommits} unmerged commit(s) relative to "${input.baseRef ?? this.#defaultBaseRef}"; merge first or pass force: true`,
+        `Refusing to remove worktree "${validatedPath}" with ${status.unmergedCommits} unmerged commit(s) relative to "${baseRef}"; merge first or pass force: true`,
       );
+    }
+
+    // If the worktree was detached off its tracked managed branch, verify the
+    // tracked branch itself has no unmerged commits before deleting it.
+    if (
+      !force &&
+      deleteBranch &&
+      status.branch === null &&
+      branchToDelete !== null &&
+      this.#branchExists(branchToDelete)
+    ) {
+      const branchMerge = this.#countUnmergedCommits(
+        `refs/heads/${branchToDelete}`,
+        baseRef,
+      );
+      if (branchMerge.unmerged) {
+        throw new WorktreeError(
+          "UNMERGED_COMMITS",
+          `Refusing to delete detached managed branch "${branchToDelete}" with ${branchMerge.unmergedCommits} unmerged commit(s) relative to "${baseRef}"; merge first or pass force: true`,
+        );
+      }
     }
 
     const removeArgs = force
       ? ["worktree", "remove", "--force", "--", validatedPath]
       : ["worktree", "remove", "--", validatedPath];
     runGitOrThrow(this.#repoRoot, removeArgs, "worktree remove");
+    this.pruneWorktrees();
 
     let branchDeleted = false;
-    if (deleteBranch && status.branch !== null) {
+    if (
+      deleteBranch &&
+      branchToDelete !== null &&
+      this.#branchExists(branchToDelete)
+    ) {
       // Merge ancestry against `baseRef` was already verified above (unless
       // `force: true`), so delete with `-D` so deletion agrees with `baseRef`
       // even when `repoRoot`'s HEAD is checked out on a different branch.
       runGitOrThrow(
         this.#repoRoot,
-        ["branch", "-D", "--", status.branch],
+        ["branch", "-D", "--", branchToDelete],
         "branch -D",
       );
       branchDeleted = true;
     }
 
+    this.#managedBranches.delete(validatedPath);
+
     return {
       removed: true,
       worktreePath: validatedPath,
-      branch: status.branch,
+      branch: branchToDelete,
       branchDeleted,
       forced: force,
     };

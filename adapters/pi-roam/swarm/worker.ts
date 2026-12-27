@@ -17,7 +17,7 @@
  * no TypeScript enums or parameter properties).
  */
 
-import { assertRoleSpec } from "./contract.ts";
+import { ROLE_SOURCE_ANVIL_STATE, assertRoleSpec } from "./contract.ts";
 import type {
   BoardPost,
   RoleBudget,
@@ -26,8 +26,14 @@ import type {
   WorkspaceMode,
 } from "./contract.ts";
 import { effectiveMaxTokens } from "./policy.ts";
+import {
+  RoleInheritanceRegistry,
+  RoleOverrideError,
+  canonicalizeToolId,
+  isReadOnlyStandingRoleId,
+} from "./roles.ts";
 import { SwarmStore } from "./server.ts";
-import type { RecordUsageResult } from "./server.ts";
+import type { RecordUsageResult, SwarmStoreEvent } from "./server.ts";
 import { WorktreeManager } from "./worktree.ts";
 import type { RemoveWorktreeResult, WorktreeInfo } from "./worktree.ts";
 
@@ -131,6 +137,16 @@ export interface PreTurnHookResult {
   readonly fallbackApplied: boolean;
   readonly alertPost: BoardPost | null;
   readonly promptInjected: boolean;
+  /**
+   * Idempotent release callback for this turn's FIFO lock. Call in a `catch`
+   * or `finally` block if the turn aborts before `afterTurn` runs.
+   */
+  readonly releaseTurn?: () => void;
+  /**
+   * Ownership token for this turn's FIFO lock. Pass to `afterTurn({ turnToken })`
+   * so `afterTurn` releases strictly this turn's lock.
+   */
+  readonly turnToken?: number;
 }
 
 export interface PostTurnHookInput {
@@ -138,6 +154,7 @@ export interface PostTurnHookInput {
   readonly deltaTokens: number;
   readonly agent?: AgentKindHandle;
   readonly at?: number;
+  readonly turnToken?: number;
 }
 
 export interface PostTurnHookResult {
@@ -169,6 +186,22 @@ export interface RetireWorkerResult {
 export interface SwarmWorkerExtensionOptions {
   store: SwarmStore;
   worktreeManager?: WorktreeManager;
+  roleRegistry?: RoleInheritanceRegistry;
+  onWorktreeCleanupError?: (
+    error: unknown,
+    context: {
+      conversationId: string;
+      boardId: string;
+      memberName: string;
+      worktreePath: string;
+    },
+  ) => void;
+}
+
+interface TurnLockState {
+  locked: boolean;
+  ownerToken: number;
+  queue: Array<() => void>;
 }
 
 interface InternalWorkerRecord {
@@ -181,6 +214,20 @@ interface InternalWorkerRecord {
   readonly workspaceMode: WorkspaceMode;
   readonly worktree: WorktreeInfo | null;
   readonly agent: AgentKindHandle;
+  lastSyncedModel: string | null;
+  worktreeRemoved: boolean;
+}
+
+function memberLookupKey(boardId: string, memberName: string): string {
+  return `${boardId}\0${memberName}`;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 function assertConversationId(conversationId: string): string {
@@ -221,12 +268,23 @@ function computeAllowedTools(
   roleTools: readonly string[],
   availableTools?: readonly string[],
 ): string[] {
-  const availableSet = availableTools ? new Set(availableTools) : null;
+  const availableSet = availableTools
+    ? new Set(
+        availableTools
+          .filter((tool): tool is string => typeof tool === "string")
+          .map(canonicalizeToolId)
+          .filter((tool) => tool.length > 0),
+      )
+    : null;
   const seen = new Set<string>();
   const allowed: string[] = [];
 
-  for (const tool of roleTools) {
-    if (typeof tool !== "string" || tool.length === 0) {
+  for (const rawTool of roleTools) {
+    if (typeof rawTool !== "string") {
+      continue;
+    }
+    const tool = canonicalizeToolId(rawTool);
+    if (tool.length === 0) {
       continue;
     }
     if (availableSet !== null && !availableSet.has(tool)) {
@@ -284,12 +342,175 @@ export class SwarmWorkerExtension {
 
   readonly #store: SwarmStore;
   readonly #worktreeManager: WorktreeManager | null;
+  readonly #roleRegistry: RoleInheritanceRegistry | null;
+  readonly #onWorktreeCleanupError?: SwarmWorkerExtensionOptions["onWorktreeCleanupError"];
   readonly #workersByConversation = new Map<string, InternalWorkerRecord>();
+  readonly #conversationByMemberKey = new Map<string, string>();
   readonly #spawningConversations = new Set<string>();
+  readonly #turnLocks = new Map<string, TurnLockState>();
+  readonly #unsubscribeStore: () => void;
+  #nextLockToken = 0;
 
   constructor(options: SwarmWorkerExtensionOptions) {
     this.#store = options.store;
     this.#worktreeManager = options.worktreeManager ?? null;
+    this.#roleRegistry = options.roleRegistry ?? null;
+    this.#onWorktreeCleanupError = options.onWorktreeCleanupError;
+    this.#unsubscribeStore = this.#store.subscribe((event) => {
+      this.#handleStoreEvent(event);
+    });
+  }
+
+  /**
+   * Unsubscribes from `SwarmStore` notifications.
+   */
+  dispose(): void {
+    this.#unsubscribeStore();
+  }
+
+  #syncAgentModel(record: InternalWorkerRecord, targetModel: string): void {
+    if (targetModel === record.lastSyncedModel) {
+      return;
+    }
+    record.lastSyncedModel = targetModel;
+    try {
+      const result = record.agent.setModel(targetModel);
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).catch(() => {
+          if (record.lastSyncedModel === targetModel) {
+            record.lastSyncedModel = null;
+          }
+        });
+      }
+    } catch {
+      if (record.lastSyncedModel === targetModel) {
+        record.lastSyncedModel = null;
+      }
+    }
+  }
+
+  #handleStoreEvent(event: SwarmStoreEvent): void {
+    if (event.type === "policy.updated") {
+      const nextDefaultModel = event.policy.defaultModel;
+      for (const record of this.#workersByConversation.values()) {
+        const member = this.#store.getMember(record.boardId, record.memberName);
+        if (!member || member.archived) {
+          continue;
+        }
+        if (member.model === null || member.fallbackActive) {
+          this.#syncAgentModel(record, nextDefaultModel);
+        }
+      }
+      return;
+    }
+
+    if (event.type !== "member.updated") {
+      return;
+    }
+    const conversationId = this.#conversationByMemberKey.get(
+      memberLookupKey(event.boardId, event.member.name),
+    );
+    if (!conversationId) {
+      return;
+    }
+    const record = this.#workersByConversation.get(conversationId);
+    if (!record) {
+      return;
+    }
+
+    if (event.member.archived) {
+      if (
+        record.worktree !== null &&
+        record.worktree.managed &&
+        !record.worktreeRemoved &&
+        this.#worktreeManager !== null
+      ) {
+        try {
+          this.#worktreeManager.removeWorktree({
+            worktreePath: record.worktree.path,
+            mode: record.worktree.mode,
+            baseRef: record.worktree.baseRef,
+            branchName: record.worktree.branch ?? undefined,
+            deleteBranch: true,
+            force: false,
+          });
+          record.worktreeRemoved = true;
+        } catch (err) {
+          this.#onWorktreeCleanupError?.(err, {
+            conversationId: record.conversationId,
+            boardId: record.boardId,
+            memberName: record.memberName,
+            worktreePath: record.worktree.path,
+          });
+        }
+      }
+      return;
+    }
+
+    const policy = this.#store.getPolicy();
+    const targetModel = event.member.fallbackActive
+      ? policy.defaultModel
+      : (event.member.model ?? policy.defaultModel);
+
+    this.#syncAgentModel(record, targetModel);
+  }
+
+  #getActiveLockToken(conversationId: string): number {
+    const state = this.#turnLocks.get(conversationId);
+    if (!state || !state.locked) {
+      return 0;
+    }
+    return state.ownerToken;
+  }
+
+  async #acquireTurnLock(conversationId: string): Promise<number> {
+    let state = this.#turnLocks.get(conversationId);
+    if (!state) {
+      state = { locked: false, ownerToken: 0, queue: [] };
+      this.#turnLocks.set(conversationId, state);
+    }
+    if (!state.locked) {
+      state.locked = true;
+      const token = ++this.#nextLockToken;
+      state.ownerToken = token;
+      return token;
+    }
+    await new Promise<void>((resolve) => {
+      state.queue.push(resolve);
+    });
+    const token = ++this.#nextLockToken;
+    state.ownerToken = token;
+    return token;
+  }
+
+  #releaseTurnLockByToken(conversationId: string, token: number): boolean {
+    const state = this.#turnLocks.get(conversationId);
+    if (!state || !state.locked || state.ownerToken !== token) {
+      return false;
+    }
+    return this.releaseTurnLock(conversationId);
+  }
+
+  /**
+   * Releases the active per-`conversationId` FIFO turn lock and hands ownership
+   * to the next queued turn (if any). Safe to call in error/abort recovery
+   * paths when `afterTurn` will not run.
+   */
+  releaseTurnLock(conversationId: string): boolean {
+    const state = this.#turnLocks.get(conversationId);
+    if (!state || !state.locked) {
+      return false;
+    }
+    const next = state.queue.shift();
+    if (next) {
+      state.ownerToken = 0;
+      next();
+    } else {
+      state.locked = false;
+      state.ownerToken = 0;
+      this.#turnLocks.delete(conversationId);
+    }
+    return true;
   }
 
   getWorker(conversationId: string): WorkerBinding | undefined {
@@ -333,6 +554,8 @@ export class SwarmWorkerExtension {
     this.#spawningConversations.add(conversationId);
     try {
       let role: RoleSpec;
+      const useRoleRegistry =
+        input.roleSpec === undefined && this.#roleRegistry !== null;
       if (input.roleSpec !== undefined) {
         assertRoleSpec(input.roleSpec);
         role = cloneRoleSpec(input.roleSpec);
@@ -344,10 +567,24 @@ export class SwarmWorkerExtension {
             `Role "${input.roleId}" is not registered in SwarmStore`,
           );
         }
-        role = found;
+        role = useRoleRegistry
+          ? this.#roleRegistry!.resolveRole(input.roleId, input.boardId).role
+          : found;
       }
 
       const workspaceMode: WorkspaceMode = input.workspaceMode ?? role.workspaceMode;
+      if (
+        useRoleRegistry &&
+        role.source === ROLE_SOURCE_ANVIL_STATE &&
+        isReadOnlyStandingRoleId(role.roleId) &&
+        workspaceMode !== "inherit"
+      ) {
+        throw new RoleOverrideError(
+          "READ_ONLY_WORKSPACE_ESCALATION",
+          `Read-only standing role "${role.roleId}" must keep workspaceMode "inherit" (received "${workspaceMode}")`,
+        );
+      }
+
       let worktree: WorktreeInfo | null = null;
       if (this.#worktreeManager !== null) {
         worktree = this.#worktreeManager.createWorktree({
@@ -361,19 +598,34 @@ export class SwarmWorkerExtension {
 
       let member: SwarmMember;
       try {
-        member = this.#store.hireMember({
-          boardId: input.boardId,
-          name: input.memberName,
-          roleId: input.roleId,
-          roleSpec: input.roleSpec,
-          conversation: conversationId,
-          workspaceMode,
-          worktreePath: worktree ? worktree.path : null,
-          model: input.model,
-          budget: input.budget,
-          meteredOptIn: input.meteredOptIn,
-          joinedAt: input.joinedAt,
-        });
+        if (useRoleRegistry) {
+          member = this.#roleRegistry!.hireInheritedMember({
+            boardId: input.boardId,
+            name: input.memberName,
+            roleId: input.roleId,
+            conversation: conversationId,
+            workspaceMode,
+            worktreePath: worktree ? worktree.path : null,
+            model: input.model,
+            budget: input.budget,
+            meteredOptIn: input.meteredOptIn,
+            joinedAt: input.joinedAt,
+          });
+        } else {
+          member = this.#store.hireMember({
+            boardId: input.boardId,
+            name: input.memberName,
+            roleId: input.roleId,
+            roleSpec: input.roleSpec,
+            conversation: conversationId,
+            workspaceMode,
+            worktreePath: worktree ? worktree.path : null,
+            model: input.model,
+            budget: input.budget,
+            meteredOptIn: input.meteredOptIn,
+            joinedAt: input.joinedAt,
+          });
+        }
       } catch (err) {
         // Roll back newly created managed worktree if hiring failed.
         if (worktree !== null && worktree.managed && this.#worktreeManager !== null) {
@@ -381,6 +633,7 @@ export class SwarmWorkerExtension {
             this.#worktreeManager.removeWorktree({
               worktreePath: worktree.path,
               mode: worktree.mode,
+              branchName: worktree.branch ?? undefined,
               deleteBranch: true,
               force: true,
             });
@@ -392,11 +645,10 @@ export class SwarmWorkerExtension {
       }
 
       const allowedTools = computeAllowedTools(role.tools, input.availableTools);
+      const initialModel = member.model ?? this.#store.getPolicy().defaultModel;
       try {
         await input.agent.setTools([...allowedTools]);
-        if (member.model !== null) {
-          await input.agent.setModel(member.model);
-        }
+        await input.agent.setModel(initialModel);
       } catch (err) {
         try {
           this.#store.archiveMember({
@@ -411,6 +663,7 @@ export class SwarmWorkerExtension {
             this.#worktreeManager.removeWorktree({
               worktreePath: worktree.path,
               mode: worktree.mode,
+              branchName: worktree.branch ?? undefined,
               deleteBranch: true,
               force: true,
             });
@@ -431,8 +684,14 @@ export class SwarmWorkerExtension {
         workspaceMode,
         worktree,
         agent: input.agent,
+        lastSyncedModel: initialModel,
+        worktreeRemoved: false,
       };
       this.#workersByConversation.set(conversationId, record);
+      this.#conversationByMemberKey.set(
+        memberLookupKey(input.boardId, member.name),
+        conversationId,
+      );
 
       return {
         binding: toPublicBinding(record),
@@ -496,14 +755,15 @@ export class SwarmWorkerExtension {
         reason: `Conversation "${conversationId}" is not bound to a swarm worker`,
       };
     }
-    if (!record.allowedToolSet.has(toolName)) {
+    const canonical = canonicalizeToolId(toolName);
+    if (canonical.length === 0 || !record.allowedToolSet.has(canonical)) {
       return {
         allowed: false,
-        toolName,
+        toolName: canonical || toolName,
         reason: `Tool "${toolName}" is not in role "${record.role.roleId}" allowlist`,
       };
     }
-    return { allowed: true, toolName };
+    return { allowed: true, toolName: canonical };
   }
 
   /**
@@ -532,137 +792,156 @@ export class SwarmWorkerExtension {
    *       `AgentKind.setModel(policy.defaultModel)` and appends the budget alert
    */
   async beforeTurn(input: PreTurnHookInput): Promise<PreTurnHookResult> {
-    const record = this.#workersByConversation.get(input.conversationId);
-    if (!record) {
+    const lockToken = await this.#acquireTurnLock(input.conversationId);
+    let keepLock = false;
+    try {
+      const record = this.#workersByConversation.get(input.conversationId);
+      if (!record) {
+        return {
+          allowed: false,
+          blockedReason: "worker_not_bound",
+          member: null,
+          effectiveLimit: 0,
+          model: null,
+          fallbackApplied: false,
+          alertPost: null,
+          promptInjected: false,
+        };
+      }
+
+      const agent = input.agent ?? record.agent;
+      if (agent.conversationId !== record.conversationId) {
+        throw new WorkerExtensionError(
+          "CONVERSATION_MISMATCH",
+          `AgentKind handle conversation "${agent.conversationId}" does not match "${record.conversationId}"`,
+        );
+      }
+      if (input.prompt && input.prompt.conversationId !== record.conversationId) {
+        throw new WorkerExtensionError(
+          "CONVERSATION_MISMATCH",
+          `Prompt builder conversation "${input.prompt.conversationId}" does not match "${record.conversationId}"`,
+        );
+      }
+
+      const currentMember = this.#store.getMember(record.boardId, record.memberName);
+      if (!currentMember) {
+        return {
+          allowed: false,
+          blockedReason: "member_not_found",
+          member: null,
+          effectiveLimit: 0,
+          model: null,
+          fallbackApplied: false,
+          alertPost: null,
+          promptInjected: false,
+        };
+      }
+
+      const policy = this.#store.getPolicy();
+      const limit = effectiveMaxTokens(currentMember.budget, policy);
+
+      if (currentMember.archived) {
+        return {
+          allowed: false,
+          blockedReason: "archived",
+          member: currentMember,
+          effectiveLimit: limit,
+          model: currentMember.model,
+          fallbackApplied: false,
+          alertPost: null,
+          promptInjected: false,
+        };
+      }
+
+      if (currentMember.paused) {
+        return {
+          allowed: false,
+          blockedReason: "paused",
+          member: currentMember,
+          effectiveLimit: limit,
+          model: currentMember.model,
+          fallbackApplied: false,
+          alertPost: null,
+          promptInjected: false,
+        };
+      }
+
+      const deltaTokens = input.deltaTokens ?? 0;
+      const needsUsageCheck =
+        deltaTokens !== 0 || (limit > 0 && currentMember.tokensUsed >= limit);
+
+      let member = currentMember;
+      let alertPost: BoardPost | null = null;
+      let limitReached = limit > 0 && currentMember.tokensUsed >= limit;
+
+      if (needsUsageCheck) {
+        const usageResult = this.#store.recordUsage({
+          boardId: record.boardId,
+          memberName: record.memberName,
+          deltaTokens,
+          at: input.at,
+        });
+        member = usageResult.member;
+        alertPost = usageResult.alertPost;
+        limitReached = usageResult.limitReached;
+      }
+
+      if (limitReached && member.budget.onLimit === "pause") {
+        return {
+          allowed: false,
+          blockedReason: "budget_pause",
+          member,
+          effectiveLimit: limit,
+          model: member.model,
+          fallbackApplied: false,
+          alertPost,
+          promptInjected: false,
+        };
+      }
+
+      // Turn will proceed: enforce isolated role prompt, tool allowlist, and
+      // always synchronize the effective target model before every turn.
+      const promptInjected = input.prompt ? this.injectRolePrompt(input.prompt) : false;
+      await agent.setTools([...record.allowedTools]);
+
+      let fallbackApplied = false;
+      let targetModel: string = member.model ?? policy.defaultModel;
+      if (limitReached && member.budget.onLimit === "fallback-local") {
+        targetModel = policy.defaultModel;
+        fallbackApplied = true;
+      } else if (member.fallbackActive) {
+        targetModel = policy.defaultModel;
+        fallbackApplied = true;
+      }
+
+      await agent.setModel(targetModel);
+      record.lastSyncedModel = targetModel;
+
+      keepLock = true;
       return {
-        allowed: false,
-        blockedReason: "worker_not_bound",
-        member: null,
-        effectiveLimit: 0,
-        model: null,
-        fallbackApplied: false,
-        alertPost: null,
-        promptInjected: false,
-      };
-    }
-
-    const agent = input.agent ?? record.agent;
-    if (agent.conversationId !== record.conversationId) {
-      throw new WorkerExtensionError(
-        "CONVERSATION_MISMATCH",
-        `AgentKind handle conversation "${agent.conversationId}" does not match "${record.conversationId}"`,
-      );
-    }
-    if (input.prompt && input.prompt.conversationId !== record.conversationId) {
-      throw new WorkerExtensionError(
-        "CONVERSATION_MISMATCH",
-        `Prompt builder conversation "${input.prompt.conversationId}" does not match "${record.conversationId}"`,
-      );
-    }
-
-    const currentMember = this.#store.getMember(record.boardId, record.memberName);
-    if (!currentMember) {
-      return {
-        allowed: false,
-        blockedReason: "member_not_found",
-        member: null,
-        effectiveLimit: 0,
-        model: null,
-        fallbackApplied: false,
-        alertPost: null,
-        promptInjected: false,
-      };
-    }
-
-    const policy = this.#store.getPolicy();
-    const limit = effectiveMaxTokens(currentMember.budget, policy);
-
-    if (currentMember.archived) {
-      return {
-        allowed: false,
-        blockedReason: "archived",
-        member: currentMember,
-        effectiveLimit: limit,
-        model: currentMember.model,
-        fallbackApplied: false,
-        alertPost: null,
-        promptInjected: false,
-      };
-    }
-
-    if (currentMember.paused) {
-      return {
-        allowed: false,
-        blockedReason: "paused",
-        member: currentMember,
-        effectiveLimit: limit,
-        model: currentMember.model,
-        fallbackApplied: false,
-        alertPost: null,
-        promptInjected: false,
-      };
-    }
-
-    const deltaTokens = input.deltaTokens ?? 0;
-    const needsUsageCheck =
-      deltaTokens !== 0 || (limit > 0 && currentMember.tokensUsed >= limit);
-
-    let member = currentMember;
-    let alertPost: BoardPost | null = null;
-    let limitReached = limit > 0 && currentMember.tokensUsed >= limit;
-
-    if (needsUsageCheck) {
-      const usageResult = this.#store.recordUsage({
-        boardId: record.boardId,
-        memberName: record.memberName,
-        deltaTokens,
-        at: input.at,
-      });
-      member = usageResult.member;
-      alertPost = usageResult.alertPost;
-      limitReached = usageResult.limitReached;
-    }
-
-    if (limitReached && member.budget.onLimit === "pause") {
-      return {
-        allowed: false,
-        blockedReason: "budget_pause",
+        allowed: true,
         member,
         effectiveLimit: limit,
-        model: member.model,
-        fallbackApplied: false,
+        model: targetModel,
+        fallbackApplied,
         alertPost,
-        promptInjected: false,
+        promptInjected,
+        turnToken: lockToken,
+        releaseTurn: () => {
+          this.#releaseTurnLockByToken(input.conversationId, lockToken);
+        },
       };
+    } finally {
+      if (!keepLock) {
+        this.#releaseTurnLockByToken(input.conversationId, lockToken);
+      }
     }
-
-    // Turn will proceed: enforce isolated role prompt & tool allowlist.
-    const promptInjected = input.prompt ? this.injectRolePrompt(input.prompt) : false;
-    await agent.setTools([...record.allowedTools]);
-
-    let fallbackApplied = false;
-    if (limitReached && member.budget.onLimit === "fallback-local") {
-      await agent.setModel(policy.defaultModel);
-      fallbackApplied = true;
-    } else if (member.fallbackActive) {
-      await agent.setModel(policy.defaultModel);
-      fallbackApplied = true;
-    }
-
-    return {
-      allowed: true,
-      member,
-      effectiveLimit: limit,
-      model: fallbackApplied ? policy.defaultModel : member.model,
-      fallbackApplied,
-      alertPost,
-      promptInjected,
-    };
   }
 
   /**
-   * Post-turn usage hook: records completed turn tokens via `SwarmStore.recordUsage`
-   * and immediately switches `AgentKind.setModel` if `fallback-local` triggers.
+   * Post-turn usage hook: records completed turn tokens via `SwarmStore.recordUsage`,
+   * immediately switches `AgentKind.setModel` if `fallback-local` triggers, and
+   * releases strictly the owning turn's FIFO lock token.
    */
   async afterTurn(input: PostTurnHookInput): Promise<PostTurnHookResult> {
     const record = this.#workersByConversation.get(input.conversationId);
@@ -681,21 +960,33 @@ export class SwarmWorkerExtension {
       );
     }
 
-    const usage = this.#store.recordUsage({
-      boardId: record.boardId,
-      memberName: record.memberName,
-      deltaTokens: input.deltaTokens,
-      at: input.at,
-    });
+    const tokenToRelease =
+      input.turnToken !== undefined
+        ? input.turnToken
+        : this.#getActiveLockToken(input.conversationId);
 
-    let modelSwitchedTo: string | null = null;
-    if (usage.limitReached && usage.member.budget.onLimit === "fallback-local") {
-      const fallbackModel = this.#store.getPolicy().defaultModel;
-      await agent.setModel(fallbackModel);
-      modelSwitchedTo = fallbackModel;
+    try {
+      const usage = this.#store.recordUsage({
+        boardId: record.boardId,
+        memberName: record.memberName,
+        deltaTokens: input.deltaTokens,
+        at: input.at,
+      });
+
+      let modelSwitchedTo: string | null = null;
+      if (usage.limitReached && usage.member.budget.onLimit === "fallback-local") {
+        const fallbackModel = this.#store.getPolicy().defaultModel;
+        await agent.setModel(fallbackModel);
+        record.lastSyncedModel = fallbackModel;
+        modelSwitchedTo = fallbackModel;
+      }
+
+      return { usage, modelSwitchedTo };
+    } finally {
+      if (tokenToRelease > 0) {
+        this.#releaseTurnLockByToken(input.conversationId, tokenToRelease);
+      }
     }
-
-    return { usage, modelSwitchedTo };
   }
 
   /**
@@ -714,7 +1005,7 @@ export class SwarmWorkerExtension {
     }
 
     let worktreeRemoval: RemoveWorktreeResult | null = null;
-    if (input.removeWorktree && record.worktree !== null) {
+    if (input.removeWorktree && record.worktree !== null && !record.worktreeRemoved) {
       if (this.#worktreeManager === null) {
         throw new WorkerExtensionError(
           "WORKTREE_MANAGER_REQUIRED",
@@ -725,9 +1016,13 @@ export class SwarmWorkerExtension {
         worktreePath: record.worktree.path,
         mode: record.worktree.mode,
         baseRef: input.baseRef ?? record.worktree.baseRef,
+        branchName: record.worktree.branch ?? undefined,
         deleteBranch: input.deleteBranch,
         force: input.force,
       });
+      if (worktreeRemoval.removed) {
+        record.worktreeRemoved = true;
+      }
     }
 
     let member: SwarmMember | null = null;
@@ -744,6 +1039,10 @@ export class SwarmWorkerExtension {
     }
 
     this.#workersByConversation.delete(input.conversationId);
+    this.#conversationByMemberKey.delete(
+      memberLookupKey(record.boardId, record.memberName),
+    );
+    this.releaseTurnLock(input.conversationId);
     return {
       unbound: true,
       member,
