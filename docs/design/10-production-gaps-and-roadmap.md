@@ -1,6 +1,8 @@
 # 10 — Production Gaps and Roadmap
 
-The lab already operates every underlying building block live—Cloudflare Named Tunnels, Caddy, Authelia, Anvil Connect, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, OpenShell guest sandboxes, and Track A host-native operator benches. This register documents the exact gaps between those working pieces and a **turnkey, end-to-end Anvil Bench product**, referencing where each partial implementation currently lives.
+This historical register predates the current control plane and chat. See [the current release checklist](14-v1-mvp-roadmap.md) for remaining work.
+
+The original design assumed the lab operates every underlying building block live—Cloudflare Named Tunnels, Caddy, Authelia, Anvil Connect, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, OpenShell guest sandboxes, and Track A host-native operator benches. This register documents the exact gaps between those working pieces and a **turnkey, end-to-end Anvil Bench product**, referencing where each partial implementation currently lives.
 
 ## End-to-End Production Gap Register
 
