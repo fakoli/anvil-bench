@@ -46,6 +46,8 @@ export interface WorkspaceSlotContext {
   bench: BenchResponse | null;
   benches: BenchesResponse | null;
   activeBenchId: string | null;
+  linkedPrd?: string;
+  setLinkedPrd?: (prdId: string | undefined) => void;
   theme: ThemeMode;
   navigate: (workspace: WorkspaceId) => void;
   selectBench: (sandboxId: string) => Promise<boolean>;
@@ -110,7 +112,8 @@ function readConfiguredRuntimeOriginMeta(): string | null {
 /**
  * Resolves the trusted HTTPS runtime origin allowlist for ActiveBench.
  * Priority: explicit AppProps.allowedRuntimeOrigins -> server-injected
- * <meta name="anvil-runtime-origin"> -> ActiveBench default.
+ * <meta name="anvil-runtime-origin"> -> current single-origin HTTPS window
+ * location -> ActiveBench default.
  * Never derives the allowlist from API bench.runtime.ui.embed_url so
  * ActiveBench's validateEmbedUrl check cannot become self-referential.
  */
@@ -124,6 +127,12 @@ export function resolveAllowedRuntimeOrigins(
   if (metaOrigin) {
     return [metaOrigin];
   }
+  if (typeof window !== "undefined") {
+    const windowOrigin = parseHttpsOrigin(window.location.origin);
+    if (windowOrigin) {
+      return [windowOrigin];
+    }
+  }
   return undefined;
 }
 
@@ -133,6 +142,30 @@ export function isSafeSameOriginSwitchPath(path: string): boolean {
 
 export function isSafeSameOriginPath(path: string): boolean {
   return path.startsWith("/") && !path.startsWith("//") && !path.includes("\\");
+}
+
+/**
+ * Validates a post-signout logout redirect URL: permits only safe same-origin
+ * relative paths or HTTPS origins with no embedded credentials or wildcards.
+ */
+export function isSafeLogoutUrl(
+  raw: string | null | undefined
+): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (isSafeSameOriginPath(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname || parsed.hostname.includes("*")) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
 }
 
 function isAbortError(err: unknown): boolean {
@@ -166,6 +199,94 @@ function parseWorkspaceHash(hash: string): WorkspaceId | null {
   }
 }
 
+export function parseWorkspacePath(pathname: string): WorkspaceId | null {
+  const cleaned = pathname.replace(/^\/+|\/+$/g, "").trim().toLowerCase();
+  const firstSegment = cleaned.split("/")[0] ?? "";
+  switch (firstSegment) {
+    case "active":
+    case "bench":
+      return "active";
+    case "swarm":
+      return "swarm";
+    case "benches":
+      return "benches";
+    case "capabilities":
+      return "capabilities";
+    case "admin":
+    case "operator":
+      return "admin";
+    default:
+      return null;
+  }
+}
+
+export function resolveWorkspaceFromLocation(
+  loc: Pick<Location, "hash" | "pathname">
+): WorkspaceId {
+  return (
+    parseWorkspaceHash(loc.hash) ?? parseWorkspacePath(loc.pathname) ?? "active"
+  );
+}
+
+function extractFirstPrdId(raw: unknown): string | undefined {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.prds)) {
+      list = rec.prds;
+    } else if (Array.isArray(rec.items)) {
+      list = rec.items;
+    }
+  }
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const refRec =
+      rec.ref && typeof rec.ref === "object"
+        ? (rec.ref as Record<string, unknown>)
+        : null;
+    const candidate =
+      (typeof refRec?.prd_id === "string" && refRec.prd_id.trim()) ||
+      (typeof rec.prd_id === "string" && rec.prd_id.trim()) ||
+      (typeof rec.id === "string" && rec.id.trim()) ||
+      (typeof rec.prdId === "string" && rec.prdId.trim()) ||
+      "";
+    if (candidate) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function countActiveSwarms(raw: unknown): number {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.swarms)) {
+      list = rec.swarms;
+    } else if (Array.isArray(rec.boards)) {
+      list = rec.boards;
+    } else if (Array.isArray(rec.items)) {
+      list = rec.items;
+    }
+  }
+  let active = 0;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const status =
+      typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+    if (status !== "completed" && status !== "archived") {
+      active += 1;
+    }
+  }
+  return active;
+}
+
 function formatStorageSummary(
   storage?: StorageMetrics
 ): StorageSummary | undefined {
@@ -193,14 +314,20 @@ const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string }> 
 export interface OperatorConsoleProps {
   context: WorkspaceSlotContext;
   initialTab?: OperatorConsoleTabId;
+  initialPendingApprovals?: number | null;
+  onPendingApprovalsChange?: (count: number) => void;
 }
 
 export function OperatorConsole({
   context,
   initialTab = "users",
+  initialPendingApprovals = null,
+  onPendingApprovalsChange,
 }: OperatorConsoleProps) {
   const [activeTab, setActiveTab] = useState<OperatorConsoleTabId>(initialTab);
-  const [pendingApprovals, setPendingApprovals] = useState<number | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<number | null>(
+    initialPendingApprovals
+  );
   const tabRefs = useRef<Record<OperatorConsoleTabId, HTMLButtonElement | null>>({
     users: null,
     approvals: null,
@@ -209,6 +336,20 @@ export function OperatorConsole({
   });
   const idPrefix = useId();
   const effectiveRole = context.session?.role ?? context.bench?.role ?? null;
+
+  useEffect(() => {
+    if (initialPendingApprovals !== null) {
+      setPendingApprovals(initialPendingApprovals);
+    }
+  }, [initialPendingApprovals]);
+
+  const handlePendingApprovalsChange = useCallback(
+    (count: number) => {
+      setPendingApprovals(count);
+      onPendingApprovalsChange?.(count);
+    },
+    [onPendingApprovalsChange]
+  );
 
   const getTabId = (tabId: OperatorConsoleTabId) => `${idPrefix}-admin-tab-${tabId}`;
   const getPanelId = (tabId: OperatorConsoleTabId) =>
@@ -317,7 +458,7 @@ export function OperatorConsole({
         {activeTab === "approvals" && (
           <AdminApprovals
             context={context}
-            onPendingCountChange={setPendingApprovals}
+            onPendingCountChange={handlePendingApprovalsChange}
           />
         )}
         {activeTab === "fleet" && <AdminFleet context={context} />}
@@ -405,7 +546,7 @@ export function App({
   const [workspace, setWorkspace] = useState<WorkspaceId>(() => {
     if (initialWorkspace) return initialWorkspace;
     if (typeof window !== "undefined") {
-      return parseWorkspaceHash(window.location.hash) ?? "active";
+      return resolveWorkspaceFromLocation(window.location);
     }
     return "active";
   });
@@ -416,6 +557,10 @@ export function App({
   const [activeBenchId, setActiveBenchId] = useState<string | null>(
     initialBenches?.active_sandbox_id ?? initialBench?.sandbox_id ?? null
   );
+  const [linkedPrd, setLinkedPrd] = useState<string | undefined>(undefined);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
+  const [activeSwarmsCount, setActiveSwarmsCount] = useState<number>(0);
+  const [stateConflictCount, setStateConflictCount] = useState<number>(0);
   const [authResolved, setAuthResolved] = useState<boolean>(
     Boolean(initialSession || initialBench || skipBootstrap)
   );
@@ -443,6 +588,10 @@ export function App({
     setBench(null);
     setBenches(null);
     setActiveBenchId(null);
+    setLinkedPrd(undefined);
+    setPendingApprovalsCount(0);
+    setActiveSwarmsCount(0);
+    setStateConflictCount(0);
     setPendingConversationKey(undefined);
     setPendingWorktree(undefined);
     setAuthResolved(true);
@@ -456,59 +605,83 @@ export function App({
     }, 3600);
   }, []);
 
+  // Keep initialSession CSRF token synchronized with apiClient for skipBootstrap callers
+  useEffect(() => {
+    if (initialSession?.csrf_token && !apiClient.getCsrfToken()) {
+      apiClient.setCsrfToken(initialSession.csrf_token);
+    }
+  }, [apiClient, initialSession?.csrf_token]);
+
   // Apply data-theme="light" | "dark" onto root element
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  // Keep URL hash synchronized with workspace navigation
+  // Keep URL hash synchronized with workspace navigation (normalized onto root /#<workspace>)
   const navigate = useCallback((next: WorkspaceId) => {
     setWorkspace(next);
     if (typeof window !== "undefined") {
       const targetHash = `#${next}`;
-      if (window.location.hash !== targetHash) {
-        window.history.replaceState(null, "", targetHash);
+      const normalizedPath = window.location.pathname !== "/" ? "/" : "";
+      if (window.location.hash !== targetHash || normalizedPath) {
+        window.history.replaceState(null, "", `/${targetHash}`);
       }
     }
   }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onHashChange = () => {
-      const parsed = parseWorkspaceHash(window.location.hash);
+    const syncFromLocation = () => {
+      const parsed =
+        parseWorkspaceHash(window.location.hash) ??
+        parseWorkspacePath(window.location.pathname);
       if (parsed) {
         setWorkspace(parsed);
       }
     };
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+    window.addEventListener("hashchange", syncFromLocation);
+    window.addEventListener("popstate", syncFromLocation);
+    return () => {
+      window.removeEventListener("hashchange", syncFromLocation);
+      window.removeEventListener("popstate", syncFromLocation);
+    };
   }, []);
 
-  const refreshBench = useCallback(async () => {
-    try {
-      const [benchRes, benchesRes] = await Promise.all([
-        apiClient.getMyBench(),
-        apiClient.listMyBenches(),
-      ]);
-      setBench(benchRes);
-      setBenches(benchesRes);
-      setActiveBenchId(
-        benchesRes.active_sandbox_id ?? benchRes.sandbox_id ?? null
-      );
-      setBootstrapError(null);
-      setLoadState("ready");
-    } catch (err) {
-      if (isAbortError(err)) return;
-      if (err instanceof ApiError && err.status === 401) {
-        clearSessionState();
-        setSignedOutError(err.userMessage);
-        setSignedOut(true);
-        return;
+  const refreshBench = useCallback(
+    async (benchIdOverride?: string | null) => {
+      const targetBenchId =
+        benchIdOverride !== undefined ? benchIdOverride : activeBenchId;
+      try {
+        const [benchRes, benchesRes] = await Promise.all([
+          apiClient.getMyBench(
+            targetBenchId ? { benchId: targetBenchId } : undefined
+          ),
+          apiClient.listMyBenches(),
+        ]);
+        setBench(benchRes);
+        setBenches(benchesRes);
+        setActiveBenchId(
+          targetBenchId ??
+            benchesRes.active_sandbox_id ??
+            benchRes.sandbox_id ??
+            null
+        );
+        setBootstrapError(null);
+        setLoadState("ready");
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (err instanceof ApiError && err.status === 401) {
+          clearSessionState();
+          setSignedOutError(err.userMessage);
+          setSignedOut(true);
+          return;
+        }
+        setBootstrapError(toUserErrorMessage(err));
+        setLoadState("error");
       }
-      setBootstrapError(toUserErrorMessage(err));
-      setLoadState("error");
-    }
-  }, [apiClient, clearSessionState]);
+    },
+    [activeBenchId, apiClient, clearSessionState]
+  );
 
   useEffect(() => {
     if (skipBootstrap) return;
@@ -525,7 +698,7 @@ export function App({
         setSignedOut(false);
         setSignedOutError(null);
         setBootstrapError(null);
-        await refreshBench();
+        await refreshBench(null);
       } catch (err) {
         if (cancelled || isAbortError(err)) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -545,10 +718,71 @@ export function App({
       cancelled = true;
       controller.abort();
     };
-  }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
+  }, [apiClient, clearSessionState, skipBootstrap]);
 
   const role: UserRole | null = session?.role ?? bench?.role ?? null;
   const username: string | null = session?.username ?? bench?.username ?? null;
+
+  // Background live nav badge polling: pending admin approvals (admin only)
+  useEffect(() => {
+    if (skipBootstrap || signedOut || role !== "admin") return;
+    const controller = new AbortController();
+    let cancelled = false;
+    void apiClient
+      .listAdminApprovals(controller.signal)
+      .then((res) => {
+        if (cancelled || !res || !Array.isArray(res.approvals)) return;
+        const pending = res.approvals.filter(
+          (item) =>
+            typeof item?.status === "string" &&
+            item.status.trim().toLowerCase() === "pending"
+        ).length;
+        setPendingApprovalsCount(pending);
+      })
+      .catch(() => {
+        // Non-blocking badge hydration; Operator Console surfaces explicit errors.
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [apiClient, role, signedOut, skipBootstrap]);
+
+  // Background live nav badges + linkedPrd hydration scoped to activeBenchId
+  useEffect(() => {
+    if (skipBootstrap || signedOut || !bench) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    const opts = { benchId: activeBenchId, signal: controller.signal };
+
+    void apiClient
+      .listSwarms<unknown>(opts)
+      .then((raw) => {
+        if (cancelled) return;
+        setActiveSwarmsCount(countActiveSwarms(raw));
+      })
+      .catch(() => {
+        // Non-blocking badge hydration.
+      });
+
+    void apiClient
+      .listStatePrds<unknown>(opts)
+      .then((raw) => {
+        if (cancelled) return;
+        const firstPrd = extractFirstPrdId(raw);
+        if (firstPrd) {
+          setLinkedPrd((prev) => prev ?? firstPrd);
+        }
+      })
+      .catch(() => {
+        // Non-blocking linked PRD hydration.
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeBenchId, apiClient, bench?.sandbox_id, signedOut, skipBootstrap]);
 
   // Enforce admin-only workspace only AFTER a confirmed non-admin role has resolved (R2-1)
   useEffect(() => {
@@ -642,7 +876,11 @@ export function App({
           await Promise.resolve(onSwitchBench(targetPath, sandboxId));
           setPendingConversationKey(undefined);
           setPendingWorktree(undefined);
+          setLinkedPrd(undefined);
           setActiveBenchId(sandboxId);
+          setBenches((prev) =>
+            prev ? { ...prev, active_sandbox_id: sandboxId } : prev
+          );
           notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
           return true;
         } catch (err) {
@@ -651,15 +889,50 @@ export function App({
         }
       }
 
-      if (typeof window !== "undefined") {
+      // Single-origin in-shell bench switching over /_runtime/ + ?bench_id=
+      // Never navigates the top-level shell frame to a foreign origin.
+      try {
+        const nextBench = await apiClient.getMyBench({ benchId: sandboxId });
+        await apiClient.primeSwitchTarget(targetPath);
+        try {
+          if (typeof window !== "undefined" && window.localStorage) {
+            window.localStorage.removeItem("pi.sign-in");
+          }
+        } catch {
+          // Ignore storage restrictions.
+        }
         setPendingConversationKey(undefined);
         setPendingWorktree(undefined);
-        window.location.assign(targetPath);
+        setLinkedPrd(undefined);
+        setBench(nextBench);
+        setActiveBenchId(sandboxId);
+        setBenches((prev) =>
+          prev ? { ...prev, active_sandbox_id: sandboxId } : prev
+        );
+        setBootstrapError(null);
+        setLoadState("ready");
+        navigate("active");
+        notify(`Switched active context to ${chosen.ownerLabel}'s bench.`);
         return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearSessionState();
+          setSignedOutError(err.userMessage);
+          setSignedOut(true);
+          return false;
+        }
+        notify(toUserErrorMessage(err), "error");
+        return false;
       }
-      return false;
     },
-    [switcherBenches, onSwitchBench, notify]
+    [
+      apiClient,
+      clearSessionState,
+      navigate,
+      notify,
+      onSwitchBench,
+      switcherBenches,
+    ]
   );
 
   const handleReturnOwnBench = useCallback(() => {
@@ -670,11 +943,11 @@ export function App({
   }, [switcherBenches, selectBench]);
 
   const handleSignOut = useCallback(() => {
-    clearSessionState();
     setBootstrapError(null);
     setSignedOutError(null);
 
     if (onSignOut) {
+      clearSessionState();
       void Promise.resolve(onSignOut())
         .then(() => {
           setSignedOutMessage(
@@ -689,20 +962,40 @@ export function App({
       return;
     }
 
-    if (
-      signOutUrl &&
-      typeof window !== "undefined" &&
-      isSafeSameOriginPath(signOutUrl)
-    ) {
-      window.location.assign(signOutUrl);
-      return;
-    }
+    const finalizeSignOut = (
+      logoutUrl?: string | null,
+      errMessage?: string | null
+    ) => {
+      clearSessionState();
+      if (errMessage) {
+        setSignedOutError(errMessage);
+      }
+      const safeRedirect =
+        isSafeLogoutUrl(logoutUrl) ?? isSafeLogoutUrl(signOutUrl);
+      if (safeRedirect && typeof window !== "undefined") {
+        window.location.assign(safeRedirect);
+        return;
+      }
+      setSignedOutMessage(
+        "Local bench view locked and session cache cleared. Your upstream identity provider session remains active until you sign out there."
+      );
+      setSignedOut(true);
+    };
 
-    setSignedOutMessage(
-      "Local bench view locked and session cache cleared. Your upstream identity provider session remains active until you sign out there."
-    );
-    setSignedOut(true);
-  }, [clearSessionState, onSignOut, signOutUrl]);
+    void apiClient
+      .signOut()
+      .then((resp) => {
+        finalizeSignOut(resp.logout_url ?? null);
+      })
+      .catch((err) => {
+        // Fail-closed: always clear local session state even if server sign-out errors.
+        const errMsg =
+          err instanceof ApiError && err.status >= 400
+            ? err.userMessage
+            : null;
+        finalizeSignOut(null, errMsg);
+      });
+  }, [apiClient, clearSessionState, onSignOut, signOutUrl]);
 
   const handleSignInAgain = useCallback(() => {
     if (skipBootstrap) {
@@ -767,7 +1060,7 @@ export function App({
       } else if (message.type === "anvil:focus-worktree") {
         setPendingWorktree({
           path: message.payload.path,
-          branch: message.payload.branch,
+          branch: message.payload.branch ?? "",
         });
         navigate("active");
       }
@@ -781,6 +1074,8 @@ export function App({
     bench,
     benches,
     activeBenchId,
+    linkedPrd,
+    setLinkedPrd,
     theme,
     navigate,
     selectBench,
@@ -796,10 +1091,16 @@ export function App({
           ((ctx) => (
             <ActiveBench
               context={ctx}
+              linkedPrd={linkedPrd}
               allowedRuntimeOrigins={effectiveAllowedRuntimeOrigins}
               drawerContent={
                 <StatePanel
                   api={ctx.api}
+                  selectedPrdId={linkedPrd ?? null}
+                  onSelectPrd={(prdId) => setLinkedPrd(prdId || undefined)}
+                  onSummaryChange={({ conflictCount }) =>
+                    setStateConflictCount(conflictCount)
+                  }
                   onFocusWorktree={(path, branch) =>
                     setPendingWorktree({ path, branch })
                   }
@@ -868,7 +1169,14 @@ export function App({
         );
       } else {
         content = renderSlot(
-          slots.admin ?? ((ctx) => <OperatorConsole context={ctx} />),
+          slots.admin ??
+            ((ctx) => (
+              <OperatorConsole
+                context={ctx}
+                initialPendingApprovals={pendingApprovalsCount}
+                onPendingApprovalsChange={setPendingApprovalsCount}
+              />
+            )),
           slotContext,
           "Operator Console",
           "User creation, grants, router approvals, fleet storage, and edge certificate health.",
@@ -911,6 +1219,11 @@ export function App({
       onSelectBench={selectBench}
       onShareBench={() => navigate("benches")}
       storageSummary={formatStorageSummary(bench?.storage)}
+      swarmBadgeCount={
+        activeSwarmsCount > 0 ? activeSwarmsCount : stateConflictCount
+      }
+      benchesBadgeCount={benches?.invited?.length ?? 0}
+      adminBadgeCount={pendingApprovalsCount}
       signedOut={signedOut}
       signedOutError={signedOutError}
       signedOutMessage={signedOutMessage}

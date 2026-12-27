@@ -14,8 +14,16 @@ export interface SessionResponse {
   principal: string;
   username: string;
   role: UserRole;
+  sid?: string;
+  epoch?: string;
+  session_exp?: number;
   csrf_token: string;
   expires_at: string;
+}
+
+export interface SignOutResponse {
+  signed_out: boolean;
+  logout_url?: string;
 }
 
 export interface StorageMetrics {
@@ -133,6 +141,37 @@ export interface CapabilitiesResponse {
   cli_download_url?: string;
 }
 
+export interface CreateRouterKeyRequest {
+  label: string;
+  allowed_models: string[];
+}
+
+export interface CreateRouterKeyResponse {
+  key: RouterKeySummary;
+  plaintext_key: string;
+}
+
+export interface UpdateRouterKeyModelsRequest {
+  allowed_models: string[];
+}
+
+export interface RevokeRouterKeyResponse {
+  key_id: string;
+  status: string;
+}
+
+export interface MemoryProfileResponse {
+  bank_id?: string;
+  enrolled: boolean;
+  content: string;
+  updated_at?: string;
+}
+
+export interface UpdateMemoryProfileRequest {
+  bank_id?: string;
+  content: string;
+}
+
 export type BoardPostKind =
   | "message"
   | "brief"
@@ -147,13 +186,41 @@ export interface CreateBoardPostRequest {
   request_id: string;
 }
 
-export interface MutateSwarmMemberRequest {
-  action: "hire" | "pause" | "resume" | "archive" | "restore" | "update";
-  member_id?: string;
-  handle?: string;
-  role_id?: string;
-  model?: string;
+export interface SwarmMemberBudgetPatch {
+  allowedProviders?: string[];
+  allowed_providers?: string[];
+  maxTokens?: number;
   max_tokens?: number;
+  onLimit?: "pause" | "fallback-local";
+  on_limit?: "pause" | "fallback-local";
+}
+
+export interface MutateSwarmMemberRequest {
+  action:
+    | "hire"
+    | "pause"
+    | "resume"
+    | "archive"
+    | "restore"
+    | "update"
+    | "update_budget";
+  name?: string;
+  member?: string;
+  memberName?: string;
+  roleId?: string;
+  role_id?: string;
+  workspaceMode?: "inherit" | "branch" | "share";
+  workspace_mode?: "inherit" | "branch" | "share";
+  worktreePath?: string | null;
+  worktree_path?: string | null;
+  conversation?: string | null;
+  model?: string | null;
+  budget?: SwarmMemberBudgetPatch;
+  meteredOptIn?: boolean;
+  metered_opt_in?: boolean;
+  force?: boolean;
+  request_id?: string;
+  requestId?: string;
 }
 
 export interface AdminUser {
@@ -227,7 +294,7 @@ export interface FleetEdgeStatus {
   tunnel_healthy: boolean;
   active_connectors: number;
   caddy_leaf_expires_in_seconds: number;
-  connect_gateway_cert_expires_seconds: number;
+  connect_gateway_cert_expires_in_seconds: number;
   authelia_healthy: boolean;
   proxy_healthy: boolean;
   provisioner_healthy: boolean;
@@ -274,6 +341,7 @@ export interface HealthProbeResult {
   status: string;
   message?: string;
   checked_at?: string;
+  latency_ms?: number;
 }
 
 export interface BackupHealthSummary {
@@ -296,7 +364,7 @@ export interface AdminHealthResponse {
 export type RuntimeBridgeMessage =
   | { type: "anvil:theme"; payload: { theme: "vellum" | "night" } }
   | { type: "anvil:open-conversation"; payload: { conversationKey: string } }
-  | { type: "anvil:focus-worktree"; payload: { path: string; branch: string } }
+  | { type: "anvil:focus-worktree"; payload: { path: string; branch?: string } }
   | {
       type: "runtime:ready";
       payload: {
@@ -360,6 +428,15 @@ export function mapPlainLanguageError(
     if (normalized === "revoked") {
       return "Your session has been revoked by an operator. Sign in again to start a new session.";
     }
+    if (normalized === "cannot_modify_self") {
+      return "You cannot disable or change the role of your own active account.";
+    }
+    if (normalized === "cannot_delete_self") {
+      return "You cannot delete your own active account.";
+    }
+    if (normalized === "protected_principal") {
+      return "This protected operator account cannot be modified, disabled, or deleted from the console.";
+    }
     return "You do not have permission to perform this action.";
   }
 
@@ -392,6 +469,12 @@ export function mapPlainLanguageError(
   }
 
   if (status === 429) {
+    if (normalized === "replay_quota_exceeded") {
+      const waitHint = retryAfterSeconds
+        ? ` Wait ${retryAfterSeconds} seconds and try again.`
+        : " Wait a few seconds and try again.";
+      return `Too many active identity requests were sent for this session.${waitHint}`;
+    }
     return "Too many requests were sent in a short window. Pause briefly and try again.";
   }
 
@@ -427,6 +510,49 @@ function isMutatingMethod(method: string): boolean {
   );
 }
 
+export interface BenchScopedRequestOptions {
+  benchId?: string | null;
+  signal?: AbortSignal;
+}
+
+function resolveBenchScopedArgs(
+  signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+  benchIdArg?: string | null
+): { signal?: AbortSignal; benchId?: string } {
+  if (
+    signalOrOptions &&
+    typeof signalOrOptions === "object" &&
+    !("aborted" in signalOrOptions)
+  ) {
+    const rawBenchId = signalOrOptions.benchId ?? benchIdArg ?? undefined;
+    const trimmed = typeof rawBenchId === "string" ? rawBenchId.trim() : "";
+    return {
+      signal: signalOrOptions.signal,
+      benchId: trimmed || undefined,
+    };
+  }
+  const trimmed = typeof benchIdArg === "string" ? benchIdArg.trim() : "";
+  return {
+    signal: signalOrOptions as AbortSignal | undefined,
+    benchId: trimmed || undefined,
+  };
+}
+
+function appendQueryParams(
+  path: string,
+  params: Record<string, string | undefined | null>
+): string {
+  const sp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (typeof value === "string" && value.trim()) {
+      sp.set(key, value.trim());
+    }
+  }
+  const qs = sp.toString();
+  if (!qs) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}${qs}`;
+}
+
 export interface AnvilApiClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -454,12 +580,21 @@ export class AnvilApiClient {
     this.csrfToken = null;
   }
 
-  benchEventsUrl(): string {
-    return `${this.baseUrl}/me/bench/events`;
+  benchEventsUrl(benchId?: string | null): string {
+    return appendQueryParams(`${this.baseUrl}/me/bench/events`, {
+      bench_id: benchId,
+    });
   }
 
-  swarmBoardEventsUrl(swarmId: string): string {
-    return `${this.baseUrl}/me/swarms/${encodeURIComponent(swarmId)}/board/events`;
+  swarmBoardEventsUrl(swarmId: string, benchId?: string | null): string {
+    return appendQueryParams(
+      `${this.baseUrl}/me/swarms/${encodeURIComponent(swarmId)}/board/events`,
+      { bench_id: benchId }
+    );
+  }
+
+  getSession(signal?: AbortSignal): Promise<SessionResponse> {
+    return this.bootstrapSession(signal);
   }
 
   async bootstrapSession(signal?: AbortSignal): Promise<SessionResponse> {
@@ -485,10 +620,85 @@ export class AnvilApiClient {
     return session;
   }
 
-  async getMyBench(signal?: AbortSignal): Promise<BenchResponse> {
-    const bench = await this.request<BenchResponse>("GET", "/me/bench", {
+  async signOut(signal?: AbortSignal): Promise<SignOutResponse> {
+    const resp = await this.request<SignOutResponse>("POST", "/me/signout", {
       signal,
     });
+    if (!resp || typeof resp !== "object" || resp.signed_out !== true) {
+      throw new ApiError(
+        200,
+        "invalid_response",
+        "Anvil Bench returned an invalid sign-out response. Refresh the page and try again."
+      );
+    }
+    this.clearCsrfToken();
+    return resp;
+  }
+
+  /**
+   * Best-effort same-origin cookie handoff for in-shell bench switching.
+   * Synchronizes __Host-roam-target on bench-proxy without navigating the shell
+   * top-level frame away from /#active.
+   */
+  async primeSwitchTarget(
+    switchPath: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (
+      !switchPath.startsWith("/_anvil/mine") &&
+      !switchPath.startsWith("/_anvil/switch/")
+    ) {
+      return;
+    }
+    const target = appendQueryParams(switchPath, { return_to: "/_runtime/" });
+    try {
+      const response = await this.fetchImpl(target, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal,
+      });
+      if (response.status === 401 || response.status === 403) {
+        let errorCode = `http_${response.status}`;
+        try {
+          const parsed = (await response.json()) as { error?: unknown };
+          if (typeof parsed.error === "string" && parsed.error.trim()) {
+            errorCode = parsed.error.trim();
+          }
+        } catch {
+          // Ignore non-JSON error body.
+        }
+        throw new ApiError(
+          response.status,
+          errorCode,
+          mapPlainLanguageError(response.status, errorCode)
+        );
+      }
+    } catch (err) {
+      if (
+        err instanceof ApiError ||
+        signal?.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        throw err;
+      }
+      // Standalone bench-api setups without bench-proxy may not serve /_anvil/*; ignore non-auth failures.
+    }
+  }
+
+  async getMyBench(
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<BenchResponse> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
+    const bench = await this.request<BenchResponse>(
+      "GET",
+      appendQueryParams("/me/bench", { bench_id: resolvedBenchId }),
+      { signal }
+    );
     const runtimeUi = bench?.runtime?.ui;
     const storage = bench?.storage;
     if (
@@ -574,27 +784,164 @@ export class AnvilApiClient {
     });
   }
 
-  listStatePrds<T = unknown>(signal?: AbortSignal): Promise<T> {
-    return this.request<T>("GET", "/me/state/prds", { signal });
+  createRouterKey(
+    body: CreateRouterKeyRequest,
+    signal?: AbortSignal
+  ): Promise<CreateRouterKeyResponse> {
+    return this.request<CreateRouterKeyResponse>(
+      "POST",
+      "/me/capabilities/router-keys",
+      { body, signal }
+    );
   }
 
-  listStateTasks<T = unknown>(prdId?: string, signal?: AbortSignal): Promise<T> {
-    const query = prdId ? `?prd=${encodeURIComponent(prdId)}` : "";
-    return this.request<T>("GET", `/me/state/tasks${query}`, { signal });
+  updateRouterKeyModels(
+    keyId: string,
+    body: UpdateRouterKeyModelsRequest,
+    signal?: AbortSignal
+  ): Promise<RouterKeySummary> {
+    return this.request<RouterKeySummary>(
+      "PATCH",
+      `/me/capabilities/router-keys/${encodeURIComponent(keyId)}`,
+      { body, signal }
+    );
   }
 
-  listSwarms<T = unknown>(signal?: AbortSignal): Promise<T> {
-    return this.request<T>("GET", "/me/swarms", { signal });
+  revokeRouterKey(
+    keyId: string,
+    signal?: AbortSignal
+  ): Promise<RevokeRouterKeyResponse> {
+    return this.request<RevokeRouterKeyResponse>(
+      "DELETE",
+      `/me/capabilities/router-keys/${encodeURIComponent(keyId)}`,
+      { signal }
+    );
+  }
+
+  getMyMemory(signal?: AbortSignal): Promise<MemoryProfileResponse> {
+    return this.request<MemoryProfileResponse>(
+      "GET",
+      "/me/capabilities/memory",
+      { signal }
+    );
+  }
+
+  updateMyMemory(
+    body: UpdateMemoryProfileRequest,
+    signal?: AbortSignal
+  ): Promise<MemoryProfileResponse> {
+    return this.request<MemoryProfileResponse>(
+      "PUT",
+      "/me/capabilities/memory",
+      { body, signal }
+    );
+  }
+
+  listStatePrds<T = unknown>(
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
+    return this.request<T>(
+      "GET",
+      appendQueryParams("/me/state/prds", { bench_id: resolvedBenchId }),
+      { signal }
+    );
+  }
+
+  getStatePrds<T = unknown>(
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    return this.listStatePrds<T>(signalOrOptions, benchId);
+  }
+
+  listStateTasks<T = unknown>(
+    prdId?: string,
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
+    return this.request<T>(
+      "GET",
+      appendQueryParams("/me/state/tasks", {
+        prd: prdId,
+        bench_id: resolvedBenchId,
+      }),
+      { signal }
+    );
+  }
+
+  getStateTasks<T = unknown>(
+    prdId?: string,
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    return this.listStateTasks<T>(prdId, signalOrOptions, benchId);
+  }
+
+  listSwarms<T = unknown>(
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
+    return this.request<T>(
+      "GET",
+      appendQueryParams("/me/swarms", { bench_id: resolvedBenchId }),
+      { signal }
+    );
+  }
+
+  listSwarmBoards<T = unknown>(
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    return this.listSwarms<T>(signalOrOptions, benchId);
+  }
+
+  getSwarmBoard<T = unknown>(
+    swarmId: string,
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
+    return this.request<T>(
+      "GET",
+      appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}`, {
+        bench_id: resolvedBenchId,
+      }),
+      { signal }
+    );
   }
 
   postBoardMessage<T = unknown>(
     swarmId: string,
     body: CreateBoardPostRequest,
-    signal?: AbortSignal
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
   ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
     return this.request<T>(
       "POST",
-      `/me/swarms/${encodeURIComponent(swarmId)}/board/posts`,
+      appendQueryParams(
+        `/me/swarms/${encodeURIComponent(swarmId)}/board/posts`,
+        { bench_id: resolvedBenchId }
+      ),
       { body, signal }
     );
   }
@@ -602,19 +949,36 @@ export class AnvilApiClient {
   mutateSwarmMember<T = unknown>(
     swarmId: string,
     body: MutateSwarmMemberRequest,
-    signal?: AbortSignal
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
   ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
     return this.request<T>(
       "POST",
-      `/me/swarms/${encodeURIComponent(swarmId)}/members`,
+      appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}/members`, {
+        bench_id: resolvedBenchId,
+      }),
       { body, signal }
     );
   }
 
-  getSwarmReplay<T = unknown>(swarmId: string, signal?: AbortSignal): Promise<T> {
+  getSwarmReplay<T = unknown>(
+    swarmId: string,
+    signalOrOptions?: AbortSignal | BenchScopedRequestOptions,
+    benchId?: string | null
+  ): Promise<T> {
+    const { signal, benchId: resolvedBenchId } = resolveBenchScopedArgs(
+      signalOrOptions,
+      benchId
+    );
     return this.request<T>(
       "GET",
-      `/me/swarms/${encodeURIComponent(swarmId)}/replay`,
+      appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}/replay`, {
+        bench_id: resolvedBenchId,
+      }),
       { signal }
     );
   }
@@ -697,7 +1061,12 @@ export class AnvilApiClient {
   async request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; signal?: AbortSignal; expectBody?: boolean } = {}
+    options: {
+      body?: unknown;
+      signal?: AbortSignal;
+      expectBody?: boolean;
+      _csrfRetried?: boolean;
+    } = {}
   ): Promise<T> {
     const upperMethod = method.toUpperCase();
     const mutating = isMutatingMethod(upperMethod);
@@ -775,6 +1144,34 @@ export class AnvilApiClient {
         retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds)
           ? retryAfterSeconds
           : undefined;
+
+      // Auto-recover once on 403 csrf_* by refreshing the session CSRF token and retrying the mutation.
+      if (
+        mutating &&
+        response.status === 403 &&
+        errorCode.toLowerCase().startsWith("csrf") &&
+        !options._csrfRetried
+      ) {
+        this.clearCsrfToken();
+        try {
+          const refreshed = await this.bootstrapSession(options.signal);
+          if (refreshed.csrf_token || this.getCsrfToken()) {
+            return await this.request<T>(upperMethod, path, {
+              ...options,
+              _csrfRetried: true,
+            });
+          }
+        } catch (refreshErr) {
+          if (
+            options.signal?.aborted ||
+            (refreshErr instanceof Error && refreshErr.name === "AbortError") ||
+            (refreshErr instanceof ApiError && refreshErr.status === 401)
+          ) {
+            throw refreshErr;
+          }
+          // Fall through and surface the original 403 CSRF error.
+        }
+      }
 
       throw new ApiError(
         response.status,
