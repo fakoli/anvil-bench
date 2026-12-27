@@ -468,11 +468,16 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		})
 		return exitFailure
 	}
+	cleanSocketRoot := filepath.Clean(socketRoot)
 
 	logger := newDaemonLogger(stderr)
 	bridge, err := swarmbridge.New(swarmbridge.Config{
 		Resolver: routeResolver,
-		Logger:   logger,
+		AllowedSocketRoots: []string{
+			filepath.Join(cleanSocketRoot, "sandboxes"),
+			filepath.Join(cleanSocketRoot, "operator"),
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		writeError(stderr, opts.jsonOutput, "api", &cliError{

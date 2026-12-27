@@ -105,7 +105,7 @@ RUN --mount=type=bind,source=adapters/pi-roam/guest/offline-stage,target=/stage,
     test -x /opt/anvil-rs/bin/anvil-rs
 
 # Immutable root-owned /etc/pi/ configuration and required runtime plugins (zero secrets)
-RUN mkdir -p /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm
+RUN mkdir -p /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm /etc/pi/plugins/anvil.bench-shell /etc/pi/plugins/anvil.bench-shell/dist
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/pi.json /etc/pi/pi.json
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/models.json /etc/pi/models.json
 COPY --chown=root:root --chmod=0444 adapters/pi-roam/guest/mcp.json /etc/pi/mcp.json
@@ -131,8 +131,15 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/swarm/worker.ts \
     adapters/pi-roam/swarm/worktree.ts \
     /etc/pi/plugins/anvil.swarm/
+COPY --chown=root:root --chmod=0444 \
+    plugins/anvil-bench-shell/plugin.json \
+    plugins/anvil-bench-shell/theme.css \
+    /etc/pi/plugins/anvil.bench-shell/
+COPY --chown=root:root --chmod=0444 \
+    plugins/anvil-bench-shell/dist/web.js \
+    /etc/pi/plugins/anvil.bench-shell/dist/web.js
 RUN chown -R root:root /etc/pi \
-    && chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm \
+    && chmod 0555 /etc/pi /etc/pi/plugins /etc/pi/plugins/anvil.connect /etc/pi/plugins/anvil.swarm /etc/pi/plugins/anvil.bench-shell /etc/pi/plugins/anvil.bench-shell/dist \
     && chmod 0444 /etc/pi/pi.json /etc/pi/models.json /etc/pi/mcp.json \
         /etc/pi/plugins/anvil.connect/package.json \
         /etc/pi/plugins/anvil.connect/plugin.json \
@@ -151,7 +158,10 @@ RUN chown -R root:root /etc/pi \
         /etc/pi/plugins/anvil.swarm/http-server.ts \
         /etc/pi/plugins/anvil.swarm/wake.ts \
         /etc/pi/plugins/anvil.swarm/worker.ts \
-        /etc/pi/plugins/anvil.swarm/worktree.ts
+        /etc/pi/plugins/anvil.swarm/worktree.ts \
+        /etc/pi/plugins/anvil.bench-shell/plugin.json \
+        /etc/pi/plugins/anvil.bench-shell/theme.css \
+        /etc/pi/plugins/anvil.bench-shell/dist/web.js
 
 # Canonical supervising entrypoint (egress UDS relay + anvil-rs web + state.sock bridge + anvil.swarm + wait -n)
 COPY --chown=root:root --chmod=0555 adapters/pi-roam/guest/entrypoint.sh /opt/pi-roam/entrypoint.sh

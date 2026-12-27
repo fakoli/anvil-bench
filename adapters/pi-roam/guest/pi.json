@@ -5,7 +5,8 @@
     "allowDir": "/etc/pi/plugins",
     "required": [
       "anvil.connect",
-      "anvil.swarm"
+      "anvil.swarm",
+      "anvil.bench-shell"
     ],
     "disabled": [
       "pi.radius",
