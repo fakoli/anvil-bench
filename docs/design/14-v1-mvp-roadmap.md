@@ -15,6 +15,25 @@ Before opening a deployment to production users, collect evidence for these rema
 - [ ] Observe overlapping eligible tasks from Chrome on isolated branches. Shared mode deliberately serializes work.
 - [ ] Check status claims against Anvil events and verify that downstream tests import the delivered module. The model can report work prematurely or generate a second implementation.
 
+## Production readiness PRDs
+
+These are drafts. Each PRD lists the decisions the owner needs to make before approval. The first three can proceed in parallel. Use the same two disposable members for the live sign-in, guest and recovery journeys so that the reviewer can follow ownership from enrollment through recovery.
+
+| Order | PRD | What proves it works | Decisions still open |
+| --- | --- | --- | --- |
+| 1A | [Real SSO](../../prds/bench-production-sso.md) | Enroll, sign in, recover access and sign out on both a fresh bundled installation and an existing shared authority. Revoke access during a live session. | Required factor, account recovery and revocation deadline |
+| 1B | [Guest provisioning](../../prds/bench-guest-provisioning.md) | Open a real desktop, run a project and retain the same files across restarts, upgrade and rollback. | Cold-start budget, member load and project defaults |
+| 1C | [Single-bench backup and restore](../../prds/bench-backup-restore.md) | Restore one member from a scheduled backup, save work and reopen it after restart while a second member keeps working. | Data loss, recovery time, retention and credential custody |
+| 2 | [Full-host recovery](../../prds/bench-host-recovery.md) | Rebuild without the original host, reconcile current access, then create and use a new backup. Repeat for both identity setups. | Service-wide recovery targets and coverage of optional services |
+| 3 | [Release qualification](../../prds/bench-release-qualification.md) | Verify the pinned build, collaboration, vision, real worker overlap, downstream tests, operational alerts and rollback. | Workload, latency budgets, model route and concurrency |
+
+### How to accept the work
+
+1. Review the open questions, record decisions and approve each selected revision in Anvil. Recheck task scores after edits. Split anything above five Fibonacci points and review the revised tasks before starting.
+2. Run offline checks first. Live work requires a separately authorized staging environment and test records. Keep actual account details, credentials, host names and evidence outside the public repository.
+3. For each recovery drill record the selected snapshot, the last durable change recovered and elapsed time from declared loss to a successful authenticated write and readback. Compare those measurements with the agreed limits. A checksum or a green health indicator alone cannot pass the drill.
+4. Review the evidence for the exact candidate before changing its release status. Approval of a PRD does not authorize production cutover.
+
 ## Original phase plan
 
 ## Phase-to-PRD Map

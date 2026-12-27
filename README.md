@@ -8,7 +8,7 @@
 
 [![A coordinator summarizes two specialist reports in the launch channel](docs/assets/channel.jpg)](https://fakoli.github.io/anvil-bench/#films)
 
-> **Developer preview.** Two people, local inference, channel invites, PRD revisions and sandboxed tasks have been exercised with test identities and provisioning. Real account enrollment, guest deployment and full disaster recovery still need site-specific validation. Channel projects are opt-in.
+> **Developer preview.** Two people, local inference, channel invites, PRD revisions and sandboxed tasks have been exercised with test identities and provisioning. The [production readiness PRDs](docs/design/14-v1-mvp-roadmap.md#production-readiness-prds) describe the remaining sign-in, guest, recovery and release tests. Channel projects are opt-in.
 
 ## See it work
 
@@ -87,6 +87,11 @@ flowchart LR
 | [Channel workspaces](prds/bench-channel-workspaces.md) | Channels | 1 | Draft | 2 | Local integration, project branches and task diffs. |
 | [Channel files](prds/bench-channel-files.md) | Channels | 1 | Draft | 1 | Selective file access for agents. |
 | [Channel invitations](prds/bench-channel-invitations.md) | Channels | 1 | Draft | 2 | Expiring grants for one channel and switching back home. |
+| [Real SSO](prds/bench-production-sso.md) | Production 1A | 3 | Draft | 2 | Enroll members through bundled and shared Connect with Authelia. |
+| [Guest provisioning](prds/bench-guest-provisioning.md) | Production 1B | 2 | Draft | 2 | Prove first login, desktop access and persistence on real guests. |
+| [Single-bench recovery](prds/bench-backup-restore.md) | Production 1C | 2 | Draft | 2 | Recover one owner from a scheduled backup while another stays active. |
+| [Full-host recovery](prds/bench-host-recovery.md) | Production 2 | 2 | Draft | 2 | Rebuild both identity configurations without access to the original host. |
+| [Release qualification](prds/bench-release-qualification.md) | Production 3 | 1 | Draft | 2 | Check browser journeys, worker results, upgrade and rollback on one candidate. |
 
 </details>
 
