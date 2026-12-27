@@ -17,6 +17,7 @@ import {
   mapPlainLanguageError,
   type BenchResponse,
   type BoardPostKind,
+  type MutateSwarmMemberRequest,
   type RuntimeBridgeMessage,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
@@ -104,15 +105,17 @@ type SseState = "connecting" | "live" | "reconnecting" | "offline";
 const PRIMARY_FILTER_TABS: Array<{ id: BoardFilterKind; label: string }> = [
   { id: "all", label: "All" },
   { id: "message", label: "Messages" },
-  { id: "brief", label: "Briefs" },
-  { id: "budget", label: "Budget" },
+  { id: "decision", label: "Decisions" },
+  { id: "review", label: "Reviews" },
 ];
 
 const MORE_FILTER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
-  { id: "decision", label: "Decisions" },
-  { id: "review", label: "Reviews" },
+  { id: "brief", label: "Briefs" },
+  { id: "budget", label: "Budget" },
   { id: "system", label: "System" },
 ];
+
+const MOBILE_PANES: readonly MobilePane[] = ["state", "board", "roster"];
 
 const COMPOSER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
   { id: "message", label: "Message" },
@@ -144,7 +147,9 @@ const DEFAULT_ROLES: Array<{
 
 const SAFE_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_BOT_HANDLES = new Set(["all"]);
-const MENTION_TOKEN_RE = /(^|[^a-zA-Z0-9_])(@[a-z0-9][a-z0-9_-]{0,31})/gi;
+const MENTION_SCAN_REGEX = /@([a-z0-9][a-z0-9_-]{0,31})/g;
+const PRECEDING_EMAIL_CHAR = /[A-Za-z0-9._%+@-]/;
+const TRAILING_HANDLE_CHAR = /[A-Za-z0-9_@-]/;
 const ACTIVE_MENTION_QUERY_RE = /(?:^|[\s(])@([a-z0-9_-]{0,32})$/i;
 
 // Module-level stable default fetch wrapper so SSE useEffect never tears down on re-render.
@@ -161,16 +166,21 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function parseOrigin(urlStr?: string): string {
-  if (!urlStr) return "https://runtime.bench.example.test";
+  const fallback =
+    typeof window !== "undefined" &&
+    window.location?.origin?.startsWith("https:")
+      ? window.location.origin
+      : "https://bench.example.test";
+  if (!urlStr) return fallback;
   try {
-    const parsed = new URL(urlStr);
+    const parsed = new URL(urlStr, fallback);
     if (parsed.protocol === "https:") {
       return parsed.origin;
     }
   } catch {
-    // Fall back to canonical synthetic runtime origin.
+    // Fall back to canonical single-origin bench URL.
   }
-  return "https://runtime.bench.example.test";
+  return fallback;
 }
 
 function generateRequestId(prefix = "req"): string {
@@ -369,14 +379,26 @@ function normalizePost(raw: unknown): BoardPost | null {
 
 function normalizeSwarms(raw: unknown): SwarmSummary[] {
   let list: unknown[] = [];
+  let rootPolicyRaw: unknown;
   if (Array.isArray(raw)) {
     list = raw;
   } else {
     const rec = asRecord(raw);
-    if (rec && Array.isArray(rec.swarms)) {
-      list = rec.swarms;
-    } else if (rec && typeof rec.id === "string") {
-      list = [rec];
+    if (rec) {
+      rootPolicyRaw = rec.policy;
+      if (Array.isArray(rec.swarms)) {
+        list = rec.swarms;
+      } else if (Array.isArray(rec.boards)) {
+        list = rec.boards;
+      } else if (Array.isArray(rec.items)) {
+        list = rec.items;
+      } else if (
+        typeof rec.id === "string" ||
+        typeof rec.boardId === "string" ||
+        typeof rec.swarm_id === "string"
+      ) {
+        list = [rec];
+      }
     }
   }
 
@@ -384,34 +406,65 @@ function normalizeSwarms(raw: unknown): SwarmSummary[] {
   for (const item of list) {
     const rec = asRecord(item);
     if (!rec) continue;
+    const nestedBoard = asRecord(rec.board);
     const id =
       typeof rec.id === "string" && rec.id.trim()
         ? rec.id.trim()
-        : typeof rec.swarm_id === "string" && rec.swarm_id.trim()
-          ? rec.swarm_id.trim()
-          : "";
+        : typeof rec.boardId === "string" && rec.boardId.trim()
+          ? rec.boardId.trim()
+          : typeof rec.swarm_id === "string" && rec.swarm_id.trim()
+            ? rec.swarm_id.trim()
+            : nestedBoard &&
+                typeof nestedBoard.id === "string" &&
+                nestedBoard.id.trim()
+              ? nestedBoard.id.trim()
+              : "";
     if (!id) continue;
 
-    const policy = normalizePolicy(rec.policy);
+    const policy = normalizePolicy(
+      rec.policy ?? nestedBoard?.policy ?? rootPolicyRaw
+    );
+    const rawStatus = nestedBoard?.status ?? rec.status;
     const status: SwarmStatus =
-      rec.status === "paused" || rec.status === "completed" ? rec.status : "active";
-    const goal = typeof rec.goal === "string" ? rec.goal : "";
+      rawStatus === "paused" || rawStatus === "completed" ? rawStatus : "active";
+    const goal =
+      typeof nestedBoard?.goal === "string"
+        ? nestedBoard.goal
+        : typeof rec.goal === "string"
+          ? rec.goal
+          : "";
 
-    const rawMembers = Array.isArray(rec.members) ? rec.members : [];
+    const rawMembers = Array.isArray(nestedBoard?.members)
+      ? nestedBoard.members
+      : Array.isArray(rec.members)
+        ? rec.members
+        : [];
     const members = rawMembers
       .map((m) => normalizeMember(m, policy))
       .filter((m): m is SwarmMember => m !== null);
 
-    const rawPosts = Array.isArray(rec.posts) ? rec.posts : [];
-    const posts = mergePosts([], rawPosts
-      .map((p) => normalizePost(p))
-      .filter((p): p is BoardPost => p !== null));
-
-    const availableModels = Array.isArray(rec.availableModels)
-      ? rec.availableModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
-      : Array.isArray(rec.available_models)
-        ? rec.available_models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+    const rawPosts = Array.isArray(nestedBoard?.posts)
+      ? nestedBoard.posts
+      : Array.isArray(rec.posts)
+        ? rec.posts
         : [];
+    const posts = mergePosts(
+      [],
+      rawPosts
+        .map((p) => normalizePost(p))
+        .filter((p): p is BoardPost => p !== null)
+    );
+
+    const rawModels = Array.isArray(rec.availableModels)
+      ? rec.availableModels
+      : Array.isArray(rec.available_models)
+        ? rec.available_models
+        : Array.isArray(nestedBoard?.availableModels)
+          ? nestedBoard.availableModels
+          : [];
+    const availableModels = rawModels.filter(
+      (m): m is string => typeof m === "string" && m.trim().length > 0
+    );
 
     out.push({
       id,
@@ -536,34 +589,85 @@ function mergeMemberPatch(
   return copy;
 }
 
+interface MentionSpan {
+  start: number;
+  end: number;
+  handle: string;
+  token: string;
+}
+
+function scanMentionSpans(body: string): MentionSpan[] {
+  if (typeof body !== "string" || body.length === 0) {
+    return [];
+  }
+  const spans: MentionSpan[] = [];
+  MENTION_SCAN_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MENTION_SCAN_REGEX.exec(body)) !== null) {
+    const startIndex = match.index;
+    const token = match[0];
+    const handle = match[1];
+    const endIndex = startIndex + token.length;
+
+    if (startIndex > 0) {
+      const prevChar = body[startIndex - 1];
+      if (PRECEDING_EMAIL_CHAR.test(prevChar)) {
+        continue;
+      }
+    }
+
+    if (endIndex < body.length) {
+      const nextChar = body[endIndex];
+      if (TRAILING_HANDLE_CHAR.test(nextChar)) {
+        continue;
+      }
+    }
+
+    spans.push({ start: startIndex, end: endIndex, handle, token });
+  }
+  return spans;
+}
+
+/**
+ * Exact port of `adapters/pi-roam/swarm/mentions.ts` case-sensitive `@mention`
+ * extractor so UI highlighting matches backend wakeup semantics 1:1.
+ */
+export function extractMentions(body: string): string[] {
+  const seen = new Set<string>();
+  const mentions: string[] = [];
+  for (const span of scanMentionSpans(body)) {
+    if (!seen.has(span.handle)) {
+      seen.add(span.handle);
+      mentions.push(span.handle);
+    }
+  }
+  return mentions;
+}
+
 /**
  * Pure React text rendering for board post bodies with XSS-safe `@mention`
- * highlighting using React text nodes only (zero raw HTML injection).
+ * highlighting using React text nodes only (zero raw HTML injection) and exact
+ * backend case-sensitive boundary matching.
  */
 export function renderSafePostBody(body: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let keyIdx = 0;
 
-  for (const match of body.matchAll(MENTION_TOKEN_RE)) {
-    const matchStart = match.index ?? 0;
-    const prefix = match[1] ?? "";
-    const mention = match[2] ?? "";
-    const mentionStart = matchStart + prefix.length;
-
-    if (mentionStart > lastIndex) {
+  for (const span of scanMentionSpans(body)) {
+    if (span.start > lastIndex) {
       nodes.push(
         <Fragment key={`t-${keyIdx++}`}>
-          {body.slice(lastIndex, mentionStart)}
+          {body.slice(lastIndex, span.start)}
         </Fragment>
       );
     }
     nodes.push(
       <mark key={`m-${keyIdx++}`} className="board-mention">
-        {mention}
+        {span.token}
       </mark>
     );
-    lastIndex = mentionStart + mention.length;
+    lastIndex = span.end;
   }
 
   if (lastIndex < body.length) {
@@ -708,7 +812,12 @@ export function SwarmBoard({
   reconnectMaxMs = 16000,
   batchWindowMs = 16,
 }: SwarmBoardProps) {
-  const apiClient = apiProp ?? context?.api ?? defaultApi;
+  const baseApiClient = apiProp ?? context?.api ?? defaultApi;
+  const scopedBenchId = context?.activeBenchId ?? null;
+  const apiClient = useMemo(
+    () => (scopedBenchId ? baseApiClient.forBench(scopedBenchId) : baseApiClient),
+    [baseApiClient, scopedBenchId]
+  );
   const bench = benchProp ?? context?.bench ?? null;
   const notify = notifyProp ?? context?.notify;
   const resolvedRuntimeOrigin = parseOrigin(
@@ -741,6 +850,13 @@ export function SwarmBoard({
   const [moreOpen, setMoreOpen] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(windowSize);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const filterTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const mobileTabRefs = useRef<Record<MobilePane, HTMLButtonElement | null>>({
+    state: null,
+    board: null,
+    roster: null,
+  });
 
   // Composer state + deterministic idempotency key bound to (swarmId, body, kind)
   const [draft, setDraft] = useState("");
@@ -775,6 +891,17 @@ export function SwarmBoard({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [archiveTarget, setArchiveTarget] = useState<SwarmMember | null>(null);
   const archiveDialogRef = useRef<HTMLDialogElement | null>(null);
+  const archiveTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  // Edit budget modal state
+  const [budgetTarget, setBudgetTarget] = useState<SwarmMember | null>(null);
+  const [budgetMaxTokens, setBudgetMaxTokens] = useState("200000");
+  const [budgetOnLimit, setBudgetOnLimit] = useState<BudgetLimitAction>("pause");
+  const [budgetForceResume, setBudgetForceResume] = useState(false);
+  const [budgetSubmitting, setBudgetSubmitting] = useState(false);
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+  const budgetDialogRef = useRef<HTMLDialogElement | null>(null);
+  const budgetTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Hire modal state
   const [hireOpen, setHireOpen] = useState(false);
@@ -789,12 +916,13 @@ export function SwarmBoard({
   const [hireError, setHireError] = useState<string | null>(null);
   const hireRequestIdRef = useRef<string | null>(null);
   const hireDialogRef = useRef<HTMLDialogElement | null>(null);
+  const hireTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Replay export state
   const [exportingReplay, setExportingReplay] = useState(false);
 
-  // Batched SSE refs
-  const lastSeqRef = useRef(0);
+  // Batched SSE refs — split post seq (?since=) from SSE event id (Last-Event-ID)
+  const lastPostSeqRef = useRef(0);
   const lastEventIdRef = useRef<string | null>(null);
   const pendingSseEventsRef = useRef<ParsedSseEvent[]>([]);
   const flushTimerRef = useRef<number | null>(null);
@@ -809,6 +937,7 @@ export function SwarmBoard({
 
   const hireTitleId = useId();
   const archiveTitleId = useId();
+  const budgetTitleId = useId();
 
   // Load swarm list
   useEffect(() => {
@@ -869,6 +998,9 @@ export function SwarmBoard({
     setPendingMeteredModel(new Map());
     setArchiveTarget(null);
     setArchivedOpen(false);
+    setBudgetTarget(null);
+    setBudgetSubmitting(false);
+    setBudgetError(null);
     setHireOpen(false);
     setHireSubmitting(false);
     setHireError(null);
@@ -892,7 +1024,7 @@ export function SwarmBoard({
       setGoal("");
       setSwarmStatus("active");
       setPolicy(DEFAULT_POLICY);
-      lastSeqRef.current = 0;
+      lastPostSeqRef.current = 0;
       lastEventIdRef.current = null;
       return;
     }
@@ -907,27 +1039,33 @@ export function SwarmBoard({
     setHireOnLimit(activeSwarm.policy.defaultOnLimit);
 
     const maxSeq = activeSwarm.posts.reduce((acc, p) => Math.max(acc, p.seq), 0);
-    lastSeqRef.current = maxSeq;
+    lastPostSeqRef.current = maxSeq;
     lastEventIdRef.current = maxSeq > 0 ? String(maxSeq) : null;
   }, [activeSwarm]);
 
-  // Monotonically advance the SSE delivery cursor ONLY after an event parses and is accepted.
-  const advanceSseCursor = useCallback((evtId?: string, seq?: number) => {
-    if (typeof seq === "number" && Number.isFinite(seq) && seq > lastSeqRef.current) {
-      lastSeqRef.current = Math.trunc(seq);
-      lastEventIdRef.current = String(Math.trunc(seq));
+  // Keep BoardPost.seq (?since=) strictly separate from Last-Event-ID so
+  // non-post events (e.g. id: 100 / event: member.updated) advance Last-Event-ID
+  // without ever skipping unreceived BoardPost sequence numbers.
+  const advanceSseCursor = useCallback((evtId?: string, postSeq?: number) => {
+    if (
+      typeof postSeq === "number" &&
+      Number.isFinite(postSeq) &&
+      postSeq > lastPostSeqRef.current
+    ) {
+      lastPostSeqRef.current = Math.trunc(postSeq);
     }
     const cleanId = evtId?.trim();
-    if (!cleanId) return;
-    if (/^\d+$/.test(cleanId)) {
-      const parsedId = Number.parseInt(cleanId, 10);
-      if (Number.isFinite(parsedId) && parsedId >= lastSeqRef.current) {
-        lastSeqRef.current = parsedId;
-        lastEventIdRef.current = cleanId;
-      }
+    if (cleanId) {
+      lastEventIdRef.current = cleanId;
       return;
     }
-    lastEventIdRef.current = cleanId;
+    if (
+      typeof postSeq === "number" &&
+      Number.isFinite(postSeq) &&
+      lastEventIdRef.current === null
+    ) {
+      lastEventIdRef.current = String(Math.trunc(postSeq));
+    }
   }, []);
 
   // Apply batched SSE frames into React state in a single pass, preserving arrival order
@@ -1004,7 +1142,9 @@ export function SwarmBoard({
 
       if (
         evtType === "member.update" ||
+        evtType === "member.updated" ||
         evtType === "member.budget" ||
+        evtType === "member.budget_limit" ||
         evtType === "member" ||
         evtType === "budget"
       ) {
@@ -1020,7 +1160,7 @@ export function SwarmBoard({
           rosterOps.push({ kind: "patch", patch: rec, policy: effectivePolicy });
           accepted = true;
         }
-        const innerPost = asRecord(rec.post);
+        const innerPost = asRecord(rec.post) ?? asRecord(rec.alertPost);
         if (innerPost) {
           const np = normalizePost(innerPost);
           if (np) {
@@ -1032,6 +1172,14 @@ export function SwarmBoard({
         if (accepted) {
           advanceSseCursor(evt.id, acceptedSeq);
         }
+        continue;
+      }
+
+      if (evtType === "policy.updated" && rec) {
+        const policyCandidate = asRecord(rec.policy) ?? rec;
+        effectivePolicy = normalizePolicy(policyCandidate);
+        nextPolicy = effectivePolicy;
+        advanceSseCursor(evt.id);
         continue;
       }
 
@@ -1053,14 +1201,19 @@ export function SwarmBoard({
         continue;
       }
 
-      if (evtType === "swarm.status" && rec) {
+      if ((evtType === "swarm.status" || evtType === "board.updated") && rec) {
+        const boardRec = asRecord(rec.board) ?? rec;
         let accepted = false;
-        if (rec.status === "active" || rec.status === "paused" || rec.status === "completed") {
-          nextStatus = rec.status;
+        if (
+          boardRec.status === "active" ||
+          boardRec.status === "paused" ||
+          boardRec.status === "completed"
+        ) {
+          nextStatus = boardRec.status;
           accepted = true;
         }
-        if (typeof rec.goal === "string") {
-          nextGoal = rec.goal;
+        if (typeof boardRec.goal === "string") {
+          nextGoal = boardRec.goal;
           accepted = true;
         }
         if (accepted) {
@@ -1160,8 +1313,11 @@ export function SwarmBoard({
       setSseState(attempt === 0 ? "connecting" : "reconnecting");
 
       const baseUrl = apiClient.swarmBoardEventsUrl(selectedSwarmId);
-      const sinceSeq = lastSeqRef.current;
-      const url = sinceSeq > 0 ? `${baseUrl}?since=${sinceSeq}` : baseUrl;
+      const sinceSeq = lastPostSeqRef.current;
+      const url =
+        sinceSeq > 0
+          ? `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}since=${sinceSeq}`
+          : baseUrl;
 
       const headers = new Headers({
         Accept: "text/event-stream",
@@ -1293,7 +1449,7 @@ export function SwarmBoard({
     reconnectMaxMs,
   ]);
 
-  // Close More popover on outside click / Escape
+  // Close More popover on outside click / Escape (restoring focus to trigger)
   useEffect(() => {
     if (!moreOpen) return;
     const onPointerDown = (event: MouseEvent) => {
@@ -1306,7 +1462,9 @@ export function SwarmBoard({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         setMoreOpen(false);
+        moreButtonRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -1321,6 +1479,10 @@ export function SwarmBoard({
   useEffect(() => {
     syncDialogOpen(archiveDialogRef.current, archiveTarget !== null);
   }, [archiveTarget]);
+
+  useEffect(() => {
+    syncDialogOpen(budgetDialogRef.current, budgetTarget !== null);
+  }, [budgetTarget]);
 
   useEffect(() => {
     syncDialogOpen(hireDialogRef.current, hireOpen);
@@ -1571,7 +1733,7 @@ export function SwarmBoard({
   const runScopedBotAction = async (
     botName: string,
     pendingLabel: string,
-    payload: Record<string, unknown>,
+    payload: MutateSwarmMemberRequest,
     applyLocalFallback: (prev: SwarmMember) => SwarmMember,
     successToast: string
   ) => {
@@ -1597,10 +1759,9 @@ export function SwarmBoard({
     });
 
     try {
-      const res = await apiClient.request<unknown>(
-        "POST",
-        `/me/swarms/${encodeURIComponent(targetSwarmId)}/members`,
-        { body: payload }
+      const res = await apiClient.mutateSwarmMember<unknown>(
+        targetSwarmId,
+        payload
       );
       if (!isSameSelection()) return;
       const resRec = asRecord(res);
@@ -1650,6 +1811,142 @@ export function SwarmBoard({
       (m) => ({ ...m, paused: nextPaused }),
       nextPaused ? `Paused @${member.name}.` : `Resumed @${member.name}.`
     );
+  };
+
+  const closeArchiveDialog = useCallback(() => {
+    setArchiveTarget(null);
+    archiveTriggerRef.current?.focus();
+  }, []);
+
+  const closeBudgetDialog = useCallback(() => {
+    if (budgetSubmitting) return;
+    setBudgetTarget(null);
+    setBudgetError(null);
+    budgetTriggerRef.current?.focus();
+  }, [budgetSubmitting]);
+
+  const closeHireDialog = useCallback(() => {
+    if (hireSubmitting) return;
+    setHireOpen(false);
+    hireTriggerRef.current?.focus();
+  }, [hireSubmitting]);
+
+  const openBudgetModal = (
+    member: SwarmMember,
+    trigger: HTMLButtonElement | null
+  ) => {
+    budgetTriggerRef.current = trigger;
+    setBudgetTarget(member);
+    setBudgetMaxTokens(String(member.budget.maxTokens));
+    setBudgetOnLimit(member.budget.onLimit);
+    setBudgetForceResume(false);
+    setBudgetError(null);
+  };
+
+  const handleBudgetSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const targetSwarmId = selectedSwarmId;
+    if (!targetSwarmId || !budgetTarget || budgetSubmitting) return;
+
+    const parsedMaxTokens = Number.parseInt(budgetMaxTokens.trim(), 10);
+    if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
+      setBudgetError("Max tokens must be a non-negative integer.");
+      return;
+    }
+
+    const target = budgetTarget;
+    const expectedGen = selectionGenRef.current;
+    const isSameSelection = () =>
+      selectionGenRef.current === expectedGen &&
+      activeSwarmIdRef.current === targetSwarmId;
+
+    setBudgetSubmitting(true);
+    setBudgetError(null);
+
+    try {
+      const updatePayload: MutateSwarmMemberRequest = {
+        action: "update_budget",
+        name: target.name,
+        budget: {
+          allowedProviders: target.budget.allowedProviders,
+          maxTokens: parsedMaxTokens,
+          onLimit: budgetOnLimit,
+        },
+        ...(budgetForceResume ? { force: true } : {}),
+      };
+      const res = await apiClient.mutateSwarmMember<unknown>(
+        targetSwarmId,
+        updatePayload
+      );
+      if (!isSameSelection()) return;
+
+      const resRec = asRecord(res);
+      let returnedMember = resRec
+        ? asRecord(resRec.member) ??
+          (typeof resRec.name === "string" ? resRec : null)
+        : null;
+
+      if (budgetForceResume && returnedMember && returnedMember.paused === true) {
+        const resumeRes = await apiClient.mutateSwarmMember<unknown>(
+          targetSwarmId,
+          {
+            action: "resume",
+            name: target.name,
+            force: true,
+          }
+        );
+        if (!isSameSelection()) return;
+        const resumeRec = asRecord(resumeRes);
+        const resumedMember = resumeRec
+          ? asRecord(resumeRec.member) ??
+            (typeof resumeRec.name === "string" ? resumeRec : null)
+          : null;
+        if (resumedMember) {
+          returnedMember = resumedMember;
+        }
+      }
+
+      if (returnedMember) {
+        setMembers((prev) => mergeMemberPatch(prev, returnedMember!, policy));
+      } else {
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.name === target.name
+              ? {
+                  ...m,
+                  budget: {
+                    ...m.budget,
+                    maxTokens: parsedMaxTokens,
+                    onLimit: budgetOnLimit,
+                  },
+                  paused: budgetForceResume ? false : m.paused,
+                }
+              : m
+          )
+        );
+      }
+
+      setBudgetTarget(null);
+      budgetTriggerRef.current?.focus();
+      notify?.(
+        budgetForceResume
+          ? `Updated budget and resumed @${target.name}.`
+          : `Updated budget for @${target.name}.`,
+        "ok"
+      );
+    } catch (err) {
+      if (!isSameSelection()) return;
+      const msg =
+        err instanceof ApiError
+          ? err.userMessage
+          : `Unable to update budget for @${target.name}. Try again in a moment.`;
+      setBudgetError(msg);
+      notify?.(msg, "error");
+    } finally {
+      if (isSameSelection()) {
+        setBudgetSubmitting(false);
+      }
+    }
   };
 
   const handleConfirmArchive = async () => {
@@ -1782,7 +2079,10 @@ export function SwarmBoard({
   const hireNeedsMeteredOptIn =
     policy.requireOptInForMetered && isMeteredModel(hireModel, policy);
 
-  const openHireModal = () => {
+  const openHireModal = (trigger?: HTMLButtonElement | null) => {
+    if (trigger) {
+      hireTriggerRef.current = trigger;
+    }
     setHireName("");
     setHireRoleId("implementer");
     setHireWorkspaceMode("branch");
@@ -1839,26 +2139,20 @@ export function SwarmBoard({
     setHireError(null);
 
     try {
-      const res = await apiClient.request<unknown>(
-        "POST",
-        `/me/swarms/${encodeURIComponent(targetSwarmId)}/members`,
-        {
-          body: {
-            action: "hire",
-            name: cleanName,
-            roleId: hireRoleId.trim() || "implementer",
-            workspaceMode: hireWorkspaceMode,
-            model: hireModel.trim() || policy.defaultModel,
-            budget: {
-              allowedProviders: policy.allowedProviders,
-              maxTokens: parsedMaxTokens,
-              onLimit: hireOnLimit,
-            },
-            meteredOptIn: hireNeedsMeteredOptIn ? hireMeteredOptIn : false,
-            request_id: requestId,
-          },
-        }
-      );
+      const res = await apiClient.mutateSwarmMember<unknown>(targetSwarmId, {
+        action: "hire",
+        name: cleanName,
+        roleId: hireRoleId.trim() || "implementer",
+        workspaceMode: hireWorkspaceMode,
+        model: hireModel.trim() || policy.defaultModel,
+        budget: {
+          allowedProviders: policy.allowedProviders,
+          maxTokens: parsedMaxTokens,
+          onLimit: hireOnLimit,
+        },
+        meteredOptIn: hireNeedsMeteredOptIn ? hireMeteredOptIn : false,
+        request_id: requestId,
+      });
 
       if (!isSameSelection()) return;
 
@@ -1914,7 +2208,30 @@ export function SwarmBoard({
     }
   };
 
-  // Export replay snapshot (single fetch; preserves raw NDJSON including 0-line and 1-line boards)
+  // Export replay snapshot (single fetch; downloads BOTH board.jsonl and members.json when JSON replay bundle is returned, and preserves raw NDJSON responses)
+  const triggerBlobDownload = (
+    content: string,
+    filename: string,
+    mimeType: string
+  ) => {
+    if (
+      typeof URL === "undefined" ||
+      typeof URL.createObjectURL !== "function" ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    const blob = new Blob([content], { type: mimeType });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+  };
+
   const handleExportReplay = async () => {
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || exportingReplay) return;
@@ -1923,11 +2240,11 @@ export function SwarmBoard({
     try {
       const replayUrl = apiClient
         .swarmBoardEventsUrl(targetSwarmId)
-        .replace(/\/board\/events$/, "/replay");
+        .replace(/\/board\/events(\?.*)?$/, "/replay$1");
       const rawRes = await sseFetch(replayUrl, {
         method: "GET",
         headers: {
-          Accept: "application/x-ndjson, application/json;q=0.9",
+          Accept: "application/json, application/x-ndjson;q=0.9",
         },
         credentials: "same-origin",
         cache: "no-store",
@@ -1953,9 +2270,11 @@ export function SwarmBoard({
       const contentType = (rawRes.headers.get("Content-Type") ?? "").toLowerCase();
       const rawText = await rawRes.text();
 
-      let content = rawText;
-      let filename = `swarm-${targetSwarmId}-board.jsonl`;
-      let mimeType = "application/x-ndjson";
+      const downloads: Array<{
+        content: string;
+        filename: string;
+        mimeType: string;
+      }> = [];
 
       const isJsonResponse =
         contentType.includes("application/json") || contentType.includes("+json");
@@ -1966,43 +2285,73 @@ export function SwarmBoard({
 
       if (isJsonResponse && !isNdjsonResponse) {
         if (!rawText.trim()) {
-          content = "{}";
-          filename = `swarm-${targetSwarmId}-replay.json`;
-          mimeType = "application/json";
+          downloads.push({
+            content: "{}",
+            filename: `swarm-${targetSwarmId}-replay.json`,
+            mimeType: "application/json",
+          });
         } else {
           const parsed: unknown = JSON.parse(rawText);
           if (typeof parsed === "string") {
-            content = parsed;
+            downloads.push({
+              content: parsed,
+              filename: `swarm-${targetSwarmId}-board.jsonl`,
+              mimeType: "application/x-ndjson",
+            });
           } else {
             const rec = asRecord(parsed);
-            if (rec && typeof rec.board_jsonl === "string") {
-              content = rec.board_jsonl;
-            } else {
-              content = JSON.stringify(parsed, null, 2);
-              filename = `swarm-${targetSwarmId}-replay.json`;
-              mimeType = "application/json";
+            const boardJsonl =
+              rec && typeof rec.board_jsonl === "string"
+                ? rec.board_jsonl
+                : rec && typeof rec.boardJsonl === "string"
+                  ? rec.boardJsonl
+                  : null;
+            const membersJson =
+              rec && typeof rec.members_json === "string"
+                ? rec.members_json
+                : rec && typeof rec.membersJson === "string"
+                  ? rec.membersJson
+                  : rec && Array.isArray(rec.members)
+                    ? JSON.stringify(rec.members, null, 2)
+                    : null;
+
+            if (boardJsonl !== null) {
+              downloads.push({
+                content: boardJsonl,
+                filename: `swarm-${targetSwarmId}-board.jsonl`,
+                mimeType: "application/x-ndjson",
+              });
+            }
+            if (membersJson !== null) {
+              downloads.push({
+                content: membersJson,
+                filename: `swarm-${targetSwarmId}-members.json`,
+                mimeType: "application/json",
+              });
+            }
+            if (downloads.length === 0) {
+              downloads.push({
+                content: JSON.stringify(parsed, null, 2),
+                filename: `swarm-${targetSwarmId}-replay.json`,
+                mimeType: "application/json",
+              });
             }
           }
         }
+      } else {
+        downloads.push({
+          content: rawText,
+          filename: `swarm-${targetSwarmId}-board.jsonl`,
+          mimeType: "application/x-ndjson",
+        });
       }
 
-      if (
-        typeof URL !== "undefined" &&
-        typeof URL.createObjectURL === "function" &&
-        typeof document !== "undefined"
-      ) {
-        const blob = new Blob([content], { type: mimeType });
-        const objectUrl = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = objectUrl;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(objectUrl);
+      for (const item of downloads) {
+        triggerBlobDownload(item.content, item.filename, item.mimeType);
       }
 
-      notify?.(`Exported replay snapshot (${filename}).`, "ok");
+      const summaryNames = downloads.map((d) => d.filename).join(" & ");
+      notify?.(`Exported replay snapshot (${summaryNames}).`, "ok");
     } catch (err) {
       const msg =
         err instanceof ApiError
@@ -2012,6 +2361,50 @@ export function SwarmBoard({
     } finally {
       setExportingReplay(false);
     }
+  };
+
+  const handlePrimaryFilterKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % PRIMARY_FILTER_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex =
+        (index - 1 + PRIMARY_FILTER_TABS.length) % PRIMARY_FILTER_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = PRIMARY_FILTER_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = PRIMARY_FILTER_TABS[nextIndex];
+    setFilterKind(nextTab.id);
+    setMoreOpen(false);
+    filterTabRefs.current[nextTab.id]?.focus();
+  };
+
+  const handleMobilePaneKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % MOBILE_PANES.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + MOBILE_PANES.length) % MOBILE_PANES.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = MOBILE_PANES.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextPane = MOBILE_PANES[nextIndex];
+    setMobilePane(nextPane);
+    mobileTabRefs.current[nextPane]?.focus();
   };
 
   return (
@@ -2068,7 +2461,11 @@ export function SwarmBoard({
           </p>
         </div>
 
-        <div className="swarm-room-actions">
+        <div
+          className="swarm-room-actions"
+          role="toolbar"
+          aria-label="Swarm actions"
+        >
           {swarms.length > 1 && (
             <label className="swarm-select-wrap">
               <span className="sr-only">Active swarm board</span>
@@ -2099,7 +2496,7 @@ export function SwarmBoard({
             type="button"
             className="btn btn-primary btn-sm"
             disabled={!selectedSwarmId}
-            onClick={openHireModal}
+            onClick={(e) => openHireModal(e.currentTarget)}
           >
             + Hire role
           </button>
@@ -2113,31 +2510,46 @@ export function SwarmBoard({
         role="tablist"
       >
         <button
+          ref={(el) => {
+            mobileTabRefs.current.state = el;
+          }}
           type="button"
           role="tab"
           aria-selected={mobilePane === "state"}
+          tabIndex={mobilePane === "state" ? 0 : -1}
           className={`swarm-pane-tab${mobilePane === "state" ? " active" : ""}`}
           onClick={() => setMobilePane("state")}
+          onKeyDown={(e) => handleMobilePaneKeyDown(e, 0)}
         >
           <span>PRDs &amp; Waves</span>
           <span className="tab-count tabular">{stateSummary.prdCount}</span>
         </button>
         <button
+          ref={(el) => {
+            mobileTabRefs.current.board = el;
+          }}
           type="button"
           role="tab"
           aria-selected={mobilePane === "board"}
+          tabIndex={mobilePane === "board" ? 0 : -1}
           className={`swarm-pane-tab${mobilePane === "board" ? " active" : ""}`}
           onClick={() => setMobilePane("board")}
+          onKeyDown={(e) => handleMobilePaneKeyDown(e, 1)}
         >
           <span>Board</span>
           <span className="tab-count tabular">{posts.length}</span>
         </button>
         <button
+          ref={(el) => {
+            mobileTabRefs.current.roster = el;
+          }}
           type="button"
           role="tab"
           aria-selected={mobilePane === "roster"}
+          tabIndex={mobilePane === "roster" ? 0 : -1}
           className={`swarm-pane-tab${mobilePane === "roster" ? " active" : ""}`}
           onClick={() => setMobilePane("roster")}
+          onKeyDown={(e) => handleMobilePaneKeyDown(e, 2)}
         >
           <span>Bots</span>
           <span className="tab-count tabular">{activeMembers.length}</span>
@@ -2152,6 +2564,7 @@ export function SwarmBoard({
         >
           <StatePanel
             api={apiClient}
+            benchId={scopedBenchId}
             onFocusWorktree={handleFocusWorktree}
             onSummaryChange={setStateSummary}
           />
@@ -2221,25 +2634,36 @@ export function SwarmBoard({
           ) : (
             <>
               {/* 4 Primary Filter Tabs + More Popover */}
-              <div className="board-toolbar">
+              <div
+                className="board-toolbar"
+                role="toolbar"
+                aria-label="Board post filters"
+              >
                 <div
                   className="board-filters"
                   role="tablist"
                   aria-label="Filter board posts"
                 >
-                  {PRIMARY_FILTER_TABS.map((tab) => {
+                  {PRIMARY_FILTER_TABS.map((tab, index) => {
                     const isActive = filterKind === tab.id;
+                    const isFocusable =
+                      isActive || (activeMoreFilter !== undefined && index === 0);
                     return (
                       <button
                         key={tab.id}
+                        ref={(el) => {
+                          filterTabRefs.current[tab.id] = el;
+                        }}
                         type="button"
                         role="tab"
                         aria-selected={isActive}
+                        tabIndex={isFocusable ? 0 : -1}
                         className={`seg-btn${isActive ? " active" : ""}`}
                         onClick={() => {
                           setFilterKind(tab.id);
                           setMoreOpen(false);
                         }}
+                        onKeyDown={(e) => handlePrimaryFilterKeyDown(e, index)}
                       >
                         <span>{tab.label}</span>
                         <span className="tab-count tabular">
@@ -2248,54 +2672,56 @@ export function SwarmBoard({
                       </button>
                     );
                   })}
+                </div>
 
-                  <div className="board-more-wrap" ref={moreWrapRef}>
-                    <button
-                      type="button"
-                      className={`seg-btn${activeMoreFilter ? " active" : ""}`}
-                      aria-haspopup="menu"
-                      aria-expanded={moreOpen}
-                      aria-controls="board-more-menu"
-                      onClick={() => setMoreOpen((prev) => !prev)}
+                <div className="board-more-wrap" ref={moreWrapRef}>
+                  <button
+                    ref={moreButtonRef}
+                    type="button"
+                    className={`seg-btn${activeMoreFilter ? " active" : ""}`}
+                    aria-haspopup="menu"
+                    aria-expanded={moreOpen}
+                    aria-controls="board-more-menu"
+                    onClick={() => setMoreOpen((prev) => !prev)}
+                  >
+                    <span>
+                      {activeMoreFilter
+                        ? `More: ${activeMoreFilter.label} ▾`
+                        : "More ▾"}
+                    </span>
+                  </button>
+
+                  {moreOpen && (
+                    <div
+                      id="board-more-menu"
+                      className="board-more-menu"
+                      role="menu"
+                      aria-label="Additional post filters"
                     >
-                      <span>
-                        {activeMoreFilter
-                          ? `More: ${activeMoreFilter.label} ▾`
-                          : "More ▾"}
-                      </span>
-                    </button>
-
-                    {moreOpen && (
-                      <div
-                        id="board-more-menu"
-                        className="board-more-menu"
-                        role="menu"
-                        aria-label="Additional post filters"
-                      >
-                        {MORE_FILTER_KINDS.map((item) => {
-                          const isSelected = filterKind === item.id;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={isSelected}
-                              className={`board-more-item${isSelected ? " active" : ""}`}
-                              onClick={() => {
-                                setFilterKind(item.id);
-                                setMoreOpen(false);
-                              }}
-                            >
-                              <span>{item.label}</span>
-                              <span className="tab-count tabular">
-                                {kindCounts[item.id]}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                      {MORE_FILTER_KINDS.map((item) => {
+                        const isSelected = filterKind === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            className={`board-more-item${isSelected ? " active" : ""}`}
+                            onClick={() => {
+                              setFilterKind(item.id);
+                              setMoreOpen(false);
+                              moreButtonRef.current?.focus();
+                            }}
+                          >
+                            <span>{item.label}</span>
+                            <span className="tab-count tabular">
+                              {kindCounts[item.id]}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2547,7 +2973,7 @@ export function SwarmBoard({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={openHireModal}
+                      onClick={(e) => openHireModal(e.currentTarget)}
                     >
                       + Hire role
                     </button>
@@ -2764,11 +3190,25 @@ export function SwarmBoard({
                             </button>
                             <button
                               type="button"
+                              className="btn btn-sm"
+                              disabled={isBotBusy}
+                              aria-label={`Edit budget for @${member.name}`}
+                              onClick={(e) =>
+                                openBudgetModal(member, e.currentTarget)
+                              }
+                            >
+                              Edit budget
+                            </button>
+                            <button
+                              type="button"
                               className="btn btn-sm btn-danger-outline"
                               disabled={isBotBusy}
                               aria-busy={pendingAction === "archive"}
                               aria-label={`Archive @${member.name}`}
-                              onClick={() => setArchiveTarget(member)}
+                              onClick={(e) => {
+                                archiveTriggerRef.current = e.currentTarget;
+                                setArchiveTarget(member);
+                              }}
                             >
                               {pendingAction === "archive"
                                 ? "Archiving…"
@@ -2864,7 +3304,13 @@ export function SwarmBoard({
         aria-labelledby={archiveTitleId}
         onCancel={(event) => {
           event.preventDefault();
-          setArchiveTarget(null);
+          closeArchiveDialog();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            closeArchiveDialog();
+          }
         }}
         data-testid="archive-dialog"
       >
@@ -2876,7 +3322,7 @@ export function SwarmBoard({
                 type="button"
                 className="btn btn-sm"
                 aria-label="Close archive dialog"
-                onClick={() => setArchiveTarget(null)}
+                onClick={closeArchiveDialog}
               >
                 Close
               </button>
@@ -2893,7 +3339,7 @@ export function SwarmBoard({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setArchiveTarget(null)}
+                onClick={closeArchiveDialog}
               >
                 Cancel
               </button>
@@ -2909,6 +3355,131 @@ export function SwarmBoard({
         )}
       </dialog>
 
+      {/* Edit Budget <dialog> */}
+      <dialog
+        ref={budgetDialogRef}
+        className="dialog dialog-sm"
+        aria-labelledby={budgetTitleId}
+        onCancel={(event) => {
+          event.preventDefault();
+          closeBudgetDialog();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            closeBudgetDialog();
+          }
+        }}
+        data-testid="budget-dialog"
+      >
+        {budgetTarget && (
+          <form
+            className="dialog-shell"
+            onSubmit={(e) => void handleBudgetSubmit(e)}
+          >
+            <div className="dialog-head">
+              <h2 id={budgetTitleId}>Edit budget for @{budgetTarget.name}</h2>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={budgetSubmitting}
+                aria-label="Close budget dialog"
+                onClick={closeBudgetDialog}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="dialog-body">
+              {budgetError && (
+                <div className="inline-alert error" role="alert">
+                  {budgetError}
+                </div>
+              )}
+
+              <p className="muted">
+                Current usage:{" "}
+                <strong className="tabular">
+                  {formatTokens(budgetTarget.tokensUsed)}
+                </strong>{" "}
+                /{" "}
+                <span className="tabular">
+                  {formatTokens(budgetTarget.budget.maxTokens)}
+                </span>{" "}
+                tokens.
+              </p>
+
+              <div className="form-grid-2">
+                <div>
+                  <label className="label" htmlFor="budget-max-tokens">
+                    Max tokens
+                  </label>
+                  <input
+                    id="budget-max-tokens"
+                    className="input tabular"
+                    type="number"
+                    min={0}
+                    step={10000}
+                    value={budgetMaxTokens}
+                    onChange={(e) => setBudgetMaxTokens(e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div>
+                  <label className="label" htmlFor="budget-on-limit">
+                    On token limit
+                  </label>
+                  <select
+                    id="budget-on-limit"
+                    className="input"
+                    value={budgetOnLimit}
+                    onChange={(e) =>
+                      setBudgetOnLimit(e.target.value as BudgetLimitAction)
+                    }
+                  >
+                    <option value="pause">pause (halt &amp; alert)</option>
+                    <option value="fallback-local">
+                      fallback-local (switch to local default)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={budgetForceResume}
+                  onChange={(e) => setBudgetForceResume(e.target.checked)}
+                />
+                <span>
+                  Force resume bot immediately after updating budget
+                </span>
+              </label>
+            </div>
+
+            <div className="dialog-foot">
+              <button
+                type="button"
+                className="btn"
+                disabled={budgetSubmitting}
+                onClick={closeBudgetDialog}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={budgetSubmitting}
+                aria-busy={budgetSubmitting}
+              >
+                {budgetSubmitting ? "Saving…" : "Save budget"}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+
       {/* + Hire Role <dialog> */}
       <dialog
         ref={hireDialogRef}
@@ -2916,7 +3487,13 @@ export function SwarmBoard({
         aria-labelledby={hireTitleId}
         onCancel={(event) => {
           event.preventDefault();
-          if (!hireSubmitting) setHireOpen(false);
+          closeHireDialog();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            closeHireDialog();
+          }
         }}
         data-testid="hire-dialog"
       >
@@ -2929,7 +3506,7 @@ export function SwarmBoard({
                 className="btn btn-sm"
                 disabled={hireSubmitting}
                 aria-label="Close hire dialog"
-                onClick={() => setHireOpen(false)}
+                onClick={closeHireDialog}
               >
                 Close
               </button>
@@ -3094,7 +3671,7 @@ export function SwarmBoard({
                 type="button"
                 className="btn"
                 disabled={hireSubmitting}
-                onClick={() => setHireOpen(false)}
+                onClick={closeHireDialog}
               >
                 Cancel
               </button>

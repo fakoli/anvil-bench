@@ -12,7 +12,13 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AnvilApiClient, CSRF_HEADER_NAME } from "../api";
 import { StatePanel } from "./StatePanel";
-import { SwarmBoard, type BoardPost, type SwarmMember } from "./SwarmBoard";
+import {
+  SwarmBoard,
+  extractMentions,
+  type BoardPost,
+  type SwarmMember,
+} from "./SwarmBoard";
+import type { WorkspaceSlotContext } from "../App";
 
 afterEach(() => {
   cleanup();
@@ -266,7 +272,7 @@ function createApiAndFetchFixture(options: {
       });
     }
 
-    if (url.endsWith("/me/swarms") && method === "GET") {
+    if (url.split("?")[0].endsWith("/me/swarms") && method === "GET") {
       if (options.swarmsResponse) return options.swarmsResponse();
       return new Response(
         JSON.stringify({
@@ -436,16 +442,16 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
       "115,200 / 120,000"
     );
 
-    // Filter with 4 primary tabs + More popover
-    fireEvent.click(screen.getByRole("tab", { name: /^Budget/i }));
-    expect(screen.getByTestId("board-post-5")).toBeTruthy();
+    // Filter with 4 primary tabs (All, Messages, Decisions, Reviews) + More popover (Briefs, Budget, System)
+    fireEvent.click(screen.getByRole("tab", { name: /^Decisions/i }));
+    expect(screen.getByTestId("board-post-3")).toBeTruthy();
     expect(screen.queryByTestId("board-post-1")).toBeNull();
 
-    // Open More popover and choose Decisions
+    // Open More popover and choose Budget
     fireEvent.click(screen.getByRole("button", { name: /More/i }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Decisions/i }));
-    expect(screen.getByTestId("board-post-3")).toBeTruthy();
-    expect(screen.queryByTestId("board-post-5")).toBeNull();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Budget/i }));
+    expect(screen.getByTestId("board-post-5")).toBeTruthy();
+    expect(screen.queryByTestId("board-post-3")).toBeNull();
 
     // Check zero-archived bots empty state inside disclosure
     fireEvent.click(screen.getByRole("button", { name: /Archived agents \(0\)/i }));
@@ -1684,5 +1690,535 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
     });
     expect(mutations).toHaveLength(1);
     expect(mutations[0]).toMatchObject({ action: "hire", name: "coordinator" });
+  });
+});
+
+describe("SwarmBoard & StatePanel — T905 full integration requirements", () => {
+  it("opens Edit budget dialog, submits update_budget + force resume, and unlocks a paused bot", async () => {
+    const mutations: Array<Record<string, unknown>> = [];
+    const pausedMembers = makeSampleMembers().map((m) =>
+      m.name === "impl-1"
+        ? { ...m, tokensUsed: 120000, paused: true }
+        : m
+    );
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      members: pausedMembers,
+      onMemberMutation: (body) => {
+        mutations.push(body);
+        if (body.action === "update_budget") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              action: "update_budget",
+              member: {
+                ...pausedMembers[1],
+                budget: body.budget,
+                paused: true,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (body.action === "resume") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              action: "resume",
+              member: {
+                ...pausedMembers[1],
+                budget: {
+                  allowedProviders: ["anvil"],
+                  maxTokens: 300000,
+                  onLimit: "fallback-local",
+                },
+                paused: false,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
+    });
+
+    const editBtn = screen.getByRole("button", { name: "Edit budget for @impl-1" });
+    fireEvent.click(editBtn);
+
+    const dialog = screen.getByTestId("budget-dialog");
+    expect(dialog.hasAttribute("open")).toBe(true);
+
+    fireEvent.change(within(dialog).getByLabelText("Max tokens"), {
+      target: { value: "300000" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("On token limit"), {
+      target: { value: "fallback-local" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", { name: /Force resume bot/i })
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save budget" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bot-tokens-impl-1").textContent).toContain(
+        "120,000 / 300,000"
+      );
+      expect(screen.getByRole("button", { name: "Pause @impl-1" })).toBeTruthy();
+    });
+
+    expect(mutations).toHaveLength(2);
+    expect(mutations[0]).toMatchObject({
+      action: "update_budget",
+      name: "impl-1",
+      force: true,
+      budget: {
+        allowedProviders: ["anvil"],
+        maxTokens: 300000,
+        onLimit: "fallback-local",
+      },
+    });
+    expect(mutations[1]).toMatchObject({
+      action: "resume",
+      name: "impl-1",
+      force: true,
+    });
+  });
+
+  it("downloads BOTH board.jsonl and members.json on Export replay", async () => {
+    const downloadedFiles: Array<{ filename: string; type: string; text: string }> = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const pendingBlobs: Array<{ blob: Blob; url: string }> = [];
+
+    URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      const url = `blob:dual-${pendingBlobs.length}`;
+      if (blob instanceof Blob) {
+        pendingBlobs.push({ blob, url });
+      }
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        const entry = pendingBlobs.find((b) => b.url === this.href);
+        if (entry) {
+          const reader = new FileReader();
+          const filename = this.download;
+          reader.onload = () => {
+            downloadedFiles.push({
+              filename,
+              type: entry.blob.type,
+              text: typeof reader.result === "string" ? reader.result : "",
+            });
+          };
+          reader.readAsText(entry.blob);
+        }
+      });
+
+    try {
+      const notify = vi.fn();
+      const { api, mockFetch } = createApiAndFetchFixture({
+        onReplay: () =>
+          new Response(
+            JSON.stringify({
+              boardId: "sw-mvp",
+              board_jsonl: '{"seq":1,"from":"prd-lead","body":"hello"}\n',
+              members_json: '[{"name":"prd-lead","roleId":"prd-lead"}]',
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          ),
+      });
+
+      render(<SwarmBoard api={api} fetchImpl={mockFetch} notify={notify} />);
+
+      await waitFor(() => {
+        expect(
+          screen
+            .getByRole("button", { name: "Export replay" })
+            .hasAttribute("disabled")
+        ).toBe(false);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Export replay" }));
+
+      await waitFor(() => {
+        expect(downloadedFiles).toHaveLength(2);
+      });
+
+      expect(downloadedFiles[0]).toEqual({
+        filename: "swarm-sw-mvp-board.jsonl",
+        type: "application/x-ndjson",
+        text: '{"seq":1,"from":"prd-lead","body":"hello"}\n',
+      });
+      expect(downloadedFiles[1]).toEqual({
+        filename: "swarm-sw-mvp-members.json",
+        type: "application/json",
+        text: '[{"name":"prd-lead","roleId":"prd-lead"}]',
+      });
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("accepts { boardId, board } response shape cleanly on board fetch", async () => {
+    const { api, mockFetch } = createApiAndFetchFixture({
+      swarmsResponse: () =>
+        new Response(
+          JSON.stringify({
+            boardId: "sw-nested",
+            board: {
+              goal: "Nested board contract goal",
+              status: "active",
+              members: makeSampleMembers(),
+              posts: makeSamplePosts(),
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Nested board contract goal")).toBeTruthy();
+      expect(screen.getByTestId("board-post-1")).toBeTruthy();
+      expect(screen.getByTestId("bot-card-impl-1")).toBeTruthy();
+    });
+  });
+
+  it("splits SSE cursor: id: 100 member.updated updates Last-Event-ID without advancing ?since=, and handles member.updated/member.budget_limit/board.updated/policy.updated", async () => {
+    const sseCalls: Array<{ url: string; lastEventId: string | null }> = [];
+    let attempt = 0;
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: (url, init) => {
+        attempt += 1;
+        const headers = new Headers(init?.headers);
+        sseCalls.push({ url, lastEventId: headers.get("Last-Event-ID") });
+
+        const sse = createSseStream();
+        if (attempt === 1) {
+          // Non-post event with high numeric id: 100 MUST update Last-Event-ID to "100"
+          // while keeping ?since= anchored to BoardPost.seq = 4!
+          sse.push(
+            `id: 100\nevent: member.updated\ndata: ${JSON.stringify({
+              boardId: "sw-mvp",
+              member: { name: "impl-1", tokensUsed: 98000, paused: false },
+            })}\n\n`
+          );
+          sse.push(
+            `id: 101\nevent: member.budget_limit\ndata: ${JSON.stringify({
+              boardId: "sw-mvp",
+              member: { name: "verifier", tokensUsed: 200000, paused: true },
+              alertPost: {
+                seq: 5,
+                at: 1735200055000,
+                from: "system",
+                kind: "budget",
+                body: "@verifier hit maxTokens limit.",
+                mentions: ["verifier"],
+                requestId: "budget-5",
+              },
+            })}\n\n`
+          );
+          sse.push(
+            `id: 102\nevent: board.updated\ndata: ${JSON.stringify({
+              boardId: "sw-mvp",
+              board: { status: "paused", goal: "Updated goal via board.updated" },
+            })}\n\n`
+          );
+          sse.push(
+            `id: 103\nevent: policy.updated\ndata: ${JSON.stringify({
+              policy: {
+                defaultModel: "anvil/llm.fast",
+                allowedProviders: ["anvil"],
+                meteredProviders: [],
+                requireOptInForMetered: true,
+                maxWorkers: 6,
+                defaultOnLimit: "pause",
+                defaultMaxTokens: 250000,
+              },
+            })}\n\n`
+          );
+          sse.close();
+        }
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    render(
+      <SwarmBoard
+        api={api}
+        fetchImpl={mockFetch}
+        batchWindowMs={5}
+        reconnectBaseMs={20}
+        reconnectMaxMs={40}
+      />
+    );
+
+    await waitFor(() => {
+      expect(sseCalls.length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText("Updated goal via board.updated")).toBeTruthy();
+      expect(screen.getByTestId("board-post-5")).toBeTruthy();
+      expect(screen.getByText("3 / 6 active")).toBeTruthy();
+    });
+
+    // Reconnect MUST have Last-Event-ID: 103 while ?since= stays anchored to BoardPost.seq 5 (NOT 103!)
+    expect(sseCalls[1].lastEventId).toBe("103");
+    expect(sseCalls[1].url).toContain("since=5");
+    expect(sseCalls[1].url).not.toContain("since=103");
+  });
+
+  it("reloads cleanly with ?bench_id= when context.activeBenchId changes", async () => {
+    const requestedUrls: string[] = [];
+    const { mockFetch } = createApiAndFetchFixture();
+    const trackingFetch: typeof fetch = vi.fn(async (input, init) => {
+      requestedUrls.push(String(input));
+      return mockFetch(input, init);
+    });
+    const trackedApi = new AnvilApiClient({ fetchImpl: trackingFetch });
+    trackedApi.setCsrfToken("csrf1.valid.sig");
+
+    const makeContext = (activeBenchId: string): WorkspaceSlotContext => ({
+      api: trackedApi,
+      session: null,
+      bench: null,
+      benches: null,
+      activeBenchId,
+      theme: "light",
+      navigate: vi.fn(),
+      selectBench: vi.fn(async () => true),
+      refreshBench: vi.fn(async () => {}),
+      notify: vi.fn(),
+    });
+
+    const { rerender } = render(
+      <SwarmBoard context={makeContext("sb-alpha")} fetchImpl={trackingFetch} />
+    );
+
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.includes("/me/swarms?bench_id=sb-alpha"))
+      ).toBe(true);
+      expect(
+        requestedUrls.some((u) => u.includes("/me/state/prds?bench_id=sb-alpha"))
+      ).toBe(true);
+    });
+
+    rerender(
+      <SwarmBoard context={makeContext("sb-beta")} fetchImpl={trackingFetch} />
+    );
+
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((u) => u.includes("/me/swarms?bench_id=sb-beta"))
+      ).toBe(true);
+      expect(
+        requestedUrls.some((u) => u.includes("/me/state/prds?bench_id=sb-beta"))
+      ).toBe(true);
+      expect(
+        requestedUrls.some((u) =>
+          u.includes("/me/swarms/sw-mvp/board/events?bench_id=sb-beta&since=4")
+        )
+      ).toBe(true);
+    });
+  });
+
+  it("parses anvil-rs web 0.1.0 v2 shapes (ref.prd_id, dependency_refs, needs_review) and uses anvil-rs prd parse hint", async () => {
+    const { api } = createApiAndFetchFixture({
+      prdsResponse: () =>
+        new Response(
+          JSON.stringify({
+            prds: [
+              {
+                ref: { prd_id: "PRD-v2-shape" },
+                title: "Anvil State v2 PRD",
+                status: "approved",
+                revision: 4,
+                open_decisions: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+      tasksResponse: () =>
+        new Response(
+          JSON.stringify({
+            tasks: [
+              {
+                ref: { prd_id: "PRD-v2-shape", task_id: "T905" },
+                title: "Integrate SwarmBoard v2",
+                status: "needs_review",
+                wave: 3,
+                holder: "impl-1",
+                dependency_refs: [
+                  { prd_id: "PRD-v2-shape", task_id: "T903" },
+                  { prd_id: "PRD-other", task_id: "T100" },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+    });
+
+    render(<StatePanel api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("PRD-v2-shape")).toBeTruthy();
+      expect(screen.getByTestId("state-task-T905")).toBeTruthy();
+    });
+
+    const taskRow = screen.getByTestId("state-task-T905");
+    expect(within(taskRow).getByText("NEEDS REVIEW")).toBeTruthy();
+    expect(
+      within(taskRow).getByText(/deps: T903, PRD-other:T100/i)
+    ).toBeTruthy();
+
+    // Review count includes needs_review
+    const countsRegion = screen.getByLabelText("Task status counts");
+    const reviewCell = within(countsRegion)
+      .getByText("Review")
+      .closest(".state-count-cell");
+    expect(reviewCell?.textContent).toContain("1");
+
+    cleanup();
+
+    // Empty state uses anvil-rs prd parse (not legacy anvil-rs prd init)
+    const { api: emptyApi } = createApiAndFetchFixture({
+      prdsResponse: () =>
+        new Response(JSON.stringify({ prds: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    render(<StatePanel api={emptyApi} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("state-empty")).toBeTruthy();
+    });
+    expect(screen.getByTestId("state-empty").textContent).toContain(
+      "anvil-rs prd parse"
+    );
+    expect(screen.getByTestId("state-empty").textContent).not.toContain(
+      "anvil-rs prd init"
+    );
+  });
+
+  it("enforces ARIA toolbar, PRIMARY_FILTER_TABS, roving tabindex on tablists, and Escape focus restoration", async () => {
+    const { api, mockFetch } = createApiAndFetchFixture();
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-1")).toBeTruthy();
+    });
+
+    // role="toolbar" on action bar and filter bar
+    expect(screen.getByRole("toolbar", { name: "Swarm actions" })).toBeTruthy();
+    expect(
+      screen.getByRole("toolbar", { name: "Board post filters" })
+    ).toBeTruthy();
+
+    // PRIMARY_FILTER_TABS strictly All, Messages, Decisions, Reviews
+    const filterTablist = screen.getByRole("tablist", {
+      name: "Filter board posts",
+    });
+    const tabs = within(filterTablist).getAllByRole("tab");
+    expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual([
+      "All",
+      "Messages",
+      "Decisions",
+      "Reviews",
+    ]);
+
+    // Roving tabindex: only active tab has tabIndex=0, others -1
+    expect(tabs[0].getAttribute("tabindex")).toBe("0");
+    expect(tabs[1].getAttribute("tabindex")).toBe("-1");
+    expect(tabs[2].getAttribute("tabindex")).toBe("-1");
+    expect(tabs[3].getAttribute("tabindex")).toBe("-1");
+
+    tabs[0].focus();
+    fireEvent.keyDown(tabs[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("tabindex")).toBe("0");
+    expect(tabs[0].getAttribute("tabindex")).toBe("-1");
+
+    fireEvent.keyDown(tabs[1], { key: "End" });
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.keyDown(tabs[3], { key: "Home" });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+
+    // Escape closes More popover and restores focus to More trigger
+    const moreBtn = screen.getByRole("button", { name: /More/i });
+    fireEvent.click(moreBtn);
+    expect(screen.getByRole("menu", { name: "Additional post filters" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("menu", { name: "Additional post filters" })
+    ).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+
+    // Escape closes Edit budget dialog and restores focus to trigger
+    const editBudgetBtn = screen.getByRole("button", {
+      name: "Edit budget for @impl-1",
+    });
+    fireEvent.click(editBudgetBtn);
+    const budgetDialog = screen.getByTestId("budget-dialog");
+    expect(budgetDialog.hasAttribute("open")).toBe(true);
+    fireEvent.keyDown(budgetDialog, { key: "Escape" });
+    expect(budgetDialog.hasAttribute("open")).toBe(false);
+    expect(document.activeElement).toBe(editBudgetBtn);
+  });
+
+  it("matches backend case-sensitive extractMentions parity with zero false-positive <mark> highlights", async () => {
+    const trickyBody =
+      "Ignore @Verifier, bob+dev@example.test, @@verifier, and @implOne; wake @verifier and @impl-1.";
+    expect(extractMentions(trickyBody)).toEqual(["verifier", "impl-1"]);
+
+    const { api, mockFetch } = createApiAndFetchFixture({
+      posts: [
+        {
+          seq: 1,
+          at: 1735200010000,
+          from: "prd-lead",
+          kind: "message",
+          body: trickyBody,
+          mentions: ["verifier", "impl-1"],
+          requestId: "req-parity-1",
+        },
+      ],
+    });
+
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("board-post-1")).toBeTruthy();
+    });
+
+    const post = screen.getByTestId("board-post-1");
+    const marks = Array.from(post.querySelectorAll("mark.board-mention")).map(
+      (m) => m.textContent
+    );
+    expect(marks).toEqual(["@verifier", "@impl-1"]);
   });
 });
