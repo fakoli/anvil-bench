@@ -10,6 +10,7 @@
     "./contract": "./contract.ts",
     "./mentions": "./mentions.ts",
     "./policy": "./policy.ts",
+    "./roles": "./roles.ts",
     "./server": "./server.ts",
     "./worker": "./worker.ts",
     "./worktree": "./worktree.ts",

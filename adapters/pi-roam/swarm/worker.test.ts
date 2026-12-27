@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { ROLE_SOURCE_ANVIL_STATE } from "./contract.ts";
 import type { RoleSpec } from "./contract.ts";
+import { RoleInheritanceRegistry, RoleOverrideError } from "./roles.ts";
 import { SwarmStore } from "./server.ts";
 import {
   ROLE_PROMPT_SECTION_ID,
@@ -25,7 +26,11 @@ import type {
   AgentKindHandle,
   DurablePromptBuilder,
 } from "./worker.ts";
-import { WorktreeError, WorktreeManager } from "./worktree.ts";
+import {
+  WorktreeError,
+  WorktreeManager,
+  slugifyBoardId,
+} from "./worktree.ts";
 
 class FakePromptBuilder implements DurablePromptBuilder {
   readonly conversationId: string;
@@ -81,7 +86,7 @@ function makeRole(overrides: Partial<RoleSpec> = {}): RoleSpec {
     title: "Implementer",
     source: ROLE_SOURCE_ANVIL_STATE,
     instructions: "IMPLEMENTER-ONLY-SECRET-INSTRUCTIONS: write code and run tests.",
-    tools: ["read_file", "edit_file", "run_command"],
+    tools: ["read", "edit", "bash"],
     workspaceMode: "branch",
     model: "anvil/llm.primary",
     budget: {
@@ -139,13 +144,13 @@ describe("worker.ts — isolated section() prompts, setTools allowlists, and bud
       roleId: "implementer",
       title: "Implementer",
       instructions: "ONLY_FOR_IMPLEMENTER: edit source files in your branch.",
-      tools: ["read_file", "edit_file", "run_command"],
+      tools: ["read", "edit", "bash"],
     });
     const verifierRole = makeRole({
       roleId: "verifier",
       title: "Verifier",
       instructions: "ONLY_FOR_VERIFIER: inspect diffs read-only and verify proofs.",
-      tools: ["read_file", "run_tests"],
+      tools: ["read", "test_runner"],
       workspaceMode: "inherit",
     });
 
@@ -212,7 +217,7 @@ describe("worker.ts — isolated section() prompts, setTools allowlists, and bud
     const verifierRole = makeRole({
       roleId: "verifier",
       title: "Verifier",
-      tools: ["read_file", "run_tests", "read_file", "missing_tool"],
+      tools: ["read_file", "run_tests", "read", "missing_tool"],
       workspaceMode: "inherit",
     });
     store.putRole(verifierRole);
@@ -227,28 +232,32 @@ describe("worker.ts — isolated section() prompts, setTools allowlists, and bud
       roleId: "verifier",
       conversationId: "conv-verifier",
       agent,
-      availableTools: ["read_file", "edit_file", "run_tests", "send"],
+      availableTools: ["read", "edit", "test_runner", "send"],
     });
 
-    // Deduplicated intersection of role.tools and availableTools.
-    assert.deepEqual(agent.currentTools, ["read_file", "run_tests"]);
+    // Deduplicated canonical intersection of role.tools and availableTools.
+    assert.deepEqual(agent.currentTools, ["read", "test_runner"]);
+    assert.equal(ext.checkToolAccess("conv-verifier", "read").allowed, true);
     assert.equal(ext.checkToolAccess("conv-verifier", "read_file").allowed, true);
+    assert.equal(ext.checkToolAccess("conv-verifier", "test_runner").allowed, true);
     assert.equal(ext.checkToolAccess("conv-verifier", "run_tests").allowed, true);
 
-    // Deny-by-default for unlisted tools (including edit_file and direct DM send).
-    const editDecision = ext.checkToolAccess("conv-verifier", "edit_file");
+    // Deny-by-default for unlisted tools (including edit/edit_file and direct DM send).
+    const editDecision = ext.checkToolAccess("conv-verifier", "edit");
     assert.equal(editDecision.allowed, false);
+    const editAliasDecision = ext.checkToolAccess("conv-verifier", "edit_file");
+    assert.equal(editAliasDecision.allowed, false);
     const sendDecision = ext.checkToolAccess("conv-verifier", "send");
     assert.equal(sendDecision.allowed, false);
 
     assert.throws(
-      () => ext.assertToolAllowed("conv-verifier", "edit_file"),
+      () => ext.assertToolAllowed("conv-verifier", "edit"),
       (err: unknown) =>
         err instanceof WorkerExtensionError && err.code === "TOOL_NOT_ALLOWED",
     );
 
     // Unbound conversations fail closed.
-    assert.equal(ext.checkToolAccess("conv-unknown", "read_file").allowed, false);
+    assert.equal(ext.checkToolAccess("conv-unknown", "read").allowed, false);
   });
 
   it("enforces pre-turn pause budget hook with default 200000 cap and kind=budget alert", async () => {
@@ -286,6 +295,7 @@ describe("worker.ts — isolated section() prompts, setTools allowlists, and bud
     assert.equal(firstTurn.effectiveLimit, 200000);
     assert.equal(firstTurn.promptInjected, true);
     assert.equal(firstTurn.alertPost, null);
+    await ext.afterTurn({ conversationId: "conv-impl", deltaTokens: 0 });
 
     // Crossing 200000 limit: turn blocked, member paused, kind="budget" alert posted.
     now += 1000;
@@ -758,6 +768,382 @@ describe("worktree.ts — real git worktrees (inherit/branch/share), path safety
           }),
         (err: unknown) =>
           err instanceof WorktreeError && err.code === "SYMLINK_ESCAPE",
+      );
+    } finally {
+      env.cleanup();
+    }
+  });
+});
+
+describe("T802 — model sync, FIFO turn lock, RoleInheritanceRegistry, archived cleanup, and WorktreeManager edge cases", () => {
+  it("syncs operator setMemberModel changes to AgentKind immediately and before every turn (non-fallback)", async () => {
+    const store = new SwarmStore({
+      policy: {
+        defaultModel: "anvil/llm.primary",
+        allowedProviders: ["anvil"],
+        meteredProviders: [],
+        requireOptInForMetered: true,
+        maxWorkers: 4,
+        defaultOnLimit: "pause",
+        defaultMaxTokens: 200000,
+      },
+    });
+    store.putRole(makeRole({ roleId: "implementer", workspaceMode: "inherit" }));
+    store.createBoard({ boardId: "board-model-sync" });
+
+    const ext = createSwarmWorkerExtension({ store });
+    const agent = new FakeAgentKind("conv-model");
+    await ext.spawnWorker({
+      boardId: "board-model-sync",
+      memberName: "impl-1",
+      roleId: "implementer",
+      conversationId: "conv-model",
+      agent,
+    });
+    assert.equal(agent.getModel(), "anvil/llm.primary");
+
+    // Operator switches model (non-fallback): subscription updates agent immediately.
+    store.setMemberModel({
+      boardId: "board-model-sync",
+      memberName: "impl-1",
+      model: "anvil/llm.fast",
+    });
+    assert.equal(agent.getModel(), "anvil/llm.fast");
+
+    // Even if agent model drifted externally, beforeTurn always calls setModel(targetModel).
+    agent.currentModel = "anvil/llm.stale";
+    const turn = await ext.beforeTurn({
+      conversationId: "conv-model",
+      deltaTokens: 100,
+    });
+    assert.equal(turn.allowed, true);
+    assert.equal(turn.fallbackApplied, false);
+    assert.equal(turn.model, "anvil/llm.fast");
+    assert.equal(agent.getModel(), "anvil/llm.fast");
+    await ext.afterTurn({ conversationId: "conv-model", deltaTokens: 100 });
+
+    // Switching model back to null defers to policy.defaultModel.
+    store.setMemberModel({
+      boardId: "board-model-sync",
+      memberName: "impl-1",
+      model: null,
+    });
+    assert.equal(agent.getModel(), "anvil/llm.primary");
+    ext.dispose();
+  });
+
+  it("serializes concurrent @mention wakeups in FIFO order without budget overshoot and releases cleanly on error", async () => {
+    const store = new SwarmStore();
+    store.putRole(
+      makeRole({
+        roleId: "implementer",
+        workspaceMode: "inherit",
+        budget: {
+          allowedProviders: ["anvil"],
+          maxTokens: 10000,
+          onLimit: "pause",
+        },
+      }),
+    );
+    store.createBoard({ boardId: "board-lock" });
+
+    const ext = createSwarmWorkerExtension({ store });
+    const agent = new FakeAgentKind("conv-lock");
+    await ext.spawnWorker({
+      boardId: "board-lock",
+      memberName: "impl-1",
+      roleId: "implementer",
+      conversationId: "conv-lock",
+      agent,
+    });
+
+    const events: string[] = [];
+    let releaseTurn1Body!: () => void;
+    const turn1Gate = new Promise<void>((resolve) => {
+      releaseTurn1Body = resolve;
+    });
+
+    // Launch two concurrent wakeups targeting the same conversationId.
+    const wakeup1 = (async () => {
+      const pre = await ext.beforeTurn({ conversationId: "conv-lock" });
+      events.push(`w1:before:${pre.allowed}`);
+      assert.equal(pre.allowed, true);
+      await turn1Gate;
+      await ext.afterTurn({ conversationId: "conv-lock", deltaTokens: 10000 });
+      events.push("w1:after");
+      // Calling releaseTurn() after afterTurn must be a safe no-op.
+      pre.releaseTurn?.();
+      return pre;
+    })();
+
+    const wakeup2 = (async () => {
+      const pre = await ext.beforeTurn({ conversationId: "conv-lock" });
+      events.push(`w2:before:${pre.allowed}:${pre.blockedReason ?? "ok"}`);
+      return pre;
+    })();
+
+    // Yield microtasks so wakeup2 is definitely queued behind wakeup1.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(events, ["w1:before:true"]);
+
+    releaseTurn1Body();
+    const [res1, res2] = await Promise.all([wakeup1, wakeup2]);
+    assert.equal(res1.allowed, true);
+    assert.equal(res2.allowed, false);
+    assert.equal(res2.blockedReason, "paused");
+    assert.equal(store.getMember("board-lock", "impl-1")?.tokensUsed, 10000);
+    assert.deepEqual(events, [
+      "w1:before:true",
+      "w1:after",
+      "w2:before:false:paused",
+    ]);
+
+    // Error release path: unpause, raise budget, abort turn 3 via releaseTurn(), verify turn 4 proceeds.
+    store.updateMemberBudget({
+      boardId: "board-lock",
+      memberName: "impl-1",
+      budget: { maxTokens: 50000 },
+    });
+    store.resumeMember({ boardId: "board-lock", memberName: "impl-1" });
+
+    const pre3 = await ext.beforeTurn({ conversationId: "conv-lock" });
+    assert.equal(pre3.allowed, true);
+    const turn4Promise = ext.beforeTurn({ conversationId: "conv-lock" });
+    pre3.releaseTurn?.();
+    const pre4 = await turn4Promise;
+    assert.equal(pre4.allowed, true);
+    await ext.afterTurn({ conversationId: "conv-lock", deltaTokens: 500 });
+    assert.equal(store.getMember("board-lock", "impl-1")?.tokensUsed, 10500);
+  });
+
+  it("wires RoleInheritanceRegistry into SwarmWorkerExtension and cleans up archived member worktrees", async () => {
+    const env = createTempGitRepo();
+    try {
+      const store = new SwarmStore();
+      const registry = new RoleInheritanceRegistry(store);
+      const { boardId } = registry.ensurePrdBoard({
+        projectId: "proj:demo",
+        prdId: "PRD-t802",
+      });
+      assert.ok(boardId);
+
+      registry.setProjectOverride("implementer", {
+        budget: { maxTokens: 75000 },
+      });
+      registry.setSwarmOverride(boardId, "implementer", {
+        model: "anvil/llm.fast",
+      });
+
+      const mgr = new WorktreeManager({
+        repoRoot: env.repoRoot,
+        worktreesDir: env.worktreesDir,
+        defaultBaseRef: "main",
+      });
+      const cleanupErrors: unknown[] = [];
+      const ext = createSwarmWorkerExtension({
+        store,
+        worktreeManager: mgr,
+        roleRegistry: registry,
+        onWorktreeCleanupError: (err) => cleanupErrors.push(err),
+      });
+
+      // Read-only standing role cannot be escalated to branch mode when roleRegistry is wired.
+      const prdAgent = new FakeAgentKind("conv-prd-bad");
+      await assert.rejects(
+        () =>
+          ext.spawnWorker({
+            boardId,
+            memberName: "prd-lead-bad",
+            roleId: "prd-lead",
+            conversationId: "conv-prd-bad",
+            agent: prdAgent,
+            workspaceMode: "branch",
+          }),
+        (err: unknown) =>
+          err instanceof RoleOverrideError &&
+          err.code === "READ_ONLY_WORKSPACE_ESCALATION",
+      );
+
+      // Implementer inherits project + swarm overrides cleanly.
+      const implAgent = new FakeAgentKind("conv-impl-reg");
+      const { binding, member } = await ext.spawnWorker({
+        boardId,
+        memberName: "impl-1",
+        roleId: "implementer",
+        conversationId: "conv-impl-reg",
+        agent: implAgent,
+      });
+      assert.equal(member.model, "anvil/llm.fast");
+      assert.equal(implAgent.getModel(), "anvil/llm.fast");
+      assert.equal(member.budget.maxTokens, 75000);
+      assert.equal(ext.checkToolAccess("conv-impl-reg", "read").allowed, true);
+      assert.equal(ext.checkToolAccess("conv-impl-reg", "read_file").allowed, true);
+      assert.ok(binding.worktree !== null);
+      const wtPath = binding.worktree.path;
+      const branchName = binding.worktree.branch!;
+      assert.equal(existsSync(wtPath), true);
+
+      // Archiving member directly via SwarmStore automatically removes clean managed worktree + branch.
+      store.archiveMember({ boardId, memberName: "impl-1" });
+      assert.equal(existsSync(wtPath), false);
+      const branchesAfterArchive = runGit(env.repoRoot, ["branch", "--list", branchName]).trim();
+      assert.equal(branchesAfterArchive, "");
+      assert.equal(cleanupErrors.length, 0);
+
+      // Archiving a member with a dirty worktree fails closed and preserves files.
+      const dirtyAgent = new FakeAgentKind("conv-impl-dirty");
+      const dirtySpawn = await ext.spawnWorker({
+        boardId,
+        memberName: "impl-2",
+        roleId: "implementer",
+        conversationId: "conv-impl-dirty",
+        agent: dirtyAgent,
+      });
+      const dirtyWtPath = dirtySpawn.binding.worktree!.path;
+      writeFileSync(join(dirtyWtPath, "wip.txt"), "unsaved\n", "utf8");
+      store.archiveMember({ boardId, memberName: "impl-2" });
+      assert.equal(existsSync(dirtyWtPath), true);
+      assert.equal(cleanupErrors.length, 1);
+      assert.ok(
+        cleanupErrors[0] instanceof WorktreeError &&
+          cleanupErrors[0].code === "DIRTY_WORKTREE",
+      );
+
+      // Force retirement cleans up the dirty worktree.
+      const retired = ext.retireWorker({
+        conversationId: "conv-impl-dirty",
+        removeWorktree: true,
+        force: true,
+      });
+      assert.equal(retired.worktreeRemoval?.removed, true);
+      assert.equal(existsSync(dirtyWtPath), false);
+      ext.dispose();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("supports unborn HEAD in inherit mode (headSha: null) and rejects branch/share with UNBORN_HEAD", () => {
+    const rootDir = realpathSync(mkdtempSync(join(tmpdir(), "anvil-unborn-")));
+    try {
+      const repoRoot = join(rootDir, "empty-repo");
+      const worktreesDir = join(rootDir, "worktrees");
+      runGit(rootDir, ["init", "-b", "main", repoRoot]);
+
+      const mgr = new WorktreeManager({
+        repoRoot,
+        worktreesDir,
+        defaultBaseRef: "HEAD",
+      });
+
+      const inherited = mgr.createWorktree({
+        mode: "inherit",
+        boardId: "board-empty",
+        memberName: "prd-lead",
+      });
+      assert.equal(inherited.mode, "inherit");
+      assert.equal(inherited.managed, false);
+      assert.equal(inherited.path, realpathSync(repoRoot));
+      assert.equal(inherited.branch, "main");
+      assert.equal(inherited.headSha, null);
+
+      assert.throws(
+        () =>
+          mgr.createWorktree({
+            mode: "branch",
+            boardId: "board-empty",
+            memberName: "impl-1",
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "UNBORN_HEAD",
+      );
+
+      assert.throws(
+        () =>
+          mgr.createWorktree({
+            mode: "share",
+            boardId: "board-empty",
+            memberName: "impl-2",
+          }),
+        (err: unknown) =>
+          err instanceof WorktreeError && err.code === "UNBORN_HEAD",
+      );
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("slugs long and colon-containing boardIds deterministically and cleans up detached/external worktrees with prune", () => {
+    const env = createTempGitRepo();
+    try {
+      const mgr = new WorktreeManager({
+        repoRoot: env.repoRoot,
+        worktreesDir: env.worktreesDir,
+        defaultBaseRef: "main",
+      });
+
+      const colonBoardId = "prd:project-alpha:PRD-bench-state-swarm-live";
+      const longBoardId1 = `${"b".repeat(80)}-one`;
+      const longBoardId2 = `${"b".repeat(80)}-two`;
+
+      const slugColon = slugifyBoardId(colonBoardId);
+      const slugLong1 = slugifyBoardId(longBoardId1);
+      const slugLong2 = slugifyBoardId(longBoardId2);
+
+      assert.ok(slugColon.length <= 64);
+      assert.equal(slugColon.includes(":"), false);
+      assert.ok(slugLong1.length <= 64);
+      assert.ok(slugLong2.length <= 64);
+      assert.notEqual(slugLong1, slugLong2);
+      assert.notEqual(slugifyBoardId("a:b"), slugifyBoardId("a-b"));
+
+      // 1. Colon-containing boardId works end-to-end in branch mode, even after detaching HEAD.
+      const detachedWt = mgr.createWorktree({
+        mode: "branch",
+        boardId: colonBoardId,
+        memberName: "impl-detached",
+      });
+      assert.ok(detachedWt.branch !== null);
+      assert.equal(detachedWt.branch.includes(":"), false);
+
+      // Detach HEAD inside the branch worktree.
+      runGit(detachedWt.path, ["checkout", "--detach", "HEAD"]);
+      assert.equal(mgr.inspectWorktree(detachedWt.path).branch, null);
+
+      const detachedRemoval = mgr.removeWorktree({
+        worktreePath: detachedWt.path,
+      });
+      assert.equal(detachedRemoval.removed, true);
+      assert.equal(detachedRemoval.branch, detachedWt.branch);
+      assert.equal(detachedRemoval.branchDeleted, true);
+      assert.equal(existsSync(detachedWt.path), false);
+      assert.equal(
+        runGit(env.repoRoot, ["branch", "--list", detachedWt.branch]).trim(),
+        "",
+      );
+
+      // 2. Long boardId whose worktree directory was removed externally (`rm -rf`) prunes cleanly and deletes tracked branch.
+      const extRemovedWt = mgr.createWorktree({
+        mode: "branch",
+        boardId: longBoardId1,
+        memberName: "impl-ext",
+      });
+      assert.ok(extRemovedWt.branch !== null);
+      rmSync(extRemovedWt.path, { recursive: true, force: true });
+
+      const extRemoval = mgr.removeWorktree({
+        worktreePath: extRemovedWt.path,
+      });
+      assert.equal(extRemoval.removed, true);
+      assert.equal(extRemoval.branch, extRemovedWt.branch);
+      assert.equal(extRemoval.branchDeleted, true);
+      assert.equal(
+        runGit(env.repoRoot, ["branch", "--list", extRemovedWt.branch]).trim(),
+        "",
+      );
+      assert.equal(
+        mgr.listWorktrees().some((wt) => wt.path === extRemovedWt.path),
+        false,
       );
     } finally {
       env.cleanup();

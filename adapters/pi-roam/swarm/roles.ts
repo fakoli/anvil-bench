@@ -116,6 +116,62 @@ export const STANDING_ROLE_TOOLS = Object.freeze({
   ] as const),
 });
 
+export const CANONICAL_TOOL_IDS = Object.freeze(
+  Array.from(
+    new Set<string>([
+      ...STANDING_ROLE_TOOLS["prd-lead"],
+      ...STANDING_ROLE_TOOLS.implementer,
+      ...STANDING_ROLE_TOOLS.verifier,
+      ...STANDING_ROLE_TOOLS.monitor,
+    ]),
+  ),
+);
+
+export const TOOL_ID_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  read_file: "read",
+  write_file: "write",
+  edit_file: "edit",
+  run_command: "bash",
+  shell: "bash",
+  run_tests: "test_runner",
+});
+
+/**
+ * Normalizes a tool identifier (including legacy aliases such as `read_file` ->
+ * `read` or `run_tests` -> `test_runner`) into its canonical `anvil.swarm` /
+ * Pi tool ID.
+ */
+export function canonicalizeToolId(toolName: string): string {
+  const trimmed = toolName.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  return Object.prototype.hasOwnProperty.call(TOOL_ID_ALIASES, trimmed)
+    ? TOOL_ID_ALIASES[trimmed]
+    : trimmed;
+}
+
+/**
+ * Canonicalizes and deduplicates a list of tool identifiers while preserving
+ * first-appearance order.
+ */
+export function canonicalizeToolList(tools: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tools) {
+    if (typeof raw !== "string") {
+      continue;
+    }
+    const canonical = canonicalizeToolId(raw);
+    if (canonical.length === 0 || seen.has(canonical)) {
+      continue;
+    }
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
+
 export type RoleOverrideErrorCode =
   | "INVALID_OVERRIDE"
   | "IMMUTABLE_FIELD"
@@ -515,7 +571,15 @@ function applyLayerOverride(
         `${layer} role override field "tools" must be an array of strings`,
       );
     }
-    next.tools = [...validated.tools];
+    for (const tool of validated.tools) {
+      if (typeof tool !== "string") {
+        throw new RoleOverrideError(
+          "INVALID_OVERRIDE",
+          `${layer} role override field "tools" must be an array of strings`,
+        );
+      }
+    }
+    next.tools = canonicalizeToolList(validated.tools);
     fields.push("tools");
   }
   if (validated.workspaceMode !== undefined) {
@@ -587,7 +651,8 @@ function assertReadOnlyPostureIntact(
     STANDING_ROLE_TOOLS[baseRole.roleId],
   );
   for (const tool of effectiveRole.tools) {
-    if (!allowedReadOnlyTools.has(tool)) {
+    const canonical = canonicalizeToolId(tool);
+    if (!allowedReadOnlyTools.has(canonical)) {
       throw new RoleOverrideError(
         "READ_ONLY_TOOL_ESCALATION",
         `Tool "${tool}" is not allowed for read-only standing role "${baseRole.roleId}"`,

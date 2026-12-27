@@ -795,3 +795,49 @@ describe("roles.ts — R2/R4 review regressions (WorktreeManager boardId compati
     );
   });
 });
+
+describe("roles.ts — T802 package ./roles export & canonical tool ID alignment", () => {
+  it("resolves package self-import @anvil-bench/pi-roam-anvil-swarm/roles cleanly", async () => {
+    const rolesMod = await import("@anvil-bench/pi-roam-anvil-swarm/roles");
+    assert.deepEqual([...rolesMod.STANDING_ROLE_IDS], [...STANDING_ROLE_IDS]);
+    assert.equal(rolesMod.RoleInheritanceRegistry, RoleInheritanceRegistry);
+    assert.equal(typeof rolesMod.canonicalizeToolId, "function");
+    assert.ok(Array.isArray(rolesMod.CANONICAL_TOOL_IDS));
+    assert.ok(rolesMod.CANONICAL_TOOL_IDS.includes("read"));
+    assert.ok(rolesMod.CANONICAL_TOOL_IDS.includes("test_runner"));
+    assert.ok(rolesMod.CANONICAL_TOOL_IDS.includes("swarm:read_board"));
+    assert.ok(rolesMod.CANONICAL_TOOL_IDS.includes("swarm:post_board"));
+  });
+
+  it("canonicalizes tool aliases in overrides and blocks aliased mutating tools on read-only roles", async () => {
+    const rolesMod = await import("@anvil-bench/pi-roam-anvil-swarm/roles");
+    assert.equal(rolesMod.canonicalizeToolId("read_file"), "read");
+    assert.equal(rolesMod.canonicalizeToolId("write_file"), "write");
+    assert.equal(rolesMod.canonicalizeToolId("edit_file"), "edit");
+    assert.equal(rolesMod.canonicalizeToolId("run_command"), "bash");
+    assert.equal(rolesMod.canonicalizeToolId("run_tests"), "test_runner");
+
+    const baseVerifier = createStandingRoleBlueprint("verifier");
+    const resolved = resolveRoleOverrides(baseVerifier, {
+      swarmOverride: {
+        tools: ["read_file", "run_tests", "read", "swarm:read_board"],
+      },
+    });
+    assert.deepEqual(resolved.role.tools, [
+      "read",
+      "test_runner",
+      "swarm:read_board",
+    ]);
+
+    // Aliased mutating tool ("edit_file" -> "edit") is still rejected on read-only role.
+    assert.throws(
+      () =>
+        resolveRoleOverrides(baseVerifier, {
+          swarmOverride: { tools: ["read_file", "edit_file"] },
+        }),
+      (err: unknown) =>
+        err instanceof RoleOverrideError &&
+        err.code === "READ_ONLY_TOOL_ESCALATION",
+    );
+  });
+});
