@@ -1,0 +1,218 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { AnvilApiClient } from "../api";
+import { ChannelProject } from "./ChannelProject";
+
+it("shows the draft to participants and keeps approval separate from Start", async () => {
+  const api = new AnvilApiClient();
+  const actions: object[] = [];
+  const revision = { source: 9, digest: "a".repeat(64), revision: 1 };
+  let status = "draft";
+  const mock = vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => {
+    if (body) {
+      actions.push(body);
+      status = status === "draft" ? "approved" : "running";
+    }
+    return {
+      limits: { parallelism: 2 },
+      projects: [
+        {
+          ...revision,
+          status,
+          title: "Storyboard",
+          summary: "Six shots",
+          goals: [],
+          requirements: [],
+          tasks: [
+            {
+              id: "T001",
+              title: "Write timing",
+              role: "Editor",
+              wave: 1,
+              dependencies: [],
+              status: "proposed",
+            },
+          ],
+        },
+      ],
+    };
+  });
+  const props = { api, channel: "general", ref: null, onShare: vi.fn(), visible: true };
+  try {
+    const view = render(<ChannelProject {...props} owner={false} />);
+    await screen.findByText("Storyboard");
+    expect(screen.queryByText("Review PRD")).toBeNull();
+    expect(screen.queryByLabelText("Dynamic agent settings")).toBeNull();
+    view.rerender(<ChannelProject {...props} owner />);
+    const dialog = view.container.querySelector("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+      fireEvent(dialog, new Event("close"));
+    };
+    fireEvent.click(screen.getByText("Review PRD"));
+    expect(screen.queryByText("Start")).toBeNull();
+    expect(actions).toEqual([]);
+    fireEvent.click(screen.getByText("Approve PRD"));
+    const start = await screen.findByText("Start");
+    expect(actions).toEqual([{ action: "approve", ...revision }]);
+    fireEvent.click(start);
+    await waitFor(() => expect(actions[1]).toEqual({ action: "start", ...revision }));
+  } finally {
+    mock.mockRestore();
+    cleanup();
+  }
+});
+
+it("lists every project and keeps scoring options scoped to the selected revision", async () => {
+  const api = new AnvilApiClient();
+  const projects = [3, 9].map((source) => ({
+    source,
+    title: "Plan " + source,
+    status: "draft",
+    digest: String(source),
+    revision: 1,
+    tasks: [{ id: "T001", title: "Design", wave: 1, dependencies: [], status: "proposed" }],
+    scoring: { autoScore: true, autoSplit: true, splitAbove: 5 },
+  }));
+  const mock = vi.spyOn(api, "channelProject").mockResolvedValue({ projects, limits: { parallelism: 2 } });
+  try {
+    const { container } = render(
+      <ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />,
+    );
+    await screen.findByText("Plan 3");
+    fireEvent.click(screen.getByText("Plan 9"));
+    const dialog = container.querySelector("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+      fireEvent(dialog, new Event("close"));
+    };
+    fireEvent.click(screen.getByText("Scoring"));
+    expect((screen.getByLabelText("Auto-score after approval") as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText("Split above") as HTMLSelectElement).value).toBe("5");
+    fireEvent.click(screen.getByLabelText("Auto-split complex tasks"));
+    fireEvent.click(screen.getByText("Save settings"));
+    await waitFor(() =>
+      expect(mock).toHaveBeenLastCalledWith("general", {
+        action: "scoring",
+        source: 9,
+        digest: "9",
+        autoScore: true,
+        autoSplit: false,
+        splitAbove: 5,
+      }),
+    );
+    fireEvent.click(screen.getByText(/All projects/));
+    expect(screen.getByText("Plan 3")).toBeTruthy();
+  } finally {
+    cleanup();
+    mock.mockRestore();
+  }
+});
+
+it("shows the replacement IDs and requires explicit approval of the new revision before Start", async () => {
+  const api = new AnvilApiClient();
+  const revision = { source: 4, revision: 2, digest: "b".repeat(64) };
+  const project = {
+    ...revision,
+    title: "Storyboard",
+    goals: [],
+    requirements: [],
+    scoring: { autoScore: true, autoSplit: true, splitAbove: 5 },
+    replacements: [{ id: "T001", title: "Sequence", points: 8, children: ["T002", "T003"] }],
+    tasks: ["T002", "T003"].map((id, i) => ({
+      id,
+      title: "Shot " + i,
+      dependencies: i ? ["T002"] : [],
+      wave: i + 1,
+      status: "proposed",
+    })),
+  };
+  const mock = vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => ({
+    limits: { parallelism: 2 },
+    projects: [
+      {
+        ...project,
+        status: body ? "approved" : "draft",
+        tasks: project.tasks.map((t) => ({ ...t, score: body ? { points: 5 } : undefined })),
+      },
+    ],
+  }));
+  try {
+    const { container } = render(
+      <ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />,
+    );
+    const dialog = container.querySelector("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+      fireEvent(dialog, new Event("close"));
+    };
+    fireEvent.click(await screen.findByText("Review revision 2"));
+    expect(screen.getByText(/Sequence · 8 points/)).toBeTruthy();
+    expect(screen.getByText("Replaced by T002, T003")).toBeTruthy();
+    expect(screen.queryByText("Start")).toBeNull();
+    expect(mock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("Approve revision 2"));
+    await screen.findByText("Start");
+    expect(mock).toHaveBeenLastCalledWith("general", { action: "approve", ...revision });
+    expect(mock).toHaveBeenCalledTimes(2);
+  } finally {
+    mock.mockRestore();
+    cleanup();
+  }
+});
+
+it("saves PRD answers as a new revision before showing approval", async () => {
+  const api = new AnvilApiClient();
+  const revision = { source: 2, digest: "b".repeat(64), revision: 1 };
+  const actions: object[] = [];
+  vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => {
+    if (body) actions.push(body);
+    return {
+      limits: { parallelism: 2 },
+      projects: [
+        {
+          ...revision,
+          status: "draft",
+          title: "Design",
+          tasks: [],
+          goals: [],
+          requirements: [],
+          ...(actions.length
+            ? { revision: 2, questions: [], decisions: ["Who will use it? Designers"] }
+            : { questions: ["Who will use it?"] }),
+        },
+      ],
+    };
+  });
+  try {
+    const view = render(
+      <ChannelProject api={api} ref={null} channel="general" onShare={vi.fn()} owner visible />,
+    );
+    const dialog = view.container.querySelector("dialog")!;
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+      fireEvent(dialog, new Event("close"));
+    };
+    fireEvent.click(await screen.findByText("Review PRD"));
+    expect(screen.queryByText("Approve PRD")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Who will use it?"), { target: { value: "Designers" } });
+    fireEvent.click(screen.getByText("Save answers"));
+    fireEvent.click(await screen.findByText("Review revision 2"));
+    expect(screen.getByText("Approve revision 2")).toBeTruthy();
+    expect(actions).toEqual([{ action: "answer", ...revision, answers: ["Designers"] }]);
+  } finally {
+    cleanup();
+  }
+});

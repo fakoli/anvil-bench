@@ -1,3 +1,4 @@
+import { RefreshButton } from "../components/Icon";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   ApiError,
@@ -643,23 +644,9 @@ export function AdminFleet({ context }: AdminFleetProps) {
   return (
     <div className="admin-console-view">
       <div className="ws-head">
-        <div>
-          <h1>Fleet &amp; Storage</h1>
-          <p>
-            Monitor global sandbox capacity, /data headroom, and manage guest
-            sandbox lifecycles.
-          </p>
-        </div>
+        <h1>Fleet &amp; Storage</h1>
         <div className="ws-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void loadFleet()}
-            disabled={loading}
-            aria-busy={loading ? "true" : undefined}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={loadFleet} />
         </div>
       </div>
 

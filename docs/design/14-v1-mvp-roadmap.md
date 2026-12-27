@@ -1,6 +1,21 @@
 # 14 — v1 Foundational to First-Customer MVP Roadmap
 
-This roadmap sequences Anvil Bench from an empty repository (**M1 Design Freeze**, complete) through a turnkey, single-command, end-to-end **First-Customer MVP (v1.0)**—backed directly by five parser-verified Anvil State RS PRDs under [`prds/`](../../prds/).
+## Developer preview and release checklist
+
+The [channel guide](../guide.md) describes the current product. The original phase map below is a design baseline. It does not establish production readiness.
+
+In an isolated Chrome trial, two test identities used separate channel daemons and the Go control plane. They switched benches, shared a single channel, brought a specialist, posted both ways and revoked access. Two approved example projects completed four final tasks across isolated and shared modes. An eight-point task required splitting and fresh approval. A later five-task draft remained unapproved. These exercises used test provisioning and a local model.
+
+Before opening a deployment to production users, collect evidence for these remaining journeys.
+
+- [ ] Enroll real accounts through SSO, verify mail, sign-out, credential lifecycle and revocation on real guests. Keep a second personal bench per identity as a future product decision.
+- [ ] Build the guest image with project dependencies and test policy, storage quotas, model access and the embedded desktop on a fresh machine.
+- [ ] Verify backup and restoration with linked worktrees, grant expiry, service restarts, fleet upgrades and rollback.
+- [ ] Exercise an operator-supplied checkout and a vision-capable local route with a real image. Remote publication remains a separate owner action.
+- [ ] Observe overlapping eligible tasks from Chrome on isolated branches. Shared mode deliberately serializes work.
+- [ ] Check status claims against Anvil events and verify that downstream tests import the delivered module. The model can report work prematurely or generate a second implementation.
+
+## Original phase plan
 
 ## Phase-to-PRD Map
 

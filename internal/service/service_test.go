@@ -1116,13 +1116,14 @@ func TestRouteResolverTrackBTrackAAndAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRouteResolver(file): %v", err)
 	}
+	opCaller.ChannelID = "general"
 	opFileRoute, err := fileResolver.Resolve(ctx, opCaller, "operator")
 	if err != nil {
 		t.Fatalf("fileResolver.Resolve(operator): %v", err)
 	}
 	wantState := "unix://" + filepath.Join(env.sockDir, "operator", "state.sock")
 	wantSwarm := "unix://" + filepath.Join(env.sockDir, "operator", "swarm.sock")
-	if opFileRoute.StateUpstream != wantState || opFileRoute.SwarmUpstream != wantSwarm {
+	if opFileRoute.StateUpstream != wantState || opFileRoute.SwarmUpstream != wantSwarm || opFileRoute.ChannelParticipants != "bench" {
 		t.Fatalf("fileResolver operator route = %+v, want %s / %s", opFileRoute, wantState, wantSwarm)
 	}
 	if _, err := fileResolver.Resolve(ctx, rogueCaller, "operator"); !errors.Is(err, swarmbridge.ErrForbidden) {
@@ -2154,5 +2155,106 @@ func TestBenchServiceCapabilitiesMutationsAndBenchIDScoping(t *testing.T) {
 	readMax, err := restartedSvc.GetMyMemory(ctx, alice)
 	if err != nil || readMax.Content != maxDraft {
 		t.Fatalf("GetMyMemory(32KiB escaped draft) len=%d err=%v", len(readMax.Content), err)
+	}
+}
+
+func TestNamedChannelInvitationIsNotBenchAccess(t *testing.T) {
+	env := newServiceTestEnv(t)
+	ctx := context.Background()
+	seedPrincipalGrant(t, env.store, testPrincipalAlice, "alice", "alice@example.test", "member", []string{"bench"}, false, false)
+	seedPrincipalGrant(t, env.store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"bench"}, false, false)
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalAlice); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewBenchService(BenchServiceConfig{SocketPath: env.adminSock, PublicOrigin: "https://bench.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := api.Caller{Principal: testPrincipalAlice, Username: "alice", Role: "member"}
+	guest := api.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	inv, err := svc.CreateInvite(ctx, owner, api.CreateInviteRequest{ChannelID: "design", Recipient: "bob", TTLSeconds: 3600})
+	if err != nil || inv.ChannelID != "design" || inv.JoinPath != "" {
+		t.Fatalf("issue: %+v %v", inv, err)
+	}
+	list, err := svc.ListMyBenches(ctx, guest)
+	if err != nil || len(list.ChannelInvites) != 1 || len(list.Invited) > 0 || list.ChannelInvites[0].Outgoing {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	resolver, err := NewRouteResolver(RouteResolverConfig{Client: env.rpcClient, SocketRoot: "/run/anvil-bench"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := swarmbridge.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	for _, id := range []string{"", "general", "design"} {
+		caller.ChannelID = id
+		route, err := resolver.Resolve(ctx, caller, "alice")
+		if id == "design" {
+			if err != nil || route.ChannelOnly != id || !strings.HasPrefix(route.ChannelParticipants, "bench,") || route.StateUpstream != "" || route.SwarmUpstream == "" {
+				t.Fatalf("channel: %+v %v", route, err)
+			}
+		} else if !errors.Is(err, swarmbridge.ErrForbidden) {
+			t.Fatalf("unexpected access to %q: %v", id, err)
+		}
+	}
+	if err := svc.RevokeInvite(ctx, guest, inv.InviteID); err == nil {
+		t.Fatal("guest revoked owner's invitation")
+	}
+	if err := svc.RevokeInvite(ctx, owner, inv.InviteID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Resolve(ctx, caller, "alice"); !errors.Is(err, swarmbridge.ErrForbidden) {
+		t.Fatalf("grant after revocation: %v", err)
+	}
+	caller.Principal = testPrincipalAlice
+	if route, err := resolver.Resolve(ctx, caller, "alice"); err != nil || route.ChannelParticipants != "bench" {
+		t.Fatalf("revoked channel still in roster: %+v %v", route, err)
+	}
+}
+
+func TestAcceptFullBenchInvitation(t *testing.T) {
+	env := newServiceTestEnv(t)
+	ctx := context.Background()
+	seedPrincipalGrant(t, env.store, testPrincipalAlice, "alice", "alice@example.test", "member", []string{"bench"}, false, false)
+	seedPrincipalGrant(t, env.store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"bench"}, false, false)
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalAlice); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewBenchService(BenchServiceConfig{SocketPath: env.adminSock, PublicOrigin: "https://bench.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := api.Caller{Principal: testPrincipalAlice, Username: "alice", Role: "member"}
+	guest := api.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	inv, err := svc.CreateInvite(ctx, owner, api.CreateInviteRequest{TTLSeconds: 3600, MaxUses: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := strings.TrimPrefix(inv.JoinPath, "/_anvil/join/alice/")
+	if len(code) != 32 {
+		t.Fatal("unexpected invitation path")
+	}
+	if svc.JoinBench(ctx, owner, "alice", code) == nil || svc.JoinBench(ctx, guest, "bob", code) == nil {
+		t.Fatal("unexpected acceptance")
+	}
+	if err := svc.JoinBench(ctx, guest, "alice", code); err != nil {
+		t.Fatal(err)
+	}
+	if svc.JoinBench(ctx, guest, "alice", code) == nil {
+		t.Fatal("accepted a used invitation")
+	}
+	list, err := svc.ListMyBenches(ctx, guest)
+	if err != nil || len(list.Invited) != 1 || list.Invited[0].SandboxID != "alice" {
+		t.Fatalf("missing shared bench: %v", err)
+	}
+	owned, err := svc.ListMyBenches(ctx, owner)
+	if err != nil || owned.Collaborators[testPrincipalBob] != "bob" {
+		t.Fatalf("owner inventory missing collaborator: %v", err)
+	}
+	if err := svc.RemoveCollaborator(ctx, owner, testPrincipalBob); err != nil {
+		t.Fatal(err)
+	}
+	list, err = svc.ListMyBenches(ctx, guest)
+	if err != nil || len(list.Invited) != 0 || svc.JoinBench(ctx, guest, "alice", code) == nil {
+		t.Fatal("removed collaborator regained access with a spent link")
 	}
 }

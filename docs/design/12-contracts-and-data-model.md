@@ -32,7 +32,7 @@ erDiagram
 
 Each privileged service owns its own single-writer SQLite WAL database (`0600` in a `0700` owned directory). Unsafe WAL mounts (`virtiofs`, `nfs`, `cifs`, `9p`, `fuse.sshfs`, `fuse.s3fs`, `fuse.gcsfuse`, `fuse.rclone`, `glusterfs`, `ceph`, `lustre`, `afs`, `ocfs2`, `gfs2`, `vboxsf`, `prl_fs`) are rejected before writable startup.
 
-- **`bench-provisioner` (`root`):** `/var/lib/anvil-bench/provisioner/control.db` (`SchemaVersion = 2`, sole writer; `bench-api` communicates over scoped `0660 root:bench-api` `/run/anvil-bench/api-bridge/admin.sock`).
+- **`bench-provisioner` (`root`):** `/var/lib/anvil-bench/provisioner/control.db` (`SchemaVersion = 3`, sole writer; `bench-api` communicates over scoped `0660 root:bench-api` `/run/anvil-bench/api-bridge/admin.sock`).
 - **`bench-proxy` (`bench-proxy`):** `/var/lib/anvil-bench/proxy/revocations.db` (standalone FK-free revocation journal supporting nullable `sub` and `sandbox_id`).
 - **`anvil.swarm` (guest UID `1000`):** `/sandbox/data/d/anvil-swarm/swarm.db` (Node `node:sqlite` WAL store for persistent boards, posts, members, policy, latches, and wake dedup keys).
 
@@ -41,6 +41,7 @@ Each privileged service owns its own single-writer SQLite WAL database (`0600` i
 | `principals` | `principal_id` (PK, `human:<64-hex>`), `username`, `email`, `role`, `protected`, `password_setup_requested`, `disabled`, `created_at` | Immutable opaque principal identity; usernames are display/routing labels only. |
 | `principal_aliases` | `issuer`, `subject` (PK composite), `principal_id` (FK), `active` | Decouples internal `principal_id` from external IdP `iss`/`sub` so future Authelia → native auth or Pocket ID migration never breaks grants, volumes, or memory banks. |
 | `grants` | `principal_id` (FK), `service`, `role`, `granted_at` | Tracks service/bench grants persisted alongside Connect state. |
+| `channel_invites` | `invite_id` (PK), unique (`sandbox_id`, `channel_id`, `principal_id`), `created_at`, `expires_at` | Named grants in Unix seconds, filtered on expiry and deleted on revocation. The provisioner owns writes. No link or collaborator row. |
 | `invites` | `invite_id` (PK), `sandbox_id`, `token_sha256`, `label`, `created_at`, `expires_at`, `max_uses`, `uses`, `revoked_at` | Stores SHA-256 token digests only (never raw invite tokens). |
 | `bench_collaborators` | `sandbox_id`, `principal_id`, `role`, `redeemed_at` | Authoritative redeemed collaborator list synced to `routes.json`. |
 | `router_keys` | `key_id` (PK), `owner_principal`, `prefix`, `key_sha256`, `allowed_models_json`, `revoked_at` | Stores SHA-256 digests only; plaintext returned once on creation. |
@@ -93,3 +94,7 @@ Mirrors `contracts/swarm-board.v1.json` (stored in Chord SQLite per bench and su
 - **`ari1` Ed25519 assertion:** `30s` TTL bound strictly to `sandbox_id`, `sub`, `username`, `role`, and single-use `jti`; guest verifies using read-only `/etc/pi/roam-proxy.pub`.
 - **`__Host-roam-target` (`hrt1`):** `HttpOnly; Secure; SameSite=Lax; Path=/`, bound to `sub`, `epoch`, `pg`, `target_sandbox_id`, and `exp`. Stripped before upstream forwarding; upstream `Set-Cookie` headers stripped on responses.
 - **Canonical timestamps & JSON:** UTC RFC 3339 timestamps ending in `Z`; reject unknown fields on mutating API requests (`DisallowUnknownFields`).
+
+### Control store upgrade
+
+Schema v3 adds the channel invite table and recipient index. The provisioner upgrades v2 on open using the idempotent schema inside its immediate transaction. The v1 rebuild also reapplies the current schema. Back up the control store before upgrading. Older binaries refuse a newer schema. Rollback requires restoring a compatible snapshot.

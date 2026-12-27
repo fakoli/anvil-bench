@@ -98,6 +98,7 @@ export interface DirectMessageAttempt {
 }
 
 export interface SwarmWakeCarrierOptions {
+  readonly routeToCoordinator?: boolean;
   readonly store: SwarmStore;
   readonly onWake?: (event: WakeEvent) => void | Promise<void>;
   readonly onLoopGuardTripped?: (event: LoopGuardTrippedEvent) => void | Promise<void>;
@@ -276,6 +277,7 @@ function validateIntervalSeconds(value: number, label: string): number {
 }
 
 export class SwarmWakeCarrier {
+  readonly #routeToCoordinator: boolean;
   readonly #store: SwarmStore;
   readonly #onWake?: (event: WakeEvent) => void | Promise<void>;
   readonly #onLoopGuardTripped?: (
@@ -292,6 +294,7 @@ export class SwarmWakeCarrier {
 
   constructor(options: SwarmWakeCarrierOptions) {
     this.#store = options.store;
+    this.#routeToCoordinator = options.routeToCoordinator ?? false;
     this.#onWake = options.onWake;
     this.#onLoopGuardTripped = options.onLoopGuardTripped;
     this.#onError = options.onError;
@@ -466,10 +469,19 @@ export class SwarmWakeCarrier {
       (m) => m.name === post.from && !m.archived,
     );
 
+    let recipients = mentions;
+    if (this.#routeToCoordinator && !senderIsMember && post.kind === "message") {
+      // In "@coordinator ask @lead and @motion", the latter handles are
+      // instructions for the coordinator. Only its assignment should wake them.
+      const addressed = board.members.find(m => m.name === mentions[0] && isCoordinatorMember(m));
+      if (!mentions.length) recipients = [MENTION_COORDINATOR];
+      else if (addressed && post.body.trimStart().startsWith("@" + addressed.name))
+        recipients = [addressed.name];
+    }
     const eligibleTargets = this.#resolveTargets(
       board.members,
       post,
-      mentions,
+      recipients,
       isBudgetAlert,
       isStallAlert,
     );

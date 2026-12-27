@@ -30,7 +30,7 @@ var schemaSQL string
 
 const (
 	// SchemaVersion is the current SQLite schema migration version recorded in PRAGMA user_version.
-	SchemaVersion = 2
+	SchemaVersion = 3
 
 	// MaxSandboxIDLength is the maximum length of a bench sandbox_id.
 	MaxSandboxIDLength = 48
@@ -2135,6 +2135,12 @@ func applyPendingMigrations(ctx context.Context, conn *sql.Conn) error {
 	case currentVersion == 1:
 		if err := migrateV1ToV2(ctx, conn); err != nil {
 			return fmt.Errorf("migrate control store schema v1 -> v2: %w", err)
+		}
+	case currentVersion == 2:
+		// v3 only adds the channel invite table and recipient index. The v1
+		// rebuild above already reapplies the full current schema.
+		if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
+			return fmt.Errorf("migrate control store schema v2 -> v3: %w", err)
 		}
 	}
 	if err := verifyForeignKeyIntegrity(ctx, conn); err != nil {

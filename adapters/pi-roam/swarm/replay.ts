@@ -362,6 +362,10 @@ function canonicalizeMember(
 
   return {
     name: member.name,
+    ...(member.owner && { owner: {
+      id: member.owner.id,
+      username: scrub ? scrubTextWithCounter(member.owner.username, counter) : member.owner.username,
+    } }),
     roleId: member.roleId,
     roleTitle,
     roleSource: member.roleSource,
@@ -370,9 +374,8 @@ function canonicalizeMember(
     worktreePath,
     model: member.model,
     budget: {
+      ...member.budget,
       allowedProviders: [...member.budget.allowedProviders],
-      maxTokens: member.budget.maxTokens,
-      onLimit: member.budget.onLimit,
     },
     tokensUsed: member.tokensUsed,
     paused: member.paused,
@@ -456,7 +459,7 @@ function stripTrailingSlashes(pathValue: string): string {
   return pathValue.slice(0, end);
 }
 
-function tryLstat(pathValue: string): ReturnType<typeof lstatSync> | null {
+function tryLstat(pathValue: string) {
   try {
     return lstatSync(pathValue);
   } catch (err) {

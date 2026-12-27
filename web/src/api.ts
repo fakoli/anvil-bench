@@ -109,7 +109,18 @@ export interface InviteRecord {
   uses: number;
 }
 
+export interface ChannelInvite {
+  invite_id:string;
+  sandbox_id:string;
+  channel_id:string;
+  recipient:string;
+  owner_username:string;
+  expires_at:string;
+  outgoing?:boolean;
+}
 export interface BenchesResponse {
+  collaborators?: Record<string, string>;
+  channel_invites?:ChannelInvite[];
   active_sandbox_id?: string;
   owned: BenchSummary[];
   invited: BenchSummary[];
@@ -117,6 +128,8 @@ export interface BenchesResponse {
 }
 
 export interface CreateInviteRequest {
+  channel_id?:string;
+  recipient?:string;
   label?: string;
   ttl_seconds?: number;
   max_uses?: number;
@@ -187,6 +200,9 @@ export interface CreateBoardPostRequest {
 }
 
 export interface SwarmMemberBudgetPatch {
+  contextTokens?: number;
+  memoryMessages?: number;
+  lifetimeMinutes?: number;
   allowedProviders?: string[];
   allowed_providers?: string[];
   maxTokens?: number;
@@ -196,7 +212,9 @@ export interface SwarmMemberBudgetPatch {
 }
 
 export interface MutateSwarmMemberRequest {
+  specialty?: string;
   action:
+    | "join"
     | "hire"
     | "pause"
     | "resume"
@@ -836,6 +854,15 @@ export class AnvilApiClient {
     return data;
   }
 
+  removeCollaborator(principal: string): Promise<{ removed: boolean }> {
+    if (!/^human:[a-f0-9]{64}$/.test(principal)) throw new Error("Invalid collaborator");
+    return this.request("DELETE", "/me/benches/collaborators/" + principal);
+  }
+
+  joinBench(joinPath: string): Promise<{ sandbox_id: string }> {
+    return this.request("POST", "/me/benches/join", { body: { join_path: joinPath } });
+  }
+
   createInvite(
     body: CreateInviteRequest = {},
     signal?: AbortSignal
@@ -976,6 +1003,28 @@ export class AnvilApiClient {
       }),
       { signal }
     );
+  }
+
+  channelProject<T>(channel: string, body?: object, signal?: AbortSignal): Promise<T> {
+    return this.request<T>(body ? "POST" : "GET", appendQueryParams(
+      `/me/swarms/${encodeURIComponent(channel)}/project`, { bench_id: this.effectiveBenchId() }
+    ), { body, signal });
+  }
+
+  channelFile(channel:string,file:string):Promise<{type:string;name:string;data:string}> {
+    return this.request("GET",appendQueryParams(`/me/swarms/${encodeURIComponent(channel)}/project`,{ bench_id:this.effectiveBenchId(),file }));
+  }
+
+  workspaceFolders(directory: string, name?: string, signal?: AbortSignal): Promise<{ directory: string; folders: string[] }> {
+    return this.request(name === undefined ? "GET" : "POST", appendQueryParams("/me/swarms", {
+      bench_id: this.effectiveBenchId(), directory: name === undefined ? directory : undefined,
+    }), { signal, body: name === undefined ? undefined : { action: "mkdir", directory, name } });
+  }
+
+  createChannel(id: string, goal: string, parentDirectory?: string): Promise<unknown> {
+    return this.request("POST", appendQueryParams("/me/swarms", {
+      bench_id: this.effectiveBenchId(),
+    }), { body: { id, goal, parentDirectory } });
   }
 
   listSwarmBoards<T = unknown>(
@@ -1201,6 +1250,7 @@ export class AnvilApiClient {
 
     if (!response.ok) {
       let errorCode = `http_${response.status}`;
+      let projectError: string | undefined;
       try {
         const parsed = (await response.json()) as {
           error?: unknown;
@@ -1208,6 +1258,9 @@ export class AnvilApiClient {
         };
         if (typeof parsed.error === "string" && parsed.error.trim()) {
           errorCode = parsed.error.trim();
+        }
+        if (errorCode === "project_conflict" && typeof parsed.message === "string") {
+          projectError = parsed.message;
         }
       } catch {
         // Ignore non-JSON error bodies and rely on plain-language status mapping.
@@ -1253,7 +1306,7 @@ export class AnvilApiClient {
       throw new ApiError(
         response.status,
         errorCode,
-        mapPlainLanguageError(response.status, errorCode, validRetryAfter),
+        projectError ?? mapPlainLanguageError(response.status, errorCode, validRetryAfter),
         validRetryAfter
       );
     }

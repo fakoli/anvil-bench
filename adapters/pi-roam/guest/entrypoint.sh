@@ -519,7 +519,7 @@ if [[ -d "${SWARM_SOCKET_DIR}" ]]; then
     fi
     (
         umask 0007
-        exec "${ANVIL_NODE_BIN}" "${ANVIL_SWARM_PLUGIN_ENTRY}" \
+        exec "${ANVIL_NODE_BIN}" "${ANVIL_SWARM_PLUGIN_ENTRY}" --chat \
             --socket "${ANVIL_SWARM_SOCKET}" \
             --db "${ANVIL_SWARM_DB}"
     ) &

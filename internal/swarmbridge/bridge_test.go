@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2609,4 +2610,67 @@ func TestSSEKeepaliveAndStalledWriterDeadlineZeroLeak(t *testing.T) {
 			t.Fatalf("possible goroutine leak after stalled SSE write: before=%d after=%d", baseGoroutines, after)
 		}
 	})
+}
+
+func TestMemberChatLimits(t *testing.T) {
+	for _, raw := range []string{`{"contextTokens":1023}`, `{"memoryMessages":201}`, `{"lifetimeMinutes":-1}`, `{"memoryMessages":1.5}`} {
+		if _, err := validateMemberBudgetPatch([]byte(raw)); err == nil {
+			t.Fatalf("accepted invalid limits %s", raw)
+		}
+	}
+	patch, err := validateMemberBudgetPatch([]byte(`{"contextTokens":4096,"memoryMessages":0,"lifetimeMinutes":60}`))
+	if err != nil || len(patch) != 3 || patch["memoryMessages"] != int64(0) {
+		t.Fatalf("chat limits not preserved: %v, %v", patch, err)
+	}
+}
+
+func TestChannelMembershipIsBoundToVerifiedCaller(t *testing.T) {
+	for _, owns := range []bool{false, true} {
+		dst := http.Header{}
+		src := http.Header{"X-Anvil-Bench-Owner": []string{strconv.FormatBool(!owns)}}
+		populateSafeRequestHeaders(dst, src, Caller{ownsBench: owns}, "alice-bench", true, "")
+		if dst.Get("X-Anvil-Bench-Owner") != strconv.FormatBool(owns) {
+			t.Fatal("expected bench ownership from verified route")
+		}
+	}
+	if _, _, err := validateMemberControlBody([]byte(`{"action":"join"}`), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := validateMemberControlBody([]byte(`{"action":"join","owner":"alice"}`), "", ""); err == nil {
+		t.Fatal("join must not accept a supplied owner")
+	}
+}
+
+func TestSharedChannelRoutes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Anvil-Channel-Only") != "design" || r.Header.Get("X-Anvil-Bench-Owner") != "false" {
+			t.Error("expected scoped membership")
+		}
+		if r.URL.Query().Get("file") != "0123456789abcdef" || r.URL.Query().Has("bench_id") {
+			t.Error("incorrect file selector")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+	bridge, err := New(Config{Resolver: RouteResolverFunc(func(_ context.Context, caller Caller, benchID string) (BenchRoute, error) {
+		if caller.ChannelID != "design" || benchID != "shared" {
+			return BenchRoute{}, ErrForbidden
+		}
+		return BenchRoute{SandboxID: benchID, OwnerPrincipal: "human:" + strings.Repeat("b", 64), ChannelOnly: "design", SwarmUpstream: server.URL}, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	for path, status := range map[string]int{
+		"swarms/design/project": 200, "swarms/design/replay": 403, "swarms/other": 403, "swarms": 403, "state/tasks": 403,
+	} {
+		req := newAuthedRequest(t, http.MethodGet, "/api/v1/me/"+path+"?bench_id=shared&file=0123456789abcdef", nil, aliceCaller())
+		rec := httptest.NewRecorder()
+		bridge.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Errorf("%s: got %d, want %d", path, rec.Code, status)
+		}
+	}
 }

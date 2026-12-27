@@ -67,20 +67,20 @@ func (c *testClock) Advance(d time.Duration) {
 }
 
 type mockBenchService struct {
-	mu                 sync.Mutex
-	invites            map[string]InviteRecord
-	routerKeys         map[string]RouterKeySummary
-	memoryByPrincipal  map[string]MemoryProfileResponse
-	createCalls        int
-	revokeCalls        int
-	keyCreateCalls     int
-	keyUpdateCalls     int
-	keyRevokeCalls     int
-	memoryUpdateCalls  int
-	lastEventIDGot     string
-	lastBenchIDGot     string
-	lastEventBenchGot  string
-	eventChFactory     func(ctx context.Context, lastEventID string) <-chan BenchEvent
+	mu                sync.Mutex
+	invites           map[string]InviteRecord
+	routerKeys        map[string]RouterKeySummary
+	memoryByPrincipal map[string]MemoryProfileResponse
+	createCalls       int
+	revokeCalls       int
+	keyCreateCalls    int
+	keyUpdateCalls    int
+	keyRevokeCalls    int
+	memoryUpdateCalls int
+	lastEventIDGot    string
+	lastBenchIDGot    string
+	lastEventBenchGot string
+	eventChFactory    func(ctx context.Context, lastEventID string) <-chan BenchEvent
 }
 
 func newMockBenchService() *mockBenchService {
@@ -248,6 +248,16 @@ func (m *mockBenchService) ListMyBenches(_ context.Context, caller Caller) (Benc
 	}, nil
 }
 
+func (m *mockBenchService) RemoveCollaborator(_ context.Context, _ Caller, _ string) error {
+	return nil
+}
+
+func (m *mockBenchService) JoinBench(_ context.Context, caller Caller, sandbox, code string) error {
+	if caller.Principal != testAlicePrincipal || sandbox != "bob" || code != strings.Repeat("a", 32) {
+		return ErrForbidden
+	}
+	return nil
+}
 func (m *mockBenchService) CreateInvite(_ context.Context, caller Caller, req CreateInviteRequest) (InviteRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -653,20 +663,20 @@ func (a *memoryAuditRecorder) Snapshot() []db.AuditEvent {
 }
 
 type testHarness struct {
-	t         *testing.T
-	clock     *testClock
-	server    *Server
-	benchSvc  *mockBenchService
-	adminSvc  *mockAdminService
-	audit     *memoryAuditRecorder
-	stateSrv  *httptest.Server
-	swarmSrv  *httptest.Server
-	bridge    *swarmbridge.Bridge
-	jtiSeq           atomic.Uint64
-	lastState        http.Header
-	lastSwarm        http.Header
-	lastBridgeBench  string
-	hdrMu            sync.Mutex
+	t               *testing.T
+	clock           *testClock
+	server          *Server
+	benchSvc        *mockBenchService
+	adminSvc        *mockAdminService
+	audit           *memoryAuditRecorder
+	stateSrv        *httptest.Server
+	swarmSrv        *httptest.Server
+	bridge          *swarmbridge.Bridge
+	jtiSeq          atomic.Uint64
+	lastState       http.Header
+	lastSwarm       http.Header
+	lastBridgeBench string
+	hdrMu           sync.Mutex
 }
 
 func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *testHarness {
@@ -705,6 +715,10 @@ func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *tes
 		case r.URL.Path == "/api/v1/swarms" && r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"swarms":[{"id":"sw-1","status":"active"}]}`)
+		case r.URL.Path == "/api/v1/swarms" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"design","status":"active"}`)
 		case r.URL.Path == "/api/v1/swarms/sw-1/board/events" && r.Method == http.MethodGet:
 			fl, ok := w.(http.Flusher)
 			if !ok {
@@ -723,6 +737,9 @@ func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *tes
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"name":"impl-1","paused":true}`)
+		case r.URL.Path == "/api/v1/swarms/sw-1/project" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"projects":[]}`)
 		case r.URL.Path == "/api/v1/swarms/sw-1/replay" && r.Method == http.MethodGet:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"swarm_id":"sw-1","posts":[],"members":[]}`)
@@ -2325,6 +2342,8 @@ func TestControlAPIContractParity(t *testing.T) {
 
 		body := ""
 		switch ep.Method + " " + ep.Path {
+		case "POST /me/benches/join":
+			body = `{"join_path":"/_anvil/join/bob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 		case "POST /me/invites":
 			body = `{"label":"contract-test"}`
 		case "POST /me/capabilities/router-keys":
@@ -2333,8 +2352,12 @@ func TestControlAPIContractParity(t *testing.T) {
 			body = `{"allowed_models":["anvil/llm.primary","anvil/llm.fast"]}`
 		case "PUT /me/capabilities/memory":
 			body = `{"bank_id":"bank-alice","content":"contract notes"}`
+		case "POST /me/swarms":
+			body = `{"id":"design","goal":"Review the prototype"}`
 		case "POST /me/swarms/{swarm_id}/board/posts":
 			body = `{"body":"hello swarm","request_id":"req-contract-1"}`
+		case "POST /me/swarms/{swarm_id}/project":
+			body = `{"action":"draft","source":1}`
 		case "POST /me/swarms/{swarm_id}/members":
 			body = `{"action":"pause","name":"impl-1"}`
 		case "POST /admin/users":
@@ -2601,10 +2624,10 @@ func TestBenchIDScopingAndVerifiedTargetCookieFallback(t *testing.T) {
 	untrustedCookies := []*http.Cookie{
 		crypto.NewTargetCookie("bob", 3600), // raw string, not hrt1
 		crypto.NewTargetCookie("hrt1.eyJzdWIiOiJodW1hbjphYWFhIn0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 3600), // forged
-		signTargetCookie(testBobPrincipal, "bob", 1, time.Hour),       // wrong principal
-		signTargetCookie(testAlicePrincipal, "bob", 2, time.Hour),     // wrong PG
-		signTargetCookie(testAlicePrincipal, "bob", 1, -time.Minute),  // expired
-		signTargetCookie(testAlicePrincipal, "charlie", 1, time.Hour), // unauthorized target
+		signTargetCookie(testBobPrincipal, "bob", 1, time.Hour),                                                      // wrong principal
+		signTargetCookie(testAlicePrincipal, "bob", 2, time.Hour),                                                    // wrong PG
+		signTargetCookie(testAlicePrincipal, "bob", 1, -time.Minute),                                                 // expired
+		signTargetCookie(testAlicePrincipal, "charlie", 1, time.Hour),                                                // unauthorized target
 	}
 	for i, c := range untrustedCookies {
 		req := hVerified.newAuthReq(testAlicePrincipal, "member", http.MethodGet, "/api/v1/me/bench", "")

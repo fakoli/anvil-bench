@@ -1,3 +1,4 @@
+import { RefreshButton } from "../components/Icon";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ApiError,
@@ -365,26 +366,12 @@ export function AdminApprovals({
   return (
     <section className="admin-view" aria-label="Router Approvals">
       <div className="ws-head">
-        <div>
-          <h1>Router Approvals</h1>
-          <p>
-            Review and decide tenant Router API key model access requests.
-            Separate from your personal Capabilities keys.
-          </p>
-        </div>
+        <h1>Router Approvals</h1>
         <div className="ws-actions">
           <span className="stamp stamp-amber tabular">
             {pendingApprovals.length} pending
           </span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void loadApprovals()}
-            disabled={loading}
-            aria-busy={loading}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={loadApprovals} />
         </div>
       </div>
 

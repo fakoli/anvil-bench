@@ -23,14 +23,19 @@
  * no TypeScript enums or parameter properties).
  */
 
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createConnection } from "node:net";
 import type { AddressInfo } from "node:net";
+import { ChannelFileError } from "./channel-files.ts";
+import { ProjectError, validChannelFolder, type createProjects } from "./projects.ts";
 import { dirname } from "node:path";
 
 import {
+  CHAT_LIMITS,
   CONTRACT_LIMITS,
   ContractValidationError,
   codePointLength,
@@ -122,9 +127,13 @@ export interface VerifiedCaller {
   readonly username: string | null;
   readonly sandboxId: string | null;
   readonly postFrom: string;
+  readonly viewerId: string;
 }
 
 export interface SwarmHttpServerOptions {
+  readonly projects?: ReturnType<typeof createProjects>;
+  readonly agentChat?: boolean;
+  readonly requireBridgePeer?: boolean;
   readonly store: SwarmStore;
   /** Optional backing SQLite store checked on `/healthz` and persistence failures. */
   readonly sqliteStore?: SqliteSwarmStore;
@@ -193,7 +202,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function tryLstat(targetPath: string): ReturnType<typeof lstatSync> | null {
+function tryLstat(targetPath: string) {
   try {
     return lstatSync(targetPath);
   } catch (err) {
@@ -520,7 +529,11 @@ export function verifyCallerHeaders(
   // supplied, otherwise derive a deterministic 22-char opaque principal label.
   const postFrom = username ?? `human:${sub.slice(6, 22)}`;
 
+  const viewerId = getSingleHeader(req, "x-anvil-bench-owner", 401) === "true"
+    ? "bench"
+    : createHash("sha256").update(JSON.stringify([sandboxId, sub])).digest("hex").slice(0, 32);
   return {
+    viewerId,
     sub,
     role: roleRaw,
     username,
@@ -921,6 +934,7 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
     );
   }
   const allowedKeys = new Set([
+    ...Object.keys(CHAT_LIMITS),
     "allowedProviders",
     "allowed_providers",
     "maxTokens",
@@ -938,6 +952,15 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
     }
   }
   const patch: Partial<RoleBudget> = {};
+  for (const key of Object.keys(CHAT_LIMITS) as (keyof typeof CHAT_LIMITS)[]) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    const [min, max] = CHAT_LIMITS[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new HttpRequestError(400, "invalid_request", `budget.${key} must be an integer from ${min} to ${max}`);
+    }
+    patch[key] = value;
+  }
   const providers = pickAlias<unknown>(raw, "allowedProviders", "allowed_providers");
   if (providers.present) {
     if (
@@ -1009,6 +1032,7 @@ function mapDomainError(err: unknown): HttpRequestError {
   if (err instanceof HttpRequestError) {
     return err;
   }
+  if (err instanceof ProjectError) return new HttpRequestError(409, "project_conflict", err.message);
   if (err instanceof SqliteSwarmStoreError) {
     return new HttpRequestError(
       503,
@@ -1082,6 +1106,11 @@ export class SwarmHttpServer {
   readonly #tcpPort: number | null;
   readonly #maxBodyBytes: number;
   readonly #sseKeepaliveMs: number;
+  readonly #projects?: ReturnType<typeof createProjects>;
+  readonly #agentChat: boolean;
+  readonly #requireBridgePeer: boolean;
+  readonly #verifiedPeers = new WeakMap<IncomingMessage["socket"], Promise<boolean>>();
+  #bridgeGroup?: number;
   readonly #allowedCallerRoles: ReadonlySet<string>;
 
   #unixServer: Server | null = null;
@@ -1089,6 +1118,7 @@ export class SwarmHttpServer {
   #ownedSocketPath: string | null = null;
   #boundTcpAddress: { host: string; port: number } | null = null;
   #sseClients = new Set<ActiveSseClient>();
+  #responders = new Map<string, Set<string>>();
   #unsubscribeStore: (() => void) | null = null;
   #started = false;
 
@@ -1157,6 +1187,12 @@ export class SwarmHttpServer {
     this.#tcpPort = hasTcp ? options.tcpPort! : null;
     this.#maxBodyBytes = maxBodyBytes;
     this.#sseKeepaliveMs = sseKeepaliveMs;
+    this.#projects = options.projects;
+    this.#agentChat = options.agentChat ?? false;
+    this.#requireBridgePeer = options.requireBridgePeer ?? false;
+    if (this.#requireBridgePeer && (hasTcp || !socketPath)) {
+      throw new SwarmHttpServerError("INVALID_CONFIG", "Managed chat requires a Unix socket only");
+    }
     this.#allowedCallerRoles = options.allowedCallerRoles
       ? new Set(options.allowedCallerRoles)
       : ALLOWED_CALLER_ROLE_SET;
@@ -1207,6 +1243,8 @@ export class SwarmHttpServer {
             `Bound socket "${this.#socketPath}" failed post-bind verification`,
           );
         }
+        // The setgid socket directory belongs to the dedicated bench-api group.
+        this.#bridgeGroup = st.gid;
         chmodSync(this.#socketPath, this.#socketMode);
         this.#unixServer = srv;
         this.#ownedSocketPath = this.#socketPath;
@@ -1282,7 +1320,21 @@ export class SwarmHttpServer {
     }
   }
 
-  #broadcastStoreEvent(event: SwarmStoreEvent): void {
+  setAgentActivity(boardId: string, name: string, replying: boolean): void {
+    const active = this.#responders.get(boardId) ?? new Set<string>();
+    if (replying) active.add(name);
+    else active.delete(name);
+    if (active.size) this.#responders.set(boardId, active);
+    else this.#responders.delete(boardId);
+    this.#broadcastStoreEvent({ type: "agent.activity", boardId });
+  }
+
+  #activityEvent(boardId: string): string {
+    const responders = Array.from(this.#responders.get(boardId) ?? []);
+    return `event: agent.activity\ndata: ${JSON.stringify({ responders })}\n\n`;
+  }
+
+  #broadcastStoreEvent(event: SwarmStoreEvent | { type: "agent.activity" | "project.changed"; boardId: string }): void {
     if (this.#sseClients.size === 0) {
       return;
     }
@@ -1295,6 +1347,12 @@ export class SwarmHttpServer {
       }
       try {
         switch (event.type) {
+          case "project.changed":
+            client.res.write("event: project.changed\ndata: {}\n\n");
+            break;
+          case "agent.activity":
+            client.res.write(this.#activityEvent(event.boardId));
+            break;
           case "board.post":
             if (event.post.seq > client.lastSentSeq) {
               client.lastSentSeq = event.post.seq;
@@ -1341,12 +1399,38 @@ export class SwarmHttpServer {
     }
   }
 
+  // Node has no SO_PEERCRED binding. Pass a duplicate of the connected UDS
+  // to the guest's isolated Python interpreter once per HTTP connection.
+  #isBridgePeer(socket: IncomingMessage["socket"]): Promise<boolean> {
+    const cached = this.#verifiedPeers.get(socket);
+    if (cached) return cached;
+    const result = new Promise<boolean>((resolve) => {
+      const child = spawn("/usr/bin/python3", ["-I", "-S", "-c", `
+import os, socket, struct, sys
+peer = socket.socket(fileno=3)
+_, uid, gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534) and gid == int(sys.argv[1]) else 1)
+`, String(this.#bridgeGroup)], {
+        stdio: ["ignore", "ignore", "ignore", socket], env: {}, timeout: 2000,
+      });
+      child.once("error", () => resolve(false));
+      child.once("exit", code => resolve(code === 0));
+    });
+    this.#verifiedPeers.set(socket, result);
+    return result;
+  }
+
   async #handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
     const isHead = method === "HEAD";
 
     try {
       const { pathname, query } = validateRequestTarget(req.url ?? "/");
+      const limited = getSingleHeader(req,"x-anvil-channel-only",403);
+      if (limited && (!this.#agentChat || !SAFE_SEGMENT_RE.test(limited) ||
+        pathname.split("/")[DEFAULT_SWARM_API_PREFIX.split("/").length] !== limited)) {
+        return writeError(res,403,"forbidden","Channel access required");
+      }
 
       // Unauthenticated local health probe on UDS or loopback 127.0.0.1.
       if (pathname === HEALTHZ_PATH) {
@@ -1361,11 +1445,19 @@ export class SwarmHttpServer {
         return;
       }
 
+      if (this.#requireBridgePeer && !(await this.#isBridgePeer(req.socket))) {
+        return writeError(res, 403, "forbidden", "Bench API connection required");
+      }
+
       // Every API route strictly requires verified X-Anvil-Caller-* headers.
       const caller = verifyCallerHeaders(req, this.#allowedCallerRoles);
 
       if (pathname === DEFAULT_SWARM_API_PREFIX) {
-        await this.#handleSwarmsCollection(req, res, method, isHead);
+        if (method === "GET" && query.has("directory")) {
+          if (caller.viewerId !== "bench" || !this.#projects) return writeError(res, 403, "forbidden", "Bench owner required");
+          return writeJson(res, 200, this.#projects.browse(query.get("directory")));
+        }
+        await this.#handleSwarmsCollection(req, res, method, isHead, caller);
         return;
       }
 
@@ -1396,7 +1488,7 @@ export class SwarmHttpServer {
 
       // /api/v1/swarms/{id}
       if (rest.length === 0) {
-        await this.#handleSingleSwarm(req, res, method, isHead, swarmId);
+        await this.#handleSingleSwarm(req, res, method, isHead, swarmId, caller);
         return;
       }
 
@@ -1413,6 +1505,26 @@ export class SwarmHttpServer {
         return;
       }
 
+      if (rest.length === 1 && rest[0] === "project" && this.#projects) {
+        if (!this.#store.getBoardSummary(swarmId)) return writeError(res, 404, "not_found", "Unknown channel");
+        if (method === "GET") {
+          const file=query.get("file");
+          try { return writeJson(res,200,file ? this.#projects.download(swarmId,file) : this.#projects.view(swarmId)); }
+          catch(error){if(error instanceof ChannelFileError)return writeError(res,404,"not_found",error.message); throw error;}
+        }
+        if (method !== "POST") return writeError(res, 405, "method_not_allowed", "Expected GET or POST");
+        if (caller.viewerId !== "bench") return writeError(res, 403, "forbidden", "Channel owner required");
+        const body = await readJsonBody(req, Math.min(this.#maxBodyBytes,512*1024), { required: true });
+        try {
+          const next = this.#projects.change(swarmId, body!);
+          this.#broadcastStoreEvent({ type: "project.changed", boardId: swarmId });
+          return writeJson(res, 200, next);
+        } catch (error) {
+          if (error instanceof ChannelFileError) return writeError(res, 409, "project_conflict", error.message);
+          throw error;
+        }
+      }
+
       // /api/v1/swarms/{id}/board/posts
       if (rest.length === 2 && rest[0] === "board" && rest[1] === "posts") {
         await this.#handleBoardPosts(req, res, method, isHead, swarmId, query, caller);
@@ -1421,7 +1533,7 @@ export class SwarmHttpServer {
 
       // /api/v1/swarms/{id}/members
       if (rest.length === 1 && rest[0] === "members") {
-        await this.#handleMembersCollection(req, res, method, isHead, swarmId, query);
+        await this.#handleMembersCollection(req, res, method, isHead, swarmId, query, caller);
         return;
       }
 
@@ -1441,7 +1553,7 @@ export class SwarmHttpServer {
           writeError(res, 400, "invalid_member_action", "unsupported member control action", isHead);
           return;
         }
-        await this.#handleSingleMember(req, res, method, isHead, swarmId, memberName, action);
+        await this.#handleSingleMember(req, res, method, isHead, swarmId, memberName, action, caller);
         return;
       }
 
@@ -1492,13 +1604,14 @@ export class SwarmHttpServer {
     res: ServerResponse,
     method: string,
     isHead: boolean,
+    caller: VerifiedCaller,
   ): Promise<void> {
     if (method === "GET" || method === "HEAD") {
       const policy = this.#store.getPolicy();
       const swarms = this.#store
         .listBoards()
         .map(({ boardId, board }) => serializeSwarmSummary(boardId, board, policy));
-      writeJson(res, 200, { swarms, policy }, isHead);
+      writeJson(res, 200, { swarms, policy, agentChat: this.#agentChat, channelProjects: !!this.#projects, viewerId: caller.viewerId }, isHead);
       return;
     }
 
@@ -1506,6 +1619,10 @@ export class SwarmHttpServer {
       const body = (await readJsonBody(req, this.#maxBodyBytes, {
         required: true,
       }))!;
+      if (body.action === "mkdir") {
+        if (caller.viewerId !== "bench" || !this.#projects) return writeError(res, 403, "forbidden", "Bench owner required");
+        return writeJson(res, 201, this.#projects.browse(body.directory, body.name ?? null));
+      }
       const idVal =
         typeof body.id === "string"
           ? body.id
@@ -1521,7 +1638,17 @@ export class SwarmHttpServer {
           "valid id / boardId is required",
         );
       }
-      const board = this.#store.createBoard({
+      if (this.#agentChat && (caller.viewerId !== "bench" || body.members !== undefined || body.posts !== undefined)) {
+        throw new HttpRequestError(403, "forbidden", "Only the bench owner can create an empty channel");
+      }
+      const hasDirectory = body.folder !== undefined || body.parentDirectory !== undefined;
+      if (hasDirectory) {
+        if (!this.#projects || caller.viewerId !== "bench")
+          throw new HttpRequestError(403, "forbidden", "Bench owner with projects required");
+        if (body.folder !== undefined && (body.parentDirectory !== undefined || !validChannelFolder(body.folder)))
+          throw new HttpRequestError(400, "invalid_folder", "Choose one valid channel folder.");
+      }
+      this.#store.createBoard({
         boardId: idVal,
         goal: typeof body.goal === "string" ? body.goal : undefined,
         status:
@@ -1540,10 +1667,19 @@ export class SwarmHttpServer {
             : undefined,
         meteredOptIn: body.meteredOptIn === true || body.metered_opt_in === true,
       });
+      try {
+        if (hasDirectory) {
+          this.#projects!.change(idVal, { action: "directory", parentDirectory: body.parentDirectory, folder: body.folder });
+        }
+        if (this.#agentChat) this.#joinChannel(idVal, caller);
+      } catch (error) {
+        this.#store.deleteBoard(idVal);
+        throw error;
+      }
       writeJson(
         res,
         201,
-        serializeSwarmSummary(idVal, board, this.#store.getPolicy()),
+        serializeSwarmSummary(idVal, this.#store.getBoard(idVal)!, this.#store.getPolicy()),
       );
       return;
     }
@@ -1563,6 +1699,7 @@ export class SwarmHttpServer {
     method: string,
     isHead: boolean,
     swarmId: string,
+    caller: VerifiedCaller,
   ): Promise<void> {
     if (method === "GET" || method === "HEAD") {
       const board = this.#store.getBoard(swarmId);
@@ -1573,7 +1710,7 @@ export class SwarmHttpServer {
       writeJson(
         res,
         200,
-        serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),
+        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects},
         isHead,
       );
       return;
@@ -1692,6 +1829,9 @@ export class SwarmHttpServer {
         );
       }
 
+      if (this.#agentChat && requestId.startsWith("chat:")) {
+        throw new HttpRequestError(400, "invalid_request", "Reserved agent message identifier");
+      }
       let kind: BoardPostKind = "message";
       if (body.kind !== undefined) {
         if (typeof body.kind !== "string" || !ALLOWED_POST_KINDS.has(body.kind)) {
@@ -1704,10 +1844,12 @@ export class SwarmHttpServer {
         kind = body.kind as BoardPostKind;
       }
 
+      this.#reconcileParticipants(req, swarmId);
       const prevLastSeq = this.#store.getBoardSummary(swarmId)?.lastSeq ?? 0;
       const post = this.#store.postMessage({
         boardId: swarmId,
-        from: caller.postFrom,
+        from: this.#agentChat && this.#store.getMember(swarmId, caller.postFrom)
+          ? "human:" + caller.postFrom : caller.postFrom,
         kind,
         body: body.body,
         requestId,
@@ -1781,6 +1923,7 @@ export class SwarmHttpServer {
       }
     }
 
+    if (this.#agentChat) res.write(this.#activityEvent(swarmId));
     const client: ActiveSseClient = {
       boardId: swarmId,
       res,
@@ -1820,6 +1963,39 @@ export class SwarmHttpServer {
     res.once("error", () => client.close());
   }
 
+  #reconcileParticipants(req: IncomingMessage, boardId: string): void {
+    if (!this.#agentChat) return;
+    const roster = getSingleHeader(req, "x-anvil-channel-participants", 403);
+    if (roster === null && !this.#requireBridgePeer) return; // Private embedded servers have no invitation authority.
+    if (!roster || !/^bench(?:,[0-9a-f]{32})*$/.test(roster)) {
+      throw new HttpRequestError(403, "invalid_header", "Invalid channel roster");
+    }
+    const allowed = new Set(roster.split(","));
+    for (const member of this.#store.listMembers(boardId, { includeArchived: false })) {
+      if (member.owner && !allowed.has(member.owner.id)) {
+        this.#store.archiveMember({ boardId, memberName: member.name });
+      }
+    }
+  }
+
+  #joinChannel(boardId: string, caller: VerifiedCaller): SwarmMember {
+    const shared = this.#store.getMember(boardId, "coordinator") ??
+      this.#store.hireMember({ boardId, roleId: "coordinator", name: "coordinator" });
+    if (caller.viewerId === "bench") return shared;
+    const existing = this.#store.listMembers(boardId).find(
+      (member) => member.roleId === "coordinator" && member.owner?.id === caller.viewerId,
+    );
+    if (existing) return existing.archived
+      ? this.#store.restoreMember({ boardId, memberName: existing.name }) : existing;
+    const slug = caller.postFrom.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 18);
+    let name = "coord-" + slug;
+    if (this.#store.getMember(boardId, name)) name += "-" + caller.viewerId.slice(0, 6);
+    return this.#store.hireMember({
+      boardId, name, roleId: "coordinator",
+      owner: { id: caller.viewerId, username: caller.postFrom },
+    });
+  }
+
   async #handleMembersCollection(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1827,6 +2003,7 @@ export class SwarmHttpServer {
     isHead: boolean,
     swarmId: string,
     query: URLSearchParams,
+    caller: VerifiedCaller,
   ): Promise<void> {
     if (method === "GET" || method === "HEAD") {
       const includeArchived = query.get("includeArchived") !== "false";
@@ -1839,7 +2016,13 @@ export class SwarmHttpServer {
       const body = (await readJsonBody(req, this.#maxBodyBytes, {
         required: true,
       }))!;
-      await this.#executeMemberMutation(res, swarmId, null, null, body);
+      if (this.#agentChat && body.action === "join" && Object.keys(body).length === 1) {
+        this.#reconcileParticipants(req, swarmId);
+        const member = this.#joinChannel(swarmId, caller);
+        writeJson(res, 200, { member, members: this.#store.listMembers(swarmId) });
+        return;
+      }
+      await this.#executeMemberMutation(res, swarmId, null, null, body, caller);
       return;
     }
 
@@ -1860,6 +2043,7 @@ export class SwarmHttpServer {
     swarmId: string,
     memberName: string,
     urlAction: string | null,
+    caller: VerifiedCaller,
   ): Promise<void> {
     if (urlAction === null && (method === "GET" || method === "HEAD")) {
       const member = this.#store.getMember(swarmId, memberName);
@@ -1882,7 +2066,7 @@ export class SwarmHttpServer {
         (await readJsonBody(req, this.#maxBodyBytes, {
           required: urlAction === null,
         })) ?? {};
-      await this.#executeMemberMutation(res, swarmId, memberName, urlAction, body);
+      await this.#executeMemberMutation(res, swarmId, memberName, urlAction, body, caller);
       return;
     }
 
@@ -1901,6 +2085,7 @@ export class SwarmHttpServer {
     urlMemberName: string | null,
     urlAction: string | null,
     body: Record<string, unknown>,
+    caller: VerifiedCaller,
   ): Promise<void> {
     const allowedKeys = new Set([
       "action",
@@ -1910,6 +2095,7 @@ export class SwarmHttpServer {
       "roleId",
       "role_id",
       "roleSpec",
+      "specialty",
       "workspaceMode",
       "workspace_mode",
       "worktreePath",
@@ -2007,6 +2193,18 @@ export class SwarmHttpServer {
       memberName = bodyName;
     }
 
+    const target = this.#store.getMember(swarmId, memberName);
+    if (this.#agentChat && target) {
+      if ((target.owner?.id ?? "bench") !== caller.viewerId) {
+        throw new HttpRequestError(403, "forbidden", "Only the agent owner can change its settings");
+      }
+      if (target.conversation?.startsWith("project:")) {
+        throw new HttpRequestError(403, "forbidden", "Manage dynamic agents in Project");
+      }
+      if (target.roleId === "coordinator" && action === "archive") {
+        throw new HttpRequestError(400, "invalid_request", "Pause a coordinator instead of removing it");
+      }
+    }
     const meteredAlias = pickAlias<unknown>(body, "meteredOptIn", "metered_opt_in");
     if (meteredAlias.present && typeof meteredAlias.value !== "boolean") {
       throw new HttpRequestError(
@@ -2025,6 +2223,16 @@ export class SwarmHttpServer {
     switch (action) {
       case "hire": {
         const roleIdAlias = pickAlias<unknown>(body, "roleId", "role_id");
+        if (this.#agentChat && (roleIdAlias.value === "coordinator" || memberName === "coordinator" ||
+            memberName.startsWith("coord-") || body.roleSpec !== undefined)) {
+          throw new HttpRequestError(400, "invalid_request", "Use join for a personal coordinator and a registered role for other agents");
+        }
+        const specialty = body.specialty;
+        if (specialty !== undefined && (roleIdAlias.value !== "specialist" ||
+            typeof specialty !== "string" || specialty.trim() !== specialty ||
+            !/^[\p{L}\p{N}][\p{L}\p{N} .+&()_-]{0,79}$/u.test(specialty))) {
+          throw new HttpRequestError(400, "invalid_request", "Enter a short specialty such as 3D animation");
+        }
         if (!roleIdAlias.present || typeof roleIdAlias.value !== "string" || roleIdAlias.value.length === 0) {
           throw new HttpRequestError(
             400,
@@ -2095,6 +2303,8 @@ export class SwarmHttpServer {
           boardId: swarmId,
           name: memberName,
           roleId: roleIdAlias.value,
+          owner: this.#agentChat ? { id: caller.viewerId, username: caller.postFrom } : undefined,
+          specialty: specialty as string | undefined,
           roleSpec: body.roleSpec as RoleSpec | undefined,
           conversation: body.conversation as string | null | undefined,
           workspaceMode: wsAlias.value as WorkspaceMode | undefined,

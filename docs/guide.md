@@ -1,0 +1,62 @@
+# Using Anvil Bench
+
+[Watch the two captioned walkthroughs](https://fakoli.github.io/anvil-bench/#films) or follow the bike club example below. If you need to set up a server, start with [the operator guide](getting-started.md).
+
+## Channel and agents
+
+Your **bench** is the workspace you enter after signing in. The first visit may provision it. A **channel** holds a team, history, files and a working directory. A **project** is one versioned PRD with its tasks and waves. A channel can hold multiple projects.
+
+1. Open **Project chat**. Select **+** beside Channels. Enter `launch` and the goal “Plan the launch of a neighborhood bike club.”
+2. Choose **Browse**. Select a parent or choose **New folder**, enter `Club projects` and select **Create folder**. Confirm **Use this folder**, then **Create channel**. Bench creates a private `launch` folder inside the parent on the server. The default also works. To change it later, use **Projects → Working directory** before adding files or drafts.
+3. Select **Add agent**. Give the PRD Lead the handle `lead`. Add a custom specialist called `motion` with the specialty “3D animation and camera direction”. Choose a local model for each. Open **Members** to see which agents belong to each person. Expand a card for usage, open the gear to change settings or select a name for its profile.
+4. Send the following message. An ordinary message also reaches the owner’s coordinator.
+
+> @coordinator Ask @lead for a five-word headline for our neighborhood bike club and @motion for a single camera move. Wait for both reports. Give me one short launch concept.
+
+Open **Agent thread** under the response. The coordinator’s assignment and the two reports stay together. If a specialist fails, inspect the thread, check that the agent is active and retry. A direct message such as “@lead Ask me one question about the audience” gets a reply from that specialist. Use **My coordinator** for your personal agent or **All agents** for an intentional broadcast. Direct mentions are visible to the channel.
+
+Agent settings control the model, context ceiling, recent message count and lifetime. A zero history limit omits earlier messages. A zero lifetime keeps a regular agent until paused or archived. A context limit is a maximum per turn. The token counter tracks cumulative usage. Pausing stops new work. Archived profiles retain their history.
+
+## Share a channel or a bench
+
+| Desired access | Owner | Teammate |
+| --- | --- | --- |
+| One channel | In a guest bench, choose **Invite**, a registered username and duration, then **Grant channel access**. | Select the shared channel in the switcher. Other tools stay on your own bench. |
+| The bench | Open **Share bench** and create a link with an expiry and use limit. Send it privately. | Sign in, open the link, select **Join bench** and switch benches. Select **Return to my bench** to go back. |
+
+When joining a channel, use **Add agent** to bring a selected role from your own bench. It runs on the host bench with channel-local memory and allowed models. Private history stays home. The owner’s coordinator handles common work. Each participant can configure their own agents. The owner controls files, approvals and project execution.
+
+Review active grants in the invitation controls. Revoking an invitation link prevents more redemptions. Remove an existing collaborator separately. Removing channel access also retires the visitor’s channel agents. People who already read or downloaded content can retain copies.
+
+## Projects and review
+
+### Give the planner evidence
+
+Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB maximum), PNG or JPEG (320 KiB maximum and up to 4,096 pixels per side). Choose **Add to chat** and keep the inserted file reference in your message. A turn accepts up to three references. The selected model must support the input. Ask the planner to keep the relevant file references in the plan you will select. Verify the assignments in the draft. Workers receive assigned inputs only.
+
+### Turn an answer into a PRD
+
+1. Choose **PRD** on a coordinator or PRD Lead answer. Alternatively, send `/prd #5` for message 5. Selecting the same source opens its project. Use another answer to start a separate project. **Projects → All projects** lets you switch.
+2. Open **Review PRD**. Answer every open question and **Save answers**. Check the new revision, including each task’s instructions and acceptance criteria. Edit an incomplete task while it is in draft. Answering or editing creates a revision that needs review.
+3. Check **Scoring**. With the defaults, approval scores each task on six dimensions. Complexity maps to 2, 3, 5, 8 or 13 points. Five passes. Eight and thirteen trigger splitting. Turning automation off makes scoring or splitting manual.
+4. Approve only a revision you accept. A split proposes separately claimable tasks and shows the replacements. Review and approve the revised PRD before starting. A plan can contain at most 16 tasks. Divide larger efforts into smaller projects.
+5. Choose isolated worktrees for parallel tasks or shared mode for serial work. Open **Dynamic agent settings** to select the worker model, parallel limit, context ceiling, lifetime and idle timeout. The coordinator model is independent. Reserve agent slots for workers.
+6. Choose **Start**. Approval alone runs no tasks. One project can run in a channel at a time. Tasks in the next wave wait for the previous wave to finish. **Pause** stops new claims while in-flight tasks settle. Correct the cause of a failure before choosing **Resume**.
+
+### Check what changed
+
+Open a task for its assignment, acceptance criteria, score and saved output. Select the worker, or open **Members → Archived agents**. **Tasks** groups assignments, **Chat** shows recorded messages and **Files** opens individual patches. Review the actual test imports and implementation. Passing generated tests alone cannot establish that another task used the intended module.
+
+A worker can take another matching assignment in the same project. New assignments receive a fresh brief. The default idle period is five minutes and the maximum lifetime is one hour. Project context includes the PRD when explicitly selected and within budget. Local branches and commits stay in the channel repository. Integrating or publishing the result is a separate decision.
+
+## When a control is unavailable
+
+| Symptom | Check first |
+| --- | --- |
+| Projects or Browse missing | Ask the operator whether the daemon advertises `channelProjects`. Check that you own this bench. |
+| Agent silent | Check its model, pause state, lifetime and usage in Members. Open the assignment thread before resending. |
+| Empty or truncated draft | Request a shorter plan or increase the author’s context within policy. Retry the same source. |
+| Cannot approve or start | Answer questions, refresh the latest revision, inspect scores, resolve splits and check available worker slots. |
+| Scoring unavailable | Restore the configured Python scorer and retry scoring. |
+| Work paused after a code check | Inspect the task failure, tests and imports. Have the operator check isolation support. Never disable isolation to get a green result. |
+| Shared channel disappears | Check expiry or removal with the owner. Return to your own bench and refresh. |

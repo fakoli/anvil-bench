@@ -100,7 +100,16 @@ export const CONTRACT_LIMITS = Object.freeze({
   boardGoalMaxLen: 4000,
 } as const);
 
+export const CHAT_LIMITS = Object.freeze({
+  contextTokens: [1024, 131072],
+  memoryMessages: [0, 200],
+  lifetimeMinutes: [0, 525600],
+} as const);
+
 export interface RoleBudget {
+  contextTokens?: number;
+  memoryMessages?: number;
+  lifetimeMinutes?: number;
   allowedProviders: string[];
   maxTokens: number;
   onLimit: BudgetLimitAction;
@@ -138,6 +147,8 @@ export interface ResolvedPolicyConfig extends PolicyConfig {
 }
 
 export interface SwarmMember {
+  /** Absent on legacy workers and the shared coordinator, which belong to the bench. */
+  owner?: { id: string; username: string };
   name: string;
   roleId: string;
   roleTitle: string;
@@ -384,7 +395,7 @@ const ROLE_BUDGET_REQUIRED = [
   "maxTokens",
   "onLimit",
 ] as const;
-const ROLE_BUDGET_ALLOWED = new Set<string>(ROLE_BUDGET_REQUIRED);
+const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, ...Object.keys(CHAT_LIMITS)]);
 
 function collectRoleBudgetIssues(
   value: unknown,
@@ -402,6 +413,9 @@ function collectRoleBudgetIssues(
       CONTRACT_LIMITS.providerMaxLen,
       issues,
     );
+  }
+  for (const [key, [min, max]] of Object.entries(CHAT_LIMITS)) {
+    if (value[key] !== undefined) checkInteger(value[key], `${path}.${key}`, min, max, issues);
   }
   if (value.maxTokens !== undefined) {
     checkInteger(value.maxTokens, `${path}.maxTokens`, 0, undefined, issues);
@@ -605,7 +619,7 @@ const SWARM_MEMBER_REQUIRED = [
   "archived",
   "joinedAt",
 ] as const;
-const SWARM_MEMBER_ALLOWED = new Set<string>(SWARM_MEMBER_REQUIRED);
+const SWARM_MEMBER_ALLOWED = new Set<string>([...SWARM_MEMBER_REQUIRED, "owner"]);
 
 function collectSwarmMemberIssues(
   value: unknown,
@@ -614,6 +628,12 @@ function collectSwarmMemberIssues(
 ): void {
   if (!checkPlainObjectKeys(value, path, SWARM_MEMBER_REQUIRED, SWARM_MEMBER_ALLOWED, issues)) {
     return;
+  }
+  if (value.owner !== undefined && checkPlainObjectKeys(
+    value.owner, `${path}.owner`, ["id", "username"], new Set(["id", "username"]), issues,
+  )) {
+    checkString(value.owner.id, `${path}.owner.id`, 1, 64, issues);
+    checkString(value.owner.username, `${path}.owner.username`, 1, 64, issues);
   }
   if (value.name !== undefined) {
     checkString(

@@ -111,9 +111,13 @@ var (
 
 // Caller carries the authenticated caller identity verified upstream by bench-api (acai1).
 type Caller struct {
-	Principal string
-	Username  string
-	Role      string
+	ChannelID           string // derived from the matched route only
+	channelOnly         bool
+	ownsBench           bool
+	channelParticipants string
+	Principal           string
+	Username            string
+	Role                string
 }
 
 type callerContextKey struct{}
@@ -149,10 +153,12 @@ func TargetBenchIDFromContext(ctx context.Context) (string, bool) {
 
 // BenchRoute describes the authorized loopback upstream endpoints for a user's bench.
 type BenchRoute struct {
-	SandboxID      string
-	OwnerPrincipal string
-	StateUpstream  string // Loopback anvil-rs web API v2 base URL, e.g. http://127.0.0.1:18472
-	SwarmUpstream  string // Loopback anvil.swarm server base URL, e.g. http://127.0.0.1:18473
+	ChannelOnly         string // empty for full membership
+	ChannelParticipants string // channel-scoped roster of authorized agent owners
+	SandboxID           string
+	OwnerPrincipal      string
+	StateUpstream       string // Loopback anvil-rs web API v2 base URL, e.g. http://127.0.0.1:18472
+	SwarmUpstream       string // Loopback anvil.swarm server base URL, e.g. http://127.0.0.1:18473
 }
 
 // RouteResolver resolves the authenticated caller's authorized loopback bench route.
@@ -601,6 +607,14 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 8. Resolve authorized bench route strictly from injected RouteResolver.
+	caller.ChannelID = ""
+	if route.service == serviceSwarm && route.swarmID != "" {
+		base := b.swarmUpstreamPrefix + "/" + route.swarmID
+		if route.kind == routeBoardSSE || route.kind == routeBoardPost || route.kind == routeMemberControl ||
+			(r.Method == http.MethodGet && (route.upstreamPath == base || route.upstreamPath == base+"/project" || route.upstreamPath == base+"/members" || route.upstreamPath == base+"/board/posts")) {
+			caller.ChannelID = route.swarmID
+		}
+	}
 	resolved, err := b.resolver.Resolve(r.Context(), caller, benchID)
 	if err != nil {
 		b.writeResolveError(w, route.service, err)
@@ -657,6 +671,18 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		return
+	}
+
+	if resolved.ChannelOnly != "" {
+		if caller.ChannelID != resolved.ChannelOnly || resolved.OwnerPrincipal == caller.Principal {
+			b.writeResolveError(w, route.service, ErrForbidden)
+			return
+		}
+		caller.channelOnly = true
+	}
+	caller.ownsBench = resolved.OwnerPrincipal == caller.Principal
+	if r.Method == http.MethodPost {
+		caller.channelParticipants = resolved.ChannelParticipants
 	}
 
 	// 10. Dispatch SSE stream, anvil-rs v2 state adapter, or standard HTTP proxy.
@@ -1100,6 +1126,7 @@ var (
 		"member":         {},
 		"memberName":     {},
 		"roleId":         {},
+		"specialty":      {},
 		"role_id":        {},
 		"workspaceMode":  {},
 		"workspace_mode": {},
@@ -1115,6 +1142,9 @@ var (
 		"requestId":      {},
 	}
 	allowedMemberBudgetFields = map[string]struct{}{
+		"contextTokens":     {},
+		"memoryMessages":    {},
+		"lifetimeMinutes":   {},
 		"allowedProviders":  {},
 		"allowed_providers": {},
 		"maxTokens":         {},
@@ -1334,6 +1364,20 @@ func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]b
 		canonical["action"] = bodyAction
 	}
 
+	if bodyAction == "join" {
+		if urlMemberName != "" || len(fields) != 1 {
+			return nil, "", errors.New("join accepts only the action field")
+		}
+		return []byte(`{"action":"join"}`), "", nil
+	}
+	if raw, ok := fields["specialty"]; ok {
+		value, err := decodeStrictString(raw)
+		if err != nil || value == "" || strings.TrimSpace(value) != value || utf8.RuneCountInString(value) > 80 || hasControlChars(value) {
+			return nil, "", errors.New("invalid specialty")
+		}
+		canonical["specialty"] = value
+	}
+
 	var memberName string
 	nameAliasCount := 0
 	for _, key := range []string{"name", "member", "memberName"} {
@@ -1471,6 +1515,20 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 	}
 
 	canonical := make(map[string]any, len(fields))
+
+	for key, limits := range map[string][2]int64{
+		"contextTokens":   {1024, 131072},
+		"memoryMessages":  {0, 200},
+		"lifetimeMinutes": {0, 525600},
+	} {
+		if rawValue, ok := fields[key]; ok {
+			value, err := decodeStrictInt64(rawValue)
+			if err != nil || value < limits[0] || value > limits[1] {
+				return nil, fmt.Errorf("budget.%s must be an integer from %d to %d", key, limits[0], limits[1])
+			}
+			canonical[key] = value
+		}
+	}
 
 	if _, hasA := fields["maxTokens"]; hasA {
 		if _, hasB := fields["max_tokens"]; hasB {
@@ -1915,7 +1973,7 @@ func isValidBoardPostKind(k string) bool {
 
 func isAllowedMemberAction(action string) bool {
 	switch action {
-	case "hire", "pause", "resume", "archive", "restore", "model", "set_model", "budget", "set_budget", "update_budget":
+	case "join", "hire", "pause", "resume", "archive", "restore", "model", "set_model", "budget", "set_budget", "update_budget":
 		return true
 	default:
 		return false
@@ -2095,6 +2153,13 @@ func populateSafeRequestHeaders(
 	}
 
 	// Inject verified caller metadata (strictly from verified Caller, never client headers).
+	if caller.channelOnly {
+		dst.Set("X-Anvil-Channel-Only", caller.ChannelID)
+	}
+	if caller.channelParticipants != "" {
+		dst.Set("X-Anvil-Channel-Participants", caller.channelParticipants)
+	}
+	dst.Set("X-Anvil-Bench-Owner", strconv.FormatBool(caller.ownsBench))
 	dst.Set(HeaderCallerPrincipal, caller.Principal)
 	if caller.Username != "" {
 		dst.Set(HeaderCallerUsername, caller.Username)

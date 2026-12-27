@@ -1,8 +1,39 @@
+<img src="docs/assets/anvil-bench.png" alt="" width="100">
+
 # Anvil Bench
 
-A complete, self-hosted, end-to-end production platform for multi-tenant, stateful, zero-trust AI developer workbenches—unifying public edge ingress (**Cloudflare Named Tunnels** or direct ACME + **Caddy**), identity & authority (**Authelia** + **Anvil Connect**), a dedicated production frontend & control API (**`web/`** + **`anvil-bench api`**), direct **`anvil-state-rs`** PRD/task management and **`pi-anvil-swarm`** persistent bot swarms over a live **Agent Message Board**, automated lifecycle & host-local SSRF-hardened egress, and persistent polyglot toolchains.
+**A self-hosted project chat for people and AI agents.** Give a channel a working directory, invite a teammate and ask the coordinator to collect proposals. When the plan looks right, turn it into a product requirements document (PRD). Anvil tracks the revisions and tasks. You decide when workers start.
 
-> **Status:** **Remediation PRDs Authored (Phases 5–8, `31` tasks across 4 PRDs).** Initial M1 PRDs (`36/36` tasks) landed package-level foundations and unit tests on `main`. Four follow-up remediation PRDs (`bench-security-and-ipc` through `bench-web-integration-e2e`) are authored to resolve all 53 deep-dive audit tickets (`AB-001`–`AB-053`) end-to-end—wiring the CLI/service binary, fixing cross-UID IPC and revocation boundaries, consolidating single-origin `/_runtime/` routing on `https://bench.example.test`, and adding per-sandbox host Unix domain sockets (`/.openshell/run/{state,swarm}.sock`).
+[Website and videos](https://fakoli.github.io/anvil-bench/) · [User guide](docs/guide.md) · [Operator setup](docs/getting-started.md) · [Roadmap](docs/design/14-v1-mvp-roadmap.md) · [MIT](LICENSE)
+
+[![A coordinator summarizes two specialist reports in the launch channel](docs/assets/channel.jpg)](https://fakoli.github.io/anvil-bench/#films)
+
+> **Developer preview.** Two people, local inference, channel invites, PRD revisions and sandboxed tasks have been exercised with test identities and provisioning. Real account enrollment, guest deployment and full disaster recovery still need site-specific validation. Channel projects are opt-in.
+
+## See it work
+
+| Walkthrough | What to look for |
+| --- | --- |
+| [Choose a folder and coordinate two agents](https://fakoli.github.io/anvil-bench/assets/channel.mp4) · 57 seconds | A single coordinator answer with the original reports in its thread. A direct mention gets a direct reply. |
+| [Draft a PRD and inspect a worker’s patch](https://fakoli.github.io/anvil-bench/assets/project.mp4) · 59 seconds | Open questions, wave dependencies and scoring on a draft, then a completed example with an archived worker. |
+
+## Build the control plane
+
+From the repository root on Linux with Go 1.26 or later, build with the checked-in web bundle and preview the deployment configuration.
+
+```sh
+go build -trimpath -o ./anvil-bench ./cmd/anvil-bench
+./anvil-bench init --yes --dry-run --json
+```
+
+This dry run writes no deployment files. To serve a bench, follow [the operator guide](docs/getting-started.md) for identity, the four services, guest runtime, model routes and project prerequisites. For an existing deployment, start with [your first channel](docs/guide.md#channel-and-agents).
+
+## How work moves
+
+1. **Discuss.** Each bench has channels. The owner’s coordinator handles shared requests. Teammates can bring selected roles into a channel with fresh memory.
+2. **Decide.** Save multiple PRDs per channel. Answer open questions and review the exact revision before approval. By default, tasks over five Fibonacci points trigger a new draft for approval.
+3. **Run.** Choose Start to dispatch ready work. Workers get a task brief or explicit project context. Isolated worktrees allow parallel tasks. Shared mode runs one at a time.
+4. **Review.** Inspect a worker’s sessions, tests and local changes. Nothing automatically pushes to a remote repository.
 
 ## End-to-End Architecture
 
@@ -21,10 +52,13 @@ flowchart LR
     API -.->|"provision / admin / health"| Prov["anvil-bench provisioner\n(root -> UID 1000 drop)"]
     Prov -.->|"routes & revoke"| Proxy
     Prov -.->|"volumes & backups"| TrackB
-    TrackB -->|"L7 rest enforce\n$ANVIL_ROUTER_KEY / $ANVIL_MEMORY_KEY"| Router["Anvil Router & Memory\n(host-local endpoint)"]
+    TrackB -->|"L7 proxy"| Router["Anvil Router & Memory\n(host-local endpoint)"]
     TrackB -->|"host-local bridge / UDS"| Egress["anvil-bench egress\n(dedicated UID, SSRF filter)"]
     Egress -->|"ports 80/443\npublic unicast only"| Internet["Public Internet"]
 ```
+
+<details>
+<summary>Component inventory and project history</summary>
 
 ## Five-Layer Product Stack
 
@@ -49,6 +83,12 @@ flowchart LR
 | [`bench-boot-and-runtime`](prds/bench-boot-and-runtime.md) | Phase 6 | `1` | `ready-for-plan` | 0 | Wire all 8 `cmd/anvil-bench` subcommands + `internal/service`, systemd loop/`api-bridge`/`sandboxes` units, `sysusers.d`/`tmpfiles.d`, `root_owner=1000:1000` volumes, streaming backups, Track A & `anvil.connect` fixes, bootable guest `Dockerfile`. |
 | [`bench-state-swarm-live`](prds/bench-state-swarm-live.md) | Phase 7 | `1` | `ready-for-plan` | 0 | Persistent `node:sqlite` WAL `anvil.swarm` HTTP/SSE daemon on `swarm.sock`, `anvil-rs web 0.1.0` v2 projection & UDS dialing in `swarmbridge`, wake-storm fixes, model sync/turn lock, symlink-safe replay export. |
 | [`bench-web-integration-e2e`](prds/bench-web-integration-e2e.md) | Phase 8 | `1` | `ready-for-plan` | 0 | `Capabilities` mutations, `/me/session` & `/me/signout`, compiled `anvil.bench-shell` plugin, single-origin `/_runtime/` + `?bench_id=` wiring, WCAG `4.5:1`/ARIA fixes, `web/embed_test.go`, real Go-backed Chrome E2E suite. |
+| [PRD intake](prds/bench-prd-intake.md) | Channels | 1 | Draft | 1 | Lead interviews, owner decisions and revision review. |
+| [Channel workspaces](prds/bench-channel-workspaces.md) | Channels | 1 | Draft | 2 | Local integration, project branches and task diffs. |
+| [Channel files](prds/bench-channel-files.md) | Channels | 1 | Draft | 1 | Selective file access for agents. |
+| [Channel invitations](prds/bench-channel-invitations.md) | Channels | 1 | Draft | 2 | Expiring grants for one channel and switching back home. |
+
+</details>
 
 ## Design Documents & Contracts
 
@@ -83,7 +123,7 @@ flowchart LR
 
 | Repository | Role |
 | --- | --- |
-| `anvil-bench` *(this repo)* | Complete end-to-end workbench product: edge/auth packaging, 4-UID Go control plane, embedded `web/` UI, `anvil-state-rs` + `pi-anvil-swarm` message board UX, and runtime adapters. |
+| `anvil-bench` *(this repo)* | Workbench source and deployment design for edge/auth packaging, 4-UID Go control plane, embedded `web/` UI, `anvil-state-rs` + `pi-anvil-swarm` message board UX, and runtime adapters. |
 | [`anvil-serving`](https://github.com/fakoli/anvil-serving) | Upstream model serving, capability router, Hindsight memory engines, and shared Anvil Connect Go/Python implementation. |
 | [`anvil-state-rs`](https://github.com/fakoli/anvil-state-rs) | Rust event-sourced project-state engine, 12-tool MCP server, and API v2 Workbench embedded in benches. |
 | [`anvil-review`](https://github.com/fakoli/anvil-review) | Adversarial code-review engine used to gate product changes. |

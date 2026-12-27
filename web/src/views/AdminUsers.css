@@ -405,6 +405,7 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .approval-title-line {
@@ -537,4 +538,14 @@
   .admin-drawer-footer .btn {
     min-height: var(--touch-min);
   }
+}
+
+@media (max-width: 768px) {
+  .admin-users-table, .admin-users-table tbody, .admin-drawer-row, .admin-drawer-row > td { display: block; }
+  .admin-users-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .admin-user-row { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; padding: 14px; border-bottom: 1px solid var(--hair); }
+  .admin-user-row > td { padding: 0; min-width: 0; border: 0; overflow-wrap: anywhere; }
+  .admin-user-row > td:first-child { grid-column: 1 / 3; }
+  .admin-user-row > td:nth-child(3) { grid-column: 1 / -1; grid-row: 3; }
+  .admin-user-row > td:last-child { grid-column: 3; grid-row: 1; }
 }

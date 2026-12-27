@@ -1,0 +1,201 @@
+.channel-project .pane-scroll > * {
+  flex-shrink: 0;
+}
+.project-actions,
+.project-progress,
+.plan-meta,
+.channel-project .wave-head span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.project-actions {
+  gap: 6px;
+}
+.channel-project .pane-head {
+  padding: 8px 12px;
+}
+.channel-project .pane-head .btn {
+  min-height: 32px;
+}
+.plan-title {
+  font-size: 17px;
+  line-height: 1.35;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.plan-meta,
+.project-progress,
+.workspace-info {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.project-progress {
+  justify-content: space-between;
+}
+.channel-project progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--teal);
+  margin-top: -6px;
+}
+.project-task {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  background: var(--plate);
+  padding: 12px;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.project-task:hover {
+  background: var(--teal-bg);
+}
+.task-state {
+  margin-left: auto;
+  text-transform: capitalize;
+  font-weight: 600;
+}
+.task-state.done {
+  color: var(--teal);
+}
+.task-state.failed {
+  color: var(--mark-red);
+}
+.task-state.working {
+  color: var(--cobalt);
+}
+.project-form label {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+.project-document {
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.revision-changes {
+  display: grid;
+  gap: 8px;
+  background: var(--teal-bg);
+  padding: 12px;
+  border-left: 3px solid var(--teal);
+}
+.project-document p,
+.project-document pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.project-document ul,
+.project-document ol {
+  padding-left: 20px;
+  margin: 0;
+}
+.project-document pre {
+  background: var(--vellum);
+  padding: 12px;
+  font-size: var(--text-xs);
+}
+.workspace-info summary,
+.project-document summary {
+  font-weight: 650;
+  cursor: pointer;
+}
+.workspace-info code {
+  display: block;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.workspace-info button {
+  margin-top: 6px;
+  white-space: normal;
+}
+.plan-link {
+  background: none;
+  border: none;
+  color: var(--cobalt);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.plan-link:hover {
+  background: var(--plate-alt);
+}
+.plan-link svg {
+  width: 14px;
+  height: 14px;
+}
+.channel-project .all-projects {
+  color: var(--teal);
+  font-size: var(--text-sm);
+}
+.project-list {
+  border: 1px solid var(--hair);
+}
+.task-row {
+  border-bottom: 1px solid var(--hair);
+}
+.task-row .project-task {
+  border-bottom: 0;
+}
+.task-row .task-agent {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  color: var(--teal);
+  font-size: var(--text-sm);
+  padding: 0 12px 10px;
+}
+.task-agent svg {
+  width: 15px;
+  height: 15px;
+}
+.project-form .score-toggle {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.score-toggle input {
+  accent-color: var(--teal);
+  width: 16px;
+  height: 16px;
+}
+
+.channel-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--hair);
+  padding: 8px 0;
+}
+.channel-file .agent-link {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.file-preview {
+  max-width: 100%;
+  max-height: 50vh;
+  object-fit: contain;
+}
+.project-upload,
+.revision-changes label {
+  display: grid;
+  gap: 6px;
+}
+.project-upload input {
+  max-width: 100%;
+}

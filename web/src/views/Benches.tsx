@@ -1,3 +1,4 @@
+import { Icon, RefreshButton } from "../components/Icon";
 import {
   useCallback,
   useEffect,
@@ -76,7 +77,7 @@ export function buildInviteUrl(joinPath: string): string | null {
     window.location.origin !== "null"
       ? window.location.origin
       : "https://bench.example.test";
-  return `${origin}${joinPath}`;
+  return `${origin}/#benches${joinPath}`;
 }
 
 function formatGiB(bytes: number): string {
@@ -223,7 +224,6 @@ function StorageMeters({ storage, scopeLabel }: StorageMetersProps) {
         </div>
         <div className="bench-meter-sub">
           <span>{bytesPct}% used</span>
-          <span>Limit: {limitGiB}</span>
         </div>
       </div>
 
@@ -249,7 +249,6 @@ function StorageMeters({ storage, scopeLabel }: StorageMetersProps) {
         </div>
         <div className="bench-meter-sub">
           <span>{inodesPct}% used</span>
-          <span>Limit: {limitInodes}</span>
         </div>
       </div>
     </div>
@@ -267,6 +266,51 @@ export function Benches({ context }: BenchesProps) {
     refreshBench,
     notify,
   } = context;
+
+  const [invitation, setInvitation] = useState("");
+  const [joining, setJoining] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState("");
+  const [removing, setRemoving] = useState(false);
+  async function removeAccess() {
+    setRemoving(true);
+    try {
+      await api.removeCollaborator(removeTarget);
+      setRemoveTarget("");
+      notify("Bench access removed.", "ok");
+      await refreshBench();
+    } catch (err) {
+      notify(toPlainError(err, "Could not remove bench access.").message, "error");
+    } finally {
+      setRemoving(false);
+    }
+  }
+  useEffect(() => {
+    function readInvitation() {
+      const prefix = "#benches";
+      if (!window.location.hash.startsWith(prefix + "/_anvil/join/")) return;
+      const path = window.location.hash.slice(prefix.length);
+      window.history.replaceState(null, "", "/" + prefix);
+      if (isSafeJoinPath(path)) setInvitation(path);
+      else notify("Invalid bench invitation.", "error");
+    }
+    readInvitation();
+    window.addEventListener("hashchange", readInvitation);
+    return () => window.removeEventListener("hashchange", readInvitation);
+  }, [notify]);
+
+  async function acceptInvitation() {
+    setJoining(true);
+    try {
+      await api.joinBench(invitation);
+      setInvitation("");
+      notify("Bench added. Choose it below to enter.", "ok");
+      await refreshBench();
+    } catch (err) {
+      notify(toPlainError(err, "Check the invitation or ask for a new link.").message, "error");
+    } finally {
+      setJoining(false);
+    }
+  }
 
   const [benchesData, setBenchesData] = useState<BenchesResponse | null>(
     contextBenches
@@ -290,7 +334,6 @@ export function Benches({ context }: BenchesProps) {
   const [switchErrors, setSwitchErrors] = useState<Map<string, string>>(
     () => new Map()
   );
-  const globalSwitchSeqRef = useRef<number>(0);
   const cardSwitchSeqRef = useRef<Map<string, number>>(new Map());
 
   // Create invite <dialog> state
@@ -431,6 +474,7 @@ export function Benches({ context }: BenchesProps) {
     activeBenchId ?? benchesData?.active_sandbox_id ?? bench?.sandbox_id ?? null;
 
   const guestInvitesEnabled =
+    !ownedBenches.some(item => item.track === "operator") &&
     bench?.runtime?.ui?.capabilities?.guest_invites !== false;
 
   const runtimeLabel = useMemo(() => {
@@ -449,7 +493,6 @@ export function Benches({ context }: BenchesProps) {
   const handleSwitchBench = useCallback(
     async (summary: BenchSummary) => {
       const targetId = summary.sandbox_id;
-      const globalSeq = ++globalSwitchSeqRef.current;
       const cardSeq = (cardSwitchSeqRef.current.get(targetId) ?? 0) + 1;
       cardSwitchSeqRef.current.set(targetId, cardSeq);
 
@@ -480,9 +523,6 @@ export function Benches({ context }: BenchesProps) {
             return next;
           });
           return;
-        }
-        if (globalSwitchSeqRef.current === globalSeq) {
-          navigate("active");
         }
       } catch (err) {
         if (cardSwitchSeqRef.current.get(targetId) !== cardSeq) {
@@ -543,8 +583,8 @@ export function Benches({ context }: BenchesProps) {
       if (clipboard && typeof clipboard.writeText === "function") {
         try {
           await clipboard.writeText(fullUrl);
-          setInviteFeedback(inviteId, `Copied ${fullUrl}`);
-          notify(`Copied invite URL ${fullUrl}.`, "ok");
+          setInviteFeedback(inviteId, "Link copied.");
+          notify("Invite link copied.", "ok");
           return;
         } catch {
           // Fall through to safe manual copy guidance
@@ -705,23 +745,9 @@ export function Benches({ context }: BenchesProps) {
   return (
     <div className="benches-workspace">
       <div className="ws-head">
-        <div>
-          <h1>Benches &amp; Invites</h1>
-          <p>
-            Inspect your persistent 16 GiB volume and toolchains, switch to
-            collaborator benches, and manage single-origin invite links.
-          </p>
-        </div>
+        <h1>Benches &amp; Invites</h1>
         <div className="ws-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void reloadBenches()}
-            disabled={loading}
-            aria-busy={loading}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={reloadBenches} />
           <button
             type="button"
             className="btn btn-primary"
@@ -733,12 +759,24 @@ export function Benches({ context }: BenchesProps) {
                 : "Guest invites are disabled by the active runtime adapter."
             }
           >
-            Create invite link
+            <Icon name="link" /> Create invite link
           </button>
         </div>
       </div>
 
       <div className="ws-body">
+        {invitation && (
+          <section className="bench-card">
+            <h2>Join @{invitation.split("/")[3]}’s bench?</h2>
+            <p>This gives you access to the whole bench, including its channels.</p>
+            <div className="bench-card-btn-group">
+              <button className="btn btn-primary" disabled={joining} onClick={acceptInvitation}>
+                {joining ? "Joining…" : "Join bench"}
+              </button>
+              <button className="btn" disabled={joining} onClick={() => setInvitation("")}>Cancel</button>
+            </div>
+          </section>
+        )}
         {loadError && (
           <section className="bench-error-card" role="alert">
             <div className="card-head">
@@ -812,7 +850,7 @@ export function Benches({ context }: BenchesProps) {
                   className="btn btn-primary"
                   onClick={() => navigate("active")}
                 >
-                  Open Active Bench
+                  <Icon name="arrow" /> Open Active Bench
                 </button>
               </div>
             ) : (
@@ -908,10 +946,6 @@ export function Benches({ context }: BenchesProps) {
                     )}
 
                     <div className="bench-card-actions">
-                      <span className="mono-muted">
-                        Persistent volume preserved across restarts and
-                        upgrades.
-                      </span>
                       <div className="bench-card-btn-group">
                         <button
                           type="button"
@@ -924,7 +958,7 @@ export function Benches({ context }: BenchesProps) {
                               : "Guest invites are disabled by the active runtime adapter."
                           }
                         >
-                          Share bench
+                          <Icon name="share" /> Share bench
                         </button>
                         {isActive ? (
                           <button
@@ -932,7 +966,7 @@ export function Benches({ context }: BenchesProps) {
                             className="btn btn-primary"
                             onClick={() => navigate("active")}
                           >
-                            Open Active Bench
+                            <Icon name="arrow" /> Open Active Bench
                           </button>
                         ) : (
                           <button
@@ -957,6 +991,32 @@ export function Benches({ context }: BenchesProps) {
           </section>
         )}
 
+        {benchesData?.collaborators && Object.keys(benchesData.collaborators).length > 0 && (
+          <section className="benches-section" aria-label="Bench collaborators">
+            <h2>People on my bench</h2>
+            {Object.entries(benchesData.collaborators).map(([id, username]) => (
+              <div className="bench-card" key={id}>
+                <div className="bench-card-top">
+                  <strong>{username ? "@" + username : "Member " + id.slice(-8)}</strong>
+                  {removeTarget !== id && (
+                    <button type="button" className="btn btn-sm" disabled={removing}
+                      onClick={() => setRemoveTarget(id)}>Remove access</button>
+                  )}
+                </div>
+                {removeTarget === id && (
+                  <>
+                    <p>End full bench access and disconnect this member? Separate channel invitations stay active.</p>
+                    <div className="bench-card-btn-group">
+                      <button className="btn" disabled={removing} onClick={() => setRemoveTarget("")}>Cancel</button>
+                      <button className="btn btn-danger-outline" disabled={removing} onClick={removeAccess}>Confirm removal</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </section>
+        )}
+
         {/* Invited Guest Benches */}
         <section
           className="benches-section"
@@ -974,16 +1034,14 @@ export function Benches({ context }: BenchesProps) {
             <div className="bench-empty-card">
               <h3>No collaborator benches shared yet</h3>
               <p>
-                When a teammate shares a single-origin{" "}
-                <code className="mono">/_anvil/join/…</code> invite link with
-                you, their bench will appear here for 1-click switching.
+                Open an invite link and choose Join bench to add it here.
               </p>
               <button
                 type="button"
                 className="btn"
                 onClick={() => navigate("active")}
               >
-                Open Active Bench
+                <Icon name="arrow" /> Open Active Bench
               </button>
             </div>
           ) : (
@@ -1060,9 +1118,6 @@ export function Benches({ context }: BenchesProps) {
                     )}
 
                     <div className="bench-card-actions">
-                      <span className="mono-muted">
-                        Guest session banner activates on switch.
-                      </span>
                       <div className="bench-card-btn-group">
                         <button
                           type="button"
@@ -1095,7 +1150,7 @@ export function Benches({ context }: BenchesProps) {
           <div className="benches-section-head">
             <h2 id="benches-invites-heading">Active Invite Links</h2>
             <span className="benches-section-meta">
-              {activeInvites.length} active
+              {activeInvites.filter(link => link.uses < link.max_uses && Date.parse(link.expires_at) > Date.now()).length} active
             </span>
           </div>
 
@@ -1116,16 +1171,14 @@ export function Benches({ context }: BenchesProps) {
             <div className="bench-empty-card">
               <h3>No active invite links</h3>
               <p>
-                Create an expiring single-origin invite link to grant a
-                collaborator temporary access to your bench without sharing
-                credentials.
+                Create a link to share your whole bench. For just one channel, choose Invite in chat.
               </p>
               <button
                 type="button"
                 className="btn btn-primary"
                 onClick={openCreateDialog}
               >
-                Create invite link
+                <Icon name="link" /> Create invite link
               </button>
             </div>
           ) : (
@@ -1158,6 +1211,8 @@ export function Benches({ context }: BenchesProps) {
                         <td data-label="Invite URL">
                           {fullUrl ? (
                             <code className="invite-path-code">{fullUrl}</code>
+                          ) : !invite.join_path ? (
+                            <span>{invite.uses >= invite.max_uses ? "Used" : Date.parse(invite.expires_at) <= Date.now() ? "Expired" : "Link shown only at creation"}</span>
                           ) : (
                             <span className="stamp stamp-red">
                               Invalid invite path
@@ -1181,7 +1236,7 @@ export function Benches({ context }: BenchesProps) {
                         </td>
                         <td data-label="Actions">
                           <div className="invite-actions-cell">
-                            <button
+                            {invite.join_path && <button
                               type="button"
                               className="btn btn-sm"
                               disabled={!fullUrl}
@@ -1193,8 +1248,8 @@ export function Benches({ context }: BenchesProps) {
                                 )
                               }
                             >
-                              Copy invite URL
-                            </button>
+                              <Icon name="copy" /> Copy invite URL
+                            </button>}
                             <button
                               type="button"
                               className="btn btn-sm btn-danger-outline"
@@ -1242,13 +1297,12 @@ export function Benches({ context }: BenchesProps) {
             <>
               <div className="dialog-body">
                 <div className="inline-alert ok" role="status">
-                  Invite link created. Share this single-origin URL with your
-                  collaborator.
+                  Invite link created. Copy it now. You won’t see the link again.
                 </div>
 
                 <div className="invite-path-preview">
                   <span className="bench-toolchains-label">
-                    Single-origin invite URL
+                    Invite URL
                   </span>
                   <div className="invite-path-row">
                     <code className="invite-path-code">
@@ -1262,7 +1316,7 @@ export function Benches({ context }: BenchesProps) {
                         void copyJoinPath(null, createdInvite.join_path)
                       }
                     >
-                      Copy invite URL
+                      <Icon name="copy" /> Copy invite URL
                     </button>
                   </div>
                   {createdCopyFeedback && (
@@ -1290,6 +1344,7 @@ export function Benches({ context }: BenchesProps) {
           ) : (
             <form onSubmit={(event) => void handleCreateInvite(event)}>
               <div className="dialog-body">
+                <p>Anyone signed in with this link can join your entire bench. Expiry and revocation stop new joins. To share one channel, invite a member from chat.</p>
                 <div className="invite-field">
                   <label className="label" htmlFor={labelFieldId}>
                     Label (optional)
@@ -1417,7 +1472,7 @@ export function Benches({ context }: BenchesProps) {
                   ? Anyone with this path will no longer be able to join your
                   bench.
                 </p>
-                {isSafeJoinPath(revokeTarget.join_path) ? (
+                {!revokeTarget.join_path ? null : isSafeJoinPath(revokeTarget.join_path) ? (
                   <code className="invite-path-code">
                     {revokeTarget.join_path}
                   </code>

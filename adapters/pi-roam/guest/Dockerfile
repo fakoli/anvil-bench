@@ -119,6 +119,11 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/swarm/package.json \
     adapters/pi-roam/swarm/plugin.json \
     adapters/pi-roam/swarm/plugin.ts \
+    adapters/pi-roam/swarm/chat.ts \
+    adapters/pi-roam/swarm/channel-files.ts \
+    adapters/pi-roam/swarm/projects.ts \
+    adapters/pi-roam/swarm/project-workspace.ts \
+    adapters/pi-roam/swarm/project-score.py \
     adapters/pi-roam/swarm/contract.ts \
     adapters/pi-roam/swarm/mentions.ts \
     adapters/pi-roam/swarm/policy.ts \
@@ -148,6 +153,11 @@ RUN chown -R root:root /etc/pi \
         /etc/pi/plugins/anvil.swarm/package.json \
         /etc/pi/plugins/anvil.swarm/plugin.json \
         /etc/pi/plugins/anvil.swarm/plugin.ts \
+        /etc/pi/plugins/anvil.swarm/chat.ts \
+        /etc/pi/plugins/anvil.swarm/channel-files.ts \
+        /etc/pi/plugins/anvil.swarm/projects.ts \
+        /etc/pi/plugins/anvil.swarm/project-workspace.ts \
+        /etc/pi/plugins/anvil.swarm/project-score.py \
         /etc/pi/plugins/anvil.swarm/contract.ts \
         /etc/pi/plugins/anvil.swarm/mentions.ts \
         /etc/pi/plugins/anvil.swarm/policy.ts \

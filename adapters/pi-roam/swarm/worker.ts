@@ -255,9 +255,8 @@ function cloneRoleSpec(role: RoleSpec): RoleSpec {
     workspaceMode: role.workspaceMode,
     model: role.model,
     budget: {
+      ...role.budget,
       allowedProviders: [...role.budget.allowedProviders],
-      maxTokens: role.budget.maxTokens,
-      onLimit: role.budget.onLimit,
     },
     wakeOn: [...role.wakeOn],
     memoryScope: role.memoryScope,

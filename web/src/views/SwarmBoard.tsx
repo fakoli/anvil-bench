@@ -1,6 +1,11 @@
+import { createPortal } from "react-dom";
+import { ChannelNavigation, type ToastKind } from "../components/Shell";
+import { DirectoryPicker } from "../components/DirectoryPicker";
+import { Icon } from "../components/Icon";
 import {
-  Fragment,
   useCallback,
+  useContext,
+  useLayoutEffect,
   useEffect,
   useId,
   useMemo,
@@ -21,7 +26,9 @@ import {
   type RuntimeBridgeMessage,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
-import type { ToastKind } from "../components/Shell";
+import { AgentProfile, agentLabel } from "./AgentProfile";
+import { channelTimeline, type ChannelPost } from "./channelThreads";
+import { ChannelProject } from "./ChannelProject";
 import { StatePanel } from "./StatePanel";
 import "./SwarmBoard.css";
 
@@ -34,6 +41,9 @@ export interface RoleBudget {
   allowedProviders: string[];
   maxTokens: number;
   onLimit: BudgetLimitAction;
+  contextTokens?: number;
+  memoryMessages?: number;
+  lifetimeMinutes?: number;
 }
 
 export interface PolicyConfig {
@@ -47,6 +57,7 @@ export interface PolicyConfig {
 }
 
 export interface SwarmMember {
+  owner?: { id: string; username: string };
   name: string;
   roleId: string;
   roleTitle: string;
@@ -139,6 +150,7 @@ const DEFAULT_ROLES: Array<{
   label: string;
   workspaceMode: WorkspaceMode;
 }> = [
+  { roleId: "specialist", label: "Specialist", workspaceMode: "inherit" },
   { roleId: "prd-lead", label: "PRD Lead (prd-lead)", workspaceMode: "inherit" },
   { roleId: "implementer", label: "Implementer (implementer)", workspaceMode: "branch" },
   { roleId: "verifier", label: "Verifier (verifier)", workspaceMode: "inherit" },
@@ -298,6 +310,39 @@ function normalizePolicy(
   return applyPolicyPatch(raw, fallback) ?? { ...fallback };
 }
 
+function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolean }) {
+  return (
+    <fieldset className="agent-limits" disabled={!enabled}>
+      <legend>Channel memory and lifetime</legend>
+      {!enabled && <p className="hint">This board doesn’t run agents. These settings require agent chat.</p>}
+      <div className="form-grid-2">
+        <label>Context window (tokens)
+          <input className="input" name="contextTokens" type="number" required min={1024} max={131072}
+            defaultValue={budget?.contextTokens ?? 8192} />
+        </label>
+        <label>Memory (prior messages)
+          <input className="input" name="memoryMessages" type="number" required min={0} max={200}
+            defaultValue={budget?.memoryMessages ?? 24} />
+        </label>
+        <label>Lifetime (minutes)
+          <input className="input" name="lifetimeMinutes" type="number" required min={0} max={525600}
+            defaultValue={budget?.lifetimeMinutes ?? 0} />
+        </label>
+        <span className="hint">Counted from when the agent joined. Set 0 to keep it indefinitely.</span>
+      </div>
+    </fieldset>
+  );
+}
+
+function readAgentLimits(form: HTMLFormElement) {
+  const data = new FormData(form);
+  return {
+    contextTokens: Number(data.get("contextTokens")),
+    memoryMessages: Number(data.get("memoryMessages")),
+    lifetimeMinutes: Number(data.get("lifetimeMinutes")),
+  };
+}
+
 function normalizeBudget(
   raw: unknown,
   policy: PolicyConfig,
@@ -323,6 +368,9 @@ function normalizeBudget(
     allowedProviders,
     maxTokens,
     onLimit,
+    contextTokens: typeof rec?.contextTokens === "number" ? rec.contextTokens : fallback?.contextTokens,
+    memoryMessages: typeof rec?.memoryMessages === "number" ? rec.memoryMessages : fallback?.memoryMessages,
+    lifetimeMinutes: typeof rec?.lifetimeMinutes === "number" ? rec.lifetimeMinutes : fallback?.lifetimeMinutes,
   };
 }
 
@@ -367,7 +415,10 @@ function normalizeMember(raw: unknown, policy: PolicyConfig): SwarmMember | null
       ? Math.trunc(rec.joinedAt)
       : 0;
 
+  const owner = asRecord(rec.owner);
   return {
+    owner: typeof owner?.id === "string" && typeof owner.username === "string"
+      ? { id: owner.id, username: owner.username } : undefined,
     name,
     roleId,
     roleTitle,
@@ -687,32 +738,30 @@ export function extractMentions(body: string): string[] {
  * highlighting using React text nodes only (zero raw HTML injection) and exact
  * backend case-sensitive boundary matching.
  */
-export function renderSafePostBody(body: string): ReactNode[] {
+export function renderSafePostBody(body: string, agentFor?: (handle: string) => SwarmMember | undefined, openAgent?: (handle: string) => void): ReactNode[] {
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let keyIdx = 0;
+  const addText = (text: string) => {
+    const parts = text.split(/\*\*([^*\n]+)\*\*/);
+    parts.forEach((part, index) => nodes.push(
+      index % 2 ? <strong key={`b-${keyIdx++}`}>{part}</strong> : part
+    ));
+  };
 
   for (const span of scanMentionSpans(body)) {
-    if (span.start > lastIndex) {
-      nodes.push(
-        <Fragment key={`t-${keyIdx++}`}>
-          {body.slice(lastIndex, span.start)}
-        </Fragment>
-      );
-    }
+    if (span.start > lastIndex) addText(body.slice(lastIndex, span.start));
+    const agent = agentFor?.(span.handle);
     nodes.push(
       <mark key={`m-${keyIdx++}`} className="board-mention">
-        {span.token}
+        {agent && openAgent ? <button type="button" className="agent-link" title={"View @"+span.handle}
+          onClick={()=>openAgent(span.handle)}>{agentLabel(agent)}</button> : span.token}
       </mark>
     );
     lastIndex = span.end;
   }
 
-  if (lastIndex < body.length) {
-    nodes.push(
-      <Fragment key={`t-${keyIdx++}`}>{body.slice(lastIndex)}</Fragment>
-    );
-  }
+  if (lastIndex < body.length) addText(body.slice(lastIndex));
   return nodes;
 }
 
@@ -739,6 +788,7 @@ function isMeteredModel(model: string, policy: PolicyConfig, member?: SwarmMembe
 
 function roleColorClass(roleId: string): string {
   const normalized = roleId.toLowerCase();
+  if (normalized === "coordinator") return "role-coordinator";
   if (normalized.includes("prd") || normalized.includes("lead")) {
     return "role-teal";
   }
@@ -772,13 +822,15 @@ function postKindStamp(kind: BoardPostKind): { className: string; label: string 
   }
 }
 
+function Avatar({ name, role }: { name: string; role?: string }) {
+  const initials = name.replace(/^@/, "").split(/[-_ ]/).map((part) => part[0]).join("").slice(0, 2);
+  return <span aria-hidden="true" className={`chat-avatar ${role ? roleColorClass(role) : ""}`}>{initials.toUpperCase()}</span>;
+}
+
 function formatPostTime(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "";
   const date = new Date(ms);
-  const hh = String(date.getUTCHours()).padStart(2, "0");
-  const mm = String(date.getUTCMinutes()).padStart(2, "0");
-  const ss = String(date.getUTCSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}Z`;
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 function formatTokens(n: number): string {
@@ -851,10 +903,20 @@ export function SwarmBoard({
   batchWindowMs = 16,
 }: SwarmBoardProps) {
   const baseApiClient = apiProp ?? context?.api ?? defaultApi;
-  const scopedBenchId = context?.activeBenchId ?? null;
+  const [invitationId,setInvitationId]=useState("");
+  const invitations=context?.benches?.channel_invites??[];
+  const incoming=invitations.filter(item=>!item.outgoing);
+  const invited=incoming.find(item=>item.invite_id===invitationId);
+  const scopedBenchId = invited?.sandbox_id ?? context?.activeBenchId ?? null;
+  const invitedChannel=invited?.channel_id;
+  const channelKey = invitedChannel ? null : "bench.channel." + (scopedBenchId ?? "home");
+  const inviteDialog=useRef<HTMLDialogElement>(null);
+  const [inviteError,setInviteError]=useState("");
+  const [inviting,setInviting]=useState(false);
+  useEffect(()=>setInvitationId(""),[context?.activeBenchId]);
   const apiClient = useMemo(
     () => (scopedBenchId ? baseApiClient.forBench(scopedBenchId) : baseApiClient),
-    [baseApiClient, scopedBenchId]
+    [baseApiClient, scopedBenchId, invitedChannel]
   );
   const bench = benchProp ?? context?.bench ?? null;
   const notify = notifyProp ?? context?.notify;
@@ -864,6 +926,25 @@ export function SwarmBoard({
   const sseFetch: typeof fetch = fetchImpl ?? defaultSseFetch;
 
   // Core swarm state
+  const navigation = useContext(ChannelNavigation);
+  const projectPanel = useRef<{ draft: (source:number)=>void }>(null);
+  const [channelProjects, setChannelProjects] = useState(false);
+  const [projectUpdate, setProjectUpdate] = useState(0);
+  const [agentChat, setAgentChat] = useState(false);
+  const [viewerId, setViewerId] = useState("");
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState("");
+  const profileDialog = useRef<HTMLDialogElement>(null);
+  const [profiles, setProfiles] = useState<Array<{ channel: string; member: SwarmMember }>>([]);
+  const [profileIndex, setProfileIndex] = useState("");
+  const profile = profileIndex === "" ? undefined : profiles[Number(profileIndex)]?.member;
+  const [specialty, setSpecialty] = useState("");
+  const channelDialog = useRef<HTMLDialogElement>(null);
+  const [creatingChannel, setCreatingChannel] = useState(false);
+  const [parentDirectory, setParentDirectory] = useState<string>();
+  const [channelError, setChannelError] = useState("");
+  const [localModels, setLocalModels] = useState<string[]>([]);
+  const [sidePanel, setSidePanel] = useState<"state" | "roster" | null>(null);
   const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
   const [swarmsApiClient, setSwarmsApiClient] = useState<AnvilApiClient | null>(null);
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(null);
@@ -877,6 +958,7 @@ export function SwarmBoard({
   const [goal, setGoal] = useState("");
   const [swarmStatus, setSwarmStatus] = useState<SwarmStatus>("active");
   const [policy, setPolicy] = useState<PolicyConfig>(DEFAULT_POLICY);
+  const [responders, setResponders] = useState<string[]>([]);
   const [sseState, setSseState] = useState<SseState>("offline");
   const [sseBanner, setSseBanner] = useState<string | null>(null);
 
@@ -985,6 +1067,15 @@ export function SwarmBoard({
   // apiClient (activeBenchId) changes so SSE never connects with a stale swarm ID or ?since=.
   useEffect(() => {
     setSwarms([]);
+    syncDialogOpen(inviteDialog.current, false);
+    setResponders([]);
+    setAgentChat(false);
+    setViewerId("");
+    setProfiles([]);
+    setProfileIndex("");
+    setChannelError("");
+    syncDialogOpen(channelDialog.current, false);
+    setLocalModels([]);
     setSwarmsApiClient(null);
     setSelectedSwarmId(null);
     setPosts([]);
@@ -1002,16 +1093,24 @@ export function SwarmBoard({
     setLoadingSwarms(true);
     setSwarmError(null);
 
-    void apiClient
-      .listSwarms<unknown>(controller.signal)
+    void (invitedChannel ? apiClient.getSwarmBoard<unknown>(invitedChannel, controller.signal) :
+      apiClient.listSwarms<unknown>(controller.signal))
       .then((raw) => {
         if (controller.signal.aborted) return;
-        const list = normalizeSwarms(raw);
+        const list = normalizeSwarms(raw).filter(board=>!invitedChannel || board.id===invitedChannel);
+        const info = asRecord(raw);
+        setAgentChat(info?.agentChat === true);
+        setChannelProjects(info?.channelProjects === true);
+        setViewerId(typeof info?.viewerId === "string" ? info.viewerId : "");
         setSwarms(list);
         setSwarmsApiClient(apiClient);
+        let saved: string | null = null;
+        if (channelKey && info?.agentChat === true) {
+          try { saved = window.sessionStorage.getItem(channelKey); } catch { /* Storage may be disabled. */ }
+        }
         setSelectedSwarmId((prev) => {
           if (prev && list.some((s) => s.id === prev)) return prev;
-          return list[0]?.id ?? null;
+          return list.find(s => s.id === saved)?.id ?? list[0]?.id ?? null;
         });
       })
       .catch((err) => {
@@ -1033,7 +1132,7 @@ export function SwarmBoard({
       });
 
     return () => controller.abort();
-  }, [apiClient, reloadTick]);
+  }, [apiClient, channelKey, invitedChannel, reloadTick]);
 
   const activeSwarm = useMemo(
     () =>
@@ -1043,10 +1142,17 @@ export function SwarmBoard({
     [swarms, swarmsApiClient, apiClient, selectedSwarmId]
   );
 
+  useEffect(() => {
+    if (channelKey && agentChat && activeSwarm) {
+      try { window.sessionStorage.setItem(channelKey, activeSwarm.id); } catch { /* Optional preference. */ }
+    }
+  }, [activeSwarm, agentChat, channelKey]);
+
   // Reset swarm-scoped transient UI state whenever apiClient (bench) or selectedSwarmId changes
   useEffect(() => {
     selectionGenRef.current += 1;
     setDraft("");
+    setResponders([]);
     setPostKind("message");
     setSubmittingPost(false);
     setComposerError(null);
@@ -1159,6 +1265,14 @@ export function SwarmBoard({
       const rec = asRecord(parsed);
       const evtType = evt.event.toLowerCase();
 
+      if (evtType === "project.changed") {
+        setProjectUpdate(update => update + 1);
+        continue;
+      }
+      if (evtType === "agent.activity" && Array.isArray(rec?.responders)) {
+        setResponders(rec.responders.filter((name): name is string => typeof name === "string"));
+        continue;
+      }
       if (evtType === "board.snapshot" || evtType === "snapshot") {
         if (!rec) continue;
         let acceptedAny = false;
@@ -1359,6 +1473,7 @@ export function SwarmBoard({
         reconnectMaxMs,
         reconnectBaseMs * Math.pow(2, attempt - 1)
       );
+      setResponders([]);
       setSseState("reconnecting");
       setSseBanner(
         message ??
@@ -1601,21 +1716,131 @@ export function SwarmBoard({
     return map;
   }, [members]);
 
+  useEffect(() => {
+    if (!agentChat || apiClient !== swarmsApiClient) return;
+    const controller = new AbortController();
+    apiClient.getMyCapabilities(controller.signal).then(({ available_models }) => {
+      if (!controller.signal.aborted) setLocalModels(available_models
+        .filter((name) => /^(anvil\/)?llm\.[a-z0-9._-]+$/i.test(name))
+        .map((name) => name.startsWith("anvil/") ? name : "anvil/" + name));
+    }).catch(() => {
+      if (!controller.signal.aborted) notify?.("Couldn’t load additional model routes.", "error");
+    });
+    return () => controller.abort();
+  }, [agentChat, apiClient, swarmsApiClient, notify]);
+
+  const viewedMember = memberRoleMap.get(profileName);
+  useEffect(() => setProfileName(""), [apiClient,selectedSwarmId]);
+  useEffect(() => syncDialogOpen(profileDialog.current, !!viewedMember), [viewedMember]);
+  const username = context?.session?.username;
+  const benchOwner = invited?.owner_username ?? [...(context?.benches?.owned ?? []), ...(context?.benches?.invited ?? [])]
+    .find((item) => item.sandbox_id === scopedBenchId)?.owner_username ?? bench?.username ?? username;
+  const canManage = (member: SwarmMember) => !agentChat ||
+    (!member.conversation?.startsWith("project:") && (member.owner?.id ?? "bench") === viewerId);
+  const ownerOf = (member: SwarmMember) => member.owner?.username ?? benchOwner ?? "channel";
+  const personalCoordinator = activeMembers.find((member) => member.roleId === "coordinator" && canManage(member));
+  const participants = new Set<string>();
+  if (benchOwner) participants.add(benchOwner);
+  if (username) participants.add(username);
+  for (const member of activeMembers) participants.add(ownerOf(member));
+  if (!agentChat) for (const post of posts) {
+    const author = post.from.replace(/^@/, "");
+    if (post.kind !== "system" && post.kind !== "budget" && !memberRoleMap.has(author)) {
+      participants.add(author.startsWith("human:") && participants.has(author.slice(6)) ? author.slice(6) : author);
+    }
+  }
+  const memberCount = participants.size + activeMembers.length;
+
+  const accessVersion = viewerId === "bench" ? JSON.stringify([
+    invitations.filter(item => item.outgoing && item.channel_id === selectedSwarmId).map(item => item.invite_id),
+    Object.keys(context?.benches?.collaborators ?? {}),
+  ]) : "";
+  // Joining is an authenticated write. The server assigns the handle and owner.
+  useEffect(() => {
+    setJoinError(null);
+    if (!agentChat || !viewerId || !selectedSwarmId || swarmsApiClient !== apiClient) return;
+    const controller = new AbortController();
+    apiClient.mutateSwarmMember<{ member: SwarmMember; members?: SwarmMember[] }>(
+      selectedSwarmId, { action: "join" }, controller.signal,
+    ).then(({ member, members }) => {
+      if (!member?.name) throw new Error("Missing channel coordinator");
+      if (!controller.signal.aborted) setMembers((prev) =>
+        members ?? (prev.some((m) => m.name === member.name) ? prev : [...prev, member]));
+    }).catch((error) => {
+      if (!controller.signal.aborted) setJoinError(error instanceof ApiError ? error.userMessage : "Couldn’t join the channel.");
+    });
+    return () => controller.abort();
+  }, [agentChat, viewerId, selectedSwarmId, swarmsApiClient, apiClient, accessVersion]);
+
+  const homeBenchId = context?.benches?.owned[0]?.sandbox_id;
+  const canInvite = agentChat && viewerId === "bench" && !!selectedSwarmId && !!context?.benches?.owned.some(b=>b.sandbox_id===scopedBenchId && b.track==="guest");
+  const outgoing=invitations.filter(item=>item.outgoing && item.sandbox_id===scopedBenchId && item.channel_id===selectedSwarmId);
+  const updateInvite=async(request:Promise<unknown>)=>{
+    setInviting(true);setInviteError("");
+    try {await request; await context?.refreshBench(); }
+    catch(err){setInviteError(err instanceof ApiError?err.userMessage:"Couldn’t update this invitation.");}
+    finally{setInviting(false);}
+  };
+  useEffect(() => {
+    if (!hireOpen || !agentChat || !homeBenchId) return;
+    const controller = new AbortController();
+    baseApiClient.forBench(homeBenchId).listSwarms(controller.signal).then((raw) => {
+      if (controller.signal.aborted || asRecord(raw)?.viewerId !== "bench") return;
+      setProfiles(normalizeSwarms(raw).flatMap((channel) =>
+        channel.id === selectedSwarmId && homeBenchId === scopedBenchId ? [] :
+        channel.members.filter((m) => !m.archived && !m.conversation?.startsWith("project:") && (m.owner?.id ?? "bench") === "bench" &&
+          m.name !== "coordinator" && DEFAULT_ROLES.some((r) => r.roleId === m.roleId))
+          .map((member) => ({ member, channel: channel.id }))
+      ));
+    }).catch(() => {
+      if (!controller.signal.aborted) setHireError("Couldn’t load agents from your own bench.");
+    });
+    return () => controller.abort();
+  }, [hireOpen, agentChat, baseApiClient, homeBenchId, scopedBenchId, selectedSwarmId]);
+
+  const createChannel = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const generation = selectionGenRef.current;
+    setCreatingChannel(true);
+    setChannelError("");
+    try {
+      const result = await apiClient.createChannel(String(data.get("channel")), String(data.get("goal")), parentDirectory);
+      if (generation !== selectionGenRef.current) return;
+      const [channel] = normalizeSwarms(result);
+      if (!channel) throw new Error("Missing channel");
+      setSwarms((prev) => [...prev, channel]);
+      setSelectedSwarmId(channel.id);
+      setMobilePane("board");
+      syncDialogOpen(channelDialog.current, false);
+      form.reset();
+    } catch (error) {
+      if (generation === selectionGenRef.current) setChannelError(error instanceof ApiError ? error.userMessage : "Couldn’t create channel.");
+    } finally {
+      setCreatingChannel(false);
+    }
+  };
+
   const modelOptions = useMemo(() => {
     const set = new Set<string>();
     if (policy.defaultModel) set.add(policy.defaultModel);
+    for (const route of localModels) set.add(route);
     for (const m of availableModelsProp ?? []) set.add(m);
     for (const m of activeSwarm?.availableModels ?? []) set.add(m);
     for (const member of members) {
       if (member.model) set.add(member.model);
     }
-    return Array.from(set);
-  }, [policy.defaultModel, availableModelsProp, activeSwarm, members]);
+    return Array.from(set).filter((name) => !agentChat || /^anvil\/llm\.[a-z0-9._-]+$/i.test(name));
+  }, [policy.defaultModel, availableModelsProp, activeSwarm, members, localModels, agentChat]);
+
+  const timeline = useMemo<ChannelPost[]>(() => agentChat ? channelTimeline(posts, memberRoleMap) : posts,
+    [agentChat, posts, memberRoleMap]);
 
   // Post counts per kind
   const kindCounts = useMemo(() => {
     const counts: Record<BoardFilterKind, number> = {
-      all: posts.length,
+      all: timeline.length,
       message: 0,
       brief: 0,
       decision: 0,
@@ -1623,16 +1848,16 @@ export function SwarmBoard({
       budget: 0,
       system: 0,
     };
-    for (const post of posts) {
+    for (const post of timeline) {
       counts[post.kind] += 1;
     }
     return counts;
-  }, [posts]);
+  }, [timeline]);
 
   const filteredPosts = useMemo(() => {
-    if (filterKind === "all") return posts;
-    return posts.filter((p) => p.kind === filterKind);
-  }, [posts, filterKind]);
+    if (filterKind === "all") return timeline;
+    return timeline.filter((p) => p.kind === filterKind);
+  }, [timeline, filterKind]);
 
   const hiddenPostCount = Math.max(0, filteredPosts.length - visibleLimit);
   const visiblePosts = useMemo(
@@ -1645,14 +1870,35 @@ export function SwarmBoard({
 
   const activeMoreFilter = MORE_FILTER_KINDS.find((k) => k.id === filterKind);
 
-  // @mention autocomplete candidates (active members + @all + @coordinator)
+  const feed = useRef<HTMLDivElement>(null);
+  const followReplies = useRef(true);
+  const latestPost = visiblePosts.at(-1)?.seq;
+  useLayoutEffect(() => {
+    followReplies.current = true;
+  }, [selectedSwarmId, filterKind]);
+  useLayoutEffect(() => {
+    if (feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [latestPost, mobilePane, sidePanel, filterKind]);
+
+  const addressAgent = (handle = "") => {
+    if (submittingPost) return;
+    setMobilePane("board");
+    const next = handle && extractMentions(draft).includes(handle) ? draft
+      : draft.trimEnd() + (draft.trim() ? " " : "") + "@" + (handle ? handle + " " : "");
+    setDraft(next);
+    updateMentionAutocomplete(next, next.length);
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(next.length, next.length);
+    });
+  };
+
   const mentionCandidates = useMemo(() => {
     const list: Array<{ handle: string; detail: string }> = [
       ...activeMembers.map((m) => ({
         handle: m.name,
         detail: m.roleTitle,
       })),
-      { handle: "coordinator", detail: "Swarm coordinator" },
       { handle: "all", detail: "Notify all active agents" },
     ];
     if (mentionQuery === null) return [];
@@ -1704,6 +1950,17 @@ export function SwarmBoard({
     });
   };
 
+  const hasProjects = channelProjects && swarmsApiClient === apiClient && !!selectedSwarmId;
+  const lead = activeMembers.find(m=>m.roleId==="prd-lead" && !m.paused);
+  const canDraft = (post: ChannelPost) => post.kind === "message" && post.thread?.[0].seq !== post.seq &&
+    (memberRoleMap.get(post.from)?.roleId==="prd-lead" || (post.from==="coordinator" && !post.mentions.some(name=>name!=="coordinator")));
+  const latestPlan = timeline.slice().reverse().find(canDraft)?.seq;
+  const openProject = (source: number) => {
+    setSidePanel("state");
+    setMobilePane("state");
+    projectPanel.current?.draft(source);
+  };
+
   // Composer submit with deterministic request_id reused ONLY on identical retry
   // Guarded by monotonic selectionGenRef + postOpSeqRef so A -> B -> A switches
   // cannot allow a stale POST response to wipe a newer draft on swarm A.
@@ -1716,6 +1973,18 @@ export function SwarmBoard({
       return;
     }
 
+    const projectCommand = /^(?:@coordinator\s+)?\/prd(?:\s+#?(\d+))?$/i.exec(trimmed);
+    if (hasProjects && projectCommand) {
+      const source = projectCommand[1] ? Number(projectCommand[1]) : latestPlan;
+      if (viewerId !== "bench" || !source || !timeline.some(p=>p.seq===source && canDraft(p))) {
+        setComposerError("The channel owner can use /prd with a coordinator or PRD Lead reply number.");
+        return;
+      }
+      openProject(source);
+      setDraft("");
+      setComposerError(null);
+      return;
+    }
     const expectedGen = selectionGenRef.current;
     const opSeq = ++postOpSeqRef.current;
     const isCurrentOp = () =>
@@ -1751,6 +2020,7 @@ export function SwarmBoard({
 
       if (!isCurrentOp()) return;
 
+      followReplies.current = true;
       // Merge returned post locally WITHOUT advancing the SSE resume cursor so
       // intervening events created during SSE backoff are never skipped.
       const returnedPost = normalizePost(res);
@@ -1758,6 +2028,7 @@ export function SwarmBoard({
         setPosts((prev) => mergePosts(prev, [returnedPost]));
       }
 
+      if (filterKind !== "all" && filterKind !== postKind) setFilterKind("all");
       // Clear draft & rotate request_id only after confirmed success for this exact op.
       setDraft("");
       draftRequestMetaRef.current = null;
@@ -1775,6 +2046,9 @@ export function SwarmBoard({
     } finally {
       if (isCurrentOp()) {
         setSubmittingPost(false);
+        window.requestAnimationFrame(() => {
+          if (isCurrentOp() && document.activeElement === document.body) textareaRef.current?.focus();
+        });
       }
     }
   };
@@ -1787,7 +2061,8 @@ export function SwarmBoard({
   const handleComposerKeyDown = (
     event: ReactKeyboardEvent<HTMLTextAreaElement>
   ) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    if (event.nativeEvent.isComposing || (event.key === "Enter" && event.shiftKey)) return;
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey || !mentionCandidates.length)) {
       event.preventDefault();
       setMentionQuery(null);
       void submitBoardPost();
@@ -1932,6 +2207,7 @@ export function SwarmBoard({
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || !budgetTarget || budgetSubmitting) return;
 
+    const limits = agentChat ? readAgentLimits(event.currentTarget) : {};
     const parsedMaxTokens = Number.parseInt(budgetMaxTokens.trim(), 10);
     if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
       setBudgetError("Max tokens must be a non-negative integer.");
@@ -1954,6 +2230,7 @@ export function SwarmBoard({
         budget: {
           allowedProviders: target.budget.allowedProviders,
           maxTokens: parsedMaxTokens,
+          ...limits,
           onLimit: budgetOnLimit,
         },
         ...(budgetForceResume ? { force: true } : {}),
@@ -2007,6 +2284,7 @@ export function SwarmBoard({
                   budget: {
                     ...m.budget,
                     maxTokens: parsedMaxTokens,
+                    ...limits,
                     onLimit: budgetOnLimit,
                   },
                   paused: budgetForceResume ? false : m.paused,
@@ -2020,7 +2298,7 @@ export function SwarmBoard({
       notify?.(
         budgetForceResume
           ? `Updated budget and resumed @${target.name}.`
-          : `Updated budget for @${target.name}.`,
+          : `Saved settings for @${target.name}.`,
         "ok"
       );
     } catch (err) {
@@ -2144,6 +2422,7 @@ export function SwarmBoard({
   );
 
   const handleOpenTranscript = (member: SwarmMember) => {
+    if (agentChat) return setProfileName(member.name);
     if (!member.conversation) return;
     onOpenConversation?.(member.conversation, member.name);
     dispatchBridgeMessage({
@@ -2172,6 +2451,9 @@ export function SwarmBoard({
     if (trigger) {
       hireTriggerRef.current = trigger;
     }
+    setProfiles([]);
+    setProfileIndex("");
+    setSpecialty("");
     setHireName("");
     setHireRoleId("implementer");
     setHireWorkspaceMode("branch");
@@ -2189,7 +2471,15 @@ export function SwarmBoard({
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || hireSubmitting) return;
 
+    if (agentChat && !modelOptions.includes(hireModel)) {
+      setHireError("Choose a model available on this bench.");
+      return;
+    }
     const cleanName = hireName.trim().toLowerCase();
+    if (agentChat && (cleanName === "coordinator" || cleanName.startsWith("coord-"))) {
+      setHireError("This handle is reserved for a coordinator.");
+      return;
+    }
     if (!SAFE_MEMBER_NAME_RE.test(cleanName)) {
       setHireError(
         "Handle must start with a lowercase letter or digit and use only a-z, 0-9, -, or _ (max 32 chars)."
@@ -2203,6 +2493,7 @@ export function SwarmBoard({
       return;
     }
 
+    const limits = agentChat ? readAgentLimits(event.currentTarget) : {};
     const parsedMaxTokens = Number.parseInt(hireMaxTokens.trim(), 10);
     if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
       setHireError("Max tokens must be a non-negative integer.");
@@ -2232,11 +2523,13 @@ export function SwarmBoard({
         action: "hire",
         name: cleanName,
         roleId: hireRoleId.trim() || "implementer",
+        ...(hireRoleId === "specialist" && { specialty: specialty.trim() }),
         workspaceMode: hireWorkspaceMode,
         model: hireModel.trim() || policy.defaultModel,
         budget: {
           allowedProviders: policy.allowedProviders,
           maxTokens: parsedMaxTokens,
+          ...limits,
           onLimit: hireOnLimit,
         },
         meteredOptIn: hireNeedsMeteredOptIn ? hireMeteredOptIn : false,
@@ -2267,6 +2560,7 @@ export function SwarmBoard({
           budget: {
             allowedProviders: policy.allowedProviders,
             maxTokens: parsedMaxTokens,
+            ...limits,
             onLimit: hireOnLimit,
           },
           tokensUsed: 0,
@@ -2282,7 +2576,7 @@ export function SwarmBoard({
 
       setHireOpen(false);
       hireRequestIdRef.current = null;
-      notify?.(`Hired @${cleanName} (${hireRoleId}).`, "ok");
+      notify?.(`Added @${cleanName}.`, "ok");
     } catch (err) {
       if (!isSameSelection()) return;
       const msg =
@@ -2496,13 +2790,48 @@ export function SwarmBoard({
     mobileTabRefs.current[nextPane]?.focus();
   };
 
+  const switcher = context?.benches && (incoming.length>0 || context.benches.owned.length + context.benches.invited.length>1) && (
+    <select className="input chat-bench-switch" aria-label="Switch bench or shared channel"
+      value={invited ? "channel:"+invited.invite_id : "bench:"+scopedBenchId}
+      onChange={event=>{
+        const value=event.target.value;
+        if(value.startsWith("channel:")){setInvitationId(value.slice(8));return;}
+        const target=value.slice(6);
+        if(target===context.activeBenchId)setInvitationId("");
+        else void context.selectBench(target).then(ok=>{if(ok)setInvitationId("");});
+      }}>
+      <optgroup label="Benches">
+        {[...context.benches.owned,...context.benches.invited].map(b=>
+          <option key={b.sandbox_id} value={"bench:"+b.sandbox_id}>{b.relationship==="owner"?"My bench":"@"+b.owner_username+"’s bench"}</option>)}
+      </optgroup>
+      {!!incoming.length && <optgroup label="Shared channels">{incoming.map(item=>
+        <option key={item.invite_id} value={"channel:"+item.invite_id}>@{item.owner_username} / #{item.channel_id}</option>)}</optgroup>}
+    </select>
+  );
+
   return (
     <div className="swarm-room" data-testid="swarm-control-room">
+      {navigation && (selectedSwarmId||switcher) && createPortal(
+        <div className="channel-navigation">
+          {switcher}
+          <div className="nav-group">
+            <div className="nav-section-label channel-heading">Channels
+              {agentChat && viewerId === "bench" && <button title="New channel" aria-label="New channel"
+                onClick={() => syncDialogOpen(channelDialog.current, true)}>+</button>}
+            </div>
+            {swarms.map((channel) => (
+              <button key={channel.id} className="channel-link" aria-pressed={selectedSwarmId === channel.id}
+                onClick={() => setSelectedSwarmId(channel.id)}>
+                <span aria-hidden="true">#</span> {channel.id}
+              </button>
+            ))}
+          </div>
+        </div>, navigation)}
       <header className="swarm-room-header">
         <div className="swarm-room-title-wrap">
           <div className="swarm-room-title-row">
-            <h1>State &amp; Swarm Control Room</h1>
-            {selectedSwarmId && (
+            <h1>{selectedSwarmId ? "#" + selectedSwarmId : "Project chat"}</h1>
+            {selectedSwarmId && swarmStatus !== "active" && (
               <span
                 className={
                   swarmStatus === "paused"
@@ -2512,7 +2841,7 @@ export function SwarmBoard({
                       : "stamp"
                 }
               >
-                {swarmStatus.toUpperCase()}
+                {swarmStatus}
               </span>
             )}
             {selectedSwarmId && (
@@ -2534,7 +2863,7 @@ export function SwarmBoard({
                 />
                 <span>
                   {sseState === "live"
-                    ? "Live SSE"
+                    ? <>Live<span className="sr-only"> SSE</span></>
                     : sseState === "reconnecting"
                       ? "Reconnecting"
                       : sseState === "connecting"
@@ -2544,10 +2873,9 @@ export function SwarmBoard({
               </span>
             )}
           </div>
-          <p className="swarm-room-goal">
-            {goal ||
-              "Direct anvil-rs PRDs, task waves, persistent bot roster, and live Agent Message Board."}
-          </p>
+          {!navigation && switcher}
+          {invited && <span className="hint">Shared by @{invited.owner_username} · Channel only</span>}
+          {goal && <p className="swarm-room-goal" title={goal}>{goal}</p>}
         </div>
 
         <div
@@ -2555,39 +2883,51 @@ export function SwarmBoard({
           role="toolbar"
           aria-label="Swarm actions"
         >
-          {swarms.length > 1 && (
+          {(["state", "roster"] as const).map((panel) => (
+            <button type="button" key={panel} className="btn btn-sm panel-toggle"
+              aria-expanded={sidePanel === panel} aria-controls={`channel-${panel}`} onClick={() => setSidePanel(sidePanel === panel ? null : panel)}>
+              <Icon name={panel === "state" ? "project" : "people"} />
+              {panel === "state" ? (hasProjects ? "Projects" : "Project") : "Members · " + memberCount}
+            </button>
+          ))}
+          {!navigation && agentChat && viewerId === "bench" && <button className="btn btn-sm"
+            aria-label="New channel" title="New channel" onClick={() => syncDialogOpen(channelDialog.current, true)}>+</button>}
+          {!navigation && swarms.length > 1 && (
             <label className="swarm-select-wrap">
               <span className="sr-only">Active swarm board</span>
               <select
                 className="input input-sm swarm-select"
-                aria-label="Select swarm board"
+                aria-label={agentChat ? "Switch channel" : "Select swarm board"}
                 value={selectedSwarmId ?? ""}
                 onChange={(e) => setSelectedSwarmId(e.target.value)}
               >
                 {swarms.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.id} ({s.status})
+                    {agentChat ? "#" + s.id : s.id + " (" + s.status + ")"}
                   </option>
                 ))}
               </select>
             </label>
           )}
-          <button
+          {canInvite && <button className="btn btn-sm" onClick={()=>{setInviteError("");syncDialogOpen(inviteDialog.current, true)}}>Invite</button>}
+          {!invited && <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-icon"
+            title="Export replay"
+            aria-label={exportingReplay ? "Exporting…" : "Export replay"}
             disabled={!selectedSwarmId || exportingReplay}
             aria-busy={exportingReplay}
             onClick={() => void handleExportReplay()}
           >
-            {exportingReplay ? "Exporting…" : "Export replay"}
-          </button>
+            <Icon name="download" />
+          </button>}
           <button
             type="button"
             className="btn btn-primary btn-sm"
             disabled={!selectedSwarmId}
             onClick={(e) => openHireModal(e.currentTarget)}
           >
-            + Hire role
+            + Add agent
           </button>
         </div>
       </header>
@@ -2595,7 +2935,7 @@ export function SwarmBoard({
       {/* Mobile / Tablet Pane Switcher */}
       <nav
         className="swarm-pane-tabs"
-        aria-label="Control Room panes"
+        aria-label="Channel views"
         role="tablist"
       >
         <button
@@ -2610,7 +2950,7 @@ export function SwarmBoard({
           onClick={() => setMobilePane("state")}
           onKeyDown={(e) => handleMobilePaneKeyDown(e, 0)}
         >
-          <span>PRDs &amp; Waves</span>
+          <span>{hasProjects ? "Projects" : "Project"}</span>
           <span className="tab-count tabular">{stateSummary.prdCount}</span>
         </button>
         <button
@@ -2625,7 +2965,7 @@ export function SwarmBoard({
           onClick={() => setMobilePane("board")}
           onKeyDown={(e) => handleMobilePaneKeyDown(e, 1)}
         >
-          <span>Board</span>
+          <span>Chat</span>
           <span className="tab-count tabular">{posts.length}</span>
         </button>
         <button
@@ -2640,23 +2980,30 @@ export function SwarmBoard({
           onClick={() => setMobilePane("roster")}
           onKeyDown={(e) => handleMobilePaneKeyDown(e, 2)}
         >
-          <span>Bots</span>
-          <span className="tab-count tabular">{activeMembers.length}</span>
+          <span>Members</span>
+          <span className="tab-count tabular">{memberCount}</span>
         </button>
       </nav>
 
       {/* 3-Pane Workbench Grid */}
-      <div className="swarm-grid">
+      <div className="swarm-grid" data-panel={sidePanel ?? "none"}>
         {/* Pane 1: anvil-rs PRDs & Task Waves */}
         <div
+          id="channel-state"
           className={`swarm-pane${mobilePane !== "state" ? " pane-hidden-mobile" : ""}`}
         >
-          <StatePanel
+          {hasProjects ? <ChannelProject update={projectUpdate} key={selectedSwarmId} ref={projectPanel} api={apiClient}
+            channel={selectedSwarmId!} owner={viewerId==="bench"} latest={latestPlan} visible={sidePanel==="state" || mobilePane==="state"}
+            onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
+            plans={timeline.filter(canDraft)} lead={lead?.name}
+            onShare={body=>{setDraft(value=>[value,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
+            {bench && !invited && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
+          </ChannelProject> : invited ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
             benchId={scopedBenchId}
             onFocusWorktree={handleFocusWorktree}
             onSummaryChange={setStateSummary}
-          />
+          />}
         </div>
 
         {/* Pane 2: Agent Message Board */}
@@ -2665,13 +3012,6 @@ export function SwarmBoard({
           aria-label="Agent Message Board"
           data-testid="board-pane"
         >
-          <div className="pane-head">
-            <h2 className="pane-head-title">Agent Message Board</h2>
-            <span className="mono-muted tabular">
-              {selectedSwarmId ? `${posts.length} posts · ${selectedSwarmId}` : "No board selected"}
-            </span>
-          </div>
-
           {swarmError ? (
             <div className="pane-scroll">
               <div className="swarm-empty" role="alert" data-testid="swarm-error">
@@ -2827,6 +3167,10 @@ export function SwarmBoard({
               {/* Windowed, Monotonic #seq Feed */}
               <div
                 className="board-feed"
+                ref={feed}
+                onScroll={({ currentTarget: el }) => {
+                  followReplies.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+                }}
                 role="log"
                 aria-live="polite"
                 aria-label="Board post stream"
@@ -2859,12 +3203,14 @@ export function SwarmBoard({
                     <span className="stamp stamp-muted">No Posts</span>
                     <h3>
                       {filterKind === "all"
-                        ? "Board is ready for your first post"
+                        ? "Start the conversation"
                         : `No ${filterKind} posts yet`}
                     </h3>
                     <p>
                       {filterKind === "all"
-                        ? "Send a brief or @mention a persistent bot below to wake it on the board."
+                        ? memberRoleMap.has("coordinator") && agentChat
+                          ? "Send a message to the coordinator or @mention an agent."
+                          : "Use @ to address an agent in this channel."
                         : "Switch back to All to inspect the full Agent Message Board timeline."}
                     </p>
                     {filterKind !== "all" && (
@@ -2880,10 +3226,10 @@ export function SwarmBoard({
                 ) : (
                   visiblePosts.map((post) => {
                     const stamp = postKindStamp(post.kind);
-                    const authorMember = memberRoleMap.get(post.from);
+                    const authorMember = memberRoleMap.get(post.from.replace(/^@/, ""));
                     return (
                       <article
-                        key={post.seq}
+                        key={post.thread?.[0].seq ?? post.seq}
                         className={`board-post${
                           post.kind === "budget"
                             ? " board-post-budget"
@@ -2894,31 +3240,48 @@ export function SwarmBoard({
                         data-testid={`board-post-${post.seq}`}
                         data-post-kind={post.kind}
                       >
-                        <div className="board-seq">#{post.seq}</div>
+                        {authorMember ? <button type="button" aria-label={"View profile of @"+authorMember.name} className="agent-link" onClick={()=>setProfileName(authorMember.name)}>
+                          <Avatar name={post.from} role={authorMember.roleId} /></button> : <Avatar name={post.from} />}
                         <div className="board-post-main">
                           <div className="board-post-head">
                             <div className="board-post-meta">
-                              <span className="board-author">
-                                {post.from.startsWith("@")
-                                  ? post.from
-                                  : `@${post.from}`}
-                              </span>
+                              {authorMember ? (
+                                <button className="board-author" onClick={() => setProfileName(authorMember.name)}
+                                  title={`View @${authorMember.name}`}>{agentLabel(authorMember)}</button>
+                              ) : <span className="board-author">{post.from}</span>}
                               {authorMember && (
                                 <span className="mono-muted">
                                   {authorMember.roleTitle}
                                 </span>
                               )}
-                              <span className={stamp.className}>
-                                {stamp.label}
-                              </span>
+                              {hasProjects && viewerId === "bench" && canDraft(post) && <button type="button" className="plan-link"
+                                  title={"Create or open PRD from #"+post.seq} aria-label={"Create or open PRD from #"+post.seq}
+                                  onClick={()=>openProject(post.seq)}><Icon name="project"/>PRD</button>}
+                              {post.kind !== "message" && <span className={stamp.className}>{stamp.label}</span>}
                             </div>
-                            <time className="board-time">
+                            <time className="board-time" title={new Date(post.at).toLocaleString()}>
+                              <span className="board-seq">#{post.seq}</span>
                               {formatPostTime(post.at)}
                             </time>
                           </div>
                           <p className="board-body">
-                            {renderSafePostBody(post.body)}
+                            {renderSafePostBody(post.body, name=>memberRoleMap.get(name), setProfileName)}
                           </p>
+                          {post.thread && (
+                            <details className="agent-thread">
+                              <summary><Icon name="swarm" />Agent thread · {post.thread.length}
+                                <Icon name="down" /></summary>
+                              {post.thread.map(reply => (
+                                <div className="thread-reply" key={reply.seq}>
+                                  {memberRoleMap.has(reply.from)
+                                    ? <button type="button" className="board-author" onClick={() => setProfileName(reply.from)}>@{reply.from}</button>
+                                    : <strong>{reply.from}</strong>}
+                                  <time className="board-time">#{reply.seq} · {formatPostTime(reply.at)}</time>
+                                  <p className="board-body">{renderSafePostBody(reply.body, name=>memberRoleMap.get(name), setProfileName)}</p>
+                                </div>
+                              ))}
+                            </details>
+                          )}
                         </div>
                       </article>
                     );
@@ -2926,7 +3289,13 @@ export function SwarmBoard({
                 )}
               </div>
 
-              {/* Board Composer Form */}
+              {joinError && <div className="inline-alert error" role="alert">Coordinator unavailable. {joinError}</div>}
+              {responders.length > 0 && sseState === "live" && (
+                <div className="board-mode" role="status">
+                  {responders.map((name) => "@" + name).join(", ")} {responders.length > 1 ? "are" : "is"} replying…
+                </div>
+              )}
+              {!agentChat && <div className="board-mode">Board only · Agent replies are off</div>}
               <form
                 className="board-composer"
                 onSubmit={handleComposerFormSubmit}
@@ -2972,9 +3341,9 @@ export function SwarmBoard({
                     id="swarm-composer-input"
                     ref={textareaRef}
                     className="textarea composer-textarea"
-                    placeholder="Coordinate on the board… Type @ to mention a bot, @coordinator, or @all"
+                    placeholder={`Message #${selectedSwarmId}`}
                     value={draft}
-                    disabled={submittingPost}
+                    readOnly={submittingPost}
                     onChange={(event) => {
                       const nextVal = event.target.value;
                       setDraft(nextVal);
@@ -2994,6 +3363,17 @@ export function SwarmBoard({
 
                 <div className="composer-footer">
                   <div className="composer-controls">
+                    <button type="button" className="btn btn-icon mention-trigger" aria-label="Mention an agent"
+                      disabled={submittingPost} onClick={() => addressAgent()}>@</button>
+                    <button type="button" className="btn all-agents" title="Mention all active agents"
+                      disabled={submittingPost || !activeMembers.length} onClick={() => addressAgent("all")}>
+                      <Icon name="people" /> All agents
+                    </button>
+                    {personalCoordinator && <button type="button" className="btn my-coordinator"
+                      title={`Mention @${personalCoordinator.name}`} aria-label="Mention my coordinator"
+                      disabled={submittingPost} onClick={() => addressAgent(personalCoordinator.name)}>
+                      <Icon name="swarm" /><span>My coordinator</span>
+                    </button>}
                     <label className="sr-only" htmlFor="swarm-composer-kind">
                       Post category
                     </label>
@@ -3013,7 +3393,7 @@ export function SwarmBoard({
                       ))}
                     </select>
                     <span className="composer-shortcut-hint">
-                      ⌘/Ctrl+Enter to send
+                      Shift + Enter for a new line
                     </span>
                   </div>
 
@@ -3023,7 +3403,8 @@ export function SwarmBoard({
                     disabled={submittingPost || !draft.trim()}
                     aria-busy={submittingPost}
                   >
-                    {submittingPost ? "Posting…" : "Post to board"}
+                    <Icon name="send" />
+                    {submittingPost ? "Posting…" : "Send"}
                   </button>
                 </div>
               </form>
@@ -3034,13 +3415,14 @@ export function SwarmBoard({
         {/* Pane 3: Persistent Bot Roster */}
         <section
           className={`swarm-pane${mobilePane !== "roster" ? " pane-hidden-mobile" : ""}`}
-          aria-label="Persistent Bot Roster"
+          id="channel-roster"
+          aria-label="Channel members"
           data-testid="roster-pane"
         >
           <div className="pane-head">
-            <h2 className="pane-head-title">Persistent Bot Roster</h2>
+            <h2 className="pane-head-title">Members</h2>
             <span className="mono-muted tabular">
-              {activeMembers.length} / {policy.maxWorkers} active
+              {activeMembers.length} / {policy.maxWorkers} agents
             </span>
           </div>
 
@@ -3051,267 +3433,255 @@ export function SwarmBoard({
               </div>
             ) : (
               <>
-                {activeMembers.length === 0 ? (
-                  <div className="swarm-empty" data-testid="roster-empty">
-                    <span className="stamp stamp-muted">No Active Bots</span>
-                    <h3>No active bots enrolled</h3>
-                    <p>
-                      Hire a persistent role such as @prd-lead, @impl-1, or
-                      @verifier to begin coordinating on the board.
-                    </p>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={(e) => openHireModal(e.currentTarget)}
-                    >
-                      + Hire role
-                    </button>
-                  </div>
-                ) : (
-                  <div className="roster-list">
-                    {activeMembers.map((member) => {
-                      const pendingAction = pendingByBot.get(member.name);
-                      const isBotBusy = Boolean(pendingAction);
-                      const botError = botErrorByName.get(member.name);
-                      const pendingMetered = pendingMeteredModel.get(member.name);
-                      const maxTokens = member.budget.maxTokens;
-                      const ratio =
-                        maxTokens > 0
-                          ? Math.min(100, Math.round((member.tokensUsed / maxTokens) * 100))
-                          : 0;
-                      const meterClass =
-                        ratio >= 95
-                          ? "meter danger"
-                          : ratio >= 75
-                            ? "meter warn"
-                            : "meter";
-                      const resolvedModel =
-                        pendingMetered ?? member.model ?? policy.defaultModel;
+                {Array.from(participants).map((person) => (
+                  <div key={person} className="member-group">
+                    <div className="person-row">
+                      <Avatar name={person} />
+                      <span className="bot-identity">
+                        <strong>@{person}</strong>
+                        <span className="bot-role-title">
+                          {person === benchOwner ? "Channel owner" : "Participant"}{person === username ? " · You" : ""}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="roster-list">
+                      {activeMembers.filter((member) => ownerOf(member) === person).map((member) => {
+                        const editable = canManage(member);
+                        const pendingAction = pendingByBot.get(member.name);
+                        const isBotBusy = Boolean(pendingAction);
+                        const botError = botErrorByName.get(member.name);
+                        const pendingMetered = pendingMeteredModel.get(member.name);
+                        const maxTokens = member.budget.maxTokens;
+                        const ratio =
+                          maxTokens > 0
+                            ? Math.min(100, Math.round((member.tokensUsed / maxTokens) * 100))
+                            : 0;
+                        const meterClass =
+                          ratio >= 95
+                            ? "meter danger"
+                            : ratio >= 75
+                              ? "meter warn"
+                              : "meter";
+                        const resolvedModel =
+                          pendingMetered ?? member.model ?? policy.defaultModel;
 
-                      return (
-                        <article
-                          key={member.name}
-                          className={`bot-card ${roleColorClass(member.roleId)}`}
-                          data-testid={`bot-card-${member.name}`}
-                        >
-                          <div className="bot-card-top">
-                            <div className="bot-identity">
-                              <span className="bot-name">@{member.name}</span>
-                              <span className="bot-role-title">
-                                {member.roleTitle}
-                              </span>
-                            </div>
-                            <div className="bot-stamps">
-                              {member.paused ? (
-                                <span className="stamp stamp-amber">PAUSED</span>
-                              ) : (
-                                <span className="stamp">ACTIVE</span>
-                              )}
-                              {member.fallbackActive && (
-                                <span className="stamp stamp-amber">
-                                  FALLBACK LOCAL
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="bot-provenance">
-                            <span
-                              className={
-                                member.roleSource === "anvil.state"
-                                  ? "provenance-badge"
-                                  : "chip"
-                              }
-                            >
-                              {member.roleSource}
-                            </span>
-                            <span className="chip">{member.workspaceMode}</span>
-                          </div>
-
-                          {member.worktreePath && (
-                            <div className="bot-worktree">
-                              wt: {member.worktreePath}
-                            </div>
-                          )}
-
-                          <div className="bot-budget">
-                            <div className="bot-budget-row">
-                              <span>Tokens</span>
-                              <span
-                                className="bot-budget-strong"
-                                data-testid={`bot-tokens-${member.name}`}
-                              >
-                                {formatTokens(member.tokensUsed)} /{" "}
-                                {maxTokens > 0
-                                  ? formatTokens(maxTokens)
-                                  : "policy"}
-                              </span>
-                            </div>
-                            <div
-                              className={meterClass}
-                              role="progressbar"
-                              aria-label={`Token budget for @${member.name}`}
-                              aria-valuenow={member.tokensUsed}
-                              aria-valuemin={0}
-                              aria-valuemax={maxTokens || 1}
-                            >
-                              <span style={{ width: `${ratio}%` }} />
-                            </div>
-                            <div className="bot-budget-row">
-                              <span>On limit: {member.budget.onLimit}</span>
-                              <span>{ratio}%</span>
-                            </div>
-                          </div>
-
-                          <div className="bot-model-row">
-                            <label
-                              className="label"
-                              htmlFor={`bot-model-${member.name}`}
-                            >
-                              Model
-                            </label>
-                            <select
-                              id={`bot-model-${member.name}`}
-                              className="input input-sm"
-                              aria-label={`Model for @${member.name}`}
-                              value={resolvedModel}
-                              disabled={isBotBusy}
-                              onChange={(e) =>
-                                handleModelSelection(member, e.target.value)
-                              }
-                            >
-                              {modelOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                  {policy.requireOptInForMetered &&
-                                  isMeteredModel(opt, policy, member)
-                                    ? " (metered)"
-                                    : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          {pendingMetered && (
-                            <div
-                              className="bot-metered-confirm"
-                              role="alert"
-                              data-testid={`metered-warning-${member.name}`}
-                            >
-                              <span>
-                                <strong>Metered provider warning:</strong>{" "}
-                                <code>{pendingMetered}</code> requires explicit
-                                metered opt-in under workspace policy.
-                              </span>
-                              <div className="bot-metered-actions">
-                                <button
-                                  type="button"
-                                  className="btn btn-primary btn-sm"
-                                  disabled={isBotBusy}
-                                  onClick={() =>
-                                    handleConfirmMeteredModel(member)
-                                  }
-                                >
-                                  Confirm metered switch
+                        return (
+                          <article
+                            key={member.name}
+                            className={`bot-card ${roleColorClass(member.roleId)}`}
+                            data-testid={`bot-card-${member.name}`}
+                          >
+                            {editable && <button type="button" className="btn btn-sm btn-icon agent-settings"
+                              title="Agent settings" disabled={isBotBusy}
+                              aria-label={`Agent settings for @${member.name}`}
+                              onClick={(e) => openBudgetModal(member, e.currentTarget)}>
+                              <Icon name="gear" />
+                            </button>}
+                            <details>
+                              <summary className="bot-card-top" aria-label={"Details for @"+member.name}>
+                                <button type="button" className="agent-link bot-identity" aria-label={"View profile of @"+member.name}
+                                  onClick={event=>{event.preventDefault();setProfileName(member.name)}}>
+                                  <Avatar name={member.name} role={member.roleId} />
+                                  <span className="bot-identity">
+                                  <strong className="bot-name">@{member.name}</strong>
+                                  <span className="bot-role-title">
+                                    {member.roleTitle}{member.paused ? " · Paused" : ""}{member.fallbackActive ? " · Local fallback" : ""}
+                                  </span>
+                                  </span>
                                 </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  disabled={isBotBusy}
-                                  onClick={() =>
-                                    setPendingMeteredModel((prev) => {
-                                      if (!prev.has(member.name)) return prev;
-                                      const next = new Map(prev);
-                                      next.delete(member.name);
-                                      return next;
-                                    })
-                                  }
-                                >
-                                  Cancel
-                                </button>
+                                <Icon name="down" />
+                              </summary>
+                              <div className="bot-details">
+                                <div className="bot-provenance">
+                                  <span
+                                    className={
+                                      member.roleSource === "anvil.state"
+                                        ? "provenance-badge"
+                                        : "chip"
+                                    }
+                                  >
+                                    {member.roleSource}
+                                  </span>
+                                  <span className="chip">{member.workspaceMode}</span>
+                                </div>
+
+                                {member.worktreePath && (
+                                  <div className="bot-worktree" title={member.worktreePath}>
+                                    Worktree · {member.worktreePath}
+                                  </div>
+                                )}
+
+                                <div className="bot-budget">
+                                  <div className="bot-budget-row">
+                                    <span>Tokens</span>
+                                    <span
+                                      className="bot-budget-strong"
+                                      data-testid={`bot-tokens-${member.name}`}
+                                    >
+                                      {formatTokens(member.tokensUsed)} /{" "}
+                                      {maxTokens > 0
+                                        ? formatTokens(maxTokens)
+                                        : "policy"}
+                                    </span>
+                                  </div>
+                                  <div
+                                    className={meterClass}
+                                    role="progressbar"
+                                    aria-label={`Token budget for @${member.name}`}
+                                    aria-valuenow={member.tokensUsed}
+                                    aria-valuemin={0}
+                                    aria-valuemax={maxTokens || 1}
+                                  >
+                                    <span style={{ width: `${ratio}%` }} />
+                                  </div>
+                                  <div className="bot-budget-row">
+                                    <span>On limit: {member.budget.onLimit}</span>
+                                    <span>{ratio}%</span>
+                                  </div>
+                                </div>
+
+                                <div className="bot-model-row">
+                                  <label
+                                    className="label"
+                                    htmlFor={`bot-model-${member.name}`}
+                                  >
+                                    Model
+                                  </label>
+                                  <select
+                                    id={`bot-model-${member.name}`}
+                                    className="input input-sm"
+                                    aria-label={`Model for @${member.name}`}
+                                    value={resolvedModel}
+                                    disabled={!editable || isBotBusy}
+                                    onChange={(e) =>
+                                      handleModelSelection(member, e.target.value)
+                                    }
+                                  >
+                                    {modelOptions.map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        {opt}
+                                        {policy.requireOptInForMetered &&
+                                        isMeteredModel(opt, policy, member)
+                                          ? " (metered)"
+                                          : ""}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                {pendingMetered && (
+                                  <div
+                                    className="bot-metered-confirm"
+                                    role="alert"
+                                    data-testid={`metered-warning-${member.name}`}
+                                  >
+                                    <span>
+                                      <strong>Metered provider warning:</strong>{" "}
+                                      <code>{pendingMetered}</code> requires explicit
+                                      metered opt-in under workspace policy.
+                                    </span>
+                                    <div className="bot-metered-actions">
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        disabled={isBotBusy}
+                                        onClick={() =>
+                                          handleConfirmMeteredModel(member)
+                                        }
+                                      >
+                                        Confirm metered switch
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        disabled={isBotBusy}
+                                        onClick={() =>
+                                          setPendingMeteredModel((prev) => {
+                                            if (!prev.has(member.name)) return prev;
+                                            const next = new Map(prev);
+                                            next.delete(member.name);
+                                            return next;
+                                          })
+                                        }
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {botError && (
+                                  <div className="inline-alert error" role="alert">
+                                    {botError}
+                                  </div>
+                                )}
+
+                                <div className="bot-actions">
+                                  <button type="button" className="btn btn-sm" disabled={submittingPost}
+                                    aria-label={`Mention @${member.name}`} onClick={() => addressAgent(member.name)}>
+                                    @ Mention
+                                  </button>
+                                  {editable && <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-icon"
+                                      disabled={isBotBusy || (!agentChat && !member.conversation)}
+                                      aria-label={`Open transcript for @${member.name}`}
+                                      title={
+                                        agentChat ? "Open agent history" : member.conversation
+                                          ? `Open transcript ${member.conversation}`
+                                          : "Transcript unavailable until bot starts"
+                                      }
+                                      onClick={() => handleOpenTranscript(member)}
+                                    >
+                                      <Icon name="transcript" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-icon"
+                                      disabled={isBotBusy}
+                                      aria-busy={
+                                        pendingAction === "pause" ||
+                                        pendingAction === "resume"
+                                      }
+                                      title={member.paused ? "Resume" : "Pause"}
+                                      aria-label={
+                                        member.paused
+                                          ? `Resume @${member.name}`
+                                          : `Pause @${member.name}`
+                                      }
+                                      onClick={() => handleTogglePause(member)}
+                                    >
+                                      <Icon name={member.paused ? "play" : "pause"} />
+                                    </button>
+                                    {(!agentChat || member.roleId !== "coordinator") && <button
+                                      type="button"
+                                      className="btn btn-sm btn-icon btn-danger-outline"
+                                      title="Archive"
+                                      disabled={isBotBusy}
+                                      aria-busy={pendingAction === "archive"}
+                                      aria-label={`Archive @${member.name}`}
+                                      onClick={(e) => {
+                                        archiveTriggerRef.current = e.currentTarget;
+                                        setArchiveTarget(member);
+                                      }}
+                                    >
+                                      <Icon name="archive" />
+                                    </button>}
+                                  </>}
+                                </div>
                               </div>
-                            </div>
-                          )}
-
-                          {botError && (
-                            <div className="inline-alert error" role="alert">
-                              {botError}
-                            </div>
-                          )}
-
-                          <div className="bot-actions">
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={isBotBusy || !member.conversation}
-                              aria-label={`Open transcript for @${member.name}`}
-                              title={
-                                member.conversation
-                                  ? `Open transcript ${member.conversation}`
-                                  : "Transcript unavailable until bot starts"
-                              }
-                              onClick={() => handleOpenTranscript(member)}
-                            >
-                              Open transcript
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={isBotBusy}
-                              aria-busy={
-                                pendingAction === "pause" ||
-                                pendingAction === "resume"
-                              }
-                              aria-label={
-                                member.paused
-                                  ? `Resume @${member.name}`
-                                  : `Pause @${member.name}`
-                              }
-                              onClick={() => handleTogglePause(member)}
-                            >
-                              {pendingAction === "pause"
-                                ? "Pausing…"
-                                : pendingAction === "resume"
-                                  ? "Resuming…"
-                                  : member.paused
-                                    ? "Resume"
-                                    : "Pause"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={isBotBusy}
-                              aria-label={`Edit budget for @${member.name}`}
-                              onClick={(e) =>
-                                openBudgetModal(member, e.currentTarget)
-                              }
-                            >
-                              Edit budget
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger-outline"
-                              disabled={isBotBusy}
-                              aria-busy={pendingAction === "archive"}
-                              aria-label={`Archive @${member.name}`}
-                              onClick={(e) => {
-                                archiveTriggerRef.current = e.currentTarget;
-                                setArchiveTarget(member);
-                              }}
-                            >
-                              {pendingAction === "archive"
-                                ? "Archiving…"
-                                : "Archive"}
-                            </button>
-                          </div>
-                        </article>
-                      );
-                    })}
+                            </details>
+                          </article>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
+                ))}
+                {activeMembers.length === 0 && <p className="muted" data-testid="roster-empty">No agents in this channel.</p>}
 
                 {/* Collapsible Archived Agents Disclosure */}
-                <div
+                {archivedMembers.length > 0 && <div
                   className="archived-disclosure"
                   data-testid="archived-agents-section"
                 >
@@ -3328,12 +3698,7 @@ export function SwarmBoard({
 
                   {archivedOpen && (
                     <div id="archived-agents-list" className="archived-body">
-                      {archivedMembers.length === 0 ? (
-                        <p className="muted" data-testid="archived-empty">
-                          No archived agents in this swarm.
-                        </p>
-                      ) : (
-                        archivedMembers.map((member) => {
+                      {archivedMembers.map((member) => {
                           const pendingAction = pendingByBot.get(member.name);
                           const isBotBusy = Boolean(pendingAction);
                           return (
@@ -3344,11 +3709,10 @@ export function SwarmBoard({
                             >
                               <div className="bot-card-top">
                                 <div className="bot-identity">
-                                  <span className="bot-name">
-                                    @{member.name}
-                                  </span>
+                                  <button type="button" className="agent-link" aria-label={"View profile of @"+member.name}
+                                    onClick={()=>setProfileName(member.name)}><strong className="bot-name">{agentLabel(member)}</strong></button>
                                   <span className="bot-role-title">
-                                    {member.roleTitle}
+                                    {agentLabel(member).startsWith("@") ? member.roleTitle : "Dynamic · @"+member.name}
                                   </span>
                                 </div>
                                 <span className="stamp stamp-muted">
@@ -3359,7 +3723,7 @@ export function SwarmBoard({
                                 <span>Tokens used</span>
                                 <span>{formatTokens(member.tokensUsed)}</span>
                               </div>
-                              <div className="bot-actions">
+                              {canManage(member) && <div className="bot-actions">
                                 <button
                                   type="button"
                                   className="btn btn-sm"
@@ -3372,19 +3736,25 @@ export function SwarmBoard({
                                     ? "Restoring…"
                                     : "Restore"}
                                 </button>
-                              </div>
+                              </div>}
                             </article>
                           );
-                        })
-                      )}
+                        })}
                     </div>
                   )}
-                </div>
+                </div>}
               </>
             )}
           </div>
         </section>
       </div>
+
+      <dialog className="dialog dialog-md" aria-label="Agent profile" ref={profileDialog} onClose={()=>setProfileName("")}>
+        {viewedMember && selectedSwarmId && <AgentProfile key={selectedSwarmId+":"+viewedMember.name}
+          member={viewedMember} owner={ownerOf(viewedMember)} channel={selectedSwarmId} posts={posts}
+          api={hasProjects?apiClient:undefined} close={()=>setProfileName("")}
+          mention={()=>{setProfileName("");addressAgent(viewedMember.name)}}/>}
+      </dialog>
 
       {/* Confirm Archive <dialog> */}
       <dialog
@@ -3467,7 +3837,7 @@ export function SwarmBoard({
             onSubmit={(e) => void handleBudgetSubmit(e)}
           >
             <div className="dialog-head">
-              <h2 id={budgetTitleId}>Edit budget for @{budgetTarget.name}</h2>
+              <h2 id={budgetTitleId}>Agent settings for @{budgetTarget.name}</h2>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -3498,6 +3868,17 @@ export function SwarmBoard({
                 tokens.
               </p>
 
+              {agentChat && (
+                <label className="label">Local model · changes immediately
+                  <select className="input" disabled={pendingByBot.has(budgetTarget.name)}
+                    value={memberRoleMap.get(budgetTarget.name)?.model ?? policy.defaultModel}
+                    onChange={(e) => handleModelSelection(memberRoleMap.get(budgetTarget.name) ?? budgetTarget, e.target.value)}>
+                    {modelOptions.map((model) => <option key={model}>{model}</option>)}
+                  </select>
+                  {botErrorByName.get(budgetTarget.name) && <span role="alert">{botErrorByName.get(budgetTarget.name)}</span>}
+                </label>
+              )}
+              <AgentLimits enabled={agentChat} budget={budgetTarget.budget} />
               <div className="form-grid-2">
                 <div>
                   <label className="label" htmlFor="budget-max-tokens">
@@ -3508,7 +3889,7 @@ export function SwarmBoard({
                     className="input tabular"
                     type="number"
                     min={0}
-                    step={10000}
+                    step={1}
                     value={budgetMaxTokens}
                     onChange={(e) => setBudgetMaxTokens(e.target.value)}
                     required
@@ -3542,7 +3923,7 @@ export function SwarmBoard({
                   onChange={(e) => setBudgetForceResume(e.target.checked)}
                 />
                 <span>
-                  Force resume bot immediately after updating budget
+                  Resume agent after saving
                 </span>
               </label>
             </div>
@@ -3562,11 +3943,55 @@ export function SwarmBoard({
                 disabled={budgetSubmitting}
                 aria-busy={budgetSubmitting}
               >
-                {budgetSubmitting ? "Saving…" : "Save budget"}
+                {budgetSubmitting ? "Saving…" : "Save settings"}
               </button>
             </div>
           </form>
         )}
+      </dialog>
+
+      <dialog className="dialog dialog-sm" ref={inviteDialog} aria-label="Invite to channel">
+        <form className="dialog-shell" onSubmit={event=>{
+          event.preventDefault();
+          if(!canInvite || !selectedSwarmId || inviting)return;
+          const form=event.currentTarget;
+          const values=new FormData(form);
+          void updateInvite(baseApiClient.createInvite({channel_id:selectedSwarmId,recipient:String(values.get("recipient")).trim(),ttl_seconds:Number(values.get("duration"))}));
+          form.reset();
+        }}>
+          <div className="dialog-head"><h2>Invite to #{selectedSwarmId}</h2></div>
+          <div className="dialog-body project-form">
+            <label>Registered username<input className="input" name="recipient" required maxLength={64} placeholder="bob" /></label>
+            <label>Access duration<select name="duration" className="input" defaultValue="86400"><option value="3600">One hour</option><option value="86400">One day</option><option value="604800">One week</option></select></label>
+            <p className="hint">Includes chat history, files, projects and bringing agents. Existing bench access stays unchanged.</p>
+            {outgoing.map(inv=><div key={inv.invite_id} className="channel-file"><span>@{inv.recipient} · until {new Date(inv.expires_at).toLocaleString()}</span>
+              <button type="button" className="btn btn-sm" disabled={inviting} onClick={()=>void updateInvite(baseApiClient.revokeInvite(inv.invite_id))}>Revoke</button></div>)}
+            {inviteError && <p role="alert">{inviteError}</p>}
+          </div>
+          <div className="dialog-foot">
+            <button type="button" className="btn" onClick={()=>syncDialogOpen(inviteDialog.current, false)}>Close</button>
+            <button className="btn btn-primary" disabled={inviting||!canInvite}>Grant channel access</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog className="dialog dialog-sm" ref={channelDialog} aria-label="New channel"
+        onClose={() => { setParentDirectory(undefined); setChannelError(""); channelDialog.current?.querySelector("form")?.reset(); }}>
+        <form className="dialog-shell" onSubmit={createChannel}>
+          <div className="dialog-head"><h2>New channel</h2></div>
+          <div className="dialog-body">
+            {channelError && <p role="alert">{channelError}</p>}
+            <label>Channel name<input className="input" required name="channel" maxLength={64}
+              pattern="[a-z0-9][a-z0-9_\-]*" placeholder="design" /></label>
+            <label>Project goal<input className="input" name="goal" maxLength={512} /></label>
+            {channelProjects && <DirectoryPicker api={apiClient} value={parentDirectory}
+              onSelect={setParentDirectory} disabled={creatingChannel} />}
+          </div>
+          <div className="dialog-foot">
+            <button className="btn" type="button" disabled={creatingChannel} onClick={() => syncDialogOpen(channelDialog.current, false)}>Cancel</button>
+            <button className="btn btn-primary" disabled={creatingChannel}>Create channel</button>
+          </div>
+        </form>
       </dialog>
 
       {/* + Hire Role <dialog> */}
@@ -3589,7 +4014,7 @@ export function SwarmBoard({
         {hireOpen && (
           <form className="dialog-shell" onSubmit={(e) => void handleHireSubmit(e)}>
             <div className="dialog-head">
-              <h2 id={hireTitleId}>Hire persistent bot role</h2>
+              <h2 id={hireTitleId}>Add an agent</h2>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -3608,10 +4033,31 @@ export function SwarmBoard({
                 </div>
               )}
 
+              {profiles.length > 0 && <label className="label">From my bench
+                <select className="input" value={profileIndex} onChange={(event) => {
+                  const index = event.target.value;
+                  const source = index === "" ? undefined : profiles[Number(index)].member;
+                  setProfileIndex(index);
+                  setHireName(source?.name ?? "");
+                  setHireRoleId(source?.roleId ?? "implementer");
+                  setSpecialty(source?.roleId === "specialist" ? source.roleTitle : "");
+                  setHireWorkspaceMode(source?.workspaceMode ?? "branch");
+                  setHireModel(source?.model ?? policy.defaultModel);
+                  setHireMaxTokens(String(source?.budget.maxTokens ?? policy.defaultMaxTokens ?? 200000));
+                  setHireOnLimit(source?.budget.onLimit ?? policy.defaultOnLimit);
+                  setHireError(null);
+                }}>
+                  <option value="">New agent</option>
+                  {profiles.map(({ channel, member }, index) => <option key={index} value={index}>
+                    @{member.name} · {member.roleTitle} · #{channel}
+                  </option>)}
+                </select>
+                {profile && <span className="hint">Copies settings only. Runs here with this channel’s history.</span>}
+              </label>}
               <div className="form-grid-2">
                 <div>
                   <label className="label" htmlFor="hire-bot-name">
-                    Bot handle
+                    Agent handle
                   </label>
                   <input
                     id="hire-bot-name"
@@ -3646,7 +4092,7 @@ export function SwarmBoard({
                       }
                     }}
                   >
-                    {DEFAULT_ROLES.map((r) => (
+                    {DEFAULT_ROLES.filter((r) => r.roleId !== "specialist" || agentChat).map((r) => (
                       <option key={r.roleId} value={r.roleId}>
                         {r.label}
                       </option>
@@ -3655,6 +4101,10 @@ export function SwarmBoard({
                 </div>
               </div>
 
+              {hireRoleId === "specialist" && <label className="label">Specialty
+                <input className="input" required maxLength={80} placeholder="3D animation" value={specialty}
+                  onChange={(event) => setSpecialty(event.target.value)} />
+              </label>}
               <div className="form-grid-2">
                 <div>
                   <label className="label" htmlFor="hire-workspace-mode">
@@ -3687,6 +4137,7 @@ export function SwarmBoard({
                       setHireMeteredOptIn(false);
                     }}
                   >
+                    {!modelOptions.includes(hireModel) && <option disabled value={hireModel}>Choose a local model</option>}
                     {modelOptions.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
@@ -3700,6 +4151,7 @@ export function SwarmBoard({
                 </div>
               </div>
 
+              <AgentLimits key={profileIndex} enabled={agentChat} budget={profile?.budget} />
               <div className="form-grid-2">
                 <div>
                   <label className="label" htmlFor="hire-max-tokens">
@@ -3710,12 +4162,12 @@ export function SwarmBoard({
                     className="input tabular"
                     type="number"
                     min={0}
-                    step={10000}
+                    step={1}
                     value={hireMaxTokens}
                     onChange={(e) => setHireMaxTokens(e.target.value)}
                     required
                   />
-                  <span className="hint">Default: 200,000 tokens</span>
+
                 </div>
 
                 <div>
@@ -3770,7 +4222,7 @@ export function SwarmBoard({
                 disabled={hireSubmitting}
                 aria-busy={hireSubmitting}
               >
-                {hireSubmitting ? "Hiring…" : "Hire bot"}
+                {hireSubmitting ? "Hiring…" : "Add agent"}
               </button>
             </div>
           </form>

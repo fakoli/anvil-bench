@@ -1229,7 +1229,7 @@ describe("ActiveBench dynamic adapter name and origin-pinned postMessage bridge"
 
     render(<ActiveBench context={makeContext({ bench: partialBench })} />);
     expect(screen.getByTitle("Hermes Runtime runtime viewport")).toBeTruthy();
-    expect(screen.getByTestId("tb-linked-prd").textContent).toContain("None");
+    expect(screen.getByTestId("tb-linked-prd").textContent).toContain("No PRD");
   });
 
   it("silently drops foreign origins and mismatched source, and syncs anvil:theme with exact targetOrigin", () => {

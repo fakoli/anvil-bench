@@ -401,3 +401,13 @@
     margin-right: 6px;
   }
 }
+
+@media (min-width: 1180px) {
+  .benches-workspace .ws-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .benches-workspace .ws-body > * { grid-column: 1 / -1; }
+  .benches-workspace .ws-body > [aria-labelledby="benches-owned-heading"],
+  .benches-workspace .ws-body > [aria-labelledby="benches-invited-heading"] { grid-column: auto; }
+  .invited-benches-grid { grid-template-columns: minmax(0, 1fr); }
+  .bench-card { flex: 1; }
+  .bench-card-actions { margin-top: auto; }
+}

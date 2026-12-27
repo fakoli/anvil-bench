@@ -81,6 +81,8 @@ type AdminSocketConfig struct {
 
 // AdminRequest is one bounded NDJSON RPC command sent over admin.sock.
 type AdminRequest struct {
+	InviteDigest           string         `json:"invite_digest,omitempty"`
+	ChannelID              string         `json:"channel_id,omitempty"`
 	Action                 string         `json:"action"`
 	Actor                  string         `json:"actor,omitempty"`
 	PrincipalID            string         `json:"principal_id,omitempty"`
@@ -155,6 +157,11 @@ type AdminBenchRecord struct {
 // AdminInviteRecord describes a single-origin invite link record.
 // JoinPath contains the raw invite token ONLY in the creation response.
 type AdminInviteRecord struct {
+	ChannelID     string `json:"channel_id,omitempty"`
+	Recipient     string `json:"recipient,omitempty"`
+	OwnerUsername string `json:"owner_username,omitempty"`
+	Outgoing      bool   `json:"outgoing,omitempty"`
+
 	InviteID  string     `json:"invite_id"`
 	SandboxID string     `json:"sandbox_id"`
 	JoinPath  string     `json:"join_path,omitempty"`
@@ -225,33 +232,35 @@ type AdminBackupRecord struct {
 
 // AdminResponse is the structured NDJSON reply returned over admin.sock.
 type AdminResponse struct {
-	OK           bool                     `json:"ok"`
-	Action       string                   `json:"action,omitempty"`
-	Error        string                   `json:"error,omitempty"`
-	Message      string                   `json:"message,omitempty"`
-	Status       *AdminStatusData         `json:"status,omitempty"`
-	Bench        *AdminBenchRecord        `json:"bench,omitempty"`
-	Benches      []AdminBenchRecord       `json:"benches,omitempty"`
-	Ensure       *EnsureOutcome           `json:"ensure,omitempty"`
-	Provision    *proxy.ProvisionResponse `json:"provision,omitempty"`
-	Invite       *AdminInviteRecord       `json:"invite,omitempty"`
-	Invites      []AdminInviteRecord      `json:"invites,omitempty"`
-	User         *AdminUserRecord         `json:"user,omitempty"`
-	Users        []AdminUserRecord        `json:"users,omitempty"`
-	Approval     *AdminApprovalRecord     `json:"approval,omitempty"`
-	Approvals    []AdminApprovalRecord    `json:"approvals,omitempty"`
-	RouterKey    *AdminRouterKeyRecord    `json:"router_key,omitempty"`
-	PlaintextKey string                   `json:"plaintext_key,omitempty"`
-	RouterKeys   []AdminRouterKeyRecord   `json:"router_keys,omitempty"`
-	MemoryDraft  *AdminMemoryDraftRecord  `json:"memory_draft,omitempty"`
-	Backup       *AdminBackupRecord       `json:"backup,omitempty"`
-	Backups      []AdminBackupRecord      `json:"backups,omitempty"`
-	Progress     *ProgressEvent           `json:"progress,omitempty"`
-	Events       []ProgressEvent          `json:"events,omitempty"`
-	Revoked      *bool                    `json:"revoked,omitempty"`
-	RevokeReason string                   `json:"revoke_reason,omitempty"`
-	Upgrade      *UpgradeReport           `json:"upgrade,omitempty"`
-	AuditSeq     *int64                   `json:"audit_seq,omitempty"`
+	ChannelInvites      []AdminInviteRecord      `json:"channel_invites,omitempty"`
+	ChannelParticipants []string                 `json:"channel_participants,omitempty"`
+	OK                  bool                     `json:"ok"`
+	Action              string                   `json:"action,omitempty"`
+	Error               string                   `json:"error,omitempty"`
+	Message             string                   `json:"message,omitempty"`
+	Status              *AdminStatusData         `json:"status,omitempty"`
+	Bench               *AdminBenchRecord        `json:"bench,omitempty"`
+	Benches             []AdminBenchRecord       `json:"benches,omitempty"`
+	Ensure              *EnsureOutcome           `json:"ensure,omitempty"`
+	Provision           *proxy.ProvisionResponse `json:"provision,omitempty"`
+	Invite              *AdminInviteRecord       `json:"invite,omitempty"`
+	Invites             []AdminInviteRecord      `json:"invites,omitempty"`
+	User                *AdminUserRecord         `json:"user,omitempty"`
+	Users               []AdminUserRecord        `json:"users,omitempty"`
+	Approval            *AdminApprovalRecord     `json:"approval,omitempty"`
+	Approvals           []AdminApprovalRecord    `json:"approvals,omitempty"`
+	RouterKey           *AdminRouterKeyRecord    `json:"router_key,omitempty"`
+	PlaintextKey        string                   `json:"plaintext_key,omitempty"`
+	RouterKeys          []AdminRouterKeyRecord   `json:"router_keys,omitempty"`
+	MemoryDraft         *AdminMemoryDraftRecord  `json:"memory_draft,omitempty"`
+	Backup              *AdminBackupRecord       `json:"backup,omitempty"`
+	Backups             []AdminBackupRecord      `json:"backups,omitempty"`
+	Progress            *ProgressEvent           `json:"progress,omitempty"`
+	Events              []ProgressEvent          `json:"events,omitempty"`
+	Revoked             *bool                    `json:"revoked,omitempty"`
+	RevokeReason        string                   `json:"revoke_reason,omitempty"`
+	Upgrade             *UpgradeReport           `json:"upgrade,omitempty"`
+	AuditSeq            *int64                   `json:"audit_seq,omitempty"`
 }
 
 // AdminSocketServer serves bounded scoped NDJSON RPC over /run/anvil-bench/api-bridge/admin.sock.
@@ -729,6 +738,8 @@ func (s *AdminSocketServer) dispatch(ctx context.Context, req AdminRequest) Admi
 		return s.handleGetBench(ctx, req)
 	case "get_progress":
 		return s.handleGetProgress(req)
+	case "join_bench":
+		return s.joinBench(ctx, req)
 	case "create_invite":
 		return s.handleCreateInvite(ctx, req)
 	case "list_invites":
@@ -907,7 +918,11 @@ func (s *AdminSocketServer) handleListBenches(ctx context.Context, req AdminRequ
 		}
 		out = append(out, rec)
 	}
-	return AdminResponse{OK: true, Action: "list_benches", Benches: out}
+	grants, err := s.channelInvites(ctx, req.PrincipalID)
+	if err != nil {
+		return AdminResponse{Action: req.Action, Error: "internal_error"}
+	}
+	return AdminResponse{OK: true, Action: "list_benches", Benches: out, ChannelInvites: grants}
 }
 
 func (s *AdminSocketServer) handleGetBench(ctx context.Context, req AdminRequest) AdminResponse {
@@ -933,7 +948,26 @@ func (s *AdminSocketServer) handleGetBench(ctx context.Context, req AdminRequest
 	if err != nil {
 		return mapProvisionerError("get_bench", err)
 	}
-	return AdminResponse{OK: true, Action: "get_bench", Bench: &rec}
+	resp := AdminResponse{OK: true, Action: "get_bench", Bench: &rec}
+	if req.ChannelID != "" && rec.Track != TrackOperator {
+		resp.ChannelParticipants, err = s.channelParticipants(ctx, rec.SandboxID, req.ChannelID)
+		if err != nil {
+			return AdminResponse{Action: req.Action, Error: "internal_error"}
+		}
+	}
+	if req.ChannelID != "" && req.Actor != "" && req.Actor != rec.OwnerPrincipal && rec.Track != TrackOperator {
+		grants, err := s.channelInvites(ctx, req.Actor)
+		if err != nil {
+			return AdminResponse{Action: req.Action, Error: "internal_error"}
+		}
+		for _, grant := range grants {
+			if !grant.Outgoing && grant.SandboxID == rec.SandboxID && grant.ChannelID == req.ChannelID {
+				resp.ChannelInvites = []AdminInviteRecord{grant}
+				break
+			}
+		}
+	}
+	return resp
 }
 
 func (s *AdminSocketServer) handleGetProgress(req AdminRequest) AdminResponse {
@@ -983,6 +1017,9 @@ func (s *AdminSocketServer) handleCreateInvite(ctx context.Context, req AdminReq
 	}
 	if ttl < 60 || ttl > maxInviteTTLSeconds {
 		return AdminResponse{OK: false, Action: "create_invite", Error: "invalid_request", Message: fmt.Sprintf("ttl_seconds must be between 60 and %d", maxInviteTTLSeconds)}
+	}
+	if req.ChannelID != "" || req.Username != "" {
+		return s.inviteChannel(ctx, req, ttl)
 	}
 	maxUses := req.MaxUses
 	if maxUses <= 0 {
@@ -1047,6 +1084,9 @@ func (s *AdminSocketServer) handleListInvites(ctx context.Context, req AdminRequ
 func (s *AdminSocketServer) handleRevokeInvite(ctx context.Context, req AdminRequest) AdminResponse {
 	if req.InviteID == "" || len(req.InviteID) > 128 {
 		return AdminResponse{OK: false, Action: "revoke_invite", Error: "invalid_request", Message: "valid invite_id is required"}
+	}
+	if strings.HasPrefix(req.InviteID, "channel-") {
+		return s.revokeChannelInvite(ctx, req)
 	}
 	var sandboxID, ownerPrincipal string
 	err := s.provisioner.cfg.Store.DB().QueryRowContext(ctx, `
@@ -2706,4 +2746,42 @@ func (c *UnixAdminClient) SubscribeEvents(ctx context.Context, principalID, last
 		}
 	}()
 	return out, nil
+}
+
+// Consume a use and add the collaborator in the same transaction. A rejected
+// grant, duplicate membership or competing redemption cannot spend a use.
+func (s *AdminSocketServer) joinBench(ctx context.Context, req AdminRequest) AdminResponse {
+	deny := AdminResponse{Action: "join_bench", Error: "forbidden", Message: "Invitation unavailable"}
+	fail := AdminResponse{Action: "join_bench", Error: "internal_error", Message: "Could not join bench"}
+	if !db.IsValidPrincipalID(req.Actor) || !db.IsValidSandboxID(req.SandboxID) || len(req.InviteDigest) != 64 {
+		return deny
+	}
+	tx, err := s.provisioner.cfg.Store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fail
+	}
+	defer tx.Rollback()
+	now := s.provisioner.now().UTC().Format(canonicalSQLiteTimeFmt)
+	var inviteID string
+	err = tx.QueryRowContext(ctx, `UPDATE invites SET uses=uses+1 WHERE sandbox_id=? AND token_sha256=?
+ AND revoked_at IS NULL AND uses<max_uses AND expires_at>?
+ AND EXISTS (SELECT 1 FROM benches b WHERE b.sandbox_id=invites.sandbox_id AND b.track=? AND b.phase=? AND b.owner_principal<>?)
+ AND EXISTS (SELECT 1 FROM principals WHERE principal_id=? AND disabled=0)
+ AND NOT EXISTS (SELECT 1 FROM bench_collaborators c WHERE c.sandbox_id=invites.sandbox_id AND c.principal_id=?)
+ RETURNING invite_id`, req.SandboxID, req.InviteDigest, now, TrackGuest, PhaseRunning, req.Actor, req.Actor, req.Actor).Scan(&inviteID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return deny
+	}
+	if err != nil {
+		return fail
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO bench_collaborators(sandbox_id,principal_id,role,redeemed_at) VALUES(?,?,'collaborator',?)`, req.SandboxID, req.Actor, now)
+	if err != nil || tx.Commit() != nil {
+		return fail
+	}
+	if err := s.syncRouteCollaborators(ctx, req.SandboxID); err != nil {
+		return fail
+	}
+	s.provisioner.recordAudit(ctx, req.Actor, "invite.redeem", req.SandboxID, "ok", map[string]any{"invite_id": inviteID})
+	return AdminResponse{Action: "join_bench", OK: true}
 }

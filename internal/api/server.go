@@ -185,6 +185,11 @@ type BenchSummary struct {
 
 // InviteRecord describes an active single-origin invite link.
 type InviteRecord struct {
+	ChannelID     string `json:"channel_id,omitempty"`
+	Recipient     string `json:"recipient,omitempty"`
+	OwnerUsername string `json:"owner_username,omitempty"`
+	Outgoing      bool   `json:"outgoing,omitempty"`
+
 	InviteID  string    `json:"invite_id"`
 	SandboxID string    `json:"sandbox_id"`
 	JoinPath  string    `json:"join_path"`
@@ -197,14 +202,18 @@ type InviteRecord struct {
 
 // BenchesResponse is returned by GET /api/v1/me/benches.
 type BenchesResponse struct {
-	ActiveSandboxID string         `json:"active_sandbox_id,omitempty"`
-	Owned           []BenchSummary `json:"owned"`
-	Invited         []BenchSummary `json:"invited"`
-	Invites         []InviteRecord `json:"invites"`
+	Collaborators   map[string]string `json:"collaborators,omitempty"`
+	ChannelInvites  []InviteRecord    `json:"channel_invites,omitempty"`
+	ActiveSandboxID string            `json:"active_sandbox_id,omitempty"`
+	Owned           []BenchSummary    `json:"owned"`
+	Invited         []BenchSummary    `json:"invited"`
+	Invites         []InviteRecord    `json:"invites"`
 }
 
 // CreateInviteRequest is accepted by POST /api/v1/me/invites.
 type CreateInviteRequest struct {
+	ChannelID  string `json:"channel_id,omitempty"`
+	Recipient  string `json:"recipient,omitempty"`
 	Label      string `json:"label,omitempty"`
 	TTLSeconds int    `json:"ttl_seconds,omitempty"`
 	MaxUses    int    `json:"max_uses,omitempty"`
@@ -212,12 +221,12 @@ type CreateInviteRequest struct {
 
 // RouterKeySummary exposes non-secret metadata for a user's scoped router API key.
 type RouterKeySummary struct {
-	KeyID          string    `json:"key_id"`
-	Label          string    `json:"label"`
-	AllowedModels  []string  `json:"allowed_models"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	KeyID         string     `json:"key_id"`
+	Label         string     `json:"label"`
+	AllowedModels []string   `json:"allowed_models"`
+	Status        string     `json:"status"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
 }
 
 // CapabilitiesResponse is returned by GET /api/v1/me/capabilities.
@@ -291,6 +300,8 @@ type BenchService interface {
 	GetMyBench(ctx context.Context, caller Caller) (BenchResponse, error)
 	SubscribeBenchEvents(ctx context.Context, caller Caller, lastEventID string) (<-chan BenchEvent, error)
 	ListMyBenches(ctx context.Context, caller Caller) (BenchesResponse, error)
+	JoinBench(ctx context.Context, caller Caller, sandboxID, code string) error
+	RemoveCollaborator(ctx context.Context, caller Caller, principal string) error
 	CreateInvite(ctx context.Context, caller Caller, req CreateInviteRequest) (InviteRecord, error)
 	RevokeInvite(ctx context.Context, caller Caller, inviteID string) error
 	GetMyCapabilities(ctx context.Context, caller Caller) (CapabilitiesResponse, error)
@@ -327,6 +338,8 @@ var meAPIRoutes = []apiRouteSpec{
 	{Method: http.MethodGet, Path: "/me/bench", Scope: "member"},
 	{Method: http.MethodGet, Path: "/me/bench/events", Scope: "member", Transport: "sse"},
 	{Method: http.MethodGet, Path: "/me/benches", Scope: "member"},
+	{Method: http.MethodDelete, Path: "/me/benches/collaborators/{principal}", Scope: "member", CSRF: true},
+	{Method: http.MethodPost, Path: "/me/benches/join", Scope: "member", CSRF: true},
 	{Method: http.MethodPost, Path: "/me/invites", Scope: "member", CSRF: true},
 	{Method: http.MethodDelete, Path: "/me/invites/{invite_id}", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/capabilities", Scope: "member"},
@@ -338,9 +351,12 @@ var meAPIRoutes = []apiRouteSpec{
 	{Method: http.MethodGet, Path: "/me/state/prds", Scope: "member"},
 	{Method: http.MethodGet, Path: "/me/state/tasks", Scope: "member"},
 	{Method: http.MethodGet, Path: "/me/swarms", Scope: "member"},
+	{Method: http.MethodPost, Path: "/me/swarms", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/board/events", Scope: "member", Transport: "sse"},
 	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/board/posts", Scope: "member", CSRF: true},
 	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/members", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/project", Scope: "member"},
+	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/project", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/replay", Scope: "member"},
 }
 
@@ -889,6 +905,50 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, claims *crypto
 		}
 		s.handleMeBenchEvents(w, r, caller)
 
+	case strings.HasPrefix(rel, "/benches/collaborators/"):
+		principal := strings.TrimPrefix(rel, "/benches/collaborators/")
+		if !db.IsValidPrincipalID(principal) {
+			writeAPIError(w, 400, "invalid_request", "Invalid collaborator.")
+			return
+		}
+		if r.Method != http.MethodDelete {
+			w.Header().Set("Allow", http.MethodDelete)
+			writeAPIError(w, 405, "method_not_allowed", "Expected DELETE.")
+			return
+		}
+		if s.benchService == nil {
+			writeAPIError(w, 503, "backend_unavailable", "Bench service unavailable.")
+			return
+		}
+		if err := s.benchService.RemoveCollaborator(r.Context(), caller, principal); err != nil {
+			s.writeBackendError(w, err)
+			return
+		}
+		writeAPIJSON(w, r, http.StatusOK, map[string]bool{"removed": true})
+	case rel == "/benches/join":
+		if s.benchService == nil {
+			writeAPIError(w, 503, "backend_unavailable", "Bench service unavailable.")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeAPIError(w, 405, "method_not_allowed", "Expected POST")
+			return
+		}
+		fields, ok := s.readStrictJSONBody(w, r, map[string]struct{}{"join_path": {}}, false)
+		if !ok {
+			return
+		}
+		path, err := decodeStrictString(fields["join_path"])
+		parts := strings.Split(path, "/")
+		if err != nil || len(parts) != 5 || parts[0] != "" || parts[1] != "_anvil" || parts[2] != "join" || !isSafeSandboxID(parts[3]) || len(parts[4]) != 32 || !isSafePathSegment(parts[4]) {
+			writeAPIError(w, 400, "invalid_request", "Choose a valid bench invitation.")
+			return
+		}
+		if err := s.benchService.JoinBench(r.Context(), caller, parts[3], parts[4]); err != nil {
+			s.writeBackendError(w, err)
+			return
+		}
+		writeAPIJSON(w, r, http.StatusOK, map[string]string{"sandbox_id": parts[3]})
 	case rel == "/benches":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -1195,6 +1255,7 @@ func (s *Server) handleMeBenches(w http.ResponseWriter, r *http.Request, caller 
 }
 
 var allowedCreateInviteKeys = map[string]struct{}{
+	"channel_id": {}, "recipient": {},
 	"label":       {},
 	"ttl_seconds": {},
 	"max_uses":    {},
@@ -1212,6 +1273,18 @@ func (s *Server) handleMeCreateInvite(w http.ResponseWriter, r *http.Request, ca
 	}
 
 	req := CreateInviteRequest{}
+	_, channel := fields["channel_id"]
+	_, recipient := fields["recipient"]
+	if channel || recipient {
+		id, idErr := decodeStrictString(fields["channel_id"])
+		name, nameErr := decodeStrictString(fields["recipient"])
+		if !channel || !recipient || idErr != nil || nameErr != nil || id == "" || strings.TrimSpace(name) == "" || len(name) > 64 || len(id) > 64 || hasControlChars(name) || hasControlChars(id) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", "A channel and registered username are required")
+			return
+		}
+		req.ChannelID = id
+		req.Recipient = strings.TrimSpace(name)
+	}
 	if rawLabel, exists := fields["label"]; exists {
 		label, err := decodeStrictString(rawLabel)
 		if err != nil {
@@ -1544,6 +1617,26 @@ func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// Channel invitations are never accepted by the general bench selector, runtime or state routes.
+func invitedChannelRequest(r *http.Request, benches BenchesResponse, benchID string) bool {
+	for _, inv := range benches.ChannelInvites {
+		if inv.SandboxID != benchID || inv.Outgoing || inv.ChannelID == "" || !inv.ExpiresAt.After(time.Now()) {
+			continue
+		}
+		path := "/api/v1/me/swarms/" + inv.ChannelID
+		if !strings.HasPrefix(r.URL.Path, path) {
+			continue
+		}
+		switch strings.TrimPrefix(r.URL.Path, path) {
+		case "", "/project", "/board/events":
+			return r.Method == http.MethodGet
+		case "/board/posts", "/members":
+			return r.Method == http.MethodGet || r.Method == http.MethodPost
+		}
+	}
+	return false
+}
+
 func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, caller Caller) {
 	if s.swarmBridge == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "backend_unavailable", "swarm bridge is not configured")
@@ -1572,7 +1665,7 @@ func (s *Server) handleSwarmBridge(w http.ResponseWriter, r *http.Request, calle
 			s.writeBackendError(w, err)
 			return
 		}
-		if _, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID); !authorized {
+		if _, authorized := findAuthorizedBenchSummary(benches, caller, explicitBenchID); !authorized && !invitedChannelRequest(r, benches, explicitBenchID) {
 			writeAPIError(w, http.StatusForbidden, "forbidden", "not authorized for target bench")
 			return
 		}

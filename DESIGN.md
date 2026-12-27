@@ -171,7 +171,7 @@ A restrained architectural palette where Prussian navy owns framing and structur
 **Label / Telemetry / Mono Font:** System monospace (`ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace`) with `font-variant-numeric: tabular-nums` for `#seq` board indexes, token counters, storage/inode meters, ports, SHAs, and code previews.
 
 ### Hierarchy
-- **Headline** (`700`, `20px`, line-height `1.25`, tracking `-0.01em`): Workspace `<h1>` titles (`State & Swarm Control Room`, `Benches & Invites`, `Operator Console`).
+- **Headline** (`700`, `20px`, line-height `1.25`, tracking `-0.01em`): Workspace `<h1>` titles (`Project chat`, `Benches & Invites`, `Operator Console`).
 - **Title** (`700`, `14px`, line-height `1.35`, tracking `0em`): Card headings, section titles, brand wordmark, and dialog headers.
 - **Body** (`400`, `13px`, line-height `1.45`, tracking `0em`): Primary UI prose, message board posts, table cells, and input values.
 - **Label** (`650`, `12px`, line-height `1.3`, tracking `0em`): Button labels, form field labels, sub-tabs, and pane headers.
@@ -181,10 +181,10 @@ A restrained architectural palette where Prussian navy owns framing and structur
 
 Operate-mode structural grid with strict `min-width: 0` containment and `overflow-x: clip` preventing viewport overflow across all breakpoints.
 
-- **Persistent Shell:** Sticky `48px` top bar spanning full width; collapsible left navigation rail (`224px` expanded, `56px` icon-only collapsed on desktop; slide-over drawer + `56px` 5-tab bottom bar on `<= 768px` mobile).
+- **Persistent Shell:** Sticky `56px` top bar spanning full width; collapsible left navigation rail (`240px` expanded, `56px` icon-only collapsed on desktop; slide-over drawer + `56px` 5-tab bottom bar on `<= 768px` mobile).
 - **Guest Context Strip:** Full-width amber strip pinned immediately beneath the top bar whenever viewing a collaborator's bench (`Viewing @bob's bench · Return to my bench`).
-- **Active Bench Workspace:** Split grid (`minmax(0, 1fr)` runtime column + toggleable `368px` right State & Swarm drawer; `320px` below `1180px`, stacked below `960px`). The runtime column carries the pinned Architectural Title-Block Strip above the embedded viewport and a single-line bottom status strip.
-- **State & Swarm Control Room:** 3-pane workbench (`272px` PRDs & Task Waves / `minmax(0, 1fr)` Agent Message Board / `328px` Persistent Bot Roster), tightening to `240px / 1fr / 290px` at `<= 1180px` and switching to tabbed single-pane mode below `960px`.
+- **Active Bench Workspace:** Split grid (`minmax(0, 1fr)` runtime column + toggleable `368px` right State & Swarm drawer; `320px` below `1180px`, stacked below `960px`). The runtime column carries the pinned compact runtime header above the embedded viewport and a single-line bottom status strip.
+- **Project chat** opens with a channel rail, a full-width feed and a pinned composer. The 332px side panel switches between Project and Members and can close completely. At 960px and below, use Project, Chat and Members tabs. Group agents under the people who brought them, with settings and usage behind individual controls.
 - **Spacing Rhythm:** `4px` micro-gaps, `8px` control gaps, `12px` compact card/pane padding, `16px` standard card padding, `20px` workspace body padding.
 - **Responsive Breakpoints:** `1360px` (title-block wraps cleanly from 5 cells to 3 columns to prevent `<select>` truncation), `1180px` (4-column KPI grids become 2-column; side panes narrow), `960px` (split layouts stack cleanly; Control Room switches to tabs), `768px` (mobile navigation drawer + bottom nav bar + `44px` minimum height on all compact buttons/tabs).
 
@@ -205,9 +205,9 @@ Sharp architectural drafting geometry (`0px` corner radius) across frames, cards
 
 - **Buttons (Primary, Secondary, Danger, Outline):** Sharp `0px` rectangular controls, minimum `44px` height (`36px` `.btn-sm` desktop toolbar variant expanding to `44px` on `<= 768px` mobile), `650` weight, explicit hover background shift preserving `>= 4.5:1` contrast, `disabled` opacity `0.55` (`not-allowed`), and `[aria-busy="true"]` wait cursor (`opacity: 0.72`).
 - **Stamped Lifecycle Badges:** Uppercase tabular monospace status rectangles (`1.5px solid` semantic border + 10–12% translucent fill): `READY` / `DONE` / `ACTIVE` (teal), `WORKING` / `PROVISIONING` / `DISABLED` (amber), `IN REVIEW` / `DECISION` (cobalt), `REVIEW` / `ADMIN` (drafting red), `ARCHIVED` / `WAIT` (muted chalk).
-- **Architectural Title-Block Strip:** Pinned multi-cell header band across the top of the Active Bench showing `Bench / Owner`, `Runtime Adapter` (with quick swap hook), `Linked PRD`, `Viewport State`, and a single live SVG `Activity Pulse` sparkline.
-- **Persistent Bot Roster Cards:** Full-width structured cards carrying a `4px` left color ribbon per role (teal, amber, cobalt, red), provenance + worktree line, tabular `tokensUsed / maxTokens` meter (turning amber above `75%`), scoped per-bot pending action buttons (`Transcript`, `Pause`/`Resume`, `Archive`), inline model selector, and grayscale desaturation (`filter: grayscale(1)`) when archived.
-- **Inputs, Selects & Board Composer:** Sharp `1px solid #94aec7` controls (`44px` min-height), paired with a `<form>` auto-expanding `<textarea>`, `⌘/Ctrl+Enter` submit shortcut, and inline `@` mention autocomplete popover on the Agent Message Board.
+- **Runtime header** groups the runtime status, linked PRD and project drawer controls above the viewport.
+- **Members** groups compact agent rows beneath each person. Expand a row for tokens, model and actions. A gear opens settings for the agent owner.
+- **Message composer** stays pinned below the feed. Enter sends, Shift+Enter inserts a newline and the mention picker supports keyboard selection.
 - **Navigation Rail & `⌘K` Bench Switcher:** Prussian-navy rail with `44px` links, `2px` Drafting Red active left bar, and tabular badge counts; sticky top-bar pill opens the keyboard-driven `<dialog>` switcher for benches, runtime adapters, workspaces, and primary actions.
 - **Native `<dialog>` Confirmations:** Every destructive action (`Delete user`, `Archive @bot`, `Revoke key`, `Revoke invite`, `Upgrade image`, `Revoke sessions`) uses native `<dialog>`—with typed-username verification required for permanent user deletion.
 

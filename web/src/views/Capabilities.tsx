@@ -1,3 +1,4 @@
+import { Icon, RefreshButton } from "../components/Icon";
 import {
   useCallback,
   useEffect,
@@ -890,28 +891,14 @@ export function Capabilities({
   return (
     <div className="capabilities-workspace">
       <div className="ws-head">
-        <div>
-          <h1>Capabilities</h1>
-          <p>
-            Personal Router API keys, idle-protected memory review, CLI/SSH
-            device login, and account security.
-          </p>
-        </div>
+        <h1>Capabilities</h1>
         <div className="ws-actions">
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void loadCapabilities()}
-            disabled={loading}
-            aria-busy={loading}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <RefreshButton loading={loading} onRefresh={loadCapabilities} />
         </div>
       </div>
 
       <div
-        className="cap-subtabs"
+        className="subtabs"
         role="tablist"
         aria-label="Capabilities sections"
       >
@@ -929,11 +916,13 @@ export function Capabilities({
               aria-selected={isSelected}
               aria-controls={getPanelId(tab.id)}
               tabIndex={isSelected ? 0 : -1}
-              className={`cap-subtab${isSelected ? " active" : ""}`}
+              aria-label={tab.label}
+              className={`subtab${isSelected ? " active" : ""}`}
               onClick={() => setActiveTab(tab.id)}
               onKeyDown={(event) => handleTabKeyDown(event, index)}
             >
-              <span>{tab.label}</span>
+              <span className="desktop-only">{tab.label}</span>
+              <span className="mobile-only">{({ router: "Keys", memory: "Memory", cli: "CLI", account: "Account" })[tab.id]}</span>
               {tab.id === "router" && !loading && !loadError && (
                 <span className="tab-count tabular">{activeKeyCount}</span>
               )}
@@ -1076,7 +1065,7 @@ export function Capabilities({
                   <section className="card">
                     <div className="card-head">
                       <div>
-                        <h2>Allowed /v1/models scope</h2>
+                        <h2>Model access</h2>
                         <p className="muted">
                           {selectedKey
                             ? `Editing scope for "${selectedKey.label}" (${selectedKey.key_id}).`
@@ -1090,7 +1079,7 @@ export function Capabilities({
                             : "stamp stamp-muted"
                         }
                       >
-                        {isModelScopeDirty ? "Unsaved changes" : "Pristine"}
+                        {isModelScopeDirty ? "Unsaved changes" : "No changes"}
                       </span>
                     </div>
 
@@ -1342,9 +1331,10 @@ export function Capabilities({
                                       handleSelectKeyForEditing(key)
                                     }
                                     disabled={isRevoking || anyScopeSaving}
+                                    aria-pressed={isSelected}
                                     aria-label={`Edit model scope for ${key.label}`}
                                   >
-                                    {isSelected
+                                    <Icon name="edit" /> {isSelected
                                       ? "Editing scope"
                                       : "Edit scope"}
                                   </button>

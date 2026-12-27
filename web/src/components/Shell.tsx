@@ -1,4 +1,6 @@
+import benchLogo from "../assets/anvil-bench.png";
 import {
+  createContext,
   useEffect,
   useId,
   useMemo,
@@ -7,6 +9,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { Icon } from "./Icon";
+
+export const ChannelNavigation = createContext<HTMLDivElement | null>(null);
 import type { UserRole } from "../api";
 
 export type WorkspaceId =
@@ -36,6 +41,8 @@ export interface ShellToast {
 }
 
 export interface StorageSummary {
+  volumeFraction: number;
+  inodeFraction: number;
   usedGiB: string;
   limitGiB: string;
   usedInodes: string;
@@ -88,7 +95,7 @@ const WORKSPACE_NAV: Array<{
   adminOnly?: boolean;
 }> = [
   { id: "active", label: "Active Bench", mobileLabel: "Bench" },
-  { id: "swarm", label: "State & Swarm", mobileLabel: "Swarm" },
+  { id: "swarm", label: "Project chat", mobileLabel: "Chat" },
   { id: "benches", label: "Benches & Invites", mobileLabel: "Benches" },
   { id: "capabilities", label: "Capabilities", mobileLabel: "Keys" },
   {
@@ -118,87 +125,8 @@ function statusDotClass(status: string): string {
   return "status-dot";
 }
 
-function NavIcon({ id }: { id: WorkspaceId }) {
-  switch (id) {
-    case "active":
-      return (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          aria-hidden="true"
-        >
-          <rect x="3" y="4" width="18" height="16" />
-          <path d="M7 9l3 3-3 3M13 15h4" />
-        </svg>
-      );
-    case "swarm":
-      return (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          aria-hidden="true"
-        >
-          <circle cx="6" cy="6" r="2.5" />
-          <circle cx="18" cy="6" r="2.5" />
-          <circle cx="12" cy="18" r="2.5" />
-          <path d="M8.5 6h7M7.5 8l3.5 7.5M16.5 8L13 15.5" />
-        </svg>
-      );
-    case "benches":
-      return (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          aria-hidden="true"
-        >
-          <rect x="3" y="4" width="8" height="7" />
-          <rect x="13" y="4" width="8" height="7" />
-          <rect x="3" y="13" width="8" height="7" />
-          <rect x="13" y="13" width="8" height="7" />
-        </svg>
-      );
-    case "capabilities":
-      return (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          aria-hidden="true"
-        >
-          <path d="M15 7a4 4 0 1 1-7.5 2H3v4h2v2h4v-2l1.5-1.5" />
-          <circle cx="15" cy="7" r="1" />
-        </svg>
-      );
-    case "admin":
-      return (
-        <svg
-          width="16"
-          height="16"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          aria-hidden="true"
-        >
-          <path d="M12 3l8 4v6c0 4.5-3.4 7.5-8 8.5-4.6-1-8-4-8-8.5V7l8-4z" />
-        </svg>
-      );
-  }
+export function BrandMark() {
+  return <img className="brand-mark" src={benchLogo} alt="" width={32} height={32} />;
 }
 
 export function Shell({
@@ -231,6 +159,7 @@ export function Shell({
   toasts = [],
   children,
 }: ShellProps) {
+  const [channelNavigation, setChannelNavigation] = useState<HTMLDivElement | null>(null);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
@@ -434,11 +363,6 @@ export function Shell({
             return;
           }
           void Promise.resolve(onSelectBench(bench.sandboxId))
-            .then((result) => {
-              if (result === true) {
-                navigate("active");
-              }
-            })
             .catch(() => {
               // Caller surfaces the error; keep current workspace active.
             });
@@ -624,9 +548,7 @@ export function Shell({
           aria-labelledby={signedOutTitleId}
         >
           <div className="signed-out-brand">
-            <span className="brand-mark" aria-hidden="true">
-              AB
-            </span>
+            <BrandMark />
             <span>Anvil Bench</span>
           </div>
           <h1 id={signedOutTitleId}>You are signed out</h1>
@@ -655,7 +577,7 @@ export function Shell({
 
   const shellClass = [
     "shell",
-    railCollapsed ? "rail-collapsed" : "",
+    railCollapsed && !isMobileViewport ? "rail-collapsed" : "",
     mobileNavOpen ? "mobile-nav-open" : "",
   ]
     .filter(Boolean)
@@ -686,17 +608,7 @@ export function Shell({
               aria-controls="nav-rail"
               onClick={() => setMobileNavOpen((prev) => !prev)}
             >
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                aria-hidden="true"
-              >
-                <path d="M3 6h18M3 12h18M3 18h18" />
-              </svg>
+              <Icon name="menu" />
             </button>
 
             <button
@@ -711,18 +623,7 @@ export function Shell({
               aria-controls="nav-rail"
               onClick={() => setRailCollapsed((prev) => !prev)}
             >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                aria-hidden="true"
-              >
-                <rect x="3" y="4" width="18" height="16" />
-                <path d="M9 4v16" />
-              </svg>
+              <Icon name="sidebar" />
             </button>
 
             <a
@@ -733,9 +634,7 @@ export function Shell({
                 navigate("active");
               }}
             >
-              <span className="brand-mark" aria-hidden="true">
-                AB
-              </span>
+              <BrandMark />
               <span className="brand-name">Anvil Bench</span>
             </a>
           </div>
@@ -759,6 +658,7 @@ export function Shell({
                 · {activeBenchStatus} · {activeRuntimeName}
               </span>
               <kbd className="kbd desktop-only">⌘K</kbd>
+              <Icon name="down" />
             </button>
           </div>
 
@@ -769,13 +669,14 @@ export function Shell({
                 className="top-btn desktop-sm-hide"
                 onClick={onShareBench}
               >
-                Share bench
+                <Icon name="share" /> Share bench
               </button>
             )}
 
             <button
               type="button"
-              className="top-btn"
+              className="icon-btn"
+              title={isDark ? "Light theme" : "Dark theme"}
               aria-pressed={isDark}
               aria-label={
                 isDark
@@ -784,7 +685,7 @@ export function Shell({
               }
               onClick={onToggleTheme}
             >
-              <span>{isDark ? "Vellum" : "Night"}</span>
+              <Icon name={isDark ? "sun" : "moon"} />
             </button>
 
             <div className="identity-wrap" ref={identityWrapRef}>
@@ -815,6 +716,7 @@ export function Shell({
                 <span className="desktop-sm-hide">
                   {username ? `@${username}` : "Connecting…"}
                 </span>
+                <Icon name="down" />
               </button>
 
               {identityMenuOpen && (
@@ -886,7 +788,7 @@ export function Shell({
               <span>
                 Viewing{" "}
                 <strong>{guestOwnerLabel ?? activeBenchLabel}&apos;s</strong>{" "}
-                bench · Isolated collaborator access
+                bench
               </span>
             </div>
             {onReturnOwnBench && (
@@ -933,7 +835,7 @@ export function Shell({
                     onClick={() => navigate(item.id)}
                   >
                     <span className="nav-icon">
-                      <NavIcon id={item.id} />
+                      <Icon name={item.id} />
                     </span>
                     <span className="nav-text">{item.label}</span>
                     {item.id === "active" && (
@@ -954,6 +856,7 @@ export function Shell({
               })}
             </div>
 
+            {workspace === "swarm" && !railCollapsed && !isMobileViewport && <div ref={setChannelNavigation} />}
             {adminItems.length > 0 && (
               <div className="nav-group">
                 <div className="nav-section-label">Administration</div>
@@ -970,7 +873,7 @@ export function Shell({
                       onClick={() => navigate(item.id)}
                     >
                       <span className="nav-icon">
-                        <NavIcon id={item.id} />
+                        <Icon name={item.id} />
                       </span>
                       <span className="nav-text">{item.label}</span>
                       {adminBadgeCount > 0 && (
@@ -988,17 +891,19 @@ export function Shell({
           {storageSummary && (
             <div className="rail-footer">
               <div className="rail-stat">
-                <span>VOLUME</span>
+                <span>Storage</span>
                 <span className="tabular">
                   {storageSummary.usedGiB} / {storageSummary.limitGiB} GiB
                 </span>
               </div>
+              <progress aria-label="Storage used" value={storageSummary.volumeFraction} />
               <div className="rail-stat">
-                <span>INODES</span>
+                <span>Inodes</span>
                 <span className="tabular">
                   {storageSummary.usedInodes} / {storageSummary.limitInodes}
                 </span>
               </div>
+              <progress aria-label="Inodes used" value={storageSummary.inodeFraction} />
             </div>
           )}
         </aside>
@@ -1010,7 +915,7 @@ export function Shell({
           tabIndex={-1}
         >
           <div className="workspace" data-workspace={workspace}>
-            {children}
+            <ChannelNavigation.Provider value={channelNavigation}>{children}</ChannelNavigation.Provider>
           </div>
         </main>
 
@@ -1028,6 +933,7 @@ export function Shell({
                 aria-current={isActive ? "page" : undefined}
                 onClick={() => navigate(item.id)}
               >
+                <Icon name={item.id} />
                 {item.mobileLabel}
               </button>
             );
