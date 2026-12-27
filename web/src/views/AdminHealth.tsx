@@ -6,6 +6,7 @@ import {
   type HealthProbeResult,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
+import { isAccessDeniedError } from "./AdminFleet";
 import "./AdminFleet.css";
 
 export interface AdminHealthProps {
@@ -101,14 +102,6 @@ const SAFE_ERROR_CODE_MESSAGES: Record<string, string> = {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
-}
-
-function isAccessDeniedError(err: unknown): err is ApiError {
-  if (!(err instanceof ApiError) || err.status !== 403) {
-    return false;
-  }
-  const code = (err.code ?? "").trim().toLowerCase();
-  return code === "admin_required" || code === "revoked";
 }
 
 function normalizeHealthLevel(status?: string): NormalizedHealthLevel {

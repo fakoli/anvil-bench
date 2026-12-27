@@ -31,7 +31,7 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
-function isAccessDeniedError(err: unknown): err is ApiError {
+export function isAccessDeniedError(err: unknown): err is ApiError {
   if (!(err instanceof ApiError) || err.status !== 403) {
     return false;
   }
@@ -244,6 +244,24 @@ function isValidFleetSandbox(value: unknown): value is FleetSandbox {
   );
 }
 
+function isValidFleetEdge(value: unknown): value is FleetResponse["edge"] {
+  if (!value || typeof value !== "object") return false;
+  const e = value as Record<string, unknown>;
+  return (
+    typeof e.tunnel_healthy === "boolean" &&
+    typeof e.authelia_healthy === "boolean" &&
+    typeof e.proxy_healthy === "boolean" &&
+    typeof e.provisioner_healthy === "boolean" &&
+    typeof e.egress_proxy_healthy === "boolean" &&
+    typeof e.active_connectors === "number" &&
+    Number.isFinite(e.active_connectors) &&
+    typeof e.caddy_leaf_expires_in_seconds === "number" &&
+    Number.isFinite(e.caddy_leaf_expires_in_seconds) &&
+    typeof e.connect_gateway_cert_expires_in_seconds === "number" &&
+    Number.isFinite(e.connect_gateway_cert_expires_in_seconds)
+  );
+}
+
 function validateFleetResponse(raw: unknown): FleetResponse | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -263,6 +281,10 @@ function validateFleetResponse(raw: unknown): FleetResponse | null {
     return null;
   }
 
+  if (!isValidFleetEdge(obj.edge)) {
+    return null;
+  }
+
   let sandboxes: FleetSandbox[] = [];
   if (obj.sandboxes !== undefined && obj.sandboxes !== null) {
     if (!Array.isArray(obj.sandboxes)) return null;
@@ -272,7 +294,7 @@ function validateFleetResponse(raw: unknown): FleetResponse | null {
 
   return {
     capacity: obj.capacity as FleetResponse["capacity"],
-    edge: obj.edge as FleetResponse["edge"],
+    edge: obj.edge,
     sandboxes,
   };
 }
@@ -591,6 +613,14 @@ export function AdminFleet({ context }: AdminFleetProps) {
   const capacity = fleet?.capacity;
   const edge = fleet?.edge;
   const sandboxes = fleet?.sandboxes ?? [];
+  const allEdgeServicesHealthy = Boolean(
+    edge &&
+      edge.tunnel_healthy &&
+      edge.authelia_healthy &&
+      edge.proxy_healthy &&
+      edge.provisioner_healthy &&
+      edge.egress_proxy_healthy
+  );
 
   const activeGuests = capacity?.active_guests ?? 0;
   const maxSandboxes = capacity?.max_sandboxes ?? 0;
@@ -779,16 +809,14 @@ export function AdminFleet({ context }: AdminFleetProps) {
               <h2>Edge &amp; Daemon Readiness</h2>
               <span
                 className={
-                  edge.tunnel_healthy &&
-                  edge.authelia_healthy &&
-                  edge.proxy_healthy &&
-                  edge.provisioner_healthy &&
-                  edge.egress_proxy_healthy
-                    ? "stamp"
-                    : "stamp stamp-amber"
+                  allEdgeServicesHealthy ? "stamp" : "stamp stamp-amber"
                 }
               >
-                {edge.tunnel_healthy ? "Ingress Healthy" : "Ingress Degraded"}
+                {allEdgeServicesHealthy
+                  ? "All Healthy"
+                  : !edge.tunnel_healthy
+                    ? "Ingress Degraded"
+                    : "Daemons Degraded"}
               </span>
             </div>
             <div className="fleet-edge-grid">

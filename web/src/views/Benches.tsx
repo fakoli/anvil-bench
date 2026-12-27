@@ -1142,7 +1142,6 @@ export function Benches({ context }: BenchesProps) {
                 </thead>
                 <tbody>
                   {activeInvites.map((invite) => {
-                    const safe = isSafeJoinPath(invite.join_path);
                     const fullUrl = buildInviteUrl(invite.join_path);
                     const displayLabel =
                       invite.label?.trim() || invite.invite_id;
@@ -1157,7 +1156,7 @@ export function Benches({ context }: BenchesProps) {
                           )}
                         </td>
                         <td data-label="Invite URL">
-                          {safe && fullUrl ? (
+                          {fullUrl ? (
                             <code className="invite-path-code">{fullUrl}</code>
                           ) : (
                             <span className="stamp stamp-red">
@@ -1185,7 +1184,7 @@ export function Benches({ context }: BenchesProps) {
                             <button
                               type="button"
                               className="btn btn-sm"
-                              disabled={!safe}
+                              disabled={!fullUrl}
                               aria-label={`Copy invite URL for ${displayLabel}`}
                               onClick={() =>
                                 void copyJoinPath(

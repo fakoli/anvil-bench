@@ -712,6 +712,43 @@ describe("AdminFleet", () => {
     expect(screen.queryByText("sbx-alice")).toBeNull();
     expect(actionSpy).toHaveBeenCalledTimes(3);
   });
+
+  it("T904 F1 & F2: shows Daemons Degraded when tunnel is healthy but a daemon is down, and rejects malformed fleet.edge", async () => {
+    // F1: tunnel_healthy: true + proxy_healthy: false -> "Daemons Degraded" (never "Ingress Healthy")
+    const api = new AnvilApiClient();
+    const baseFleet = makeFleetResponse();
+    vi.spyOn(api, "getAdminFleet").mockResolvedValueOnce({
+      ...baseFleet,
+      edge: {
+        ...baseFleet.edge,
+        tunnel_healthy: true,
+        proxy_healthy: false,
+      },
+    });
+
+    render(<AdminFleet context={makeContext(api)} />);
+    const edgeCard = await screen.findByTestId("fleet-edge-card");
+    expect(within(edgeCard).getByText("Daemons Degraded")).toBeTruthy();
+    expect(within(edgeCard).queryByText("Ingress Healthy")).toBeNull();
+    expect(within(edgeCard).queryByText("All Healthy")).toBeNull();
+
+    cleanup();
+
+    // F2: malformed edge payload rejected safely as controlled error
+    const badApi = new AnvilApiClient();
+    vi.spyOn(badApi, "getAdminFleet").mockResolvedValueOnce({
+      ...baseFleet,
+      edge: {
+        ...baseFleet.edge,
+        active_connectors: "four" as unknown as number,
+      },
+    });
+
+    render(<AdminFleet context={makeContext(badApi)} />);
+    expect(
+      await screen.findByText(/Fleet telemetry payload was malformed/i)
+    ).toBeTruthy();
+  });
 });
 
 describe("AdminHealth", () => {

@@ -1138,7 +1138,7 @@ export function ActiveBench({
         : "Provisioning";
     }
     if (!embedValidation.valid) return "Blocked";
-    if (bench.runtime?.ui?.capabilities?.embedded_viewport === false) {
+    if (!effectiveCapabilities.embedded_viewport) {
       return "Headless";
     }
     switch (connectionState) {
@@ -1151,7 +1151,14 @@ export function ActiveBench({
       default:
         return "Ready";
     }
-  }, [bench, effectiveReady, streamError, embedValidation.valid, connectionState]);
+  }, [
+    bench,
+    effectiveReady,
+    streamError,
+    embedValidation.valid,
+    effectiveCapabilities.embedded_viewport,
+    connectionState,
+  ]);
 
   const viewportStampClass = useMemo(() => {
     if (
