@@ -415,6 +415,15 @@ for (const layout of ["legacy", "channel", "shared"])
         assert.equal(readFileSync(unrelated, "utf8"), "keep");
         assert.match(runtime.view("general").projects[0].tasks[0].error!, /shared worktree/);
         rmSync(unrelated);
+        const unavailable = context.mock.method(plugin.store, "hireMember", () => {
+          throw new Error("Worker unavailable");
+        });
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(unavailable.mock.callCount(), 1);
+        unavailable.mock.restore();
+        assert.equal(runtime.view("general").projects[0].status, "paused");
+        assert.equal(git(worktree, "rev-parse", "HEAD"), commit);
         change("start", current);
         await new Promise(resolve => setImmediate(resolve));
         const resumed = runtime.view("general").projects[0];
