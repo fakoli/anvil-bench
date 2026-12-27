@@ -15,6 +15,7 @@ import {
   CHORD_KIND_BOARD,
   CHORD_KIND_POLICY,
   CHORD_KIND_ROLE,
+  CONTRACT_LIMITS,
   POLICY_CHORD_KIND,
   ROLE_CHORD_KIND,
   assertAnvilStateLink,
@@ -23,6 +24,7 @@ import {
   assertRoleSpec,
   assertSwarmBoard,
   assertSwarmMember,
+  codePointLength,
 } from "./contract.ts";
 import type {
   AnvilStateLink,
@@ -129,6 +131,24 @@ export interface HireMemberInput {
   budget?: Partial<RoleBudget>;
   meteredOptIn?: boolean;
   joinedAt?: number;
+  requestId?: string | null;
+}
+
+export interface HireIdempotencyRecord {
+  memberName: string;
+  payloadKey: string;
+}
+
+export interface SwarmBoardSummary {
+  boardId: string;
+  goal: string;
+  status: SwarmStatus;
+  members: SwarmMember[];
+  postCount: number;
+  lastSeq: number;
+  lastPostAt: number | null;
+  lastPost: BoardPost | null;
+  stateLink?: AnvilStateLink;
 }
 
 export interface MemberTargetInput {
@@ -177,6 +197,7 @@ export interface SwarmStoreSnapshot {
   boards: Record<string, SwarmBoard>;
   budgetAlertLatches?: Record<string, string[]>;
   meteredOptInMembers?: Record<string, string[]>;
+  hiresByRequestId?: Record<string, Record<string, HireIdempotencyRecord>>;
 }
 
 export type SwarmStoreEvent =
@@ -228,6 +249,7 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 interface StoredBoard {
   board: SwarmBoard;
   postsByRequestId: Map<string, BoardPost>;
+  hiresByRequestId: Map<string, HireIdempotencyRecord>;
   budgetAlertLatches: Set<string>;
   meteredOptInMembers: Set<string>;
 }
@@ -368,12 +390,101 @@ function assertMemberName(name: string): void {
   }
 }
 
+function assertRequestId(requestId: string): void {
+  if (typeof requestId !== "string") {
+    throw new SwarmStoreError("INVALID_ID", "requestId must be a string");
+  }
+  const len = codePointLength(requestId);
+  if (
+    len < CONTRACT_LIMITS.requestIdMinLen ||
+    len > CONTRACT_LIMITS.requestIdMaxLen
+  ) {
+    throw new SwarmStoreError(
+      "INVALID_ID",
+      `requestId length ${len} must be within ${CONTRACT_LIMITS.requestIdMinLen}..${CONTRACT_LIMITS.requestIdMaxLen}`,
+    );
+  }
+}
+
+function buildHirePayloadKey(input: HireMemberInput): string {
+  const canonicalRoleSpec =
+    input.roleSpec !== undefined
+      ? {
+          roleId: input.roleSpec.roleId,
+          title: input.roleSpec.title,
+          source: input.roleSpec.source,
+          instructions: input.roleSpec.instructions,
+          tools: Array.isArray(input.roleSpec.tools)
+            ? [...input.roleSpec.tools]
+            : input.roleSpec.tools,
+          workspaceMode: input.roleSpec.workspaceMode,
+          model: input.roleSpec.model,
+          budget:
+            input.roleSpec.budget && typeof input.roleSpec.budget === "object"
+              ? {
+                  allowedProviders: Array.isArray(
+                    input.roleSpec.budget.allowedProviders,
+                  )
+                    ? [...input.roleSpec.budget.allowedProviders]
+                    : input.roleSpec.budget.allowedProviders,
+                  maxTokens: input.roleSpec.budget.maxTokens,
+                  onLimit: input.roleSpec.budget.onLimit,
+                }
+              : input.roleSpec.budget,
+          wakeOn: Array.isArray(input.roleSpec.wakeOn)
+            ? [...input.roleSpec.wakeOn]
+            : input.roleSpec.wakeOn,
+          memoryScope: input.roleSpec.memoryScope,
+        }
+      : null;
+
+  const canonicalBudget =
+    input.budget !== undefined
+      ? {
+          hasAllowedProviders: input.budget.allowedProviders !== undefined,
+          allowedProviders: Array.isArray(input.budget.allowedProviders)
+            ? [...input.budget.allowedProviders]
+            : null,
+          hasMaxTokens: input.budget.maxTokens !== undefined,
+          maxTokens: input.budget.maxTokens ?? null,
+          hasOnLimit: input.budget.onLimit !== undefined,
+          onLimit: input.budget.onLimit ?? null,
+        }
+      : null;
+
+  return JSON.stringify({
+    name: input.name,
+    roleId: input.roleId,
+    roleSpec: canonicalRoleSpec,
+    conversation: input.conversation ?? null,
+    hasWorkspaceMode: input.workspaceMode !== undefined,
+    workspaceMode: input.workspaceMode ?? null,
+    worktreePath: input.worktreePath ?? null,
+    hasModel: input.model !== undefined,
+    model: input.model ?? null,
+    budget: canonicalBudget,
+    meteredOptIn: input.meteredOptIn === true,
+  });
+}
+
 function buildBudgetAlertLatchKey(
   memberName: string,
   action: "pause" | "fallback-local",
   limit: number,
 ): string {
   return `${memberName}:${action}:${limit}`;
+}
+
+function clearMemberBudgetAlertLatches(
+  latches: Set<string>,
+  memberName: string,
+): void {
+  const prefix = `${memberName}:`;
+  for (const key of [...latches]) {
+    if (key.startsWith(prefix)) {
+      latches.delete(key);
+    }
+  }
 }
 
 export class SwarmStore {
@@ -485,6 +596,15 @@ export class SwarmStore {
       member.model = this.#policy.defaultModel;
       entry.meteredOptInMembers.delete(member.name);
     }
+    for (const entry of this.#boards.values()) {
+      for (const member of entry.board.members) {
+        const limit = effectiveMaxTokens(member.budget, this.#policy);
+        const limitReached = limit > 0 && member.tokensUsed >= limit;
+        if (!limitReached) {
+          clearMemberBudgetAlertLatches(entry.budgetAlertLatches, member.name);
+        }
+      }
+    }
 
     const out = clonePolicy(this.#policy);
     this.#emit({ type: "policy.updated", policy: out });
@@ -574,6 +694,7 @@ export class SwarmStore {
       meteredOptIn?: boolean;
       meteredOptInMembers?: ReadonlySet<string>;
       budgetAlertLatches?: ReadonlySet<string>;
+      hiresByRequestId?: ReadonlyMap<string, HireIdempotencyRecord>;
     },
   ): StoredBoard {
     const validatedBoard = assertSwarmBoard(rawBoard);
@@ -640,7 +761,28 @@ export class SwarmStore {
     }
 
     const budgetAlertLatches = new Set<string>(options?.budgetAlertLatches ?? []);
-    return { board, postsByRequestId, budgetAlertLatches, meteredOptInMembers };
+    const hiresByRequestId = new Map<string, HireIdempotencyRecord>();
+    if (options?.hiresByRequestId) {
+      for (const [reqId, record] of options.hiresByRequestId.entries()) {
+        if (!seenMembers.has(record.memberName)) {
+          throw new SwarmStoreError(
+            "INVALID_SNAPSHOT",
+            `Snapshot hiresByRequestId["${reqId}"] references unknown member "${record.memberName}"`,
+          );
+        }
+        hiresByRequestId.set(reqId, {
+          memberName: record.memberName,
+          payloadKey: record.payloadKey,
+        });
+      }
+    }
+    return {
+      board,
+      postsByRequestId,
+      hiresByRequestId,
+      budgetAlertLatches,
+      meteredOptInMembers,
+    };
   }
 
   createBoard(input: CreateBoardInput): SwarmBoard {
@@ -675,6 +817,44 @@ export class SwarmStore {
   getBoard(boardId: string): SwarmBoard | undefined {
     const entry = this.#boards.get(boardId);
     return entry ? cloneBoard(entry.board) : undefined;
+  }
+
+  /**
+   * Returns an O(M) board summary (where M is member count) without cloning or
+   * scanning the full post log.
+   */
+  getBoardSummary(boardId: string): SwarmBoardSummary | undefined {
+    const entry = this.#boards.get(boardId);
+    if (!entry) {
+      return undefined;
+    }
+    const lastPost = entry.board.posts.at(-1) ?? null;
+    const summary: SwarmBoardSummary = {
+      boardId,
+      goal: entry.board.goal,
+      status: entry.board.status,
+      members: entry.board.members.map(cloneMember),
+      postCount: entry.board.posts.length,
+      lastSeq: lastPost?.seq ?? 0,
+      lastPostAt: lastPost?.at ?? null,
+      lastPost: lastPost ? clonePost(lastPost) : null,
+    };
+    if (entry.board.stateLink !== undefined) {
+      summary.stateLink = cloneStateLink(entry.board.stateLink);
+    }
+    return summary;
+  }
+
+  listBoardSummaries(): SwarmBoardSummary[] {
+    const items: SwarmBoardSummary[] = [];
+    for (const boardId of this.#boards.keys()) {
+      const summary = this.getBoardSummary(boardId);
+      if (summary) {
+        items.push(summary);
+      }
+    }
+    items.sort((a, b) => a.boardId.localeCompare(b.boardId));
+    return items;
   }
 
   listBoards(): Array<{ boardId: string; board: SwarmBoard }> {
@@ -780,12 +960,37 @@ export class SwarmStore {
     options?: { sinceSeq?: number; limit?: number },
   ): BoardPost[] {
     const entry = this.#requireBoard(boardId);
+    const allPosts = entry.board.posts;
     const sinceSeq = options?.sinceSeq ?? 0;
-    let posts = entry.board.posts.filter((p) => p.seq > sinceSeq);
-    if (options?.limit !== undefined && options.limit >= 0) {
-      posts = posts.slice(0, options.limit);
+    if (Number.isNaN(sinceSeq)) {
+      return [];
     }
-    return posts.map(clonePost);
+
+    let startIdx = 0;
+    if (sinceSeq > 0) {
+      let lo = 0;
+      let hi = allPosts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (allPosts[mid].seq <= sinceSeq) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      startIdx = lo;
+    }
+
+    const endIdx =
+      options?.limit !== undefined && options.limit >= 0
+        ? Math.min(allPosts.length, startIdx + Math.floor(options.limit))
+        : allPosts.length;
+
+    const result: BoardPost[] = [];
+    for (let i = startIdx; i < endIdx; i += 1) {
+      result.push(clonePost(allPosts[i]));
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------------
@@ -826,6 +1031,35 @@ export class SwarmStore {
   hireMember(input: HireMemberInput): SwarmMember {
     const entry = this.#requireBoard(input.boardId);
     assertMemberName(input.name);
+
+    const requestId = input.requestId ?? null;
+    let hirePayloadKey: string | null = null;
+    if (requestId !== null) {
+      assertRequestId(requestId);
+      if (input.roleSpec !== undefined) {
+        assertRoleSpec(input.roleSpec);
+      }
+      hirePayloadKey = buildHirePayloadKey(input);
+      const existingHire = entry.hiresByRequestId.get(requestId);
+      if (existingHire !== undefined) {
+        if (existingHire.payloadKey !== hirePayloadKey) {
+          throw new SwarmStoreError(
+            "REQUEST_ID_CONFLICT",
+            `requestId "${requestId}" was already used with a different hire payload on board "${input.boardId}"`,
+          );
+        }
+        const existingMember = entry.board.members.find(
+          (m) => m.name === existingHire.memberName,
+        );
+        if (!existingMember) {
+          throw new SwarmStoreError(
+            "REQUEST_ID_CONFLICT",
+            `requestId "${requestId}" references missing member "${existingHire.memberName}" on board "${input.boardId}"`,
+          );
+        }
+        return cloneMember(existingMember);
+      }
+    }
 
     if (entry.board.members.some((m) => m.name === input.name)) {
       throw new SwarmStoreError(
@@ -904,6 +1138,12 @@ export class SwarmStore {
     });
 
     entry.board.members.push(member);
+    if (requestId !== null && hirePayloadKey !== null) {
+      entry.hiresByRequestId.set(requestId, {
+        memberName: member.name,
+        payloadKey: hirePayloadKey,
+      });
+    }
     if (meteredOptInGranted) {
       entry.meteredOptInMembers.add(member.name);
     }
@@ -1196,6 +1436,9 @@ export class SwarmStore {
     if (member.fallbackActive && member.model === this.#policy.defaultModel) {
       entry.meteredOptInMembers.delete(member.name);
     }
+    if (!staged.limitReached) {
+      clearMemberBudgetAlertLatches(entry.budgetAlertLatches, member.name);
+    }
 
     if (staged.alertPost !== null) {
       entry.board.posts.push(staged.alertPost);
@@ -1270,8 +1513,10 @@ export class SwarmStore {
     const boards = createNullRecord<SwarmBoard>();
     const budgetAlertLatches = createNullRecord<string[]>();
     const meteredOptInMembers = createNullRecord<string[]>();
+    const hiresByRequestId = createNullRecord<Record<string, HireIdempotencyRecord>>();
     let hasLatches = false;
     let hasMeteredOptIns = false;
+    let hasHires = false;
 
     for (const { boardId, board } of this.listBoards()) {
       boards[boardId] = board;
@@ -1283,6 +1528,18 @@ export class SwarmStore {
       if (entry.meteredOptInMembers.size > 0) {
         meteredOptInMembers[boardId] = [...entry.meteredOptInMembers].sort();
         hasMeteredOptIns = true;
+      }
+      if (entry.hiresByRequestId.size > 0) {
+        const boardHires = createNullRecord<HireIdempotencyRecord>();
+        for (const reqId of [...entry.hiresByRequestId.keys()].sort()) {
+          const rec = entry.hiresByRequestId.get(reqId)!;
+          boardHires[reqId] = {
+            memberName: rec.memberName,
+            payloadKey: rec.payloadKey,
+          };
+        }
+        hiresByRequestId[boardId] = boardHires;
+        hasHires = true;
       }
     }
 
@@ -1297,6 +1554,9 @@ export class SwarmStore {
     }
     if (hasMeteredOptIns) {
       snapshot.meteredOptInMembers = meteredOptInMembers;
+    }
+    if (hasHires) {
+      snapshot.hiresByRequestId = hiresByRequestId;
     }
     return snapshot;
   }
@@ -1317,6 +1577,7 @@ export class SwarmStore {
       "boards",
       "budgetAlertLatches",
       "meteredOptInMembers",
+      "hiresByRequestId",
     ]);
     for (const key of Object.keys(raw)) {
       if (!allowedSnapshotKeys.has(key)) {
@@ -1392,6 +1653,61 @@ export class SwarmStore {
       }
     }
 
+    const hiresMap = new Map<string, Map<string, HireIdempotencyRecord>>();
+    if (raw.hiresByRequestId !== undefined) {
+      if (!isPlainRecord(raw.hiresByRequestId)) {
+        throw new SwarmStoreError(
+          "INVALID_SNAPSHOT",
+          "Snapshot hiresByRequestId must be an object map",
+        );
+      }
+      for (const [boardId, records] of Object.entries(raw.hiresByRequestId)) {
+        if (!isPlainRecord(records)) {
+          throw new SwarmStoreError(
+            "INVALID_SNAPSHOT",
+            `Snapshot hiresByRequestId["${boardId}"] must be an object map`,
+          );
+        }
+        const boardHires = new Map<string, HireIdempotencyRecord>();
+        for (const [reqId, rec] of Object.entries(records)) {
+          if (
+            typeof reqId !== "string" ||
+            codePointLength(reqId) < CONTRACT_LIMITS.requestIdMinLen ||
+            codePointLength(reqId) > CONTRACT_LIMITS.requestIdMaxLen
+          ) {
+            throw new SwarmStoreError(
+              "INVALID_SNAPSHOT",
+              `Snapshot hiresByRequestId["${boardId}"] contains invalid requestId "${reqId}"`,
+            );
+          }
+          if (!isPlainRecord(rec)) {
+            throw new SwarmStoreError(
+              "INVALID_SNAPSHOT",
+              `Snapshot hiresByRequestId["${boardId}"]["${reqId}"] must be an object`,
+            );
+          }
+          const recKeys = Object.keys(rec);
+          if (
+            recKeys.length !== 2 ||
+            typeof rec.memberName !== "string" ||
+            !isValidMentionHandle(rec.memberName) ||
+            typeof rec.payloadKey !== "string" ||
+            rec.payloadKey.length === 0
+          ) {
+            throw new SwarmStoreError(
+              "INVALID_SNAPSHOT",
+              `Snapshot hiresByRequestId["${boardId}"]["${reqId}"] must contain valid memberName and payloadKey`,
+            );
+          }
+          boardHires.set(reqId, {
+            memberName: rec.memberName,
+            payloadKey: rec.payloadKey,
+          });
+        }
+        hiresMap.set(boardId, boardHires);
+      }
+    }
+
     const validatedPolicy = assertPolicyEnforceable(raw.policy as unknown as PolicyConfig);
 
     const store = new SwarmStore({
@@ -1416,6 +1732,7 @@ export class SwarmStore {
       const stored = store.#buildStoredBoard(boardValue, {
         budgetAlertLatches: latchMap.get(boardId),
         meteredOptInMembers: meteredMap.get(boardId),
+        hiresByRequestId: hiresMap.get(boardId),
       });
       store.#boards.set(boardId, stored);
     }

@@ -20,7 +20,7 @@
  */
 
 import { CONTRACT_LIMITS } from "./contract.ts";
-import type { BoardPost, SwarmBoard, SwarmMember } from "./contract.ts";
+import type { BoardPost, SwarmMember } from "./contract.ts";
 import {
   MENTION_ALL,
   MENTION_COORDINATOR,
@@ -226,6 +226,18 @@ function isMonitorMember(member: SwarmMember): boolean {
   return member.roleId === MENTION_MONITOR || member.name === MENTION_MONITOR;
 }
 
+function isCoordinatorMember(member: SwarmMember): boolean {
+  return (
+    member.roleId === MENTION_COORDINATOR ||
+    member.name === MENTION_COORDINATOR
+  );
+}
+
+function extractBoardIdFromDedupeKey(dedupeKey: string): string {
+  const sep = dedupeKey.indexOf("\0");
+  return sep > 0 ? dedupeKey.slice(0, sep) : "";
+}
+
 function buildPairKey(a: string, b: string): string {
   return a < b ? `${a}\0${b}` : `${b}\0${a}`;
 }
@@ -274,8 +286,8 @@ export class SwarmWakeCarrier {
   readonly #maxMutualExchanges: number;
   readonly #loopWindowMs: number;
   readonly #postLoopAlert: boolean;
-  readonly #deliveredKeys = new Set<string>();
-  readonly #pairHistory = new Map<string, PairExchangeRecord[]>();
+  readonly #deliveredKeysByBoard = new Map<string, Set<string>>();
+  readonly #pairHistoryByBoard = new Map<string, Map<string, PairExchangeRecord[]>>();
   #unsubscribe: (() => void) | null = null;
 
   constructor(options: SwarmWakeCarrierOptions) {
@@ -309,7 +321,7 @@ export class SwarmWakeCarrier {
     if (options.initialDeliveredKeys) {
       for (const key of options.initialDeliveredKeys) {
         if (typeof key === "string" && key.length > 0) {
-          this.#deliveredKeys.add(key);
+          this.#addDeliveredKey(extractBoardIdFromDedupeKey(key), key);
         }
       }
     }
@@ -329,8 +341,39 @@ export class SwarmWakeCarrier {
     this.#unsubscribe = this.#store.subscribe((event: SwarmStoreEvent) => {
       if (event.type === "board.post") {
         this.processPost(event.boardId, event.post);
+      } else if (event.type === "board.deleted") {
+        this.purgeBoard(event.boardId);
       }
     });
+  }
+
+  /**
+   * Purges all per-board wake deduplication keys and loop-guard pair history
+   * for `boardId` so deleted boards never leak unbounded memory.
+   */
+  purgeBoard(boardId: string): void {
+    this.#deliveredKeysByBoard.delete(boardId);
+    this.#pairHistoryByBoard.delete(boardId);
+  }
+
+  #addDeliveredKey(boardId: string, dedupeKey: string): void {
+    let boardKeys = this.#deliveredKeysByBoard.get(boardId);
+    if (!boardKeys) {
+      boardKeys = new Set<string>();
+      this.#deliveredKeysByBoard.set(boardId, boardKeys);
+    }
+    boardKeys.add(dedupeKey);
+  }
+
+  #deleteDeliveredKey(boardId: string, dedupeKey: string): void {
+    const boardKeys = this.#deliveredKeysByBoard.get(boardId);
+    if (!boardKeys) {
+      return;
+    }
+    boardKeys.delete(dedupeKey);
+    if (boardKeys.size === 0) {
+      this.#deliveredKeysByBoard.delete(boardId);
+    }
   }
 
   /**
@@ -362,11 +405,18 @@ export class SwarmWakeCarrier {
   }
 
   hasDelivered(boardId: string, memberName: string, seq: number): boolean {
-    return this.#deliveredKeys.has(buildWakeDedupeKey(boardId, memberName, seq));
+    const dedupeKey = buildWakeDedupeKey(boardId, memberName, seq);
+    return this.#deliveredKeysByBoard.get(boardId)?.has(dedupeKey) ?? false;
   }
 
   exportDeliveredKeys(): string[] {
-    return [...this.#deliveredKeys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const allKeys: string[] = [];
+    for (const boardKeys of this.#deliveredKeysByBoard.values()) {
+      for (const key of boardKeys) {
+        allKeys.push(key);
+      }
+    }
+    return allKeys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   /**
@@ -375,14 +425,14 @@ export class SwarmWakeCarrier {
    * idempotently so crash-replays never double-wake a bot.
    */
   replayBoard(boardId: string): DispatchPostResult[] {
-    const board = this.#store.getBoard(boardId);
-    if (!board) {
+    const summary = this.#store.getBoardSummary(boardId);
+    if (!summary) {
       throw new WakeCarrierError(
         "BOARD_NOT_FOUND",
         `Swarm board "${boardId}" not found`,
       );
     }
-    const sortedPosts = [...board.posts].sort((a, b) => a.seq - b.seq);
+    const sortedPosts = this.#store.getPosts(boardId).sort((a, b) => a.seq - b.seq);
     const results: DispatchPostResult[] = [];
     for (const post of sortedPosts) {
       results.push(this.processPost(boardId, post));
@@ -403,7 +453,7 @@ export class SwarmWakeCarrier {
       suppressedByLoopGuard: [],
     };
 
-    const board = this.#store.getBoard(boardId);
+    const board = this.#store.getBoardSummary(boardId);
     if (!board || board.status !== "active") {
       return result;
     }
@@ -417,7 +467,7 @@ export class SwarmWakeCarrier {
     );
 
     const eligibleTargets = this.#resolveTargets(
-      board,
+      board.members,
       post,
       mentions,
       isBudgetAlert,
@@ -426,7 +476,7 @@ export class SwarmWakeCarrier {
 
     for (const { member, reason } of eligibleTargets) {
       const dedupeKey = buildWakeDedupeKey(boardId, member.name, post.seq);
-      if (this.#deliveredKeys.has(dedupeKey)) {
+      if (this.#deliveredKeysByBoard.get(boardId)?.has(dedupeKey)) {
         result.skippedDuplicates.push(member.name);
         continue;
       }
@@ -448,7 +498,7 @@ export class SwarmWakeCarrier {
         }
       }
 
-      this.#deliveredKeys.add(dedupeKey);
+      this.#addDeliveredKey(boardId, dedupeKey);
       const wakeEvent: WakeEvent = {
         dedupeKey,
         boardId,
@@ -470,14 +520,14 @@ export class SwarmWakeCarrier {
   }
 
   #resolveTargets(
-    board: SwarmBoard,
+    members: readonly SwarmMember[],
     post: BoardPost,
     mentions: readonly string[],
     isBudgetAlert: boolean,
     isStallAlert: boolean,
   ): Array<{ member: SwarmMember; reason: WakeReason }> {
     const targets: Array<{ member: SwarmMember; reason: WakeReason }> = [];
-    const sortedMembers = [...board.members].sort((a, b) =>
+    const sortedMembers = [...members].sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     );
 
@@ -506,7 +556,8 @@ export class SwarmWakeCarrier {
       }
 
       if (isStallAlert) {
-        if (explicitlyNamed || broadcastTargeted || isMonitorMember(member)) {
+        // Restrict stall and loop-guard system alert wakes strictly to monitor/coordinator.
+        if (isMonitorMember(member) || isCoordinatorMember(member)) {
           targets.push({ member, reason: "stall_alert" });
         }
         continue;
@@ -529,10 +580,16 @@ export class SwarmWakeCarrier {
     targetMember: string,
   ): boolean {
     const now = this.#now();
-    const pairKey = `${boardId}\0${buildPairKey(post.from, targetMember)}`;
+    const pairKey = buildPairKey(post.from, targetMember);
     const cutoff = now - this.#loopWindowMs;
 
-    const existing = this.#pairHistory.get(pairKey) ?? [];
+    let boardPairs = this.#pairHistoryByBoard.get(boardId);
+    if (!boardPairs) {
+      boardPairs = new Map<string, PairExchangeRecord[]>();
+      this.#pairHistoryByBoard.set(boardId, boardPairs);
+    }
+
+    const existing = boardPairs.get(pairKey) ?? [];
     const recent = existing.filter((entry) => entry.at >= cutoff);
 
     // Count actual back-and-forth direction alternations in the sliding window
@@ -552,7 +609,7 @@ export class SwarmWakeCarrier {
     }
 
     if (alternations >= this.#maxMutualExchanges) {
-      this.#pairHistory.set(pairKey, recent);
+      boardPairs.set(pairKey, recent);
       let alertPost: BoardPost | null = null;
       if (this.#postLoopAlert) {
         try {
@@ -560,8 +617,8 @@ export class SwarmWakeCarrier {
             boardId,
             from: "system",
             kind: "system",
-            body: `${LOOP_GUARD_ALERT_PREFIX} @${MENTION_COORDINATOR} @${MENTION_MONITOR} Suppressed ping-pong loop between @${post.from} and @${targetMember} (${alternations} mutual alternations within ${this.#loopWindowMs}ms; cap=${this.#maxMutualExchanges}).`,
-            requestId: `loop-guard:${boardId}:${buildPairKey(post.from, targetMember).replace("\0", "-")}:${post.seq}`,
+            body: `${LOOP_GUARD_ALERT_PREFIX} @${MENTION_COORDINATOR} @${MENTION_MONITOR} Suppressed ping-pong loop between ${post.from} and ${targetMember} (${alternations} mutual alternations within ${this.#loopWindowMs}ms; cap=${this.#maxMutualExchanges}).`,
+            requestId: `loop-guard:${boardId}:${pairKey.replace("\0", "-")}:${post.seq}`,
             at: now,
           });
         } catch (err) {
@@ -585,7 +642,7 @@ export class SwarmWakeCarrier {
     }
 
     recent.push(candidateEntry);
-    this.#pairHistory.set(pairKey, recent);
+    boardPairs.set(pairKey, recent);
     return false;
   }
 
@@ -597,13 +654,13 @@ export class SwarmWakeCarrier {
       const res: unknown = this.#onWake(event);
       if (isPromiseLike(res)) {
         void Promise.resolve(res).catch((err: unknown) => {
-          this.#deliveredKeys.delete(event.dedupeKey);
+          this.#deleteDeliveredKey(event.boardId, event.dedupeKey);
           this.#reportError(err, "wake.dispatch");
         });
       }
       return true;
     } catch (err) {
-      this.#deliveredKeys.delete(event.dedupeKey);
+      this.#deleteDeliveredKey(event.boardId, event.dedupeKey);
       this.#reportError(err, "wake.dispatch");
       return false;
     }
@@ -745,7 +802,7 @@ export class SwarmStallMonitor {
    */
   tick(): StallCheckResult[] {
     const results: StallCheckResult[] = [];
-    for (const { boardId } of this.#store.listBoards()) {
+    for (const { boardId } of this.#store.listBoardSummaries()) {
       try {
         results.push(this.checkBoard(boardId));
       } catch (err) {
@@ -759,7 +816,7 @@ export class SwarmStallMonitor {
    * Checks a single board for inactivity exceeding `stallThresholdSeconds`.
    */
   checkBoard(boardId: string): StallCheckResult {
-    const board = this.#store.getBoard(boardId);
+    const board = this.#store.getBoardSummary(boardId);
     if (!board) {
       throw new WakeCarrierError(
         "BOARD_NOT_FOUND",
@@ -785,7 +842,7 @@ export class SwarmStallMonitor {
     }
 
     const now = this.#now();
-    const lastPost = board.posts.at(-1) ?? null;
+    const lastPost = board.lastPost;
     const lastActivityAt =
       lastPost !== null
         ? lastPost.at
@@ -812,7 +869,7 @@ export class SwarmStallMonitor {
           boardId,
           from: "system",
           kind: "system",
-          body: `${STALL_ALERT_PREFIX} @${MENTION_MONITOR} @${MENTION_COORDINATOR} Board "${boardId}" has had no activity for ${Math.floor(stalledForMs / 1000)}s (threshold=${this.stallThresholdSeconds}s); active members: ${activeNonMonitorMembers.map((m) => `@${m}`).join(", ")}.`,
+          body: `${STALL_ALERT_PREFIX} @${MENTION_MONITOR} @${MENTION_COORDINATOR} Board "${boardId}" has had no activity for ${Math.floor(stalledForMs / 1000)}s (threshold=${this.stallThresholdSeconds}s); active members: ${activeNonMonitorMembers.join(", ")}.`,
           requestId: `stall:${boardId}:${lastSeq}:${bucket}`,
           at: now,
         });
@@ -870,7 +927,7 @@ export class SwarmStallMonitor {
     reason: "budget_alert" | "stall_alert",
     triggerPost: BoardPost,
   ): void {
-    const board = this.#store.getBoard(boardId);
+    const board = this.#store.getBoardSummary(boardId);
     const activeMembers = board
       ? board.members
           .filter((m) => !m.archived && !m.paused && !isMonitorMember(m))
