@@ -553,43 +553,92 @@ function appendQueryParams(
   return `${path}${path.includes("?") ? "&" : "?"}${qs}`;
 }
 
+const RECOVERABLE_CSRF_ERROR_CODES = new Set([
+  "csrf_missing",
+  "csrf_invalid",
+  "csrf_expired",
+]);
+
+interface CsrfTokenBox {
+  token: string | null;
+}
+
+function normalizeBenchId(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
 export interface AnvilApiClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  defaultBenchId?: string | null;
+  /** @internal Shared CSRF token box for bench-scoped client views. */
+  _csrfBox?: CsrfTokenBox;
 }
 
 export class AnvilApiClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  private csrfToken: string | null = null;
+  private readonly csrfBox: CsrfTokenBox;
+  private readonly defaultBenchId: string | null;
 
   constructor(options: AnvilApiClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? API_BASE_PATH).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
+    this.csrfBox = options._csrfBox ?? { token: null };
+    this.defaultBenchId = normalizeBenchId(options.defaultBenchId);
+  }
+
+  /**
+   * Returns a bench-scoped client view sharing this client's fetch transport
+   * and CSRF token state while defaulting optional ?bench_id= parameters.
+   */
+  forBench(benchId: string | null | undefined): AnvilApiClient {
+    const normalized = normalizeBenchId(benchId);
+    if (normalized === this.defaultBenchId) {
+      return this;
+    }
+    return new AnvilApiClient({
+      baseUrl: this.baseUrl,
+      fetchImpl: this.fetchImpl,
+      defaultBenchId: normalized,
+      _csrfBox: this.csrfBox,
+    });
+  }
+
+  getDefaultBenchId(): string | null {
+    return this.defaultBenchId;
   }
 
   getCsrfToken(): string | null {
-    return this.csrfToken ?? readCookie(CSRF_COOKIE_NAME);
+    return this.csrfBox.token ?? readCookie(CSRF_COOKIE_NAME);
   }
 
   setCsrfToken(token: string | null): void {
-    this.csrfToken = token && token.trim() ? token.trim() : null;
+    this.csrfBox.token = token && token.trim() ? token.trim() : null;
   }
 
   clearCsrfToken(): void {
-    this.csrfToken = null;
+    this.csrfBox.token = null;
+  }
+
+  private effectiveBenchId(explicit?: string | null): string | undefined {
+    const normalized = normalizeBenchId(explicit);
+    if (normalized) return normalized;
+    return this.defaultBenchId ?? undefined;
   }
 
   benchEventsUrl(benchId?: string | null): string {
     return appendQueryParams(`${this.baseUrl}/me/bench/events`, {
-      bench_id: benchId,
+      bench_id: this.effectiveBenchId(benchId),
     });
   }
 
   swarmBoardEventsUrl(swarmId: string, benchId?: string | null): string {
     return appendQueryParams(
       `${this.baseUrl}/me/swarms/${encodeURIComponent(swarmId)}/board/events`,
-      { bench_id: benchId }
+      { bench_id: this.effectiveBenchId(benchId) }
     );
   }
 
@@ -636,9 +685,12 @@ export class AnvilApiClient {
   }
 
   /**
-   * Best-effort same-origin cookie handoff for in-shell bench switching.
+   * Same-origin cookie handoff for in-shell bench switching.
    * Synchronizes __Host-roam-target on bench-proxy without navigating the shell
    * top-level frame away from /#active.
+   * Ignores ONLY 404 (standalone bench-api mode where bench-proxy is absent);
+   * fails closed on 5xx, 429, 400, 401, 403, and network errors to prevent
+   * split-brain state between the shell and /_runtime/ iframe.
    */
   async primeSwitchTarget(
     switchPath: string,
@@ -651,39 +703,57 @@ export class AnvilApiClient {
       return;
     }
     const target = appendQueryParams(switchPath, { return_to: "/_runtime/" });
+    let response: Response;
     try {
-      const response = await this.fetchImpl(target, {
+      response = await this.fetchImpl(target, {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",
         signal,
       });
-      if (response.status === 401 || response.status === 403) {
-        let errorCode = `http_${response.status}`;
-        try {
-          const parsed = (await response.json()) as { error?: unknown };
-          if (typeof parsed.error === "string" && parsed.error.trim()) {
-            errorCode = parsed.error.trim();
-          }
-        } catch {
-          // Ignore non-JSON error body.
-        }
-        throw new ApiError(
-          response.status,
-          errorCode,
-          mapPlainLanguageError(response.status, errorCode)
-        );
-      }
     } catch (err) {
       if (
-        err instanceof ApiError ||
         signal?.aborted ||
         (err instanceof Error && err.name === "AbortError")
       ) {
-        throw err;
+        throw signal?.reason ?? err;
       }
-      // Standalone bench-api setups without bench-proxy may not serve /_anvil/*; ignore non-auth failures.
+      throw new ApiError(
+        0,
+        "network_error",
+        "Unable to reach Anvil Bench to switch active runtime context. Check your network connection and try again."
+      );
     }
+
+    if (response.ok || response.status === 404) {
+      return;
+    }
+
+    let errorCode = `http_${response.status}`;
+    try {
+      const parsed = (await response.json()) as { error?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        errorCode = parsed.error.trim();
+      }
+    } catch {
+      // Ignore non-JSON error body.
+    }
+
+    const retryAfterRaw = response.headers.get("Retry-After");
+    const retryAfterSeconds = retryAfterRaw
+      ? Number.parseInt(retryAfterRaw, 10)
+      : undefined;
+    const validRetryAfter =
+      retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds)
+        ? retryAfterSeconds
+        : undefined;
+
+    throw new ApiError(
+      response.status,
+      errorCode,
+      mapPlainLanguageError(response.status, errorCode, validRetryAfter),
+      validRetryAfter
+    );
   }
 
   async getMyBench(
@@ -696,7 +766,9 @@ export class AnvilApiClient {
     );
     const bench = await this.request<BenchResponse>(
       "GET",
-      appendQueryParams("/me/bench", { bench_id: resolvedBenchId }),
+      appendQueryParams("/me/bench", {
+        bench_id: this.effectiveBenchId(resolvedBenchId),
+      }),
       { signal }
     );
     const runtimeUi = bench?.runtime?.ui;
@@ -847,7 +919,9 @@ export class AnvilApiClient {
     );
     return this.request<T>(
       "GET",
-      appendQueryParams("/me/state/prds", { bench_id: resolvedBenchId }),
+      appendQueryParams("/me/state/prds", {
+        bench_id: this.effectiveBenchId(resolvedBenchId),
+      }),
       { signal }
     );
   }
@@ -872,7 +946,7 @@ export class AnvilApiClient {
       "GET",
       appendQueryParams("/me/state/tasks", {
         prd: prdId,
-        bench_id: resolvedBenchId,
+        bench_id: this.effectiveBenchId(resolvedBenchId),
       }),
       { signal }
     );
@@ -896,7 +970,9 @@ export class AnvilApiClient {
     );
     return this.request<T>(
       "GET",
-      appendQueryParams("/me/swarms", { bench_id: resolvedBenchId }),
+      appendQueryParams("/me/swarms", {
+        bench_id: this.effectiveBenchId(resolvedBenchId),
+      }),
       { signal }
     );
   }
@@ -920,7 +996,7 @@ export class AnvilApiClient {
     return this.request<T>(
       "GET",
       appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}`, {
-        bench_id: resolvedBenchId,
+        bench_id: this.effectiveBenchId(resolvedBenchId),
       }),
       { signal }
     );
@@ -940,7 +1016,7 @@ export class AnvilApiClient {
       "POST",
       appendQueryParams(
         `/me/swarms/${encodeURIComponent(swarmId)}/board/posts`,
-        { bench_id: resolvedBenchId }
+        { bench_id: this.effectiveBenchId(resolvedBenchId) }
       ),
       { body, signal }
     );
@@ -959,7 +1035,7 @@ export class AnvilApiClient {
     return this.request<T>(
       "POST",
       appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}/members`, {
-        bench_id: resolvedBenchId,
+        bench_id: this.effectiveBenchId(resolvedBenchId),
       }),
       { body, signal }
     );
@@ -977,7 +1053,7 @@ export class AnvilApiClient {
     return this.request<T>(
       "GET",
       appendQueryParams(`/me/swarms/${encodeURIComponent(swarmId)}/replay`, {
-        bench_id: resolvedBenchId,
+        bench_id: this.effectiveBenchId(resolvedBenchId),
       }),
       { signal }
     );
@@ -1145,11 +1221,11 @@ export class AnvilApiClient {
           ? retryAfterSeconds
           : undefined;
 
-      // Auto-recover once on 403 csrf_* by refreshing the session CSRF token and retrying the mutation.
+      // Auto-recover once on token-related 403 CSRF errors (excluding csrf_origin_mismatch / fetch-site rejections).
       if (
         mutating &&
         response.status === 403 &&
-        errorCode.toLowerCase().startsWith("csrf") &&
+        RECOVERABLE_CSRF_ERROR_CODES.has(errorCode.toLowerCase()) &&
         !options._csrfRetried
       ) {
         this.clearCsrfToken();
@@ -1204,6 +1280,13 @@ export class AnvilApiClient {
       );
     }
   }
+}
+
+export function createBenchScopedApi(
+  client: AnvilApiClient,
+  benchId: string | null | undefined
+): AnvilApiClient {
+  return client.forBench(benchId);
 }
 
 export const api = new AnvilApiClient();

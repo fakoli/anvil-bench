@@ -12,6 +12,7 @@ import {
   AnvilApiClient,
   ApiError,
   api as defaultApi,
+  createBenchScopedApi,
   type BenchResponse,
   type BenchesResponse,
   type RuntimeBridgeMessage,
@@ -877,6 +878,8 @@ export function App({
           setPendingConversationKey(undefined);
           setPendingWorktree(undefined);
           setLinkedPrd(undefined);
+          setActiveSwarmsCount(0);
+          setStateConflictCount(0);
           setActiveBenchId(sandboxId);
           setBenches((prev) =>
             prev ? { ...prev, active_sandbox_id: sandboxId } : prev
@@ -904,6 +907,8 @@ export function App({
         setPendingConversationKey(undefined);
         setPendingWorktree(undefined);
         setLinkedPrd(undefined);
+        setActiveSwarmsCount(0);
+        setStateConflictCount(0);
         setBench(nextBench);
         setActiveBenchId(sandboxId);
         setBenches((prev) =>
@@ -1068,8 +1073,32 @@ export function App({
     [navigate]
   );
 
+  const handleSelectPrd = useCallback((prdId: string) => {
+    setLinkedPrd(prdId || undefined);
+  }, []);
+
+  const handleStateSummaryChange = useCallback(
+    ({ conflictCount }: { prdCount: number; conflictCount: number }) => {
+      setStateConflictCount(conflictCount);
+    },
+    []
+  );
+
+  const handleDrawerFocusWorktree = useCallback(
+    (path: string, branch: string) => {
+      setPendingWorktree({ path, branch });
+    },
+    []
+  );
+
+  const scopedApi = useMemo(
+    () =>
+      activeBenchId ? createBenchScopedApi(apiClient, activeBenchId) : apiClient,
+    [activeBenchId, apiClient]
+  );
+
   const slotContext: WorkspaceSlotContext = {
-    api: apiClient,
+    api: scopedApi,
     session,
     bench,
     benches,
@@ -1095,15 +1124,12 @@ export function App({
               allowedRuntimeOrigins={effectiveAllowedRuntimeOrigins}
               drawerContent={
                 <StatePanel
+                  key={ctx.activeBenchId ?? "default"}
                   api={ctx.api}
                   selectedPrdId={linkedPrd ?? null}
-                  onSelectPrd={(prdId) => setLinkedPrd(prdId || undefined)}
-                  onSummaryChange={({ conflictCount }) =>
-                    setStateConflictCount(conflictCount)
-                  }
-                  onFocusWorktree={(path, branch) =>
-                    setPendingWorktree({ path, branch })
-                  }
+                  onSelectPrd={handleSelectPrd}
+                  onSummaryChange={handleStateSummaryChange}
+                  onFocusWorktree={handleDrawerFocusWorktree}
                 />
               }
               pendingConversationKey={pendingConversationKey}

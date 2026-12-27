@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AnvilApiClient,
   ApiError,
   CSRF_HEADER_NAME,
+  createBenchScopedApi,
   mapPlainLanguageError,
   type BenchResponse,
   type BenchesResponse,
@@ -340,6 +341,30 @@ describe("AnvilApiClient CSRF, abort handling, and plain-language errors", () =>
       code: "csrf_missing",
     });
     expect(alwaysFailAttempts).toBe(2);
+
+    // Non-token CSRF errors (csrf_origin_mismatch) must NOT trigger a /me/session refresh or retry (F5)
+    const originMismatchUrls: string[] = [];
+    const originMismatchFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      originMismatchUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          error: "csrf_origin_mismatch",
+          message: "origin mismatch",
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } }
+      );
+    });
+    const mismatchClient = new AnvilApiClient({
+      fetchImpl: originMismatchFetch,
+    });
+    mismatchClient.setCsrfToken("csrf1.valid.token");
+    await expect(mismatchClient.createInvite({})).rejects.toMatchObject({
+      name: "ApiError",
+      status: 403,
+      code: "csrf_origin_mismatch",
+    });
+    expect(originMismatchUrls).toEqual(["/api/v1/me/invites"]);
   });
 
   it("wires T901 Capabilities, signOut, MutateSwarmMemberRequest, and optional ?bench_id= endpoints", async () => {
@@ -1765,5 +1790,332 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(isSafeLogoutUrl("http://insecure.example.test/logout")).toBeNull();
     expect(isSafeLogoutUrl("//evil.example.test/logout")).toBeNull();
     expect(isSafeLogoutUrl("https://user:pass@evil.example.test/logout")).toBeNull();
+  });
+
+  it("aborts in-shell bench switch on primeSwitchTarget 502 or network failure without split-brain (F1)", async () => {
+    let switchMode: "502" | "network" = "502";
+    const makeBench = (sandboxId: string, owner: string): BenchResponse => ({
+      principal: "human:" + "a".repeat(64),
+      username: owner,
+      role: "member",
+      track: "guest",
+      sandbox_id: sandboxId,
+      status: "Ready",
+      open_url: "https://bench.example.test/",
+      storage: {
+        used_bytes: 1024,
+        limit_bytes: 16 * 1024 * 1024 * 1024,
+        used_inodes: 100,
+        limit_inodes: 524288,
+      },
+      runtime: {
+        adapter: "pi-roam",
+        version: "1.11.0",
+        image_current: true,
+        toolchains: [],
+        ui: {
+          adapter: "pi-roam",
+          display_name: "Pi Roam",
+          version: "1.11.0",
+          embed_url: "https://bench.example.test/_runtime/",
+          capabilities: {
+            embedded_viewport: true,
+            deep_link_conversation: true,
+            native_swarm_board: true,
+            guest_invites: true,
+            theme_sync: true,
+          },
+        },
+      },
+      capabilities: {
+        inference_attached: true,
+        memory_enrolled: true,
+        internet_egress: true,
+      },
+    });
+
+    const mockFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/me/bench?bench_id=sbx-bob") {
+        return new Response(JSON.stringify(makeBench("sbx-bob", "bob")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/_anvil/switch/sbx-bob")) {
+        if (switchMode === "502") {
+          return new Response(
+            JSON.stringify({ error: "backend_unavailable" }),
+            { status: 502, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        throw new TypeError("Failed to fetch");
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    const session: SessionResponse = {
+      principal: "human:" + "a".repeat(64),
+      username: "alice",
+      role: "member",
+      csrf_token: "csrf1.a.sig",
+      expires_at: "2026-12-27T00:00:00Z",
+    };
+    const benches: BenchesResponse = {
+      active_sandbox_id: "sbx-alice",
+      owned: [
+        {
+          sandbox_id: "sbx-alice",
+          owner_principal: session.principal,
+          owner_username: "alice",
+          track: "guest",
+          status: "Ready",
+          relationship: "owner",
+          switch_path: "/_anvil/mine",
+        },
+      ],
+      invited: [
+        {
+          sandbox_id: "sbx-bob",
+          owner_principal: "human:" + "b".repeat(64),
+          owner_username: "bob",
+          track: "guest",
+          status: "Ready",
+          relationship: "collaborator",
+          switch_path: "/_anvil/switch/sbx-bob",
+        },
+      ],
+      invites: [],
+    };
+
+    render(
+      <App
+        apiClient={client}
+        skipBootstrap={true}
+        initialSession={session}
+        initialBench={makeBench("sbx-alice", "alice")}
+        initialBenches={benches}
+        slots={{
+          active: (ctx) => (
+            <div data-testid="active-id">{ctx.activeBenchId}</div>
+          ),
+        }}
+      />
+    );
+
+    // 502 from bench-proxy aborts switch and keeps activeBenchId on sbx-alice
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/unexpected control-plane error/i)).toBeTruthy();
+    });
+    expect(screen.getByTestId("active-id").textContent).toBe("sbx-alice");
+    expect(screen.queryByTestId("guest-banner")).toBeNull();
+
+    // Network failure from bench-proxy also aborts switch without split-brain
+    switchMode = "network";
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Unable to reach Anvil Bench to switch/i)
+      ).toBeTruthy();
+    });
+    expect(screen.getByTestId("active-id").textContent).toBe("sbx-alice");
+    expect(screen.queryByTestId("guest-banner")).toBeNull();
+  });
+
+  it("resets swarm/conflict badges and scopes StatePanel and benchEventsUrl with ?bench_id= after in-shell switch (F2, F3)", async () => {
+    const requestedUrls: string[] = [];
+    const makeBench = (sandboxId: string, owner: string): BenchResponse => ({
+      principal: "human:" + "a".repeat(64),
+      username: owner,
+      role: "member",
+      track: "guest",
+      sandbox_id: sandboxId,
+      status: "Ready",
+      open_url: "https://bench.example.test/",
+      storage: {
+        used_bytes: 1024,
+        limit_bytes: 16 * 1024 * 1024 * 1024,
+        used_inodes: 100,
+        limit_inodes: 524288,
+      },
+      runtime: {
+        adapter: "pi-roam",
+        version: "1.11.0",
+        image_current: true,
+        toolchains: [],
+        ui: {
+          adapter: "pi-roam",
+          display_name: "Pi Roam",
+          version: "1.11.0",
+          embed_url: "https://bench.example.test/_runtime/",
+          capabilities: {
+            embedded_viewport: true,
+            deep_link_conversation: true,
+            native_swarm_board: true,
+            guest_invites: true,
+            theme_sync: true,
+          },
+        },
+      },
+      capabilities: {
+        inference_attached: true,
+        memory_enrolled: true,
+        internet_egress: true,
+      },
+    });
+
+    const mockFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === "/api/v1/me/session") {
+        return new Response(
+          JSON.stringify({
+            principal: "human:" + "a".repeat(64),
+            username: "alice",
+            role: "member",
+            csrf_token: "csrf1.scoped.sig",
+            expires_at: "2026-12-27T00:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/v1/me/bench") {
+        return new Response(JSON.stringify(makeBench("sbx-alice", "alice")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/v1/me/bench?bench_id=sbx-bob") {
+        return new Response(JSON.stringify(makeBench("sbx-bob", "bob")), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/v1/me/benches") {
+        return new Response(
+          JSON.stringify({
+            active_sandbox_id: "sbx-alice",
+            owned: [
+              {
+                sandbox_id: "sbx-alice",
+                owner_principal: "human:" + "a".repeat(64),
+                owner_username: "alice",
+                track: "guest",
+                status: "Ready",
+                relationship: "owner",
+                switch_path: "/_anvil/mine",
+              },
+            ],
+            invited: [
+              {
+                sandbox_id: "sbx-bob",
+                owner_principal: "human:" + "b".repeat(64),
+                owner_username: "bob",
+                track: "guest",
+                status: "Ready",
+                relationship: "collaborator",
+                switch_path: "/_anvil/switch/sbx-bob",
+              },
+            ],
+            invites: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/v1/me/swarms?bench_id=sbx-alice") {
+        return new Response(
+          JSON.stringify({
+            swarms: [
+              { id: "swm-a1", status: "active" },
+              { id: "swm-a2", status: "active" },
+              { id: "swm-a3", status: "active" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/v1/me/swarms?bench_id=sbx-bob") {
+        return new Response(JSON.stringify({ swarms: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/v1/me/state/prds?bench_id=sbx-alice") {
+        return new Response(
+          JSON.stringify({ prds: [{ id: "PRD-alice", revision: 1 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/v1/me/state/prds?bench_id=sbx-bob") {
+        return new Response(
+          JSON.stringify({ prds: [{ id: "PRD-bob", revision: 2 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/v1/me/state/tasks?prd=PRD-bob&bench_id=sbx-bob") {
+        return new Response(JSON.stringify({ tasks: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      // 404 on /_anvil/switch/* simulates standalone bench-api without bench-proxy
+      return new Response("{}", { status: 404 });
+    });
+
+    // Direct unit check on createBenchScopedApi shared CSRF + default ?bench_id=
+    const client = new AnvilApiClient({ fetchImpl: mockFetch });
+    const bobScoped = createBenchScopedApi(client, "sbx-bob");
+    expect(bobScoped.benchEventsUrl()).toBe(
+      "/api/v1/me/bench/events?bench_id=sbx-bob"
+    );
+    expect(bobScoped.swarmBoardEventsUrl("swm-9")).toBe(
+      "/api/v1/me/swarms/swm-9/board/events?bench_id=sbx-bob"
+    );
+    bobScoped.setCsrfToken("csrf1.shared.token");
+    expect(client.getCsrfToken()).toBe("csrf1.shared.token");
+    client.clearCsrfToken();
+    expect(bobScoped.getCsrfToken()).toBeNull();
+
+    // Full <App> check: switch from sbx-alice (3 swarms) -> sbx-bob (0 swarms),
+    // verify badge clears and StatePanel drawer + ctx.api.benchEventsUrl() carry ?bench_id=sbx-bob
+    render(
+      <App
+        apiClient={client}
+        allowedRuntimeOrigins={["https://bench.example.test"]}
+      />
+    );
+
+    const getNavSwarmBtn = () =>
+      within(document.getElementById("nav-rail")!).getByRole("button", {
+        name: "State & Swarm",
+      });
+
+    await waitFor(() => {
+      expect(getNavSwarmBtn().textContent).toContain("3");
+    });
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("guest-banner")).toBeTruthy();
+      expect(getNavSwarmBtn().textContent).not.toContain("3");
+    });
+
+    // Open ActiveBench State & Swarm drawer to mount StatePanel for sbx-bob
+    fireEvent.click(
+      screen.getByRole("button", { name: /State & Swarm/i, expanded: false })
+    );
+
+    await waitFor(() => {
+      expect(requestedUrls).toContain("/api/v1/me/state/prds?bench_id=sbx-bob");
+      expect(requestedUrls).toContain(
+        "/api/v1/me/state/tasks?prd=PRD-bob&bench_id=sbx-bob"
+      );
+    });
   });
 });
