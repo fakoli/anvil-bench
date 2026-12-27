@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -568,17 +570,18 @@ func newTestHarness(t *testing.T, mutateCfg func(*Config)) *testHarness {
 	h.freeBytes.Store(100 << 30) // 100 GiB free by default
 
 	cfg := Config{
-		Store:            store,
-		OwnersPath:       h.ownersPath,
-		ProviderStateDir: filepath.Join(dir, "provisioner", "provider-state"),
-		Sandbox:          h.backend,
-		Roster:           h.roster,
-		Volumes:          h.volumes,
-		IdentityLayers:   h.identity,
-		RouterKeys:       h.routerKeys,
-		Memory:           h.memory,
-		ForwardUnits:     h.forwards,
-		Control:          h.control,
+		Store:               store,
+		OwnersPath:          h.ownersPath,
+		ProviderStateDir:    filepath.Join(dir, "provisioner", "provider-state"),
+		SandboxRunDirParent: filepath.Join(dir, "run", "sandboxes"),
+		Sandbox:             h.backend,
+		Roster:              h.roster,
+		Volumes:             h.volumes,
+		IdentityLayers:      h.identity,
+		RouterKeys:          h.routerKeys,
+		Memory:              h.memory,
+		ForwardUnits:        h.forwards,
+		Control:             h.control,
 		Routes: &recordingRouteWriter{
 			inner:    &AtomicRouteFileWriter{Path: h.routesPath, Mode: 0o640},
 			recorder: rec,
@@ -677,13 +680,30 @@ func TestReconcileGrantedCreationFlowAndIdempotency(t *testing.T) {
 		t.Fatalf("forward unit cred = %+v, want 1000:1000", h.forwards.ensureCreds)
 	}
 
-	// Verify sandbox limits & L7 providers passed to SandboxBackend.Ensure.
+	// Verify sandbox limits, TmpfsBytes, UDS ExtraMounts, non-secret Env, and L7 providers.
 	if h.backend.EnsureCount() != 1 {
 		t.Fatalf("SandboxBackend.Ensure count = %d, want 1", h.backend.EnsureCount())
 	}
 	spec := h.backend.ensureCalls[0]
 	if spec.Limits.CPUs != 2 || spec.Limits.MemoryBytes != 4<<30 || spec.Limits.SwapBytes != 0 || spec.Limits.PidsLimit != 256 {
 		t.Fatalf("unexpected sandbox limits: %+v", spec.Limits)
+	}
+	if spec.TmpfsBytes != sandbox.DefaultTmpfsBytes {
+		t.Fatalf("spec.TmpfsBytes = %d, want %d", spec.TmpfsBytes, sandbox.DefaultTmpfsBytes)
+	}
+	if len(spec.ExtraMounts) != 2 {
+		t.Fatalf("expected 2 UDS ExtraMounts (egress.sock + run dir), got %+v", spec.ExtraMounts)
+	}
+	if spec.ExtraMounts[0].Destination != sandbox.EgressSocketContainerPath || spec.ExtraMounts[0].Source != sandbox.EgressSocketHostPath {
+		t.Fatalf("unexpected egress mount: %+v", spec.ExtraMounts[0])
+	}
+	if spec.ExtraMounts[1].Destination != sandbox.SandboxRunContainerPath || !strings.HasSuffix(spec.ExtraMounts[1].Source, "/alice") {
+		t.Fatalf("unexpected sandbox run mount: %+v", spec.ExtraMounts[1])
+	}
+	if spec.Env["ANVIL_ROUTER_BASE_URL"] != "http://127.0.0.1:8000/v1" ||
+		spec.Env["ANVIL_MEMORY_BASE_URL"] != "http://127.0.0.1:8888/v1/memory/mcp" ||
+		spec.Env["ANVIL_DEFAULT_MODEL"] != DefaultModel {
+		t.Fatalf("unexpected guest non-secret Env: %+v", spec.Env)
 	}
 	if len(spec.Providers) != 2 {
 		t.Fatalf("expected 2 L7 providers (router + memory), got %d", len(spec.Providers))
@@ -692,6 +712,18 @@ func TestReconcileGrantedCreationFlowAndIdempotency(t *testing.T) {
 		if prov.Protocol != sandbox.ProviderProtocolREST || prov.Enforcement != sandbox.ProviderEnforcementEnforce {
 			t.Fatalf("weak L7 provider spec: %+v", prov)
 		}
+		if len(prov.Binaries) != 1 || prov.Binaries[0] != DefaultGuestNodeBinary {
+			t.Fatalf("unexpected provider %s Binaries = %v, want [%s]", prov.Name, prov.Binaries, DefaultGuestNodeBinary)
+		}
+		if len(prov.AllowedPaths) == 0 {
+			t.Fatalf("provider %s missing AllowedPaths", prov.Name)
+		}
+		if prov.Headers["Authorization"] != "Bearer ${"+prov.CredentialEnv+"}" {
+			t.Fatalf("provider %s unexpected Authorization header %q", prov.Name, prov.Headers["Authorization"])
+		}
+	}
+	if spec.Providers[0].CredentialEnv != "ANVIL_ROUTER_KEY" || spec.Providers[1].CredentialEnv != "ANVIL_MEMORY_KEY" {
+		t.Fatalf("unexpected L7 credential env vars: router=%q memory=%q", spec.Providers[0].CredentialEnv, spec.Providers[1].CredentialEnv)
 	}
 
 	// Second reconcile must be idempotent (no re-creation, no reload).
@@ -940,10 +972,11 @@ func TestNonDestructiveRevocationPreservesVolumeAndOwners(t *testing.T) {
 		t.Fatalf("Revoked = %v, want [%s]", rep.Revoked, principalAlice)
 	}
 
-	// Verify exact revocation ordering: control.sock revoke FIRST, then forward stop,
-	// sandbox stop, routes.json write (removal), and proxy reload.
+	// Verify exact revocation ordering: dual control.sock revokes FIRST (global principal +
+	// sandbox-wide), then forward stop, sandbox stop, routes.json write (removal), and proxy reload.
 	events := h.recorder.Events()
 	wantOrder := []string{
+		"control_revoke:",
 		"control_revoke:alice",
 		"forward_stop:alice",
 		"sandbox_stop:alice",
@@ -959,13 +992,19 @@ func TestNonDestructiveRevocationPreservesVolumeAndOwners(t *testing.T) {
 		}
 	}
 
-	// Verify control.sock revoke payload carried sub, sandbox_id, and 300s TTL.
-	if len(h.control.revokeReqs) != 1 {
-		t.Fatalf("expected 1 control revoke req, got %d", len(h.control.revokeReqs))
+	// Verify dual control.sock revoke payloads:
+	//   [0]: global principal revoke (sub=principalAlice, sandbox_id="", TTL=300)
+	//   [1]: sandbox-wide revoke (sub="", sandbox_id="alice", TTL=300)
+	if len(h.control.revokeReqs) != 2 {
+		t.Fatalf("expected 2 dual control revoke reqs, got %d (%+v)", len(h.control.revokeReqs), h.control.revokeReqs)
 	}
-	revReq := h.control.revokeReqs[0]
-	if revReq.Sub != principalAlice || revReq.SandboxID != "alice" || revReq.TTLSeconds == nil || *revReq.TTLSeconds != 300 {
-		t.Fatalf("unexpected control revoke request: %+v", revReq)
+	globalRev := h.control.revokeReqs[0]
+	if globalRev.Sub != principalAlice || globalRev.SandboxID != "" || globalRev.TTLSeconds == nil || *globalRev.TTLSeconds != 300 {
+		t.Fatalf("unexpected global principal revoke request: %+v", globalRev)
+	}
+	sandboxRev := h.control.revokeReqs[1]
+	if sandboxRev.Sub != "" || sandboxRev.SandboxID != "alice" || sandboxRev.TTLSeconds == nil || *sandboxRev.TTLSeconds != 300 {
+		t.Fatalf("unexpected sandbox-wide revoke request: %+v", sandboxRev)
 	}
 
 	// Verify forward stop ran with UID/GID 1000.
@@ -1412,14 +1451,44 @@ func TestPrivilegeDropEnforcesUID1000AndFailsClosedOnRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDroppedForwardUnitManager: %v", err)
 	}
+	fwdConfigDir := filepath.Join(t.TempDir(), "anvil-bench")
+	fwdMgr.ConfigDir = fwdConfigDir
+	var fwdChownUIDs, fwdChownGIDs []int
+	fwdMgr.ChownFunc = func(_ string, uid, gid int) error {
+		fwdChownUIDs = append(fwdChownUIDs, uid)
+		fwdChownGIDs = append(fwdChownGIDs, gid)
+		return nil
+	}
 	if err := fwdMgr.EnsureForwardUnit(context.Background(), "alice", "guest-alice", 18473, cred); err != nil {
 		t.Fatalf("EnsureForwardUnit: %v", err)
+	}
+	envPath := filepath.Join(fwdConfigDir, "forward-alice.env")
+	envInfo, err := os.Lstat(envPath)
+	if err != nil {
+		t.Fatalf("stat forward-alice.env: %v", err)
+	}
+	if envInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("forward-alice.env mode = %04o, want 0600", envInfo.Mode().Perm())
+	}
+	envRaw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read forward-alice.env: %v", err)
+	}
+	wantEnvFile := "ANVIL_BENCH_WORKSPACE=guest-alice\nANVIL_BENCH_PORT=18473\nANVIL_BENCH_GUEST_PORT=18471\n"
+	if string(envRaw) != wantEnvFile {
+		t.Fatalf("forward-alice.env content = %q, want %q", string(envRaw), wantEnvFile)
+	}
+	if len(fwdChownUIDs) == 0 || fwdChownUIDs[len(fwdChownUIDs)-1] != 1000 || fwdChownGIDs[len(fwdChownGIDs)-1] != 1000 {
+		t.Fatalf("forward env chown = %v:%v, want 1000:1000", fwdChownUIDs, fwdChownGIDs)
 	}
 	if err := fwdMgr.StopForwardUnit(context.Background(), "alice", cred); err != nil {
 		t.Fatalf("StopForwardUnit: %v", err)
 	}
+	if _, err := os.Lstat(envPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("forward-alice.env should be removed on StopForwardUnit, stat err=%v", err)
+	}
 
-	rkClient, err := NewDroppedRouterKeyClient(dropper, DefaultRouterURL, "/etc/anvil-bench/provisioner/keys", cred)
+	rkClient, err := NewDroppedRouterKeyClient(dropper, DefaultRouterURL, filepath.Join(t.TempDir(), "keys"), cred)
 	if err != nil {
 		t.Fatalf("NewDroppedRouterKeyClient: %v", err)
 	}
@@ -1431,16 +1500,26 @@ func TestPrivilegeDropEnforcesUID1000AndFailsClosedOnRoot(t *testing.T) {
 		t.Fatalf("unexpected router key digest: %+v", rkRes)
 	}
 
-	if len(dropper.cmds) != 4 {
-		t.Fatalf("expected 4 dropped commands, got %d", len(dropper.cmds))
+	if len(dropper.cmds) != 5 {
+		t.Fatalf("expected 5 dropped commands (openshell + daemon-reload + enable + disable + anvil-serving), got %d: %+v", len(dropper.cmds), dropper.cmds)
 	}
 	for i, cmd := range dropper.cmds {
 		if cmd.Cred != cred {
 			t.Fatalf("cmd[%d] (%s) cred = %+v, want %+v", i, cmd.Name, cmd.Cred, cred)
 		}
 	}
-	if dropper.cmds[0].Name != "openshell" || dropper.cmds[1].Name != "systemctl" || dropper.cmds[3].Name != "anvil-serving" {
+	wantUnit := fwdMgr.unitName("alice")
+	if dropper.cmds[0].Name != "openshell" ||
+		dropper.cmds[1].Name != "systemctl" || strings.Join(dropper.cmds[1].Args, " ") != "--user daemon-reload" ||
+		dropper.cmds[2].Name != "systemctl" || strings.Join(dropper.cmds[2].Args, " ") != "--user enable --now "+wantUnit ||
+		dropper.cmds[3].Name != "systemctl" || strings.Join(dropper.cmds[3].Args, " ") != "--user disable --now "+wantUnit ||
+		dropper.cmds[4].Name != "anvil-serving" {
 		t.Fatalf("unexpected dropped command sequence: %+v", dropper.cmds)
+	}
+	for _, arg := range dropper.cmds[4].Args {
+		if arg == "--output-file" {
+			t.Fatalf("anvil-serving child must never receive --output-file pointing into KeyDir: %v", dropper.cmds[4].Args)
+		}
 	}
 }
 
@@ -1857,6 +1936,9 @@ func TestOpenShellDriverDroppedUID1000AndProviderDigestRotation(t *testing.T) {
 	h := newTestHarness(t, func(cfg *Config) {
 		cfg.Sandbox = driver
 		cfg.AutoEnrollMemory = false
+		cfg.EnsureSandboxRunDir = func(sandboxID string, _ RuntimeCredential) (string, error) {
+			return filepath.Join(sandbox.SandboxRunHostDirPrefix, sandboxID), nil
+		}
 	})
 	h.routerKeys.digestFn = func(sandboxID string) string {
 		if rotated.Load() {
@@ -2276,4 +2358,634 @@ func TestOperatorPortValidationAndExclusion(t *testing.T) {
 	if out.Port != 18501 {
 		t.Fatalf("guest port = %d, want 18501", out.Port)
 	}
+}
+
+// --- 15. T706 Hardening & Lifecycle Regression Tests ---
+
+func TestOSPrivilegeDropperSanitizesEnvAndSupplementaryGroups(t *testing.T) {
+	t.Setenv("HOME", "/root")
+	t.Setenv("USER", "root")
+	t.Setenv("LOGNAME", "root")
+
+	dropper := OSPrivilegeDropper{
+		LookupUserByUID: func(uid uint32) (*user.User, error) {
+			if uid != 1000 {
+				return nil, errors.New("unexpected uid")
+			}
+			return &user.User{
+				Uid:      "1000",
+				Gid:      "1000",
+				Username: "bench-runtime",
+				HomeDir:  "/var/lib/anvil-bench/runtime",
+			}, nil
+		},
+		LookupGroupIDs: func(_ *user.User) ([]string, error) {
+			return []string{"0", "1000", "998", "0"}, nil
+		},
+	}
+
+	cmd, err := dropper.prepareCommand(context.Background(), DroppedCommand{
+		Name: "systemctl",
+		Args: []string{"--user", "status"},
+		Env: []string{
+			"HOME=/root",
+			"USER=root",
+			"LOGNAME=root",
+			"PATH=",
+			"CUSTOM_VAR=ok",
+		},
+		Cred: RuntimeCredential{UID: 1000, GID: 1000},
+	})
+	if err != nil {
+		t.Fatalf("prepareCommand failed: %v", err)
+	}
+	if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil {
+		t.Fatalf("missing SysProcAttr.Credential")
+	}
+	c := cmd.SysProcAttr.Credential
+	if c.Uid != 1000 || c.Gid != 1000 {
+		t.Fatalf("credential uid:gid = %d:%d, want 1000:1000", c.Uid, c.Gid)
+	}
+	if len(c.Groups) != 2 || c.Groups[0] != 998 || c.Groups[1] != 1000 {
+		t.Fatalf("supplementary groups = %v, want [998 1000] (GID 0 must be stripped)", c.Groups)
+	}
+
+	envMap := make(map[string]string, len(cmd.Env))
+	for _, kv := range cmd.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["HOME"] != "/var/lib/anvil-bench/runtime" {
+		t.Fatalf("HOME = %q, want /var/lib/anvil-bench/runtime (never /root)", envMap["HOME"])
+	}
+	if envMap["USER"] != "bench-runtime" || envMap["LOGNAME"] != "bench-runtime" {
+		t.Fatalf("USER=%q LOGNAME=%q, want bench-runtime", envMap["USER"], envMap["LOGNAME"])
+	}
+	if envMap["XDG_RUNTIME_DIR"] != "/run/user/1000" {
+		t.Fatalf("XDG_RUNTIME_DIR = %q, want /run/user/1000", envMap["XDG_RUNTIME_DIR"])
+	}
+	if envMap["DBUS_SESSION_BUS_ADDRESS"] != "unix:path=/run/user/1000/bus" {
+		t.Fatalf("DBUS_SESSION_BUS_ADDRESS = %q", envMap["DBUS_SESSION_BUS_ADDRESS"])
+	}
+	if envMap["PATH"] != DefaultDroppedPath {
+		t.Fatalf("PATH = %q, want deterministic default %q (empty PATH in req.Env must not clear PATH)", envMap["PATH"], DefaultDroppedPath)
+	}
+	if envMap["CUSTOM_VAR"] != "ok" {
+		t.Fatalf("CUSTOM_VAR = %q, want ok", envMap["CUSTOM_VAR"])
+	}
+}
+
+type stdoutKeyDropper struct {
+	stdout []byte
+	cmds   []DroppedCommand
+}
+
+func (d *stdoutKeyDropper) RunAs(_ context.Context, cmd DroppedCommand) (sandbox.CommandResult, error) {
+	if err := ValidateRuntimeCredential(cmd.Cred); err != nil {
+		return sandbox.CommandResult{}, err
+	}
+	d.cmds = append(d.cmds, cmd)
+	return sandbox.CommandResult{Stdout: d.stdout}, nil
+}
+
+func TestDroppedRouterKeyClientCapturesStdoutAndWrites0600RootRoot(t *testing.T) {
+	keyDir := filepath.Join(t.TempDir(), "keys")
+	syntheticKey := "anvil_rk_synthetic_test_key_0123456789"
+	dropper := &stdoutKeyDropper{
+		stdout: []byte(`{"key":"` + syntheticKey + `"}`),
+	}
+	cred := RuntimeCredential{UID: 1000, GID: 1000}
+
+	client, err := NewDroppedRouterKeyClient(dropper, DefaultRouterURL, keyDir, cred)
+	if err != nil {
+		t.Fatalf("NewDroppedRouterKeyClient: %v", err)
+	}
+	var chownedPaths []string
+	var chownedUIDs, chownedGIDs []int
+	client.ChownFunc = func(path string, uid, gid int) error {
+		chownedPaths = append(chownedPaths, path)
+		chownedUIDs = append(chownedUIDs, uid)
+		chownedGIDs = append(chownedGIDs, gid)
+		return nil
+	}
+
+	res, err := client.EnsureRouterKey(context.Background(), "alice", principalAlice, cred)
+	if err != nil {
+		t.Fatalf("EnsureRouterKey: %v", err)
+	}
+	if len(dropper.cmds) != 1 {
+		t.Fatalf("expected 1 dropped command, got %d", len(dropper.cmds))
+	}
+	for _, arg := range dropper.cmds[0].Args {
+		if arg == "--output-file" || strings.Contains(arg, keyDir) {
+			t.Fatalf("child command must not write directly into KeyDir: %v", dropper.cmds[0].Args)
+		}
+	}
+
+	wantFile := filepath.Join(keyDir, "alice.router.key")
+	if res.CredentialFile != wantFile {
+		t.Fatalf("CredentialFile = %q, want %q", res.CredentialFile, wantFile)
+	}
+	if res.CredentialEnv != "ANVIL_ROUTER_KEY" {
+		t.Fatalf("CredentialEnv = %q, want ANVIL_ROUTER_KEY", res.CredentialEnv)
+	}
+	if res.CredentialDigest != sha256Hex(syntheticKey) {
+		t.Fatalf("CredentialDigest = %q, want %q", res.CredentialDigest, sha256Hex(syntheticKey))
+	}
+	fi, err := os.Lstat(wantFile)
+	if err != nil {
+		t.Fatalf("stat written router key: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("router key mode = %04o, want 0600", fi.Mode().Perm())
+	}
+	raw, err := os.ReadFile(wantFile)
+	if err != nil {
+		t.Fatalf("read router key: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != syntheticKey {
+		t.Fatalf("written router key mismatch")
+	}
+	// Verify privileged parent chowned staged temp file to 0:0 (root:root) BEFORE atomic rename.
+	sawTempChown := false
+	for i, p := range chownedPaths {
+		if chownedUIDs[i] != 0 || chownedGIDs[i] != 0 {
+			t.Fatalf("expected 0:0 chown for %q, got %d:%d", p, chownedUIDs[i], chownedGIDs[i])
+		}
+		if strings.Contains(filepath.Base(p), ".router.key.tmp-") {
+			sawTempChown = true
+		}
+	}
+	if !sawTempChown {
+		t.Fatalf("expected temp key file chown 0:0 before rename, got %v", chownedPaths)
+	}
+
+	// Symlinked KeyDir must fail closed.
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	_ = os.Mkdir(realDir, 0o700)
+	linkDir := filepath.Join(base, "link")
+	_ = os.Symlink(realDir, linkDir)
+	client.KeyDir = linkDir
+	if _, err := client.EnsureRouterKey(context.Background(), "alice", principalAlice, cred); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("expected ErrSymlinkPath for symlinked KeyDir, got %v", err)
+	}
+}
+
+func TestAtomicRouteFileWriterChowns0640RootBenchProxy(t *testing.T) {
+	routesPath := filepath.Join(t.TempDir(), "proxy", "routes.json")
+	var lookedUpGroup string
+	var chownPath string
+	var chownUID, chownGID int
+	w := &AtomicRouteFileWriter{
+		Path:              routesPath,
+		Mode:              0o640,
+		RequireGroupChown: true,
+		GroupLookupFunc: func(name string) (int, error) {
+			lookedUpGroup = name
+			return 942, nil
+		},
+		ChownFunc: func(path string, uid, gid int) error {
+			chownPath = path
+			chownUID = uid
+			chownGID = gid
+			if path == routesPath {
+				return errors.New("chown must run on temp file before atomic rename")
+			}
+			return nil
+		},
+	}
+
+	err := w.WriteRoutes(context.Background(), []proxy.Route{{
+		SandboxID:      "alice",
+		OwnerPrincipal: principalAlice,
+		OwnerUsername:  "alice",
+		Upstream:       "http://127.0.0.1:18473",
+	}})
+	if err != nil {
+		t.Fatalf("WriteRoutes failed: %v", err)
+	}
+	if lookedUpGroup != DefaultProvisionSocketGroup {
+		t.Fatalf("looked up group = %q, want %q", lookedUpGroup, DefaultProvisionSocketGroup)
+	}
+	if chownUID != 0 || chownGID != 942 || chownPath == "" {
+		t.Fatalf("expected temp chown 0:942, got %q %d:%d", chownPath, chownUID, chownGID)
+	}
+	fi, err := os.Lstat(routesPath)
+	if err != nil {
+		t.Fatalf("lstat routes.json: %v", err)
+	}
+	if fi.Mode().Perm() != 0o640 {
+		t.Fatalf("routes.json mode = %04o, want 0640", fi.Mode().Perm())
+	}
+}
+
+func TestEnsureSandboxRunDirSetgid02770AndParent0711(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "run", "sandboxes")
+	type chownCall struct {
+		path string
+		uid  int
+		gid  int
+	}
+	var chowns []chownCall
+	var lookedUpGroup string
+
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.SandboxRunDirParent = parentDir
+		cfg.GroupLookupFunc = func(name string) (int, error) {
+			lookedUpGroup = name
+			return 955, nil
+		}
+		cfg.ChownFunc = func(path string, uid, gid int) error {
+			chowns = append(chowns, chownCall{path: path, uid: uid, gid: gid})
+			return nil
+		}
+	})
+
+	childDir, err := h.prov.EnsureSandboxRunDir("alice")
+	if err != nil {
+		t.Fatalf("EnsureSandboxRunDir: %v", err)
+	}
+	wantChild := filepath.Join(parentDir, "alice")
+	if childDir != wantChild {
+		t.Fatalf("childDir = %q, want %q", childDir, wantChild)
+	}
+	if lookedUpGroup != DefaultSandboxRunDirGroup {
+		t.Fatalf("group lookup = %q, want %q", lookedUpGroup, DefaultSandboxRunDirGroup)
+	}
+
+	pfi, err := os.Lstat(parentDir)
+	if err != nil {
+		t.Fatalf("lstat parent: %v", err)
+	}
+	if pfi.Mode().Perm() != 0o711 {
+		t.Fatalf("parent mode = %04o, want 0711", pfi.Mode().Perm())
+	}
+
+	cfi, err := os.Lstat(childDir)
+	if err != nil {
+		t.Fatalf("lstat child: %v", err)
+	}
+	if cfi.Mode().Perm() != 0o770 || cfi.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("child mode = %v (perm=%04o setgid=%v), want 02770", cfi.Mode(), cfi.Mode().Perm(), cfi.Mode()&os.ModeSetgid != 0)
+	}
+	if len(chowns) != 2 ||
+		chowns[0] != (chownCall{path: parentDir, uid: 0, gid: 0}) ||
+		chowns[1] != (chownCall{path: childDir, uid: 1000, gid: 955}) {
+		t.Fatalf("unexpected chown sequence: %+v", chowns)
+	}
+
+	// Symlink child must fail closed.
+	symChild := filepath.Join(parentDir, "bob")
+	_ = os.Symlink(childDir, symChild)
+	if _, err := h.prov.EnsureSandboxRunDir("bob"); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("expected ErrSymlinkPath for symlinked sandbox run dir, got %v", err)
+	}
+}
+
+func TestReloadFailurePrevents202WedgeAndStopsContainerZeroLeak(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	h.control.reloadErr = errors.New("bench-proxy transiently unavailable")
+
+	ctx := context.Background()
+	if _, err := h.prov.ReconcileOnce(ctx); err == nil {
+		t.Fatal("expected ReconcileOnce to fail when ControlClient.Reload fails")
+	}
+
+	// PhaseRunning MUST NOT be committed before ControlClient.Reload succeeds (prevents 1s HTTP 202 wedge).
+	bench, err := h.store.GetBench(ctx, "alice")
+	if err != nil {
+		t.Fatalf("GetBench(alice): %v", err)
+	}
+	if bench.Phase != PhaseError {
+		t.Fatalf("bench.Phase = %q after reload failure, want %q", bench.Phase, PhaseError)
+	}
+
+	// Started container AND forward unit MUST have been stopped on PhaseError (zero container leak).
+	st, err := h.backend.Inspect(ctx, "alice")
+	if err != nil {
+		t.Fatalf("Inspect(alice): %v", err)
+	}
+	if st.State != sandbox.StateStopped {
+		t.Fatalf("sandbox state after PhaseError = %q, want %q (zero container leak)", st.State, sandbox.StateStopped)
+	}
+	h.forwards.mu.Lock()
+	_, fwdStillRunning := h.forwards.running["alice"]
+	h.forwards.mu.Unlock()
+	if fwdStillRunning {
+		t.Fatal("forward unit should have been stopped on PhaseError")
+	}
+
+	// QueueEnsure must NOT falsely report "ready" while bench is in PhaseError.
+	qResp, err := h.prov.QueueEnsure(ctx, principalAlice)
+	if err != nil {
+		t.Fatalf("QueueEnsure(alice): %v", err)
+	}
+	if qResp.Status == "ready" {
+		t.Fatalf("QueueEnsure returned ready while proxy reload had failed (202 wedge regression!)")
+	}
+	_ = h.prov.WaitInFlight(ctx)
+
+	// Once ControlClient.Reload recovers, next reconcile commits PhaseRunning cleanly.
+	h.control.mu.Lock()
+	h.control.reloadErr = nil
+	h.control.mu.Unlock()
+
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("recovery ReconcileOnce failed: %v", err)
+	}
+	benchAfter, err := h.store.GetBench(ctx, "alice")
+	if err != nil || benchAfter.Phase != PhaseRunning {
+		t.Fatalf("expected PhaseRunning after reload recovery, got %+v err=%v", benchAfter, err)
+	}
+}
+
+func TestReconcileRestartsCrashedRunningGuestWithoutAutoUpgrade(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+
+	ctx := context.Background()
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+
+	// Publish a newer image digest, then simulate container crash (StateStopped while DB says PhaseRunning).
+	newDigest := "sha256:" + sha256Hex("base-v2")
+	h.prov.SetDesiredImage("anvil-bench/pi-roam-guest:v2", newDigest, "")
+	h.backend.mu.Lock()
+	h.backend.sandboxes["alice"].State = sandbox.StateStopped
+	h.backend.mu.Unlock()
+
+	rep, err := h.prov.ReconcileOnce(ctx)
+	if err != nil {
+		t.Fatalf("reconcile crashed guest failed: %v", err)
+	}
+	if len(rep.Started) != 1 || rep.Started[0] != "alice" {
+		t.Fatalf("Started = %v, want [alice]", rep.Started)
+	}
+	if len(rep.SkippedUpgrades) != 1 || rep.SkippedUpgrades[0] != "alice" {
+		t.Fatalf("SkippedUpgrades = %v, want [alice]", rep.SkippedUpgrades)
+	}
+	if h.backend.UpgradeCount() != 0 {
+		t.Fatalf("reconcile must NEVER auto-upgrade crashed guest (UpgradeCount=%d)", h.backend.UpgradeCount())
+	}
+	st, err := h.backend.Inspect(ctx, "alice")
+	if err != nil || st.State != sandbox.StateRunning {
+		t.Fatalf("expected crashed guest restarted to StateRunning, got %+v err=%v", st, err)
+	}
+}
+
+func TestSixStepSSEProgressBrokerEmissionAndReplay(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, unsub := h.prov.SubscribeProgress(ctx, principalAlice, "")
+	defer unsub()
+
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+
+	wantStages := []string{
+		ProvisionStageAllocatingSandbox,
+		ProvisionStageCreatingVolume,
+		ProvisionStageMountingToolchains,
+		ProvisionStageAttachingCapabilities,
+		ProvisionStageStartingSandbox,
+		ProvisionStageReady,
+	}
+	var got []ProgressEvent
+	for i := 0; i < len(wantStages); i++ {
+		select {
+		case ev := <-ch:
+			got = append(got, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for SSE step %d/%d (got %d)", i+1, len(wantStages), len(got))
+		}
+	}
+	for i, wantStage := range wantStages {
+		ev := got[i]
+		if ev.Event != ProvisionEventProgress || ev.SandboxID != "alice" || ev.Stage != wantStage || ev.Step != i+1 || ev.TotalSteps != 6 {
+			t.Fatalf("step %d event = %+v, want stage=%q step=%d/6", i+1, ev, wantStage, i+1)
+		}
+		if ev.ID == "" {
+			t.Fatalf("step %d missing monotonic event ID", i+1)
+		}
+	}
+
+	// Verify Last-Event-ID replay returns only events strictly after step 4.
+	replayed := h.prov.ProgressSince(principalAlice, got[3].ID)
+	if len(replayed) != 2 || replayed[0].Step != 5 || replayed[1].Step != 6 {
+		t.Fatalf("ProgressSince(%s) = %+v, want steps [5, 6]", got[3].ID, replayed)
+	}
+}
+
+func TestTrackBToTrackAPromotionSyncsSandboxIDWithSandboxJSON(t *testing.T) {
+	dir := t.TempDir()
+	sandboxJSONPath := filepath.Join(dir, "operator", "sandbox.json")
+	if err := os.MkdirAll(filepath.Dir(sandboxJSONPath), 0o750); err != nil {
+		t.Fatalf("mkdir operator dir: %v", err)
+	}
+	sandboxDoc := map[string]any{
+		"sandbox_id":      "op-main",
+		"owner_principal": principalOperator,
+		"owner_username":  "alice-op",
+		"public_origin":   "https://bench.example.test",
+		"admin_only":      true,
+	}
+	raw, _ := json.MarshalIndent(sandboxDoc, "", "  ")
+	if err := os.WriteFile(sandboxJSONPath, raw, 0o644); err != nil {
+		t.Fatalf("write sandbox.json: %v", err)
+	}
+
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.AdminHostPrincipal = principalOperator
+		cfg.OperatorSandboxConfigPath = sandboxJSONPath
+	})
+
+	ctx := context.Background()
+	// Start operator as Track B guest ("alice-op").
+	h.roster.SetGrants(Grant{PrincipalID: principalOperator, Username: "alice-op", Role: "member"})
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial Track B guest reconcile: %v", err)
+	}
+
+	// Promote operator to Track A admin -> route sandbox_id MUST sync with sandbox.json ("op-main")!
+	h.roster.SetGrants(Grant{PrincipalID: principalOperator, Username: "alice-op", Role: "admin"})
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("Track B -> Track A promotion failed: %v", err)
+	}
+
+	table, err := proxy.LoadRouteTable(h.routesPath)
+	if err != nil {
+		t.Fatalf("LoadRouteTable: %v", err)
+	}
+	opRoute, ok := table.ByOwner(principalOperator)
+	if !ok || !opRoute.AdminOnly || opRoute.SandboxID != "op-main" {
+		t.Fatalf("Track A route = %+v (ok=%v), want AdminOnly=true SandboxID=op-main", opRoute, ok)
+	}
+
+	// Both the preserved Track B guest volume ID ("alice-op") and Track A ID ("op-main") are recorded in owners.json.
+	mirror, err := db.ReadOwnersMirror(h.ownersPath)
+	if err != nil {
+		t.Fatalf("ReadOwnersMirror: %v", err)
+	}
+	if mirror.Owners["alice-op"] != principalOperator || mirror.Owners["op-main"] != principalOperator {
+		t.Fatalf("owners.json = %+v, want both alice-op and op-main owned by operator", mirror.Owners)
+	}
+
+	// EnsureNow reports the synced Track A sandbox_id matching sandbox.json.
+	out, err := h.prov.EnsureNow(ctx, principalOperator)
+	if err != nil {
+		t.Fatalf("EnsureNow(operator): %v", err)
+	}
+	if out.SandboxID != "op-main" || !out.AdminOnly {
+		t.Fatalf("EnsureNow = %+v, want SandboxID=op-main AdminOnly=true", out)
+	}
+
+	// Mismatched owner_principal in sandbox.json must fail closed.
+	sandboxDoc["owner_principal"] = principalRogue
+	badRaw, _ := json.Marshal(sandboxDoc)
+	_ = os.WriteFile(sandboxJSONPath, badRaw, 0o644)
+	if _, err := h.prov.resolveTrackASandboxID(); !errors.Is(err, ErrTrackADenied) {
+		t.Fatalf("expected ErrTrackADenied on mismatched sandbox.json owner, got %v", err)
+	}
+}
+
+func TestReservedLoopbackPortsAndManifestTmpSizeDefaultModel(t *testing.T) {
+	for _, port := range []int{9091, 18468, 19443, 8461, 8799, 18469, 18470, 18471, 18472} {
+		if !isReservedPort(port) {
+			t.Fatalf("expected port %d to be in reservedLoopbackPorts", port)
+		}
+	}
+
+	m := &config.Manifest{
+		PublicOrigin: "https://bench.example.test",
+		Storage: config.StorageConfig{
+			DataRoot:         "/data/anvil-bench",
+			VolumeSizeBytes:  16 << 30,
+			VolumeInodeLimit: 524288,
+			TmpSizeBytes:     128 << 20,
+			MinHostFreeBytes: 24 << 30,
+			MaxSandboxes:     8,
+		},
+		Runtime: config.RuntimeConfig{
+			PortMin:     18468,
+			PortMax:     18475,
+			CPUs:        2,
+			MemoryBytes: 4 << 30,
+		},
+		AIEngines: config.AIEnginesConfig{
+			RouterURL:        "http://127.0.0.1:8000",
+			DefaultModel:     "anvil/llm.custom",
+			AutoEnrollMemory: true,
+		},
+	}
+	cfg := ConfigFromManifest(m)
+	if cfg.TmpSizeBytes != 128<<20 || cfg.DefaultModel != "anvil/llm.custom" {
+		t.Fatalf("ConfigFromManifest = %+v, want TmpSizeBytes=128MiB DefaultModel=anvil/llm.custom", cfg)
+	}
+
+	h := newTestHarness(t, func(c *Config) {
+		c.PortMin = 18468
+		c.PortMax = 18475
+		c.TmpSizeBytes = 128 << 20
+		c.DefaultModel = "anvil/llm.custom"
+	})
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	out, err := h.prov.EnsureNow(context.Background(), principalAlice)
+	if err != nil {
+		t.Fatalf("EnsureNow: %v", err)
+	}
+	if out.Port != 18473 {
+		t.Fatalf("allocated port = %d, want 18473 (skipping reserved 18468..18472)", out.Port)
+	}
+	spec := h.backend.ensureCalls[0]
+	if spec.TmpfsBytes != 128<<20 || spec.Env["ANVIL_DEFAULT_MODEL"] != "anvil/llm.custom" {
+		t.Fatalf("unexpected spec TmpfsBytes=%d Env=%+v", spec.TmpfsBytes, spec.Env)
+	}
+}
+
+func TestFailGuestProvisionRemovesRouteAndReloadsProxy(t *testing.T) {
+	h := newTestHarness(t, nil)
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	ctx := context.Background()
+
+	if _, err := h.prov.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	reloadsBefore := h.control.reloadCount
+
+	// Simulate post-reload failure (e.g. updateBench error after upsertRoute + reloadProxy).
+	h.prov.failGuestProvision(ctx, "alice", principalAlice, 5, ProvisionStageStartingSandbox, true, true, true, errors.New("simulated db commit failure"))
+
+	table, err := proxy.LoadRouteTable(h.routesPath)
+	if err != nil {
+		t.Fatalf("LoadRouteTable after rollback: %v", err)
+	}
+	if _, ok := table.ByOwner(principalAlice); ok {
+		t.Fatal("stale route for alice must be removed from routes.json on PhaseError")
+	}
+	if h.control.reloadCount <= reloadsBefore {
+		t.Fatalf("expected proxy reload after route rollback on PhaseError (before=%d after=%d)", reloadsBefore, h.control.reloadCount)
+	}
+	st, err := h.backend.Inspect(ctx, "alice")
+	if err != nil || st.State != sandbox.StateStopped {
+		t.Fatalf("expected sandbox stopped on PhaseError, got %+v err=%v", st, err)
+	}
+	bench, err := h.store.GetBench(ctx, "alice")
+	if err != nil || bench.Phase != PhaseError {
+		t.Fatalf("expected PhaseError in DB, got %+v err=%v", bench, err)
+	}
+}
+
+func TestEnsureSandboxRunDirCleansUpChildOnPostMkdirFailure(t *testing.T) {
+	base := t.TempDir()
+	parentDir := filepath.Join(base, "run", "sandboxes")
+	h := newTestHarness(t, func(cfg *Config) {
+		cfg.SandboxRunDirParent = parentDir
+		cfg.GroupLookupFunc = func(string) (int, error) { return 955, nil }
+		cfg.ChownFunc = func(path string, uid, gid int) error {
+			if strings.HasSuffix(path, "/alice") {
+				return errors.New("injected chown failure")
+			}
+			return nil
+		}
+	})
+
+	if _, err := h.prov.EnsureSandboxRunDir("alice"); err == nil {
+		t.Fatal("expected EnsureSandboxRunDir to fail when child chown fails")
+	}
+	if _, err := os.Lstat(filepath.Join(parentDir, "alice")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("newly created child dir should have been removed on post-Mkdir failure, stat err=%v", err)
+	}
+}
+
+func TestProgressBrokerSubscribeUnsubNoGoroutineLeak(t *testing.T) {
+	broker := newProgressBroker()
+	defer broker.Close()
+
+	// Warm up runtime then verify repeated Subscribe + unsub with non-cancelled ctx does not leak goroutines.
+	baseGoroutines := runtime.NumGoroutine()
+	longCtx := context.Background()
+	for i := 0; i < 40; i++ {
+		_, unsub := broker.Subscribe(longCtx, principalAlice, "")
+		unsub()
+	}
+	// Give scheduler a brief moment to reap exited watcher goroutines.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		runtime.Gosched()
+		if runtime.NumGoroutine() <= baseGoroutines+4 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("ProgressBroker.Subscribe leaked watcher goroutines: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 }

@@ -175,15 +175,16 @@ func StartSocketServer(cfg SocketConfig) (*SocketServer, error) {
 
 	targetGID := -1
 	groupName := strings.TrimSpace(cfg.SocketGroup)
-	if groupName != "" {
-		shouldApplyGroup := cfg.RequireGroupChown || os.Geteuid() == 0 || cfg.ChownFunc != nil
-		if shouldApplyGroup {
-			gid, gErr := groupLookupFn(groupName)
-			if gErr != nil {
-				return nil, fmt.Errorf("%w: lookup socket group %q: %v", ErrSocketPath, groupName, gErr)
-			}
-			targetGID = gid
+	if groupName == "" {
+		groupName = DefaultProvisionSocketGroup
+	}
+	shouldApplyGroup := cfg.RequireGroupChown || os.Geteuid() == 0 || cfg.ChownFunc != nil
+	if shouldApplyGroup {
+		gid, gErr := groupLookupFn(groupName)
+		if gErr != nil {
+			return nil, fmt.Errorf("%w: lookup socket group %q: %v", ErrSocketPath, groupName, gErr)
 		}
+		targetGID = gid
 	}
 
 	ln, sockInfo, err := bindProvisionUnixSocket(absPath, mode, targetGID, chownFn)
@@ -569,7 +570,7 @@ func resolveAndVerifyProvisionSocketPath(socketPath string) (string, error) {
 	if filepath.IsAbs(socketPath) {
 		rawSegs = splitPathSegments(socketPath)
 	} else {
-		wd, err := os.Getwd()
+		wd, err := syscall.Getwd()
 		if err != nil {
 			return "", fmt.Errorf("%w: resolve cwd: %v", ErrSocketPath, err)
 		}
