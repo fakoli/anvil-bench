@@ -202,6 +202,7 @@ export interface MutateSwarmMemberRequest {
     | "resume"
     | "archive"
     | "restore"
+    | "set_model"
     | "update"
     | "update_budget";
   name?: string;

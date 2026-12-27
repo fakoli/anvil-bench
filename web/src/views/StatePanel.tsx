@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnvilApiClient, ApiError, api as defaultApi } from "../api";
 import "./SwarmBoard.css";
 
@@ -40,6 +40,7 @@ export interface StateStatusCounts {
 
 export interface StatePanelProps {
   api?: AnvilApiClient;
+  benchId?: string | null;
   selectedPrdId?: string | null;
   onSelectPrd?: (prdId: string) => void;
   onFocusWorktree?: (path: string, branch: string) => void;
@@ -113,7 +114,10 @@ function normalizePrds(raw: unknown): StatePrdSummary[] {
   for (const item of list) {
     const rec = asRecord(item);
     if (!rec) continue;
-    const id = readString(rec, "id", "prd_id", "prdId");
+    const refRec = asRecord(rec.ref);
+    const id =
+      readString(rec, "id", "prd_id", "prdId") ??
+      (refRec ? readString(refRec, "prd_id", "prdId", "id") : undefined);
     if (!id) continue;
 
     const decisionsArr = Array.isArray(rec.decisions) ? rec.decisions : [];
@@ -190,8 +194,15 @@ function normalizeTasks(raw: unknown): {
   for (const item of list) {
     const rec = asRecord(item);
     if (!rec) continue;
-    const id = readString(rec, "id", "task_id", "taskId");
+    const refRec = asRecord(rec.ref);
+    const id =
+      readString(rec, "id", "task_id", "taskId") ??
+      (refRec ? readString(refRec, "task_id", "taskId", "id") : undefined);
     if (!id) continue;
+
+    const taskPrdId =
+      readString(rec, "prd_id", "prdId") ??
+      (refRec ? readString(refRec, "prd_id", "prdId") : undefined);
 
     const conflictFiles = readStringArray(rec, "conflict_files", "conflictFiles");
     const conflictReason = readString(rec, "conflict_reason", "conflictReason");
@@ -217,6 +228,29 @@ function normalizeTasks(raw: unknown): {
           ? Number.parseInt(rawWave.replace(/^wave\s*/i, ""), 10)
           : 1;
 
+    const depSet = new Set<string>(
+      readStringArray(rec, "dependencies", "depends_on", "dependsOn")
+    );
+    const rawDepRefs = rec.dependency_refs ?? rec.dependencyRefs;
+    if (Array.isArray(rawDepRefs)) {
+      for (const depEntry of rawDepRefs) {
+        if (typeof depEntry === "string" && depEntry.trim()) {
+          depSet.add(depEntry.trim());
+          continue;
+        }
+        const depRec = asRecord(depEntry);
+        if (!depRec) continue;
+        const depTaskId = readString(depRec, "task_id", "taskId", "id");
+        if (!depTaskId) continue;
+        const depPrdId = readString(depRec, "prd_id", "prdId");
+        if (depPrdId && taskPrdId && depPrdId !== taskPrdId) {
+          depSet.add(`${depPrdId}:${depTaskId}`);
+        } else {
+          depSet.add(depTaskId);
+        }
+      }
+    }
+
     tasks.push({
       id,
       title: readString(rec, "title", "summary") ?? id,
@@ -224,7 +258,7 @@ function normalizeTasks(raw: unknown): {
       priority: readString(rec, "priority"),
       wave: Math.max(1, Number.isFinite(parsedWave) ? Math.trunc(parsedWave) : 1),
       holder,
-      dependencies: readStringArray(rec, "dependencies", "depends_on", "dependsOn"),
+      dependencies: Array.from(depSet),
       conflict,
       conflictReason,
       conflictFiles,
@@ -237,7 +271,14 @@ function normalizeTasks(raw: unknown): {
   if (countsObj) {
     const ready = readNumber(countsObj, "ready", "open", "todo");
     const active = readNumber(countsObj, "active", "in_progress", "claimed");
-    const inReview = readNumber(countsObj, "in_review", "inReview", "review");
+    const inReview = readNumber(
+      countsObj,
+      "in_review",
+      "inReview",
+      "review",
+      "needs_review",
+      "needsReview"
+    );
     const done = readNumber(countsObj, "done", "completed", "merged");
     const blocked = readNumber(countsObj, "blocked", "failed");
     const conflicts = readNumber(countsObj, "conflicts", "conflict");
@@ -278,6 +319,7 @@ function computeStatusCounts(
         active += 1;
         break;
       case "in_review":
+      case "needs_review":
       case "review":
       case "submitted":
         inReview += 1;
@@ -322,6 +364,8 @@ function taskStatusStamp(status: string): { className: string; label: string } {
     case "active":
     case "working":
       return { className: "stamp stamp-amber", label: "WORKING" };
+    case "needs_review":
+      return { className: "stamp stamp-cobalt", label: "NEEDS REVIEW" };
     case "in_review":
     case "review":
     case "submitted":
@@ -336,12 +380,18 @@ function taskStatusStamp(status: string): { className: string; label: string } {
 
 export function StatePanel({
   api = defaultApi,
+  benchId,
   selectedPrdId,
   onSelectPrd,
   onFocusWorktree,
   onSummaryChange,
 }: StatePanelProps) {
+  const effectiveApi = useMemo(
+    () => (benchId ? api.forBench(benchId) : api),
+    [api, benchId]
+  );
   const [prds, setPrds] = useState<StatePrdSummary[]>([]);
+  const [prdsApiClient, setPrdsApiClient] = useState<AnvilApiClient | null>(null);
   const [internalPrdId, setInternalPrdId] = useState<string | null>(
     selectedPrdId ?? null
   );
@@ -356,19 +406,35 @@ export function StatePanel({
   const [refreshTick, setRefreshTick] = useState(0);
 
   const activePrdId = selectedPrdId ?? internalPrdId;
+  const selectedPrdIdRef = useRef(selectedPrdId);
+  selectedPrdIdRef.current = selectedPrdId;
+
+  // Clear stale PRD & task state immediately when effectiveApi (bench) changes so
+  // listStateTasks never fires against the new bench with the prior bench's PRD ID.
+  useEffect(() => {
+    setPrds([]);
+    setPrdsApiClient(null);
+    setInternalPrdId(selectedPrdIdRef.current ?? null);
+    setTasks([]);
+    setTasksForPrdId(null);
+    setServerCounts({});
+    setTaskError(null);
+  }, [effectiveApi]);
 
   const loadPrds = useCallback(
     async (signal?: AbortSignal) => {
       setLoadingPrds(true);
       setPrdError(null);
       try {
-        const raw = await api.listStatePrds<unknown>(signal);
+        const raw = await effectiveApi.listStatePrds<unknown>(signal);
         if (signal?.aborted) return;
         const normalized = normalizePrds(raw);
         setPrds(normalized);
+        setPrdsApiClient(effectiveApi);
+        const controlledPrd = selectedPrdIdRef.current;
         setInternalPrdId((prev) => {
-          if (selectedPrdId && normalized.some((p) => p.id === selectedPrdId)) {
-            return selectedPrdId;
+          if (controlledPrd && normalized.some((p) => p.id === controlledPrd)) {
+            return controlledPrd;
           }
           if (prev && normalized.some((p) => p.id === prev)) {
             return prev;
@@ -392,7 +458,7 @@ export function StatePanel({
         }
       }
     },
-    [api, selectedPrdId]
+    [effectiveApi]
   );
 
   useEffect(() => {
@@ -402,7 +468,7 @@ export function StatePanel({
   }, [loadPrds, refreshTick]);
 
   useEffect(() => {
-    if (!activePrdId) {
+    if (!activePrdId || prdsApiClient !== effectiveApi) {
       setTasks([]);
       setTasksForPrdId(null);
       setServerCounts({});
@@ -420,7 +486,7 @@ export function StatePanel({
     setLoadingTasks(true);
     setTaskError(null);
 
-    void api
+    void effectiveApi
       .listStateTasks<unknown>(activePrdId, controller.signal)
       .then((raw) => {
         if (controller.signal.aborted) return;
@@ -451,7 +517,7 @@ export function StatePanel({
       });
 
     return () => controller.abort();
-  }, [api, activePrdId, refreshTick]);
+  }, [effectiveApi, prdsApiClient, activePrdId, refreshTick]);
 
   const activeTasks = useMemo(
     () => (tasksForPrdId === activePrdId && !taskError ? tasks : []),
@@ -536,7 +602,7 @@ export function StatePanel({
             <span className="stamp stamp-muted">No PRDs</span>
             <h3>No PRDs found</h3>
             <p>
-              Initialize a PRD in this bench with <code>anvil-rs prd init</code>{" "}
+              Parse a PRD in this bench with <code>anvil-rs prd parse</code>{" "}
               to track revisions, open decisions, and wave claims here.
             </p>
             <button
