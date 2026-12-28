@@ -46,7 +46,7 @@
         "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
         "title": { "type": "string", "minLength": 1, "maxLength": 120 },
         "source": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "instructions": { "type": "string", "maxLength": 64000 },
+        "instructions": { "type": "string", "maxLength": 64000, "description": "General swarm roles. Agent chat protects installed roles and accepts up to 2048 UTF-8 bytes of role instructions on hire." },
         "tools": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 120 } },
         "workspaceMode": { "$ref": "#/$defs/WorkspaceMode" },
         "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },

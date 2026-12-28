@@ -1928,6 +1928,12 @@ it("persists a bench owner's opt-out without uncapping guests or resetting usage
   try {
     await plugin.start();
     for (const caller of [owner, guest]) assert.equal((await post(caller, { action: "join" })).status, 200);
+    const coordinator = plugin.store.getRole("coordinator")!;
+    for (const caller of [owner, guest])
+      assert.equal((await post(caller, {...coordinator, instructions:"Replace routing"}, "roles")).status, 403);
+    assert.deepEqual(plugin.store.getRole("coordinator"), coordinator);
+    plugin.store.putRole({...coordinator,roleId:"oversized", instructions:"é".repeat(1025)});
+    assert.equal((await post(owner, { action:"hire", name:"extra", roleId:"oversized" })).status, 400);
     assert.equal((await post(guest, toggle)).status, 403);
     assert.equal((await sendUnixHttp(socketPath, "PATCH", "/api/v1/swarms/general/policy", {
       headers: guest, body: JSON.stringify({ ownerTokenBudgetsEnabled: false }),
@@ -2146,9 +2152,9 @@ it("keeps health probes available but rejects a same-UID peer in managed chat", 
   }
 });
 
-for (const scenario of ["direct", "delegated", "interrupted"]) {
+for (const scenario of ["direct", "delegated", "interrupted", "invalid"]) {
   const direct = scenario !== "delegated";
-  it("waits for both named and temporary help for a " + scenario + " PRD Lead", async () => {
+  it("handles named and temporary PRD Lead consultations (" + scenario + ")", async () => {
     const root = makeTempDir();
     const socketPath = join(root, "consult.sock");
     const delayed = Promise.withResolvers<void>();
@@ -2170,6 +2176,7 @@ for (const scenario of ["direct", "delegated", "interrupted"]) {
           return reply("Final plan");
         }
         if (name === "lead") {
+          if (scenario === "invalid") return reply("REQUEST +Sound Designer | Suggest ambience\nREQUEST @missing | Suggest visuals");
           if (!input.includes("Consultation reports:")) {
             assert.match(system, /one per specialist/);
             return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | Suggest ambience");
@@ -2197,6 +2204,12 @@ for (const scenario of ["direct", "delegated", "interrupted"]) {
       assert.equal(result.status,201);
       const flush = () => new Promise<void>(resolve=>setImmediate(resolve));
       await flush();
+      if (scenario === "invalid") {
+        assert.deepEqual(calls, ["lead"]);
+        assert.deepEqual(store.listMembers("general",{includeArchived:false}).map(m => m.name), ["coordinator","lead","motion"]);
+        assert.match(store.getPosts("general").at(-1)!.body, /No available specialist/);
+        return;
+      }
       const first = [...(direct ? [] : ["coordinator"]), "lead", "motion", "sound-designer"];
       assert.deepEqual(calls, first);
       const helper = store.getMember("general","sound-designer")!;

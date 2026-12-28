@@ -1,5 +1,5 @@
 /** Channel chat with optional read-only planning. The guest's L7 proxy owns authentication. */
-import { expired, promptLayers, systemPrompt, SYSTEM_LIMIT } from "./agent-prompt.ts";
+import { channelRoster, describePrompt, expired, systemPrompt, SYSTEM_LIMIT } from "./agent-prompt.ts";
 import { citation, ownerMessage, reviewInstructions, type Review } from "./repository-review.ts";
 import { ProjectError, type createProjects } from "./projects.ts";
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
@@ -159,7 +159,7 @@ export function createChannelChat(
       report(chain.reviewError);
       return;
     }
-    const system = systemPrompt(promptLayers(store, boardId, member), member.budget.instructions, [
+    const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
       review ? reviewInstructions + " You can only reply in this shared channel. " +
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
@@ -365,7 +365,8 @@ export function createChannelChat(
       if (canAsk && requests?.length === 1 && requests[0].target === "@coordinator") {
         try {
           const reply = await projects.clarify(boardId, memberName, requests[0].question, post.seq, !delegate);
-          return respond(event, {...chain, consultation: {seq: reply.seq, reports:[reply]}});
+          if (reply) return respond(event, {...chain, consultation: {seq: reply.seq, reports:[reply]}});
+          return;
         } catch {
           report("Could not get a coordinator decision. Retry the request.");
           return;
@@ -379,6 +380,7 @@ export function createChannelChat(
         return;
       }
       const jobs = new Map<string, string>();
+      const newlyHired: string[] = [];
       try {
         for (const { target, question } of requests) {
           const helper = target.startsWith("@") ? store.getMember(boardId, target.slice(1))
@@ -386,13 +388,9 @@ export function createChannelChat(
           if (!helper || helper.paused || helper.archived || expired(helper) ||
               helper.roleId === "coordinator" || helper.roleId === "prd-lead" || jobs.has(helper.name))
             throw new Error();
+          if (!board.members.some(m => m.name === helper.name)) newlyHired.push(helper.name);
           jobs.set(helper.name, question);
         }
-      } catch {
-        report("No available specialist. Check the requested handles, worker model and free slots.");
-        return;
-      }
-      try {
         publishing = { ...chain, final: true };
         const request = store.postMessage({
           boardId, from: memberName, kind: "message", body: "@coordinator I need help from " +
@@ -409,6 +407,10 @@ export function createChannelChat(
           body: [...jobs].map(([name, question]) => "@" + name + " " + question).join("\n"),
           requestId: "chat:" + request.seq + ":coordinator:help",
         });
+      } catch {
+        // Release only the seats allocated by this request. Reused agents stay available.
+        for (const memberName of newlyHired) store.archiveMember({boardId, memberName});
+        report("No available specialist. Check the requested handles, worker model and free slots.");
       } finally { publishing = undefined; }
       return;
     }

@@ -17,10 +17,11 @@ export function expired(member: SwarmMember) {
 // Preserve every handle even at the 64-member limit. Titles and triggers are
 // descriptive channel data. Never copy other members' prompts into this list.
 export function channelRoster(members: SwarmMember[]) {
-  const active = members.filter(m => !m.archived && !m.paused && !expired(m));
+  const active = members.flatMap((member, index) =>
+    member.archived || member.paused || expired(member) ? [] : [{ member, number: index + 1 }]);
   const width = Math.floor(8192 / Math.max(1, active.length)) - 1;
-  return active.map(m => {
-    const handle = "#" + (members.indexOf(m) + 1) + " @" + m.name;
+  return active.map(({member: m, number}) => {
+    const handle = "#" + number + " @" + m.name;
     const trigger = m.budget.trigger || (Object.hasOwn(purpose,m.roleId) ? purpose[m.roleId] : "");
     const detail = (" (" + m.roleTitle + ")" + (trigger ? " · " + trigger : "")).replace(/[\p{C}@]/gu," ");
     return handle + Buffer.from(detail).subarray(0, width - handle.length).toString().replace(/�$/, "");

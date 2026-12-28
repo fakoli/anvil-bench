@@ -2291,6 +2291,9 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         if (this.#agentChat && typeof body.conversation === "string" && body.conversation.startsWith("project:")) {
           throw new HttpRequestError(400, "invalid_request", "Only Projects can create dynamic agents");
         }
+        if (this.#agentChat && typeof roleIdAlias.value === "string" &&
+            Buffer.byteLength(this.#store.getRole(roleIdAlias.value)?.instructions ?? "") > 2048)
+          throw new HttpRequestError(400, "invalid_request", "Choose a chat role with at most 2,048 UTF-8 instruction bytes.");
         const specialty = body.specialty;
         if (specialty !== undefined && (roleIdAlias.value !== "specialist" ||
             typeof specialty !== "string" || specialty.trim() !== specialty ||
@@ -2567,6 +2570,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       const body = (await readJsonBody(req, this.#maxBodyBytes, {
         required: true,
       }))!;
+      if (this.#agentChat) return writeError(res, 403, "forbidden", "Agent chat roles are protected. Edit agent preferences instead.");
       const saved = this.#store.putRole(body as unknown as RoleSpec);
       writeJson(res, 200, { role: saved });
       return;
