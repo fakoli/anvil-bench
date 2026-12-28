@@ -178,7 +178,7 @@ function questionLines(body: string) {
   // Keep original line numbers so verification never rewrites examples in code blocks.
   return body.replace(/```[\s\S]*?(?:```|$)/g, block => block.replace(/[^\n]/g, ""))
     .split(/\r?\n/).map((line, index) => ({line, index}))
-    .filter(({line}) => /[?？](?=\s|$|[*）)”"’'])/.test(line.replace(/`[^`]*`/g, "")))
+    .filter(({line}) => /[?？](?=\s|$|[!*_）)”"’'\]])/.test(line.replace(/`[^`]*`/g, "")))
     .map(({line, index}) => ({index, question:line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replaceAll("**", "")}));
 }
 

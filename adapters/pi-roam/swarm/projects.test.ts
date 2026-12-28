@@ -1048,7 +1048,7 @@ it("checks facts beyond the initial excerpts and pins only product choices into 
     const initial = {commit, ranges:[{path:"draft.md",first:1,last:1}],turns:[]};
     const example = "Reads `value?.count` from /api?limit=10.\n```ts\nconst n = ok ? x : y;\n```\n";
     const check = () => runtime.verifyQuestions("general",initial,request,
-      example + "1. Are bytes reported and should we show them on mobile?\n2. Should we keep seven files?");
+      example + "1. Are bytes reported and should we show them on mobile?\n2. _Should we keep seven files?_");
     const result = await runtime.reviewCode("general","coordinator",initial,request,16000,
       new AbortController().signal,[],request);
     assert.match(result.text,/reported_bytes = 42/);

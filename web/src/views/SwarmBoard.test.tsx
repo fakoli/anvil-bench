@@ -2649,6 +2649,7 @@ it.each([false, true])("opens the same worker profile from chat, mentions, threa
 
 it("omits fenced code and unsupported interviews from inline questions", () => {
   expect(chatQuestions("Reads `value?.count` from /api?limit=10.\n```ts\nconst n = ok ? x : y;\n```\n1. **Who?**")).toEqual(["Who?"]);
+  expect(chatQuestions("_Which duration?_\nBoth?!")).toEqual(["_Which duration?_", "Both?!"]);
   expect(chatQuestions("How?\n".repeat(7))).toEqual([]);
   expect(chatQuestions("a".repeat(480) + "?")).toEqual([]);
 });
