@@ -1744,6 +1744,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       const reply = (content: string) => Response.json({ choices: [{ message: { content } }], usage: { total_tokens: 10 } });
       if (system.includes("Select up to six")) {
         assert.match(input, /Read index.js first/);
+        if (round === 2) return Response.json({ choices: [{ finish_reason:"length" }], usage:{ total_tokens:10 } });
         return reply('[{"path":"index.js"}]');
       }
       if (system.startsWith("You are @lead")) {

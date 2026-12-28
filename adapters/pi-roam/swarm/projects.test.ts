@@ -1033,6 +1033,8 @@ it("keeps one task per ID when an outline is followed by labeled task details", 
   assert.deepEqual(taskOutline(outline + details), taskOutline(outline));
   const section = "\nWave 2 tasks run in parallel.\n## Task detail\n\n**T001 — Snapshot collection**\n- Sources: src/lib.rs\n### T002 — Publication";
   assert.deepEqual(taskOutline(outline + section), taskOutline(outline));
+  assert.deepEqual(taskOutline(outline + section.replace("## Task detail", "## Task details\nWave 2 tasks run in parallel.")), taskOutline(outline));
+  assert.throws(() => taskOutline(outline + section + "\nWave 2: Delivery\nT002 — Duplicate"), /one line per task/);
   assert.throws(() => taskOutline(outline + section + "\n**T002 (Wave 2) — Duplicate**"), /one line per task/);
   assert.throws(() => taskOutline(outline + section + "\n**T003 — Unknown**"), /one line per task/);
   for (const invalid of ["T001 — Replace", "T001 (Wave 2) — conflict_files: other", "T003 — conflict_files: unknown"])
