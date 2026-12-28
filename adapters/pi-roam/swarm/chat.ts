@@ -413,7 +413,7 @@ export function createChannelChat(
       // Retry this turn before publishing anything. New assignments start with their own retry allowance.
       const initialReview = chain.depth === 0 && chain.owner && review && member.roleId === "coordinator";
       if ((initialReview || assignedReview || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
-        return respond(event, { ...chain, retryAfterLimit: true });
+        return respond(event, { ...chain, retryAfterLimit: true }, retryAssignment, reads);
       if (!chain.retryAfterLimit)
         report("The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
       else if (summarize)
@@ -438,9 +438,10 @@ export function createChannelChat(
       return;
     }
     if (delegate) {
-      const normalize = (value: string) => value.replace(/\[file:[a-f0-9]{16}\]/g, "").replace(/\s+/g, " ").trim();
-      const answer = normalize(text).replace(/^@[^ ]+ /, match => match.trim() === "@" + post.from ? "" : match);
-      if (answer === normalize(post.body)) {
+      const normalize = (value: string) => value.replace(/\[file:[a-f0-9]{16}\]/g, "").replace(/\s+/g, " ").trim()
+        .replace(/^@[^ ]+ /, match => match.trim() === "@" + post.from ? "" : match);
+      const answer = normalize(text);
+      if (answer === normalize(post.body) || (assignedReview && answer === normalize(assignedReview.body))) {
         if (!retryAssignment) return respond(event, chain, true, reads);
         report("The agent repeated its assignment. Waiting for a real report. Ask the coordinator to retry.");
         return;
@@ -448,7 +449,7 @@ export function createChannelChat(
     }
     const asking = /^REQUEST\s+[@+]/.test(text.trim());
     const requests = asking ? helpRequests(text) : undefined;
-    if (needsSpecialist && !requests?.every(r => r.target.startsWith("+"))) {
+    if (needsSpecialist && (!requests?.length || requests.some(r => !r.target.startsWith("+")))) {
       if (!retryAssignment) return respond(event, chain, true, reads);
       report("The PRD Lead did not request the required dynamic specialist. No plan was issued.");
       return;

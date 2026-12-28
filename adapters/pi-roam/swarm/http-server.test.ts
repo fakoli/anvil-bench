@@ -1731,6 +1731,8 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
   const delayed = Promise.withResolvers<void>();
   let round = 1;
   let attempts = 0;
+  let invalidAttempts = 0;
+  let echoed = false;
   let truncated = false;
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(root, "chat.db"), startStallMonitor: false,
@@ -1749,6 +1751,10 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         if (round === 2) assert.doesNotMatch(JSON.stringify(messages), /Fresh (lead|specialist) 1|Combined plan 1/);
         if (input.includes("Consultation reports:")) {
           assert.ok(input.includes("Fresh specialist " + round));
+          if (!echoed) {
+            echoed = true;
+            return reply(request);
+          }
           if (round === 2 && !truncated) {
             truncated = true;
             return Response.json({ choices: [{ finish_reason: "length" }], usage: { total_tokens: 10 } });
@@ -1756,7 +1762,11 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
           if (round === 2) assert.equal(max_tokens, 16384);
           return reply("Fresh lead " + round);
         }
-        if (round === 3 || (round === 2 && ++attempts === 1)) return reply("Both previous reports are in.");
+        if (round === 3) {
+          if (++invalidAttempts === 2) return Response.json({ choices: [{ finish_reason:"length" }], usage:{ total_tokens:10 } });
+          return reply("REQUEST + | missing specialty");
+        }
+        if (round === 2 && ++attempts === 1) return reply("Both previous reports are in.");
         return reply("REQUEST +API Expert | Check the interface");
       }
       if (system.startsWith("You are @coordinator")) {
@@ -1779,6 +1789,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
     try {
       await send();
       await stream.waitFor(s => s.includes("Combined plan 1"));
+      assert.match(summaries[0], /Fresh lead 1/);
       round++;
       await send();
       await stream.waitFor(s => s.split(":coordinator:help").length >= 3);
@@ -1793,6 +1804,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       round++;
       await send();
       await stream.waitFor(s => s.includes("No plan was issued"));
+      assert.equal(invalidAttempts, 3);
       assert.equal(summaries.length, 2);
       assert.ok(plugin.store.getPosts("general").every(p => !p.body.includes("Both previous reports")));
     } finally { stream.close(); }
