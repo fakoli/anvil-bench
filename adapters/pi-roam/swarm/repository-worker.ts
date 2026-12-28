@@ -1,17 +1,17 @@
 import { execFile, execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { git } from "./project-workspace.ts";
 import { readableSource, sensitiveContent } from "./repository-review.ts";
 
-export const suites = ["node", "python", "go", "npm"] as const;
+export const suites = ["node", "python", "go", "npm", "cargo"] as const;
 export type Suite = typeof suites[number];
-export type Scope = { paths: string[]; suite: Suite | "cargo" };
+export type Scope = { paths: string[]; suite: Suite };
 export function validScope(paths: unknown, suite: unknown): paths is string[] {
   return Array.isArray(paths) && paths.length > 0 && paths.length <= 7 &&
-    new Set(paths).size === paths.length && (suite === "cargo" || suites.some(s => s === suite)) &&
+    new Set(paths).size === paths.length && suites.some(s => s === suite) &&
     paths.every(p => typeof p === "string" && p.length <= 180 &&
       /^[A-Za-z0-9_][A-Za-z0-9_.+-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.+-]*)*$/.test(p) &&
       readableSource(p) && (suite === "cargo" || !/\.rs$|(?:^|\/)Cargo\.toml$/i.test(p)));
@@ -85,31 +85,141 @@ export function applyEdits(dir: string, scope: Scope, edits: any[]) {
   return changed;
 }
 
+// Resolve from approved tracked paths, never from a model-supplied command or working directory.
+function cargoManifest(snapshot: string, paths: string[]) {
+  const manifests = paths.map(path => {
+    const parts = path.split("/");
+    parts.pop();
+    let manifest = "";
+    let locked = false;
+    for (let depth = 0; depth <= parts.length; depth++) {
+      const directory = parts.slice(0, depth).join("/");
+      if (directory && !lstatSync(join(snapshot, directory), {throwIfNoEntry:false})?.isDirectory()) break;
+      const file = join(directory, "Cargo.toml");
+      if (!lstatSync(join(snapshot, file), {throwIfNoEntry:false})?.isFile()) continue;
+      manifest = file;
+      if (lstatSync(join(snapshot, directory, "Cargo.lock"), {throwIfNoEntry:false})?.isFile()) locked = true;
+    }
+    return locked && manifest;
+  });
+  if (!manifests[0] || manifests.some(file => file !== manifests[0]))
+    throw Error("Each Cargo task needs one crate and a committed Cargo.lock in its crate or workspace.");
+  return manifests[0];
+}
+
+type CargoRuntime = { root: string; cargoVmDirectory?: string };
+function cargoSandbox(args: string[], runtime?: CargoRuntime) {
+  // Resolve the installed compiler away from repository toolchain overrides.
+  const sysroot = realpathSync(execFileSync("rustc", ["--print", "sysroot"], {
+    encoding: "utf8", cwd: "/", timeout: 5000, env: { PATH: process.env.PATH, HOME: homedir() },
+  }).trim());
+  if (sysroot !== "/usr") {
+    if (sysroot === "/" || !lstatSync(join(sysroot, "bin", "cargo")).isFile()) throw Error("Rust unavailable");
+    args.push("--ro-bind", sysroot, "/rust", "--setenv", "PATH", "/runtime:/rust/bin:/usr/bin:/bin");
+  }
+  args.push("--ro-bind", process.execPath, "/runtime/node", "--ro-bind-try", "/usr/libexec/gcc", "/usr/libexec/gcc", "--symlink", "/usr/bin/gcc", "/runtime/cc", "--ro-bind", "/usr/include", "/usr/include", "--setenv", "CARGO_HOME", "/tmp/cargo",
+    "--setenv", "CARGO_TARGET_DIR", "/tmp/target", "--setenv", "CARGO_NET_OFFLINE", "true",
+    "--setenv", "CARGO_BUILD_JOBS", "2", "--setenv", "CARGO_PROFILE_TEST_DEBUG", "0",
+    "--setenv", "CARGO_INCREMENTAL", "0", "--setenv", "RUST_TEST_THREADS", "2");
+  if (!runtime) return;
+  args.push("--setenv", "ANVIL_WEB_AUTO_ENROLL", "0", "--setenv", "ANVIL_RS_HOME", "/tmp/anvil");
+  const registry = join(runtime.root, ".bench-cargo", "registry");
+  for (const part of ["cache", "index"]) {
+    const source = join(registry, part);
+    if (lstatSync(source, {throwIfNoEntry:false})?.isDirectory() && realpathSync(source) === source)
+      args.push("--ro-bind", source, "/tmp/cargo/registry/" + part);
+  }
+}
+
 const commands: Record<Suite, string> = {
+  cargo: "cargo test --locked --offline",
   node: "node --test", npm: "npm test", go: "go test ./...", python: "python3 -m unittest discover",
 };
 export type TestResult = { command: string; passed: boolean; log: string; durationMs: number };
-export async function testRepository(dir: string, suite: Scope["suite"], signal: AbortSignal): Promise<TestResult> {
-  if (suite === "cargo") throw Error("Cargo checks are for planning only.");
+// The owner provides an immutable kernel and root image. The staged tree travels
+// on its own read-only disk. No host shares, guest networking or command channel.
+async function cargoVM(directory: string, snapshot: string, paths: string[], command: string, signal: AbortSignal): Promise<TestResult> {
+  const start = Date.now();
+  const job = mkdtempSync(join(tmpdir(), "bench-cargo-"));
+  const input = join(job, "input"), disk = join(job, "job.img");
+  const run = promisify(execFile);
+  const limits = { cwd: "/", env: {}, signal, killSignal: "SIGKILL" as const, maxBuffer: 65536 };
+  try {
+    if (!directory.startsWith("/") || directory.includes(",") || disk.includes(",")) throw Error("Invalid VM path");
+    mkdirSync(input);
+    renameSync(snapshot, join(input, "source"));
+    writeFileSync(join(input, "paths.json"), JSON.stringify(paths), {mode:0o644});
+    await run("/usr/sbin/mkfs.ext4", ["-q", "-F", "-d", input, disk, "512M"], {...limits, timeout:30000});
+    const drive = (file: string) => "file=" + file + ",format=raw,if=virtio,readonly=on";
+    const { stdout } = await run("/usr/bin/qemu-system-x86_64", [
+      "-accel", "kvm", "-cpu", "host", "-m", "4G", "-smp", "3", "-nodefaults", "-no-user-config",
+      "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-nic", "none",
+      "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+      "-kernel", join(directory, "vmlinuz"), "-append", "console=ttyS0 root=/dev/vda ro rootfstype=ext4 quiet panic=1 init=/init",
+      "-drive", drive(join(directory, "guest.img")), "-drive", drive(disk),
+    ], {...limits, timeout:210000});
+    const reports = stdout.split(/\r?\n/).filter(line => line.startsWith("BENCH_RESULT "));
+    const result = reports.length === 1 && JSON.parse(reports[0].slice("BENCH_RESULT ".length));
+    if (result?.command !== command || typeof result.passed !== "boolean" || typeof result.log !== "string")
+      throw Error("Invalid test result");
+    return {command, passed:result.passed, log:result.log.slice(-4000), durationMs:Date.now()-start};
+  } catch {
+    return {command, passed:false, log:"Offline Cargo VM unavailable, interrupted or timed out. Check KVM, the guest image and the 512 MiB input disk.", durationMs:Date.now()-start};
+  } finally {
+    rmSync(job, {recursive:true, force:true});
+  }
+}
+
+export async function runCargoGuest() {
+  const paths = JSON.parse(readFileSync("/job/paths.json", "utf8"));
+  const result = await runSuite("/job/source", "cargo", AbortSignal.timeout(185000), paths,
+    {root:"/"}, true);
+  process.stdout.write("BENCH_RESULT " + JSON.stringify(result) + "\n");
+}
+
+export async function testRepository(dir: string, suite: Suite, signal: AbortSignal, paths: string[] = [], runtime?: CargoRuntime): Promise<TestResult> {
   if (!suites.includes(suite)) throw Error("Unknown test suite");
   const start = Date.now();
-  const command = commands[suite];
   const snapshot = mkdtempSync(join(tmpdir(), "bench-tests-"));
-  let log = "", passed = false;
   try {
     // Export only the staged tree. Never mount the Git directory, host home,
     // credential helpers, Anvil state, caches or any untracked working files.
     git(dir, "checkout-index", "--all", "--prefix=" + snapshot + "/");
+    return await runSuite(snapshot, suite, signal, paths, runtime);
+  } catch {
+    return {command:commands[suite], passed:false, log:"Could not prepare the staged snapshot.", durationMs:Date.now()-start};
+  } finally {
+    rmSync(snapshot, { recursive:true, force:true });
+  }
+}
+
+async function runSuite(snapshot: string, suite: Suite, signal: AbortSignal, paths: string[], runtime?: CargoRuntime, guest = false): Promise<TestResult> {
+  const start = Date.now();
+  let command = commands[suite];
+  const rust = suite === "cargo";
+  let log = "", passed = false;
+  try {
     const args = [
-      "--cpu=40", "--as=4294967296", "--fsize=33554432", "--nofile=512", "--core=0",
-      "--", "/usr/bin/bwrap", "--unshare-user", "--unshare-all", "--disable-userns", "--die-with-parent",
+      ...(rust ? ["--cpu=120", "--as=8589934592", "--fsize=134217728"] : ["--cpu=40", "--as=4294967296", "--fsize=33554432"]), "--nofile=512", "--core=0",
+      "--", "/usr/bin/bwrap", "--unshare-user", "--unshare-all",
+      ...(guest ? [] : ["--disable-userns"]), "--die-with-parent",
       "--new-session", "--cap-drop", "ALL", "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib",
       "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib", "/lib",
       "--symlink", "usr/lib64", "/lib64", "--ro-bind", "/usr/bin", "/usr/bin", "--symlink", "usr/bin", "/bin",
-      "--dev", "/dev", "--proc", "/proc", "--size", "268435456", "--tmpfs", "/tmp",
+      "--dev", "/dev", "--proc", "/proc", "--size", rust ? "1073741824" : "268435456", "--tmpfs", "/tmp",
       "--ro-bind", snapshot, "/work", "--chdir", "/work", "--setenv", "HOME", "/tmp",
       "--setenv", "PATH", "/runtime:/usr/bin:/bin", "--setenv", "CI", "true",
     ];
+    if (rust) {
+      if (!validScope(paths, suite)) return {command, passed, log:"Choose an approved Rust scope.", durationMs:Date.now()-start};
+      try { command += " --manifest-path " + cargoManifest(snapshot, paths); }
+      catch { return {command, passed, log:"Choose one crate with a tracked Cargo.toml and Cargo.lock.", durationMs:Date.now()-start}; }
+      if (runtime?.cargoVmDirectory) return cargoVM(runtime.cargoVmDirectory, snapshot, paths, command, signal);
+      // Nested fixtures need these mount points. Only the disposable VM has empty placeholders.
+      if (guest) args.push("--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf", "--ro-bind", "/etc/hosts", "/etc/hosts", "--dir", "/etc/ssl/certs");
+      try { cargoSandbox(args, runtime); }
+      catch { return {command, passed, log:"Install the Rust toolchain in the Bench runtime.", durationMs:Date.now()-start}; }
+    }
     const run = command.split(" ");
     if (suite === "python") {
       if (lstatSync(join(snapshot, "tests"), { throwIfNoEntry: false })?.isDirectory() &&
@@ -119,7 +229,7 @@ export async function testRepository(dir: string, suite: Scope["suite"], signal:
       args.push("--ro-bind", root, "/go", "--setenv", "GOROOT", "/go", "--setenv", "GOPROXY", "off",
         "--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOMAXPROCS", "2", "--setenv", "CGO_ENABLED", "0");
       run[0] = "/go/bin/go";
-    } else {
+    } else if (!rust) {
       args.push("--ro-bind", process.execPath, "/runtime/node");
       run[0] = "/runtime/node";
       if (suite === "npm") {
@@ -129,17 +239,16 @@ export async function testRepository(dir: string, suite: Scope["suite"], signal:
       } else run.splice(2, 0, "--test-reporter=tap");
     }
     const result = await promisify(execFile)("/usr/bin/prlimit", [...args, "--", ...run], {
-      encoding: "utf8", timeout: 60000, killSignal: "SIGKILL", maxBuffer: 262144, env: {}, signal,
+      encoding: "utf8", timeout: rust ? 180000 : 60000, killSignal: "SIGKILL", maxBuffer: 262144, env: {}, signal,
     });
-    log = result.stdout + result.stderr;
+    log = rust ? result.stderr + result.stdout : result.stdout + result.stderr;
     passed = suite === "node" ? /^# pass [1-9]/m.test(log) :
-      suite === "python" ? /^Ran [1-9]/m.test(log) : suite === "go" ? /^ok\s/m.test(log) : true;
+      suite === "python" ? /^Ran [1-9]/m.test(log) : suite === "go" ? /^ok\s/m.test(log) :
+      rust ? /^test result: ok\. [1-9]\d* passed;/m.test(result.stdout) : true;
     if (!passed) log += "\nNo passing tests detected.";
   } catch (err) {
     const error = err as { stdout?: string; stderr?: string };
-    log = (error.stdout ?? "") + (error.stderr ?? "") || "Runner unavailable, interrupted or timed out.";
-  } finally {
-    rmSync(snapshot, { recursive: true, force: true });
+    log = (error.stderr ?? "") + (error.stdout ?? "") || "Runner unavailable, interrupted or timed out.";
   }
   return { command, passed, log: log.slice(-4000), durationMs: Date.now() - start };
 }
