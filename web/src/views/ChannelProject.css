@@ -250,3 +250,18 @@ fieldset.tool-picker .prompt-field { display: grid; gap: 5px; min-width: 0; }
 .prompt-preview p { white-space: pre-wrap; line-height: 1.45; margin: 8px 0; }
 .prompt-preview { max-height: 220px; overflow-y: auto; }
 .tool-picker small { color: var(--muted); line-height: 1.4; }
+
+.draft-comparison {
+  display: grid;
+  gap: 10px;
+  border-inline-start: 3px solid var(--cobalt);
+  background: var(--plate);
+  padding: 12px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.draft-comparison details { border-top: 1px solid var(--hair); padding-top: 8px; }
+.draft-comparison summary { font-weight: 600; cursor: pointer; }
+.draft-comparison blockquote { margin: 8px 0; padding: 8px; background: var(--plate-alt); }
+.draft-comparison p { margin: 5px 0; }

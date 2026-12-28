@@ -1,6 +1,6 @@
 /** Channel chat with optional read-only planning. The guest's L7 proxy owns authentication. */
 import { channelRoster, describePrompt, expired, systemPrompt, SYSTEM_LIMIT } from "./agent-prompt.ts";
-import { citation, ownerMessage, reviewInstructions, type Review } from "./repository-review.ts";
+import { citation, ownerMessage, reviewInstructions, sourceRequests, type SourceRequest, type Review } from "./repository-review.ts";
 import { ProjectError, type createProjects } from "./projects.ts";
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
 import { DEFAULT_CONTEXT, reasoningEffort, type BoardPost, type SwarmMember } from "./contract.ts";
@@ -106,7 +106,7 @@ export function createChannelChat(
       ((member.name === "coordinator" && member.roleId === "coordinator") || member.roleId === "prd-lead");
   }
 
-  async function respond(event: WakeEvent, chain: Chain, retryEcho = false): Promise<void> {
+  async function respond(event: WakeEvent, chain: Chain, retryEcho = false, reads = 0, requests: SourceRequest[] = []): Promise<void> {
     const { boardId, memberName, post } = event;
     const board = store.getBoardSummary(boardId);
     const member = board?.members.find((m) => m.name === memberName);
@@ -161,8 +161,14 @@ export function createChannelChat(
       report(chain.reviewError);
       return;
     }
+    const canRead = review && reads < 2 && review.ranges.length < 12;
     const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
+      ...(canRead ? [
+        'If evidence is missing, request up to three more committed excerpts BEFORE answering. Return ONLY READ [{"path":"src/main.rs","find":"fn list("},{"path":"src/main.rs","line":810}]. Use exact paths and a literal symbol or line number per item. Check definitions, not just call sites.',
+      ] : []),
       review ? reviewInstructions + " You can only reply in this shared channel. " +
+        "Flag missing evidence explicitly. Never infer that unobserved code is absent. " +
+        "For concrete task plans use one line per task: T001 (Wave 1) — title, then T002 (Wave 2) [depends: T001] — title. Give each task a stable T plus three digits. List dependencies from earlier waves. Keep previous IDs and parallel tasks when revising. " +
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
         "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
@@ -249,8 +255,9 @@ export function createChannelChat(
         const context = member.budget.contextTokens ?? DEFAULT_CONTEXT;
         const free = context - Buffer.byteLength(system + current.content) - (refs?.images.length ?? 0) * 1024 - 96;
         const budget = Math.min(131072, Math.floor(context * 0.4), free - Math.min(8192, Math.floor(context / 4)));
-        const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal);
+        const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal, requests);
         review = evidence.review;
+        chain = { ...chain, review };
         current.content += evidence.text;
       } catch (error) {
         if (!shutdown.signal.aborted) report(error instanceof ProjectError ? error.message :
@@ -359,11 +366,19 @@ export function createChannelChat(
       report("The model did not return a usable message.");
       return;
     }
+    if (review && /^READ\s/.test(text.trim())) {
+      const extra = sourceRequests(text);
+      if (canRead && extra.length && review.ranges.length + extra.length <= 12)
+        return respond(event, chain, retryEcho, reads + 1, extra);
+      if (canRead) return respond(event, chain, retryEcho, 2);
+      report("Source request limit reached. Ask about one specific file or symbol.");
+      return;
+    }
     if (delegate) {
       const normalize = (value: string) => value.replace(/\[file:[a-f0-9]{16}\]/g, "").replace(/\s+/g, " ").trim();
       const answer = normalize(text).replace(/^@[^ ]+ /, match => match.trim() === "@" + post.from ? "" : match);
       if (answer === normalize(post.body)) {
-        if (!retryEcho) return respond(event, chain, true);
+        if (!retryEcho) return respond(event, chain, true, reads);
         report("The agent repeated its assignment. Waiting for a real report. Ask the coordinator to retry.");
         return;
       }

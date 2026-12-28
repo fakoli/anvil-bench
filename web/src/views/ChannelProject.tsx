@@ -109,6 +109,11 @@ export type ProjectState = {
     workTools?: string[];
   };
   drafting?: number;
+  draftPreview?: {
+    source: number; digest: string;
+    plan: Pick<Plan, "title" | "summary" | "goals" | "requirements" | "tasks" | "questions" | "evidence">;
+    outline: Pick<Task, "title" | "wave" | "id" | "dependencies">[];
+  };
   error?: string;
 };
 type Props = {
@@ -173,7 +178,7 @@ export function ChannelProject({
   const needSplit =
     project?.tasks.filter((t) => t.status !== "done" && (t.score?.points ?? 0) > (scoring?.splitAbove ?? 5))
       .length ?? 0;
-  const needsCargo = project?.tasks.some(t => t.scope?.suite === "cargo");
+  const proposal = data?.draftPreview;
   const unresolved = !!project?.questions?.length;
   const revisedDraft = project?.status === "draft" && project.revision > 1;
   const pending = project?.tasks.find(t => t.status === "review") ?? project?.tasks.find(t => t.status === "rejected");
@@ -247,7 +252,12 @@ export function ChannelProject({
   const task =
     document && typeof document === "object" ? project?.tasks.find((t) => t.id === document.id) : null;
   const path = data && project ? data.directory + "/plan-" + project.source : "";
-  const folderBusy = busy || !!data?.cloning || !!data?.drafting;
+  function finishPreview(action: "save-draft" | "discard-draft") {
+    if (!proposal) return;
+    select(proposal.source);
+    void refresh({action, source:proposal.source, digest:proposal.digest});
+  }
+  const folderBusy = busy || !!data?.cloning || !!data?.drafting || !!proposal;
   const currentFolder = data?.folders?.find(f => f.name === data.activeFolder);
   const planFromRepo = (author: string) =>
     onShare("@" + author + " Review the active repo" + (author === "coordinator" && lead ? " with the PRD Lead" : "") +
@@ -381,6 +391,37 @@ export function ChannelProject({
           </details>}
           {data?.cloning && <div role="status" className="inline-alert">Cloning {data.cloning}…</div>}
           {data?.folderError && <div role="alert" className="inline-alert">{data.folderError}</div>}
+          {proposal && owner && <section className="draft-comparison" aria-label="Compare draft with chat">
+            <div className="plan-meta">From #{proposal.source} · {proposal.plan.tasks.length} tasks · {waveCount(proposal.plan.tasks)}</div>
+            <h3 className="plan-title">{proposal.plan.title}</h3>
+            <p>{proposal.plan.summary}</p>
+            {proposal.plan.evidence && <details>
+              <summary>Source excerpts · {proposal.plan.evidence.commit.slice(0,8)}</summary>
+              {proposal.plan.evidence.ranges.map((range,index) =>
+                <div key={index}><code>{range.path}:{range.first}–{range.last}</code></div>)}
+            </details>}
+            {!proposal.outline.length && <details open>
+              <summary>Original reply · no numbered task outline</summary>
+              <p className="board-body">{plans.find(p => p.seq === proposal.source)?.body}</p>
+            </details>}
+            <div className="plan-meta">{proposal.outline.length ? "Task IDs, waves and dependencies retained" : "Proposed tasks"}</div>
+            {proposal.plan.tasks.map((item,index) => <details key={item.id}>
+              <summary>Wave {item.wave} · {item.id} · {item.title}</summary>
+              {proposal.outline[index] && <blockquote><strong>Chat</strong> {proposal.outline[index].title}</blockquote>}
+              <p><strong>Draft</strong> {item.instruction}</p>
+              <p><strong>Acceptance</strong> {item.acceptance}</p>
+              <div className="plan-meta">{item.role} · {item.dependencies.length ? "After " + item.dependencies.join(", ") : "No dependencies"}</div>
+              {item.scope && <code>{item.scope.suite} · {item.scope.paths.join(", ")}</code>}
+            </details>)}
+            {!!proposal.plan.questions?.length && <details>
+              <summary>Open questions · {proposal.plan.questions.length}</summary>
+              <ol>{proposal.plan.questions.map((question,index) => <li key={index}>{question}</li>)}</ol>
+            </details>}
+            <div className="project-actions">
+              <button className="btn btn-sm" type="button" disabled={busy} onClick={() => finishPreview("discard-draft")}>Discard preview</button>
+              <button className="btn btn-sm btn-primary" type="button" disabled={busy} onClick={() => finishPreview("save-draft")}>Save draft</button>
+            </div>
+          </section>}
           {data?.drafting ? (
             <div role="status" className="inline-alert">
               Drafting a PRD from #{data.drafting}…
@@ -403,7 +444,7 @@ export function ChannelProject({
                 </button>
               ))}
             </div>
-          ) : !project ? (
+          ) : !project && proposal ? null : !project ? (
             <div className="swarm-empty">
               <h3>No channel PRD yet</h3>
               <p>Choose a coordinator or PRD Lead reply to draft a project.</p>
@@ -425,9 +466,9 @@ export function ChannelProject({
               <h3 className="plan-title">{project.title}</h3>
               {owner && <WorkbenchLink link={project.workbench} />}
               {project.evidence && <details className="workspace-info">
-                <summary>Reviewed {project.evidence.ranges.length} {project.evidence.ranges.length === 1 ? "file" : "files"} · {project.evidence.commit.slice(0, 8)}</summary>
-                {project.evidence.ranges.map(range =>
-                  <div key={range.path}><code>{range.path}:{range.first}–{range.last}</code></div>)}
+                <summary>Reviewed {project.evidence.ranges.length} {project.evidence.ranges.length === 1 ? "excerpt" : "excerpts"} · {project.evidence.commit.slice(0, 8)}</summary>
+                {project.evidence.ranges.map((range,index) =>
+                  <div key={index}><code>{range.path}:{range.first}–{range.last}</code></div>)}
               </details>}
               {!!data.folders?.length && <div className="plan-meta">Project folder · {project.workspaceFolder ?? "Channel default"}</div>}
               {unresolved && (
@@ -488,7 +529,7 @@ export function ChannelProject({
                   ) : (
                     <button
                       className="btn btn-sm btn-primary"
-                      disabled={busy || running || needsCargo || data?.availableWorkers === 0}
+                      disabled={busy || running || data?.availableWorkers === 0}
                       onClick={() => change("start")}
                     >
                       <Icon name="play" />
@@ -496,11 +537,6 @@ export function ChannelProject({
                     </button>
                   ))}
               </div>
-              {needsCargo && (
-                <div className="plan-meta" role="status">
-                  Cargo checks are for planning only. Bench can save this PRD but cannot run it.
-                </div>
-              )}
               {owner && !running && project.status !== "complete" && data?.availableWorkers === 0 && (
                 <div className="plan-meta" role="status">
                   All agent slots are in use. Archive an unused agent in Members to free a worker slot.
@@ -1080,7 +1116,7 @@ export function ChannelProject({
                                 <option value="npm">npm test</option>
                                 <option value="python">python3 -m unittest discover</option>
                                 <option value="go">go test ./...</option>
-                                <option value="cargo">cargo test · planning only</option>
+                                <option value="cargo">cargo test --locked --offline</option>
                               </select>
                             </label>
                             {task.scope && <small>Clear the paths to switch to a written deliverable.</small>}

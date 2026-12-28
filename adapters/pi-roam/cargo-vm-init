@@ -1,0 +1,10 @@
+#!/bin/sh
+# PID 1 of the offline Cargo image. Neither disk is writable.
+export PATH=/opt/rust/bin:/usr/bin:/bin HOME=/tmp
+busybox mount -t proc proc /proc &&
+busybox mount -t sysfs sys /sys &&
+busybox mount -t tmpfs -o size=2048m,mode=1777 tmp /tmp &&
+busybox mount -t ext4 -o ro,nosuid,nodev,noexec /dev/vdb /job &&
+/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+  /usr/bin/node --input-type=module -e 'import {runCargoGuest} from "/code/repository-worker.ts"; await runCargoGuest()'
+busybox poweroff -f

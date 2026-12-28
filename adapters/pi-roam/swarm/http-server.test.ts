@@ -1721,7 +1721,7 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const source = join(dir, "source");
   mkdirSync(source);
   git(source, "init", "-q", "-b", "main");
-  writeFileSync(join(source, "holds.js"), "export const minutes = 37;\n");
+  writeFileSync(join(source, "holds.js"), "export const minutes = 37;\n" + "\n".repeat(510) + "export const verified = true;\n");
   writeFileSync(join(source, "credentials.js"), "omitted\n");
   writeFileSync(join(source, ".hidden.js"), "omitted\n");
   symlinkSync("credentials.js", join(source, "alias.js"));
@@ -1734,7 +1734,7 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const prompts: string[] = [];
   const draftLimits: number[] = [];
   const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
-    "@lead check the deadline", "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
+    "@lead check the deadline", 'READ [{"path":"holds.js","find":"const verified"}]', "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
@@ -1767,14 +1767,16 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       assert.equal((await post("board/posts", { body:"@alice I agree?", request_id:"constructor" }, guest)).status, 201);
       await post("board/posts", { body:"@lead 45 minutes", request_id:"answer" });
       await stream.waitFor(s => s.includes("Use the new duration."));
-      assert.equal(prompts.length, 6);
+      assert.equal(prompts.length, 7);
+      assert.doesNotMatch(prompts[3], /512 export const verified/);
+      for (const text of prompts.slice(4)) assert.match(text, /512 export const verified/);
       assert.match(prompts[1], /Available files:\nholds.js$/);
       for (const text of prompts.slice(2)) {
         assert.match(text, /1 export const minutes = 37;/);
         assert.doesNotMatch(text, /omitted|not committed|untracked/);
       }
       const reply = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 }).at(-1)!;
-      assert.match(reply.body, /holds\.js:1-1/);
+      assert.match(reply.body, /holds\.js:509-512/);
       const projectView = async () =>
         JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
       for (const first of ["partial", "", "{}"]) {
@@ -1797,7 +1799,8 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       const state = await projectView();
       assert.match(state.error, /active repository changed/);
       assert.equal(state.reviews, undefined);
-      assert.equal(prompts.length, 12);
+      assert.equal(prompts.length, 13);
+      assert.match(prompts.at(-1)!, /512 export const verified/);
     } finally {
       stream.close();
     }

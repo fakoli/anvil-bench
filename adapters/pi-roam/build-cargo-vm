@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build a private offline test image on a trusted Ubuntu x86-64 toolchain host.
+# Never run this as root or from a project supplied by a channel member.
+set -euo pipefail
+if [[ $EUID != 1000 || $# -lt 3 || $# -gt 4 || ( $# == 4 && $4 != --with-codex ) ]]; then
+  echo "Usage as UID 1000: build-cargo-vm KERNEL CARGO_LOCK NEW_DIRECTORY [--with-codex]" >&2
+  exit 2
+fi
+
+adapter=$(dirname "$(realpath "$0")")
+kernel=$(realpath "$1")
+lock=$(realpath "$2")
+umask 077
+mkdir "$3"
+cd "$3"
+stage=$(mktemp -d -p "$PWD")
+trap 'rm -rf "$stage"' EXIT
+cp "$kernel" vmlinuz
+python3 -I "$adapter/prepare-cargo.py" "$lock" "$stage"
+mkdir "$stage/root"
+cd "$stage/root"
+umask 022
+mkdir -p proc sys dev tmp run home etc job code opt/rust usr/{bin,lib/x86_64-linux-gnu,lib64,libexec/gcc,share/git-core}
+ln -s usr/lib lib
+ln -s usr/lib64 lib64
+ln -s usr/bin bin
+ln -s usr/bin sbin
+touch etc/hosts etc/resolv.conf
+printf 'root:x:0:0:root:/:/bin/sh\nworker:x:1000:1000:Worker:/tmp:/bin/sh\n' >etc/passwd
+printf 'root:x:0:\nworker:x:1000:\n' >etc/group
+cp "$adapter/cargo-vm-init" init
+cp "$adapter"/swarm/{repository-worker,repository-review,project-workspace}.ts code/
+mv ../.bench-cargo .
+cp -a /usr/include usr/
+cp -a /usr/lib/gcc /usr/lib/git-core usr/lib/
+cp -a /usr/libexec/gcc/x86_64-linux-gnu usr/libexec/gcc/
+cp -a /usr/share/git-core/templates usr/share/git-core/
+cp -a /usr/lib/x86_64-linux-gnu/{*.a,*crt*.o,libc.so,libm.so,libmvec.so,libpthread.so.0} usr/lib/x86_64-linux-gnu/
+cp -a "$(rustc --print sysroot)"/{lib,bin} opt/rust/
+cp -L "$(command -v node)" usr/bin/node
+cp -L "$(command -v anvil-rs)" usr/bin/anvil-rs
+if [[ $# == 4 ]]; then cp -L "$(command -v codex)" usr/bin/codex; fi
+cp -L /usr/bin/{busybox,prlimit,bwrap,git,gcc,g++,ld,as,ar,ranlib,setpriv,cat,cp,date,cut,cmp,echo,dirname,env,head,install,ln,ls,mkdir,mktemp,mv,pwd,readlink,rm,rmdir,sed,sleep,sort,tail,tar,touch,tr,uname,wc,grep,find,realpath,ps,printf,sha256sum} usr/bin/
+ln -s busybox usr/bin/sh
+ln -s gcc usr/bin/cc
+ln -s g++ usr/bin/c++
+# Include shared libraries of the installed tools only. No repository binaries.
+for program in usr/bin/* usr/libexec/gcc/x86_64-linux-gnu/*/{cc1,cc1plus,collect2} opt/rust/bin/{cargo,rustc,rustdoc} opt/rust/lib/*.so* opt/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/*; do
+  ldd "$program" 2>/dev/null || true
+done | awk '/=> \// {print $3}' | sort -u > ../libs
+while read -r lib; do
+  if [[ "$lib" = /lib/* || "$lib" = /usr/lib/* ]]; then
+    mkdir -p ".$(dirname "$lib")"
+    cp -L "$lib" ".$lib"
+  fi
+done < ../libs
+cp -L /lib64/ld-linux-x86-64.so.2 usr/lib64/
+cp -L /usr/lib/x86_64-linux-gnu/{libc_nonshared.a,libgcc_s.so.1,libm.so.6,libmvec.so.1,libstdc++.so.6,libdl.so.2} usr/lib/x86_64-linux-gnu/
+chmod -R a+rX .bench-cargo code opt
+chmod 755 init .
+cd ../..
+umask 077
+/usr/sbin/mkfs.ext4 -q -d "$stage/root" guest.img 2600M
+sha256sum guest.img vmlinuz > SHA256SUMS
+chmod 400 guest.img vmlinuz

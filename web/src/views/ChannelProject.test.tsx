@@ -106,7 +106,7 @@ it("shows the draft to participants and keeps approval separate from Start", asy
   }
 });
 
-it("shows why a project with Cargo checks cannot start", async () => {
+it("can start an approved project with offline Cargo checks", async () => {
   const api = new AnvilApiClient();
   const project = {
     source: 9, title: "Rust library", status: "approved", digest: "a".repeat(64), revision: 1,
@@ -117,8 +117,9 @@ it("shows why a project with Cargo checks cannot start", async () => {
   try {
     render(<ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />);
     const start = await screen.findByRole("button", {name:"Start"});
-    expect((start as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/Cargo checks are for planning only/)).toBeTruthy();
+    expect((start as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(start);
+    expect(mock).toHaveBeenCalledWith("general", {action:"start", source:9, revision:1, digest:project.digest});
   } finally {
     cleanup();
     mock.mockRestore();
@@ -318,7 +319,7 @@ it("adds folders, clones a selected repo and keeps the displayed PRD in its orig
     fireEvent.click(screen.getByRole("button", {name:"Plan from repo"}));
     expect(props.onShare).toHaveBeenCalledWith(expect.stringMatching(/^@coordinator Review the active repo.*ask me.*tasks and waves/));
     expect(screen.getByText("Project folder · Existing")).toBeTruthy();
-    fireEvent.click(screen.getByText("Reviewed 1 file · abcde012"));
+    fireEvent.click(screen.getByText("Reviewed 1 excerpt · abcde012"));
     expect(screen.getByText("src/site.js:4–12")).toBeTruthy();
     fireEvent.change(screen.getByRole("combobox", {name:/Folder for new PRDs/}), {target:{value:""}});
     await screen.findByText(/Working directory · Channel default/);
@@ -369,4 +370,24 @@ it.each([false, true])("pins the owner's merge to the displayed diff and target 
     await waitFor(() => expect(actions).toEqual([{...revision, action: "review-task", task: "T001",
       decision: "merge", commit, base}]));
   } finally { cleanup(); }
+});
+
+it("compares the source task with the proposed scope before saving", async () => {
+  const api = new AnvilApiClient();
+  const task = {id:"T001", wave:1, dependencies:[], title:"Implement report", scope:{paths:["board/src/lib.rs"],suite:"cargo"}};
+  const preview = {source:7, digest:"a".repeat(64), plan:{title:"Report",summary:"Build",tasks:[task]},
+    outline:[{...task,title:"Show totals"}]};
+  const mock = vi.spyOn(api,"channelProject").mockResolvedValue({projects:[],draftPreview:preview,limits:{}});
+  try {
+    render(<ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />);
+    fireEvent.click(await screen.findByText(/Wave 1 · T001/));
+    expect(screen.getByText(/Show totals/)).toBeTruthy();
+    expect(screen.getByText(/board\/src\/lib.rs/)).toBeTruthy();
+    expect(mock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button",{name:"Save draft"}));
+    expect(mock).toHaveBeenLastCalledWith("general",{action:"save-draft",source:7,digest:preview.digest});
+  } finally {
+    cleanup();
+    mock.mockRestore();
+  }
 });
