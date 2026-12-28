@@ -26,8 +26,8 @@ A single permanent Operate shell (`https://bench.example.test`) owns identity co
 ## Operating Context
 
 - Self-hosted single-origin HTTPS deployment behind Cloudflare Tunnel (or direct ACME), Caddy, Authelia, and Anvil Connect (`acai1` HMAC identity verification + Ed25519 `ari1` per-sandbox assertions).
-- Default post-login landing opens the user's Active Bench immediately when `ready`, or transitions cleanly through Live SSE Provisioning / Benches Home when cold, stopped, or upgrading.
-- Five core Operate-mode workspaces: (1) Active Bench (embedded runtime viewport + toggleable State/Swarm drawer + live SSE provisioning), (2) State & Swarm Control Room (`anvil-rs` PRDs/waves + live Agent Message Board + Persistent Bot Roster), (3) Benches & Invites (owned + invited benches, `16 GiB` storage/inode meters, visual invite links), (4) Capabilities (Router API Keys, Personal Hindsight Memory review, CLI/SSH access, Account security), and (5) Admin-only Operator Console (Create User, Users & Grants, Router Approvals, Fleet & Storage, Edge & Cert Health).
+- Open **Project chat** by default when the bench is ready or running and supports native chat. Honor explicit workspace links. Active Bench remains available for the embedded runtime, setup and benches without native chat.
+- The five workspaces are **Project chat** (channels, members, projects and task waves), **Active Bench** (runtime, optional drawer and live provisioning), **Benches & Invites** (ownership, collaboration and storage), **Capabilities** (model access, memory, CLI and account settings) and **Operator Console** (admin-only user, fleet and service controls).
 - Long multi-hour daily engineering sessions across desktop (`1280×800`+) and mobile (`390×844`) viewports.
 
 ## Capabilities and Constraints

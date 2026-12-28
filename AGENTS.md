@@ -4,6 +4,8 @@
 
 ## Working Conventions
 
+Before building or changing UI, read DESIGN.md.
+
 - **Public-safe hygiene (strict):** Treat every tracked file as public from commit 1. Never commit real operator names, emails, private org names, real hostnames, tailnet names, non-synthetic IPs, personal home paths, principal hashes, or literal credentials. Use synthetic placeholders everywhere:
   - Public origins: `https://bench.example.test`, `https://auth.example.test`, `https://portal.example.test`
   - Router / tailnet host: `router.example.ts.net`, `100.64.0.10`
@@ -23,7 +25,7 @@
 | --- | --- |
 | `README.md` | Landing page, E2E diagram, PRD status table, and index. |
 | `contracts/` | Machine-readable JSON Schemas (`bench-manifest`, `sso-contract`, `control-api`, `swarm-board`). |
-| `prds/` | Five parser-verified Anvil State RS PRDs (`bench-foundation` through `bench-web-mvp`). |
+| `prds/` | Anvil State RS PRDs for the platform, channel projects and production readiness. Task dependencies are local to one PRD. Use PRD dependencies for build order and the roadmap’s per-authority reports for live prerequisites. |
 | `docs/design/01`–`10` | Trust model, SSO/routing, provisioning, runtime/storage/toolchains, egress, adapter boundary, inventory, edge/auth stack, frontend/API, and gap register. |
 | `docs/design/11-anvil-state-and-swarm-integration.md` | Direct `anvil-state-rs` + `pi-anvil-swarm` persistent bots & Agent Message Board architecture. |
 | `docs/design/12-contracts-and-data-model.md` | Canonical ER diagram, SQLite WAL schema, `owners.json`, and swarm/wire models. |
