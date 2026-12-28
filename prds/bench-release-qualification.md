@@ -29,7 +29,7 @@ The preview exercised chat, invites, planning, scoring and code tasks with test 
 ## Acceptance Criteria
 
 - Run the identity, provisioning, single-bench recovery and whole-host recovery journeys against the candidate. Tie each result to its artifact digests, installation mode, time, step outcomes and private evidence location. Validate the same release after rollback and reinstallation.
-- In Chrome at 1280 × 800 and 390 × 844 capture the start and end of each user-visible wait. Cover first sign-in to usable desktop, send to first response, delegation to final plan, approval to score, Start to first claim and revocation to disconnect. Record retries and manual reloads. Compare measured values with owner-approved budgets.
+- In Chrome at 1280 × 800 and 390 × 844 capture the start and end of each user-visible wait. Cover first sign-in to usable desktop, send to first response, delegation to final plan, approval to score, Start to first claim and revocation to disconnect. Record retries and manual reloads. Enforce every D001 limit. Measure first output when a member sees actual model content. A typing indicator does not count.
 - A release verdict fails on any missing or skipped required case, mismatched artifact, unreviewed change, unverified restore, lost data, misrouted access, incorrect result or exceeded budget. Published evidence contains no identities, credentials, private origins or conversations.
 
 ## Risks
@@ -41,10 +41,10 @@ The preview exercised chat, invites, planning, scoring and code tasks with test 
 
 Use disposable tenants and private staging data. Prepare the prior release, compatible recovery set and rollback criteria before upgrading. Keep the preview label until the candidate passes CI, independent review and every live journey. An operator separately decides whether to promote it.
 
-## Open Questions
+## Decisions
 
-- OQ001: What representative workload, response-time targets, availability window and maximum evidence age must the first release meet?
-- OQ002: Which local vision route and maximum simultaneous worker count should be qualified for the first deployment?
+- D001: Run four active members for 24 hours including the two-member project journey at both Chrome viewport sizes. Require 99.5% availability or better, desktop and chat ready within 60 seconds, first model output within 20 seconds, final delegated plan within five minutes, scoring within 30 seconds, first claim within ten seconds and disconnection within five seconds of revocation. Reports must match the build and configuration and be at most seven days old at verdict time.
+- D002: Qualify real image input on the existing local `llm.primary` route. Verify the effective model and route. Missing image capability or silent substitution fails release. Prove four simultaneous dynamic workers in isolated worktrees per project and one in a shared workspace.
 
 ## Features
 
@@ -91,7 +91,7 @@ Inventory build and artifact digests, embedded client, guest image, edge depende
 **Likely files:** tests/qualification/test_ui_viewports.py, tests/qualification/test_collaboration_journey.py
 **Dependencies:** T1401
 
-Record all desktop and mobile waits in the acceptance criteria, including retries and reloads. Follow a fresh owner and guest through enrollment, desktop, folder creation, invite, bench switch, guest agent selection and return home. Test direct mentions, room broadcast, two specialist reports under one coordinator answer and a revoked channel while both profiles remain open.
+Time sign-in, first output, delegation through final plan and revocation at both viewport sizes, including retries and reloads. Follow a fresh owner and guest through enrollment, desktop, folder creation, invite, bench switch, guest agent selection and return home. Test direct mentions, room broadcast, two specialist reports under one coordinator answer and a revoked channel while both profiles remain open.
 
 **Acceptance criteria:**
 - Both viewport sizes support the journey with keyboard access, readable controls, no overflow and recorded waits. Each member retains their own bench and bot settings.
@@ -107,11 +107,11 @@ Record all desktop and mobile waits in the acceptance criteria, including retrie
 **Likely files:** tests/qualification/test_project_journey.py, docs/guide.md
 **Dependencies:** T1401
 
-Use a disposable checkout at a known commit and a novel synthetic image. Ask the PRD lead for a draft with an open question. Resolve it, score, revise a task above five Fibonacci points and request separate approval for the revision. Observe explicit Start. Measure approval to score on both viewports, with retries and reloads.
+Use a disposable checkout at a known commit and a fresh image with a randomized visual detail absent from the prompt, filename and metadata. Submit the actual image to `anvil/llm.primary` and record the resolved model and route. Ask the PRD lead for a draft with an open question. Resolve it, score, revise a task above five Fibonacci points and request separate approval for the revision. Observe explicit Start. Measure approval to score on both viewports, with retries and reloads.
 
 **Acceptance criteria:**
 - The selected worker identifies image detail absent from the text. Two projects share a source while retaining independent branches. Approval and Start are distinct recorded actions.
-- Missing image access or vision support is reported. Unresolved questions, stale approvals and unsplit oversized tasks block execution. The source checkout and remote remain unchanged.
+- Reject missing image access, an incorrect detail, a substituted route or missing vision support. Unresolved questions, stale approvals and unsplit oversized tasks block execution. The source checkout and remote remain unchanged.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_project_journey.py` (covers 1, 2)
@@ -123,10 +123,10 @@ Use a disposable checkout at a known commit and a novel synthetic image. Ask the
 **Likely files:** tests/qualification/test_project_journey.py, tests/qualification/test_worker_evidence.py
 **Dependencies:** T1403
 
-Use three eligible tasks and a dependent wave. Set parallelism to two, capture overlapping claim intervals on separate worktrees and compare with an owner-approved shared-mode run. Include a paused task and retry. Measure Start to first claim, retries and reloads on both viewports.
+Use five eligible tasks and a dependent wave. Reserve four worker slots in addition to the coordinator and other active agents. Set project parallelism to four, capture overlapping claim intervals on separate worktrees and compare with an owner-approved shared-mode run. Include a paused task and retry. Measure Start to first claim, retries and reloads on both viewports.
 
 **Acceptance criteria:**
-- The isolated run reaches two simultaneous claims without a third. Shared mode peaks at one. The dependent wave starts only after its prerequisites finish.
+- The isolated run reaches four simultaneous claims without a fifth. Shared mode peaks at one. The dependent wave starts only after its prerequisites finish.
 - A leaked claim, overlapping shared writes, premature next wave or duplicate output after retry fails the check. A model report alone cannot close the task.
 
 **Verification:**
@@ -155,10 +155,10 @@ Attribute both viewport timing records to the corresponding task events. Match p
 **Likely files:** tests/qualification/test_release_operations.py, docs/getting-started.md
 **Dependencies:** T1401
 
-Repeat T1305’s checks against the process and UID matrix in `docs/design/13-project-structure-and-architecture.md` before and after rollback. Reject shared service UIDs or unexpected credential access. Verify journal continuity across upgrade, outage and rollback. Check startup dependencies, certificate renewal, quota and inode warnings, stale-backup alert, dependency outage and recovery. Before upgrade, write a distinct durable marker for each member. Record both workspace inventories, file digests, ownership, quotas and grants. Exercise one guest before a staged fleet upgrade and rollback. Verify the original records at every transition. Reinstall the identical candidate, compare its digests and repeat the comparison. Each member must sign in afresh, open the desktop, read the original marker and save and reopen a new change.
+Repeat T1305’s checks against the process and UID matrix in `docs/design/13-project-structure-and-architecture.md` before and after rollback. Reject shared service UIDs or unexpected credential access. Before the disruptive drills, run the four-member workload for 24 hours. Probe authenticated chat and desktop availability every minute. Count any missed or failed interval as unavailable. Require at least 1,433 successful intervals out of 1,440. Verify journal continuity across upgrade, outage and rollback. Check startup dependencies, certificate renewal, quota and inode warnings, stale-backup alert, dependency outage and recovery. Before upgrade, write a distinct durable marker for each member. Record both workspace inventories, file digests, ownership, quotas and grants. Exercise one guest before a staged fleet upgrade and rollback. Verify the original records at every transition. Reinstall the identical candidate, compare its digests and repeat the comparison. Each member must sign in afresh, open the desktop, read the original marker and save and reopen a new change.
 
 **Acceptance criteria:**
-- Operator-visible failures identify the affected service or guest, recovery clears the alert and every guest retains its files, quotas and grants across rollback.
+- The 24-hour report proves at least 99.5% availability. Operator-visible failures identify the affected service or guest, recovery clears the alert and every guest retains its files, quotas and grants across rollback.
 - A failed canary, expired certificate, low-space limit or missing rollback artifact stops rollout. No unrelated tenant is restarted to repair one guest.
 
 **Verification:**
@@ -171,7 +171,7 @@ Repeat T1305’s checks against the process and UID matrix in `docs/design/13-pr
 **Likely files:** scripts/qualify_release.py, tests/qualification/test_release_verdict.py
 **Dependencies:** T1402, T1405, T1406
 
-Provide a short offline command to check sanitized reports against one release and the approved targets. Apply T1012’s validator and the roadmap’s version, identity and recovery checks. Require a complete T1012 → T1107 → T1209 → T1306 chain for each mode. Reject cross-authority matches, missing prerequisites or incorrect order. Check every required wait, retry and reload on both viewports. Reject unattributed, missing or over-budget results. Verify all three denial cases and their journal records per authority. Recheck freshness at the verdict against the owner’s age limit. Require passing CI, independent review, rollback and reinstallation evidence including matching candidate digests, original marker readbacks, unchanged workspaces, owners, quotas and grants, and successful live checks for both members. Fail a negative control that replaces either workspace with an empty one.
+Provide a short offline command to check sanitized reports against one release and the approved targets. Apply T1012’s validator and the roadmap’s version, identity and recovery checks. Require a complete T1012 → T1107 → T1209 → T1306 chain for each mode. Reject cross-authority matches, missing prerequisites or incorrect order. Check every required wait, retry and reload on both viewports. Reject unattributed, missing or over-budget results. Verify all three denial cases and their journal records per authority. Reject evidence older than seven days at verdict time, a mismatched build or configuration, inadequate availability, missing image proof and concurrency results outside D002. Require passing CI, independent review, rollback and reinstallation evidence including matching candidate digests, original marker readbacks, unchanged workspaces, owners, quotas and grants, and successful live checks for both members. Fail a negative control that replaces either workspace with an empty one.
 
 **Acceptance criteria:**
 - A complete report lists each journey, result, measurements, build identity and reviewer evidence. Validation has no deployment or approval side effects.

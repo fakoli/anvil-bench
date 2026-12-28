@@ -40,10 +40,10 @@ The API assembly in `cmd/anvil-bench/commands_daemons.go` passes neither the ide
 
 Test with an isolated resource and disposable identities. On failure, stop new enrollment, preserve the last working operator path and revert only the Bench changes from this run. Never remove a shared account or roll back unrelated grants. T1012 qualifies identity first on a working staging installation. T1107 then checks first access with fresh guest storage on the same authority. Both are required for release.
 
-## Open Questions
+## Decisions
 
-- OQ001: Which second factor must every member enroll, and what recovery path is allowed when that factor is lost?
-- OQ002: How quickly must a disable or role change take effect on already open sessions? Measure from the authority's acknowledgment through the final affected stream closure.
+- D001: Require a password and a WebAuthn passkey or security key. Members may also use authenticator app codes (TOTP) as the second factor. Encourage a spare key. If all factors are lost, the identity administrator verifies the person independently, revokes lost credentials and existing sessions and requires re-enrollment. Email alone cannot restore access. The shared provider owns this process in shared mode.
+- D002: At the authority’s acknowledgment, deny new requests for the removed permission. Close all affected chat and desktop connections within five seconds. Keep unrelated sessions and retained permissions working.
 
 ## Features
 
@@ -202,11 +202,11 @@ Require an independently administered, durable off-host record of Bench subjects
 **Likely files:** internal/api/server.go, internal/api/api_test.go, cmd/anvil-bench/commands_daemons.go, cmd/anvil-bench/main_test.go
 **Dependencies:** T1013
 
-Wire the trusted same-origin logout route and verify session termination through Connect. Exercise existing revocation propagation for channel and account changes, including reconnects. In shared mode revoke only the affected Bench grant.
+Wire the trusted same-origin logout route and verify session termination through Connect. Exercise existing revocation propagation for channel and account changes, including reconnects. Use immediate notification or equivalent enforcement. A 60-second reconciliation loop alone is insufficient. In shared mode revoke only the affected Bench grant.
 
 **Acceptance criteria:**
 - Sign-out requires fresh authentication. Revoking a channel ends its stream while the personal bench still works.
-- Unavailable authority or failed sign-out cannot produce a false success. Disabled access remains denied after a service restart.
+- Unavailable authority or failed sign-out cannot produce a false success. Disabled access remains denied after a service restart. Time every affected connection from acknowledgment and reject any closure over five seconds.
 
 **Verification:**
 - `go test -race ./internal/api ./cmd/anvil-bench ./internal/proxy ./internal/swarmbridge` (covers 1, 2)
@@ -266,10 +266,10 @@ Regenerate the production client and verify the Go binary serves the new console
 **Likely files:** tests/qualification/test_identity_journey.py, tests/qualification/reports.py, docs/getting-started.md
 **Dependencies:** T1011
 
-Define the roadmap’s versioned evidence format and shared validator. For each mode verify every acceptance criterion with a distinct pair. Record initial operator setup or attachment, invitation delivery, factor enrollment, role change and channel revocation, including journal readback. Provide T1306 with a setup step tied to this authority for the three denial cases in the roadmap. Immediately before host capture, create and record a live invitation, a separate expiring grant and an active grant for a disposable subject without a guest. Use distinct test records from those exercised during earlier checks. Exercise sign-in from a clean profile, setup mail, provider-led recovery, sign-out and scope loss. Disable one bundled account or withdraw one shared Bench grant while the second member stays connected. Verify unrelated shared access still works. After the denial check, explicitly restore the test member’s access and verify the same subject before handing both identities to T1107.
+Define the roadmap’s versioned evidence format and shared validator. For each mode verify every acceptance criterion with a distinct pair. Record initial operator setup or attachment, invitation delivery, member sign-in with WebAuthn and TOTP separately, verified recovery, role change and channel revocation, including journal readback. Reject email-only resets, reuse of the lost factor and continued use of previous sessions. Provide T1306 with a setup step tied to this authority for the three denial cases in the roadmap. Immediately before host capture, create and record a live invitation, a separate expiring grant and an active grant for a disposable subject without a guest. Use distinct test records from those exercised during earlier checks. Exercise sign-in from a clean profile, setup mail, provider-led recovery, sign-out and scope loss. Disable one bundled account or withdraw one shared Bench grant while the second member stays connected. Verify unrelated shared access still works. After the denial check, explicitly restore the test member’s access and verify the same subject before handing both identities to T1107.
 
 **Acceptance criteria:**
-- Both records include provider and release versions, delivery and first-login times, stable ownership, fresh authentication after logout and stream closure within the agreed revocation deadline.
+- Both records include provider and release versions, delivery and first-login times, stable ownership, fresh authentication after logout and immediate denial of new unauthorized requests and closure of every affected stream within five seconds.
 - The release check rejects fixtures, skipped steps, stale results, missing times or mail, unredacted evidence, missed deadlines or a still-connected revoked user. Test all rejections, including the roadmap’s freshness rule, incomplete reports and mismatched modes, authorities, releases, subjects, owners and grants.
 
 **Verification:**
