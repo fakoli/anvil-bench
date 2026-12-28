@@ -463,6 +463,22 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
     expect(capturedSignal?.aborted).toBe(true);
   });
 
+  it.each([["forbidden", 0], ["revoked", 1]] as const)(
+    "clears denied board data and distinguishes %s from session loss",
+    async (error, invalidations) => {
+      const { api, mockFetch } = createApiAndFetchFixture({
+        sseHandler: () => Response.json({ error }, { status: 403 }),
+      });
+      const invalidate = vi.fn();
+      api.watchSession(await api.getSession(), invalidate);
+      render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+      await screen.findByTestId("swarm-error");
+      expect(screen.queryByLabelText("Board message")).toBeNull();
+      expect(screen.queryByText("#sw-mvp")).toBeNull();
+      expect(invalidate).toHaveBeenCalledTimes(invalidations);
+    }
+  );
+
   it("resumes SSE with Last-Event-ID and since query param on reconnect", async () => {
     const sseCalls: Array<{ url: string; lastEventId: string | null }> = [];
     let attempt = 0;

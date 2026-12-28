@@ -586,6 +586,7 @@ const RECOVERABLE_CSRF_ERROR_CODES = new Set([
 
 interface CsrfTokenBox {
   token: string | null;
+  guard?: { session: SessionResponse; invalidate: () => void };
 }
 
 function normalizeBenchId(raw: string | null | undefined): string | null {
@@ -632,6 +633,24 @@ export class AnvilApiClient {
     });
   }
 
+  // Scoped clients share this guard with the shell, including CSRF refreshes.
+  watchSession(session: SessionResponse, invalidate: () => void) {
+    const guard = { session, invalidate };
+    this.csrfBox.guard = guard;
+    return () => {
+      if (this.csrfBox.guard === guard) delete this.csrfBox.guard;
+    };
+  }
+
+  // The control API reserves "revoked" for a revoked session. A channel
+  // permission denial ("forbidden") leaves other memberships intact.
+  handleAccessDenial(status: number, code: string, sessionRequest = false) {
+    if (status === 401 || (status === 403 &&
+        (code === "revoked" || code === "admin_required" || sessionRequest))) {
+      this.csrfBox.guard?.invalidate();
+    }
+  }
+
   getDefaultBenchId(): string | null {
     return this.defaultBenchId;
   }
@@ -672,6 +691,7 @@ export class AnvilApiClient {
   }
 
   async bootstrapSession(signal?: AbortSignal): Promise<SessionResponse> {
+    const guard = this.csrfBox.guard;
     const session = await this.request<SessionResponse>("GET", "/me/session", {
       signal,
     });
@@ -687,6 +707,15 @@ export class AnvilApiClient {
         "invalid_response",
         "Anvil Bench returned an invalid session payload. Refresh the page and try again."
       );
+    }
+    if (guard && guard !== this.csrfBox.guard) {
+      throw new ApiError(401, "session_changed", "Your session changed. Sign in again.");
+    }
+    const previous = guard?.session;
+    if (previous && (previous.principal !== session.principal || previous.role !== session.role ||
+        previous.sid !== session.sid || previous.epoch !== session.epoch)) {
+      guard.invalidate();
+      throw new ApiError(401, "session_changed", "Your session changed. Sign in again.");
     }
     if (session.csrf_token) {
       this.setCsrfToken(session.csrf_token);
@@ -1200,6 +1229,7 @@ export class AnvilApiClient {
       _csrfRetried?: boolean;
     } = {}
   ): Promise<T> {
+    const guard = this.csrfBox.guard;
     const upperMethod = method.toUpperCase();
     const mutating = isMutatingMethod(upperMethod);
     const expectBody = options.expectBody ?? true;
@@ -1249,6 +1279,9 @@ export class AnvilApiClient {
       );
     }
 
+    if (guard && guard !== this.csrfBox.guard) {
+      throw new ApiError(401, "session_changed", "Your session changed. Sign in again.");
+    }
     const headerToken = response.headers.get(CSRF_HEADER_NAME);
     if (headerToken) {
       this.setCsrfToken(headerToken);
@@ -1272,6 +1305,9 @@ export class AnvilApiClient {
         // Ignore non-JSON error bodies and rely on plain-language status mapping.
       }
 
+      if (guard === this.csrfBox.guard) {
+        this.handleAccessDenial(response.status, errorCode, path === "/me/session");
+      }
       const retryAfterRaw = response.headers.get("Retry-After");
       const retryAfterSeconds = retryAfterRaw
         ? Number.parseInt(retryAfterRaw, 10)

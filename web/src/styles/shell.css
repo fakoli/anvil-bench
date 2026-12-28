@@ -322,7 +322,20 @@
   gap: 24px;
 }
 
+.shell.chat-only { padding-bottom: 0; }
+.workspace[hidden], .channel-slot:empty { display: none; }
+.admin-links { margin-top: auto; border-top: 1px solid var(--frame-line); padding-top: 8px; }
+.admin-heading { display: flex; align-items: center; }
+.admin-heading .nav-item { flex: 1; min-width: 0; gap: 8px; padding-right: 2px; }
+.admin-heading .nav-item svg { flex-shrink: 0; }
+.admin-disclosure, .admin-queue { min-height: var(--touch-min); min-width: 36px; padding: 0; border: 0; background: none; color: var(--frame-ink); }
+.admin-disclosure:hover, .admin-queue:hover { background: var(--frame-2); }
+.admin-disclosure[aria-expanded=true] svg { transform: rotate(180deg); }
+.admin-queue .nav-badge { margin: 0 auto; }
+#admin-pages .nav-item { gap: 8px; padding-right: 6px; }
+#admin-pages .nav-item svg { flex-shrink: 0; }
 .rail-scroll {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -822,11 +835,11 @@ select.input {
 }
 
 /* Keep the board and runtime bounded while their contents scroll independently. */
-.shell:has(.swarm-room, .active-bench) {
+.shell:has(.workspace:not([hidden]) .swarm-room, .active-bench) {
   height: 100dvh;
 }
 
-.main:has(.swarm-room),
+.main:has(.workspace:not([hidden]) .swarm-room),
 .workspace[data-workspace="swarm"] {
   min-height: 0;
 }

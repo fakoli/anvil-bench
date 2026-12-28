@@ -6,6 +6,7 @@ const paths = {
   project: "M5 3h14v18H5zM9 8h6M9 12h6M9 16h3",
   benches: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   capabilities: "M9.5 11a6 6 0 1 1 3.5 3.5L10.5 17H8v3H3v-3zM16 8h.1",
+  health: "M2 12h5l3-8 4 16 3-8h5",
   admin: "M12 2l8 4v6q0 6-8 10-8-4-8-10V6zM9 12l2 2 4-4",
   menu: "M3 6h18M3 12h18M3 18h18",
   sidebar: "M3 4h18v16H3zM9 4v16",
