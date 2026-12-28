@@ -243,3 +243,10 @@ fieldset.tool-picker label, .tool-key {
 .tool-key i { flex: 0 0 9px; height: 9px; border-radius: 2px; }
 .tool-stack { display: flex; height: 12px; border-radius: 4px; background: var(--hair); overflow: hidden; }
 .tool-stack span { min-width: 3px; border-right: 1px solid var(--vellum); }
+
+fieldset.tool-picker .prompt-field { display: grid; gap: 5px; min-width: 0; }
+.prompt-field textarea { height: auto; resize: vertical; min-height: 72px; }
+.prompt-preview summary { cursor: pointer; font-weight: 600; }
+.prompt-preview p { white-space: pre-wrap; line-height: 1.45; margin: 8px 0; }
+.prompt-preview { max-height: 220px; overflow-y: auto; }
+.tool-picker small { color: var(--muted); line-height: 1.4; }

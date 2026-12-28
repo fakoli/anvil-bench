@@ -2454,6 +2454,9 @@ it("only removes the owner's local caps after saving the bench preference", asyn
     },
   });
   render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  vi.spyOn(api, "getSwarmBoard").mockResolvedValue({
+    promptLayers: {"prd-lead":{role:"Lead requirements",routing:"Wait for answers",roster:"#1 @prd-lead"}},
+  });
   const toggle = await screen.findByLabelText(/Limit tokens for my local agents/) as HTMLInputElement;
   expect(toggle.checked).toBe(true);
   fireEvent.click(toggle);
@@ -2467,15 +2470,22 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   fireEvent.click(screen.getByRole("button", { name: "Agent settings for @prd-lead" }));
   const dialog = within(screen.getByTestId("budget-dialog"));
   expect(dialog.queryByLabelText("Max tokens")).toBeNull();
+  await dialog.findByText("Lead requirements");
+  expect(dialog.queryByDisplayValue("Wait for answers")).toBeNull();
+  fireEvent.change(dialog.getByLabelText("Additional instructions"), {target:{value:"Use bullets."}});
+  fireEvent.change(dialog.getByLabelText("When to use this agent"), {target:{value:"Product discovery"}});
+  const thinking = dialog.getByLabelText("Thinking level") as HTMLSelectElement;
+  expect(thinking.value).toBe("auto");
+  fireEvent.change(thinking, { target: { value: "high" } });
   fireEvent.input(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
   for (const title of ["Plugins", "Skills", "MCP · anvil-rs"]) fireEvent.click(dialog.getByText(title));
   for (const label of ["Plugin · docs", "Skill · writing", "MCP · anvil-rs.status"])
     fireEvent.click(dialog.getByLabelText(label));
-  const meter = dialog.getByRole("img", { name: /Tool limit · 20.0%/ });
-  expect(meter.children).toHaveLength(3);
+  const meter = dialog.getByRole("img", { name: /Context reserved/ });
+  expect(meter.children).toHaveLength(7);
   fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(savedLimits).toMatchObject({
-    contextTokens: 4096, workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
+    thinking: "high", instructions:"Use bullets.", trigger:"Product discovery", contextTokens: 4096, workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
   }));
   expect(savedLimits).not.toHaveProperty("maxTokens");
   expect(savedLimits).not.toHaveProperty("onLimit");

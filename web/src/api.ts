@@ -200,6 +200,9 @@ export interface CreateBoardPostRequest {
 }
 
 export interface SwarmMemberBudgetPatch {
+  thinking?: string;
+  instructions?: string;
+  trigger?: string;
   contextTokens?: number;
   memoryMessages?: number;
   workTools?: string[];

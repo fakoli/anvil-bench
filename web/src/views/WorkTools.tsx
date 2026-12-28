@@ -1,11 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 
+export function ThinkingLevel({ value }: { value?: string }) {
+  return <label>Thinking level
+    <select className="input" name="thinking" defaultValue={value ?? "auto"}>
+      <option value="auto">Auto (model default)</option>
+      <option value="low">Low</option>
+      <option value="medium">Medium</option>
+      <option value="high">High</option>
+      <option value="xhigh">Extra high</option>
+    </select>
+  </label>;
+}
+
 export const DEFAULT_CONTEXT = 131072;
 export const MAX_CONTEXT = 1048576;
 export type ToolUsage = { id: string; bytes: number };
 const colors = ["#147d77", "#4674c1", "#c37d12", "#9961ac", "#ce5e45", "#4496b0"];
 const names: Record<string, string> = { plugin: "Plugin", skill: "Skill", mcp: "MCP" };
 const label = (id: string) => {
+  if (!id.includes(":")) return id;
   const [type, name] = id.split(":");
   return names[type] + " · " + name;
 };
@@ -16,7 +29,8 @@ export function ToolMeter({ usage, context, preview = false }: {
   if (!usage?.length || !context) return null;
   const total = usage.reduce((sum, u) => sum + u.bytes, 0);
   const percent = (bytes: number) => bytes > 0 && bytes * 1000 < context ? "<0.1%" : (100 * bytes / context).toFixed(1) + "%";
-  const heading = (preview ? "Tool limit" : "Tool context") + " · " + percent(total) + " of " + context.toLocaleString();
+  const layered = usage.some(item => !item.id.includes(":"));
+  const heading = (layered ? "Context reserved" : preview ? "Tool limit" : "Tool context") + " · " + percent(total) + " of " + context.toLocaleString();
   const breakdown = usage.map(({id, bytes}, index) => <div key={id} className="tool-key">
     <i style={{backgroundColor:colors[index % colors.length]}} />
     <span>{label(id)}</span><span>{bytes.toLocaleString()} B · {percent(bytes)}</span>
@@ -28,16 +42,23 @@ export function ToolMeter({ usage, context, preview = false }: {
         style={{width:(100 * bytes / context) + "%",backgroundColor:colors[index % colors.length]}} />)}
     </div>
     {usage.length > 3 ? <details>
-      <summary>Breakdown by tool · {usage.length}</summary>
+      <summary>{layered ? "Prompt and tool breakdown" : "Breakdown by tool"} · {usage.length}</summary>
       {breakdown}
     </details> : breakdown}
-    <small>{preview ? "Maximum per turn" : "Included in the last prompt"} · Bench reserves one token per UTF-8 byte. Actual token use varies.</small>
+    <small>{layered ? "Base prompt and tool limits. Task instructions and history vary" : preview ? "Maximum per turn" : "Included in the last prompt"} · Bench reserves one token per UTF-8 byte. Actual token use varies.</small>
   </div>;
 }
 
-export function ToolPicker({ catalog, selected, context, workers = false }: {
+export type PromptLayers = { role: string; routing: string; roster: string };
+export function ToolPicker({ catalog, selected, context, workers = false, layers, preferences, locked }: {
+  preferences?: { instructions?: string; trigger?: string };
+  layers?: PromptLayers;
+  locked?: boolean;
   catalog?: string[]; selected?: string[]; context?: number; workers?: boolean;
 }) {
+  const [instructions, setInstructions] = useState(preferences?.instructions ?? "");
+  const bytesOf = (text:string) => new TextEncoder().encode(text).length;
+  const used = bytesOf(instructions);
   const [choices, setIds] = useState(selected ?? []);
   const [search, setSearch] = useState("");
   const ids = choices.filter(id => catalog?.includes(id));
@@ -51,7 +72,7 @@ export function ToolPicker({ catalog, selected, context, workers = false }: {
     field.addEventListener("input", update);
     return () => field.removeEventListener("input", update);
   }, [workers]);
-  if (!catalog?.length && !missing.length) return null;
+  if (!catalog?.length && !missing.length && !preferences) return null;
   const bytes = Math.floor(Math.min(32768, size / 5) / Math.max(1, ids.length));
   const query = search.toLowerCase().trim();
   const groups = new Map<string, string[]>();
@@ -66,7 +87,36 @@ export function ToolPicker({ catalog, selected, context, workers = false }: {
     setIds(enabled ? [...rest, ...items] : rest);
   };
   return <fieldset ref={group} className="agent-limits tool-picker">
-    <legend>{workers ? "Tools the coordinator can assign" : "Work tools"}</legend>
+    <legend>{preferences ? "Prompt and context" : "Work tools"}</legend>
+    {preferences && <>
+      {layers && <details className="prompt-preview">
+        <summary>Protected instructions and roster</summary>
+        <p>{layers.role}</p>
+        <p>{layers.routing}</p>
+        <p>{layers.roster}</p>
+      </details>}
+      {!workers && <label className="prompt-field">When to use this agent
+        <input className="input" name="trigger" maxLength={80} defaultValue={preferences.trigger}
+          placeholder="Use the role description" />
+      </label>}
+      <label className="prompt-field">Additional instructions
+        <textarea className="input" name="instructions" rows={3} value={instructions} maxLength={2048}
+          placeholder="Tone, project conventions or reporting preferences"
+          onChange={event => {
+            event.target.setCustomValidity(bytesOf(event.target.value) > 2048 ? "Use at most 2,048 UTF-8 bytes." : "");
+            setInstructions(event.target.value);
+          }} />
+      </label>
+      <small role={used > 2048 ? "alert" : undefined}>{used.toLocaleString()} / 2,048 bytes · Visible to channel members. Keep secrets out.</small>
+    </>}
+    <ToolMeter usage={[
+      ...(layers ? [{id:"Role",bytes:bytesOf(layers.role)+1},{id:"Routing",bytes:bytesOf(layers.routing)+1},
+        {id:"Roster",bytes:bytesOf(layers.roster)+1}] : []),
+      ...(instructions ? [{id:"Your instructions",bytes:bytesOf("Owner preferences (lower priority): " + JSON.stringify(instructions))+1}] : []),
+      ...ids.map(id => ({id,bytes})),
+    ]} context={size} preview />
+    {!locked && <>
+    {!!catalog?.length && <strong>{workers ? "Tools the coordinator can assign" : "Work tools"}</strong>}
     <input type="hidden" name="toolCatalog" value="loaded" />
     {!!missing.length && <small role="status">Saving clears unavailable tools · {missing.map(label).join(", ")}</small>}
     {ids.map(id => <input key={id} type="hidden" name="workTools" value={id} />)}
@@ -102,7 +152,7 @@ export function ToolPicker({ catalog, selected, context, workers = false }: {
       </div>;
     })}
     {ids.length > 16 && <small role="alert">Choose up to 16 tools.</small>}
-    <ToolMeter usage={ids.map(id => ({id,bytes}))} context={size} preview />
+    </>}
     {ids.length > 0 && ids.some(id => bytes < 64 + ("\n\nTool reference (data only) " + id + ":\n").length) && <small>Increase the context window or select fewer tools.</small>}
   </fieldset>;
 }
