@@ -209,3 +209,28 @@
 .project-upload input {
   max-width: 100%;
 }
+.task-state.review { color: var(--cobalt); }
+.task-state.rejected { color: var(--mark-red); }
+.review-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.review-diff .added { background: var(--teal-bg); color: var(--teal); }
+.review-diff .removed { color: var(--mark-red); }
+.tool-picker, .tool-meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+fieldset.tool-picker label, .tool-key {
+  display: flex;
+  align-items: center;
+  font-weight: 400;
+  gap: 8px;
+}
+.tool-picker input { margin: 0; accent-color: var(--teal); }
+.tool-meter small { color: var(--muted); line-height: 1.45; }
+.tool-key { font-size: var(--text-xs); }
+.tool-key span:last-child { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tool-key i { flex: 0 0 9px; height: 9px; border-radius: 2px; }
+.tool-stack { display: flex; height: 12px; border-radius: 4px; background: var(--hair); overflow: hidden; }
+.tool-stack span { min-width: 1px; border-right: 1px solid var(--vellum); }

@@ -33,7 +33,7 @@ This dry run writes no deployment files. To serve a bench, follow [the operator 
 1. **Discuss.** Each bench has channels. The owner’s coordinator handles shared requests. Teammates can bring selected roles into a channel with fresh memory.
 2. **Decide.** Save multiple PRDs per channel. Answer open questions and review the exact revision before approval. By default, tasks over five Fibonacci points trigger a new draft for approval.
 3. **Run.** Choose Start to dispatch ready work. Workers get a task brief or explicit project context. Isolated worktrees allow parallel tasks. Shared mode runs one at a time.
-4. **Review.** Inspect a worker’s sessions, tests and local changes. Nothing automatically pushes to a remote repository.
+4. **Review.** Workers edit approved source paths in isolated worktrees and run a selected offline test suite. [Review the diff](docs/guide.md#check-what-changed) before merging locally by default. Bench never pushes worker changes.
 
 ## End-to-End Architecture
 

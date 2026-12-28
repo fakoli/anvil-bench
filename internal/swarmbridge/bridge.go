@@ -1143,6 +1143,7 @@ var (
 		"requestId":      {},
 	}
 	allowedMemberBudgetFields = map[string]struct{}{
+		"workTools":         {},
 		"contextTokens":     {},
 		"memoryMessages":    {},
 		"lifetimeMinutes":   {},
@@ -1528,6 +1529,19 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 	}
 
 	canonical := make(map[string]any, len(fields))
+
+	if raw, ok := fields["workTools"]; ok {
+		tools, err := decodeStrictStringSlice(raw)
+		if err != nil || len(tools) > 16 {
+			return nil, errors.New("invalid work tool selection")
+		}
+		for _, id := range tools {
+			if len(id) < 1 || len(id) > 72 || hasControlChars(id) {
+				return nil, errors.New("invalid work tool ID")
+			}
+		}
+		canonical["workTools"] = tools
+	}
 
 	for key, limits := range map[string][2]int64{
 		"contextTokens":   {1024, 131072},

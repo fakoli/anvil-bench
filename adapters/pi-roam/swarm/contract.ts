@@ -107,6 +107,7 @@ export const CHAT_LIMITS = Object.freeze({
 } as const);
 
 export interface RoleBudget {
+  workTools?: string[];
   contextTokens?: number;
   memoryMessages?: number;
   lifetimeMinutes?: number;
@@ -397,7 +398,7 @@ const ROLE_BUDGET_REQUIRED = [
   "maxTokens",
   "onLimit",
 ] as const;
-const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, ...Object.keys(CHAT_LIMITS)]);
+const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "workTools", ...Object.keys(CHAT_LIMITS)]);
 
 function collectRoleBudgetIssues(
   value: unknown,
@@ -408,14 +409,9 @@ function collectRoleBudgetIssues(
     return;
   }
   if (value.allowedProviders !== undefined) {
-    checkStringArray(
-      value.allowedProviders,
-      `${path}.allowedProviders`,
-      CONTRACT_LIMITS.providerMinLen,
-      CONTRACT_LIMITS.providerMaxLen,
-      issues,
-    );
+    checkStringArray(value.allowedProviders, `${path}.allowedProviders`, CONTRACT_LIMITS.providerMinLen, CONTRACT_LIMITS.providerMaxLen, issues);
   }
+  if (value.workTools !== undefined) checkStringArray(value.workTools, `${path}.workTools`, 1, 72, issues);
   for (const [key, [min, max]] of Object.entries(CHAT_LIMITS)) {
     if (value[key] !== undefined) checkInteger(value[key], `${path}.${key}`, min, max, issues);
   }

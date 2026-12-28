@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AnvilApiClient } from "../api";
+import { ToolMeter } from "./WorkTools";
 import { Icon } from "../components/Icon";
 import type { BoardPost, SwarmMember } from "./SwarmBoard";
 import { download, type ProjectState } from "./ChannelProject";
@@ -38,7 +39,8 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
   const [tab, setTab] = useState(dynamic ? "Tasks" : "Chat");
   const [data, setData] = useState<ProjectState>();
   const [error, setError] = useState(false);
-  const loadWork = api && (dynamic || coordinator);
+  const impact = data?.toolUsage?.[member.name];
+  const loadWork = api && (dynamic || coordinator || !!member.budget.workTools?.length);
   useEffect(() => {
     if (!api || !loadWork) return;
     const controller = new AbortController();
@@ -77,7 +79,7 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
       source: project.source,
       commit: task.commit,
       task: task.id,
-      text: path.endsWith(".md")
+      text: task.scope && task.scope.paths.includes(path) ? task.diff : path.endsWith(".md")
         ? task.result && task.result + "\n"
         : /(_test\.py|\.test\.js)$/.test(path)
           ? task.tests
@@ -137,6 +139,7 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
         ))}
       </div>
       <div key={tab} className="dialog-body project-document">
+        {!!member.budget.workTools?.length && impact && <ToolMeter usage={impact.segments} context={impact.context} />}
         {tab === "Chat" ? (
           messages.length ? (
             messages.map((p) => (
@@ -202,6 +205,8 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
                     <p>{task.result}</p>
                   </article>
                 )}
+                {task.testResult && <details><summary>{task.testResult.command} · {task.testResult.passed ? "Passed" : "Failed"}</summary>
+                  <pre>{task.testResult.log}</pre></details>}
                 {task.diff && (
                   <details>
                     <summary>Review changes{task.branch && " · " + task.branch}</summary>

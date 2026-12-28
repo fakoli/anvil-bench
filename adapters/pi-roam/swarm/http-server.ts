@@ -936,6 +936,7 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
   }
   const allowedKeys = new Set([
     ...Object.keys(CHAT_LIMITS),
+    "workTools",
     "allowedProviders",
     "allowed_providers",
     "maxTokens",
@@ -953,6 +954,11 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
     }
   }
   const patch: Partial<RoleBudget> = {};
+  if (raw.workTools !== undefined) {
+    if (!Array.isArray(raw.workTools) || !raw.workTools.every(item => typeof item === "string"))
+      throw new HttpRequestError(400, "invalid_request", "Expected a tool selection");
+    patch.workTools = raw.workTools;
+  }
   for (const key of Object.keys(CHAT_LIMITS) as (keyof typeof CHAT_LIMITS)[]) {
     const value = raw[key];
     if (value === undefined) continue;
@@ -1617,7 +1623,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       const swarms = this.#store
         .listBoards()
         .map(({ boardId, board }) => serializeSwarmSummary(boardId, board, policy));
-      writeJson(res, 200, { swarms, policy, agentChat: this.#agentChat, channelProjects: !!this.#projects, viewerId: caller.viewerId }, isHead);
+      writeJson(res, 200, { swarms, policy, agentChat: this.#agentChat, channelProjects: !!this.#projects, workTools: this.#projects?.catalog, viewerId: caller.viewerId }, isHead);
       return;
     }
 
@@ -1716,7 +1722,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       writeJson(
         res,
         200,
-        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects},
+        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects, workTools:this.#projects?.catalog},
         isHead,
       );
       return;
@@ -2210,6 +2216,10 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       memberName = bodyName;
     }
 
+    if (isPlainObject(body.budget) && body.budget.workTools !== undefined) {
+      if (!this.#projects) throw new HttpRequestError(400, "invalid_request", "Work tools unavailable");
+      this.#projects.validateTools(body.budget.workTools);
+    }
     const target = this.#store.getMember(swarmId, memberName);
     if (this.#agentChat && target) {
       if ((target.owner?.id ?? "bench") !== caller.viewerId) {

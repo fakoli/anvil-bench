@@ -1756,9 +1756,13 @@ it("persists channel limits and routes coordinator handoffs through local models
   const dir = makeTempDir();
   const socketPath = join(dir, "chat.sock");
   const calls: Array<{ model: string; messages: Array<{ content: string }> }> = [];
+  const folder = join(dir, ".bench-tools", "skills", "writing");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "SKILL.md"), "Explain with concrete examples.");
   const replies = ["@lead outline the project", "Start with a draft.", "Draft first.", "Still here."];
   const open = () => createAnvilSwarmPlugin({
     dbPath: join(dir, "chat.db"), socketPath, startStallMonitor: false,
+    projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary", "anvil/llm.secondary"] },
     chatFetch: async (url, init) => {
       assert.equal(url, "http://127.0.0.1:8000/v1/chat/completions");
       calls.push(JSON.parse(String(init?.body)));
@@ -1776,9 +1780,10 @@ it("persists channel limits and routes coordinator handoffs through local models
     });
   try {
     await plugin.start();
-    const budget = { contextTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30 };
+    const budget = { contextTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
     const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
     assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);
+    assert.equal((await post("members", { ...hire, budget: { workTools: ["skill:absent"] } })).status, 409);
     assert.equal((await post("members", hire)).status, 201);
     const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", defaultCallerHeaders());
     try {
@@ -1788,6 +1793,8 @@ it("persists channel limits and routes coordinator handoffs through local models
       assert.equal((await post("board/posts", message)).status, 200);
       assert.deepEqual(calls.map((c) => c.model), ["llm.primary", "llm.secondary", "llm.primary"]);
       assert.equal(calls[1].messages.length, 2);
+      assert.match(calls[1].messages[1].content, /Explain with concrete examples/);
+      assert.doesNotMatch(JSON.stringify(calls[0]), /Explain with concrete examples/);
       assert.match(calls[2].messages.at(-1)!.content, /lead: @coordinator Start with a draft/);
     } finally {
       stream.close();
@@ -1798,6 +1805,8 @@ it("persists channel limits and routes coordinator handoffs through local models
     const lead = plugin.store.getMember("general", "lead")!;
     assert.deepEqual(lead.budget, { ...lead.budget, ...budget });
     assert.equal(lead.tokensUsed, 50);
+    assert.equal((await post("members", {action:"update_budget", name:"lead", budget:{workTools:[]}})).status,200);
+    assert.deepEqual(plugin.store.getMember("general", "lead")!.budget.workTools, []);
     assert.equal(plugin.store.getPosts("general").length, 4);
     await post("board/posts", { body: "@coordinator remind me", request_id: "second" });
     assert.ok(calls[3].messages.some((m) => m.content.includes("Plan our release")));
