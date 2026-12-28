@@ -106,6 +106,25 @@ it("shows the draft to participants and keeps approval separate from Start", asy
   }
 });
 
+it("shows why a project with Cargo checks cannot start", async () => {
+  const api = new AnvilApiClient();
+  const project = {
+    source: 9, title: "Rust library", status: "approved", digest: "a".repeat(64), revision: 1,
+    tasks: [{ id: "T001", title: "Check parsing", wave: 1, dependencies: [], status: "queued",
+      scope: {paths: ["src/lib.rs"], suite: "cargo"} }],
+  };
+  const mock = vi.spyOn(api, "channelProject").mockResolvedValue({projects:[project], limits:{parallelism:1}});
+  try {
+    render(<ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />);
+    const start = await screen.findByRole("button", {name:"Start"});
+    expect((start as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/Cargo checks are for planning only/)).toBeTruthy();
+  } finally {
+    cleanup();
+    mock.mockRestore();
+  }
+});
+
 it("lists every project and keeps scoring options scoped to the selected revision", async () => {
   const api = new AnvilApiClient();
   const projects = [3, 9].map((source) => ({
