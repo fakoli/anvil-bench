@@ -1144,7 +1144,11 @@ it("validates Rust scopes and requires the offline Cargo suite", async () => {
 });
 
 it("binds model details to chat IDs without collapsing the wave barriers", () => {
-  const outline = taskOutline("- **T001** (Wave 1) — Collect\nT002 (Wave 2) — Parse\nT003 (Wave 2) — Save\nT004 (Wave 3) [depends: T003] — Publish");
+  const rows = "- **T001** (Wave 1) — Collect\nT002 (Wave 2) — Parse\nT003 (Wave 2) — Save\nT004 (Wave 3) [depends: T003] — Publish";
+  const outline = taskOutline(rows);
+  assert.deepEqual(taskOutline(rows + "\nT002, T003 and T004 can use the T001 result."),outline);
+  for (const invalid of ["T002 and T099 can run together.", "T002 and T003 can run (Wave 1) — Replace"])
+    assert.throws(() => taskOutline(rows + "\n" + invalid), /one line per task/);
   const details = outline.map(row => ({...task,id:row.id,title:row.title}));
   const expand = (entries:typeof details) => parsePlan(JSON.stringify({...plan,waves:[entries]}), outline);
   const draft = expand([...details].reverse());

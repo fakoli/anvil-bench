@@ -219,6 +219,13 @@ export function taskOutline(body: string): PlannedTask[] {
       check(tasks.some(task => task.id === id), invalid);
       continue;
     }
+    // A sentence about parallel tasks can start with their IDs. Only accept
+    // references to tasks already declared, never another wave or dependency.
+    if (/^T\d{3}(?:[,\s]+(?:and\s+)?T\d{3})+\s+(?:can|may|should|must|will|run|are)\b/i.test(text)) {
+      check(!/\(Wave\b|\[depends:/i.test(text) &&
+        text.match(/\bT\d{3}\b/gi)!.every(ref => tasks.some(t => t.id === ref.toUpperCase())), invalid);
+      continue;
+    }
     // A Markdown heading can repeat the outline metadata without a new title.
     const detail = /^\s*\(Wave\s+(\d+)\)\s*(?:\[depends:\s*([^\]]+)\])?$/i.exec(row[2]);
     if (detail) {
