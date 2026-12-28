@@ -2023,9 +2023,9 @@ export function SwarmBoard({
   };
 
   const hasProjects = channelProjects && swarmsApiClient === apiClient && !!selectedSwarmId;
-  const lead = activeMembers.find(m=>m.roleId==="prd-lead" && !m.paused);
+  const lead = activeMembers.find(m=>m.roleId==="prd-lead" && !m.paused && (m.owner?.id ?? "bench") === "bench");
   const canDraft = (post: ChannelPost) => post.kind === "message" && post.thread?.[0].seq !== post.seq &&
-    (memberRoleMap.get(post.from)?.roleId==="prd-lead" || (post.from==="coordinator" && !post.mentions.some(name=>name!=="coordinator")));
+    (memberRoleMap.get(post.from)?.roleId==="prd-lead" || (post.from==="coordinator" && (post.requestId?.endsWith(":answer:repo") || post.requestId?.endsWith(":direct:repo") || !post.mentions.some(name=>name!=="coordinator"))));
   const latestPlan = timeline.slice().reverse().find(canDraft)?.seq;
   const openProject = (source: number) => {
     setSidePanel("state");

@@ -208,6 +208,10 @@ The owner opens **Browse** in New channel or Projects. GET `/me/swarms?directory
 
 The picker never accepts an arbitrary host or browser path. It excludes links and marked channel roots. Each component starts with an ASCII letter or digit, uses up to 64 letters, digits, spaces, dots, underscores or hyphens, and has no trailing spaces. The full parent path is limited to 1,024 characters. Leave the parent unset to retain the per-channel default.
 
+### Repository planning
+
+For the active GitHub folder, **Plan from repo** fills the composer. The owner can edit the request before sending. **New project** offers the coordinator and the owner's available PRD Lead. The board uses the usual message and thread endpoints. The daemon appends `:repo` to review reply IDs and adds the commit and line references to the post body. The PRD action uses the original answer sequence. In Projects, expandable **Reviewed files** shows the saved commit and line ranges even after a folder switch. For a stale answer, show the error and ask for a fresh review.
+
 ### Project folders
 
 Use the owner-only project POST even after the channel root is fixed. `add-folder` takes a single component in `name`. `clone-github` takes `repository`, optional `name` and an explicit `private: true` to use the host helper when `privateGithub` is enabled. Public is the default. Both select the folder on success. `select-folder` takes the exact registered name or an empty string for the default. Drafting and importing serialize folder changes.

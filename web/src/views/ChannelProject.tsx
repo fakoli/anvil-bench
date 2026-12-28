@@ -37,6 +37,7 @@ type Task = {
 };
 type Plan = {
   workspaceFolder?: string;
+  evidence?: { commit: string; ranges: { path: string; first: number; last: number }[] };
   draftPath?: string;
   branch?: string;
   mode?: "isolated" | "shared";
@@ -212,6 +213,9 @@ export function ChannelProject({
   const path = data && project ? data.directory + "/plan-" + project.source : "";
   const folderBusy = busy || !!data?.cloning || !!data?.drafting;
   const currentFolder = data?.folders?.find(f => f.name === data.activeFolder);
+  const planFromRepo = (author: string) =>
+    onShare("@" + author + " Review the active repo" + (author === "coordinator" && lead ? " with the PRD Lead" : "") +
+      ". Check the implementation and tests, then ask me about open requirements before proposing a PRD with tasks and waves for ");
   return (
     <section className="state-panel channel-project" aria-label="Channel project">
       <div className="pane-head">
@@ -296,6 +300,10 @@ export function ChannelProject({
             )}
             {currentFolder?.github && <a href={"https://github.com/" + currentFolder.github} target="_blank"
               rel="noreferrer">{currentFolder.github} ↗</a>}
+            {owner && currentFolder?.github && !adding &&
+              <button className="btn btn-sm" disabled={folderBusy} onClick={() => planFromRepo("coordinator")}>
+                Plan from repo
+              </button>}
             {owner && !adding && <div className="project-actions">
               <button className="btn btn-sm" disabled={folderBusy} onClick={() => setAdding("add-folder")}>
                 <Icon name="folder" />New folder
@@ -378,6 +386,11 @@ export function ChannelProject({
                 {project.revision}
               </div>
               <h3 className="plan-title">{project.title}</h3>
+              {project.evidence && <details className="workspace-info">
+                <summary>Reviewed {project.evidence.ranges.length} {project.evidence.ranges.length === 1 ? "file" : "files"} · {project.evidence.commit.slice(0, 8)}</summary>
+                {project.evidence.ranges.map(range =>
+                  <div key={range.path}><code>{range.path}:{range.first}–{range.last}</code></div>)}
+              </details>}
               {!!data.folders?.length && <div className="plan-meta">Project folder · {project.workspaceFolder ?? "Channel default"}</div>}
               {unresolved && (
                 <button className="agent-link" onClick={() => setDocument("prd")}>
@@ -709,7 +722,8 @@ export function ChannelProject({
                   className="btn btn-primary"
                   onClick={() => {
                     dialog.current?.close();
-                    onShare("@" + lead + " Help me write a PRD. Ask me about the requirements for ");
+                    if (currentFolder?.github) planFromRepo(lead);
+                    else onShare("@" + lead + " Help me write a PRD. Ask me about the requirements for ");
                   }}
                 >
                   Ask PRD Lead
@@ -719,7 +733,8 @@ export function ChannelProject({
                 className="btn"
                 onClick={() => {
                   dialog.current?.close();
-                  onShare("@coordinator Prepare a project plan for ");
+                  if (currentFolder?.github) planFromRepo("coordinator");
+                  else onShare("@coordinator Prepare a project plan for ");
                 }}
               >
                 Ask coordinator

@@ -281,15 +281,15 @@ export function createAnvilSwarmPlugin(
   });
 
   const store = sqliteStore.store;
+  const projects = resolved.projects && resolved.chatFetch
+    ? createProjects(resolved.projects, store, resolved.chatFetch) : undefined;
   const chat = resolved.chatFetch ? createChannelChat(
     store, resolved.chatFetch,
     (boardId, name, replying) => {
       projects?.chatActivity(boardId, name, replying);
       httpServer.setAgentActivity(boardId, name, replying);
     },
-    (boardId, name) => projects?.assignment(boardId, name),
-    (boardId, ids) => projects?.attachments(boardId,ids),
-    boardId => projects?.status(boardId),
+    projects,
   ) : null;
   const wakeCarrier = sqliteStore.createWakeCarrier(chat
     ? { ...resolved.wakeOptions, onWake: chat.onWake, routeToCoordinator: true }
@@ -305,8 +305,6 @@ export function createAnvilSwarmPlugin(
     worktreeManager: resolved.worktreeManager,
   });
 
-  const projects = resolved.projects && resolved.chatFetch
-    ? createProjects(resolved.projects, store, resolved.chatFetch) : undefined;
   const httpOpts: SwarmHttpServerOptions = {
     projects,
     store,

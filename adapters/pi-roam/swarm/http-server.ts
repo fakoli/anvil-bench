@@ -31,6 +31,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createConnection } from "node:net";
 import type { AddressInfo } from "node:net";
 import { ChannelFileError } from "./channel-files.ts";
+import { ownerMessage } from "./repository-review.ts";
 import { ProjectError, validChannelFolder, type createProjects } from "./projects.ts";
 import { dirname } from "node:path";
 
@@ -1851,14 +1852,14 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
 
       this.#reconcileParticipants(req, swarmId);
       const prevLastSeq = this.#store.getBoardSummary(swarmId)?.lastSeq ?? 0;
-      const post = this.#store.postMessage({
+      const post = ownerMessage.run(caller.viewerId === "bench", () => this.#store.postMessage({
         boardId: swarmId,
         from: this.#agentChat && this.#store.getMember(swarmId, caller.postFrom)
           ? "human:" + caller.postFrom : caller.postFrom,
         kind,
         body: body.body,
         requestId,
-      });
+      }));
       const isReplay = post.seq <= prevLastSeq;
       writeJson(res, isReplay ? 200 : 201, post);
       return;

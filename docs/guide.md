@@ -43,6 +43,15 @@ The new folder becomes active when it’s ready. Switch between folders or retur
 
 Choose a repository whose contents may be shared in this channel. Members can see the repository name and project results. Bench imports the default branch once. It does not sync, push, fetch submodules or grant agents your GitHub access. Use a fresh folder name to import another copy.
 
+### Plan from the active repository
+
+1. As the channel owner, open **Projects → Working directory → Plan from repo**. Finish the prompt with the change you want and send it. To work directly with your lead, use **New project → Ask PRD Lead** or mention the agent in chat.
+2. Try `@coordinator Review the active repo with the PRD Lead. Check how reservations expire, ask me about the deadline, and propose tasks and test waves.`
+3. Check the **Read** line on the reply. It records the local commit and the lines supplied to the model. Ask about a specific path or function if something is missing. Answer in chat, then choose **PRD** on the latest answer.
+4. Expand **Reviewed files** in Projects to check the draft’s sources. Resolve open questions and review the waves before approving. If you change the active folder or commit before saving, request another review.
+
+The planners read selected committed excerpts. They skip uncommitted edits, links, hidden paths and many generated files. File filters cannot detect every sensitive value. Share only repositories suitable for the channel and its local models. Members can see the discussion and draft. Planning neither runs repository code nor changes source files.
+
 ### Give the planner evidence
 
 Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB maximum), PNG or JPEG (320 KiB maximum and up to 4,096 pixels per side). Choose **Add to chat** and keep the inserted file reference in your message. A turn accepts up to three references. The selected model must support the input. Ask the planner to keep the relevant file references in the plan you will select. Verify the assignments in the draft. Workers receive assigned inputs only.

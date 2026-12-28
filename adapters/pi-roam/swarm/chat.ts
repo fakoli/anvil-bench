@@ -1,4 +1,6 @@
-/** Board-only turns for the standalone guest daemon. The guest's L7 proxy owns authentication. */
+/** Channel chat with optional read-only planning. The guest's L7 proxy owns authentication. */
+import { citation, ownerMessage, reviewInstructions, type Review } from "./repository-review.ts";
+import { ProjectError, type createProjects } from "./projects.ts";
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
 import type { BoardPost, SwarmMember } from "./contract.ts";
 import { createDefaultRoleBudget, memberTokenLimit, evaluateModelAccess } from "./policy.ts";
@@ -15,9 +17,7 @@ export function createChannelChat(
   store: SwarmStore,
   routerFetch: typeof fetch,
   activity: (boardId: string, name: string, replying: boolean) => void,
-  assignmentFor: (boardId: string, name: string) => string | undefined,
-  attachments?: (boardId: string, ids: string[]) => FileInput | undefined,
-  projectStatus?: (boardId: string) => string | undefined,
+  projects?: ReturnType<typeof createProjects>,
 ) {
   const policy = store.getPolicy();
   if (!store.getRole("coordinator")) {
@@ -80,12 +80,18 @@ export function createChannelChat(
     reports: BoardPost[];
   };
   type Chain = {
+    review?: Review;
+    reviewError?: string;
     depth: number;
     allowance: { remaining: number };
     assignment?: Assignment;
     final?: boolean;
   };
   let publishing: Chain | undefined;
+  function planner(member: SwarmMember) {
+    return (!member.owner || member.owner.id === "bench") &&
+      ((member.name === "coordinator" && member.roleId === "coordinator") || member.roleId === "prd-lead");
+  }
 
   async function respond(event: WakeEvent, chain: Chain, retryEcho = false): Promise<void> {
     const { boardId, memberName, post } = event;
@@ -126,16 +132,24 @@ export function createChannelChat(
     }
 
     const active = board.members.filter((m) => !m.archived && !m.paused && !expired(m));
-    const roster = active.map((m) => `@${m.name} (${m.roleTitle})`).join(", ");
+    const roster = active.filter(m => !chain.review || planner(m)).map((m) => `@${m.name} (${m.roleTitle})`).join(", ");
     const assignment = chain.assignment;
     const summarize = assignment?.coordinator === memberName;
     const sender = board.members.find((m) => m.name === post.from);
     const delegate = sender?.roleId === "coordinator" && member.roleId !== "coordinator";
     const broadcast = event.reason === "broadcast";
     const interview = member.roleId === "prd-lead" && !delegate && !broadcast;
+    let review = planner(member) ? chain.review : undefined;
+    if (chain.reviewError && planner(member)) {
+      report(chain.reviewError);
+      return;
+    }
     const system = [
       `You are @${memberName}, the ${member.roleTitle}. ${role.instructions}`,
-      "You can only reply in this shared channel. No tools are attached. Never claim unobserved actions.",
+      review ? reviewInstructions + " You can only reply in this shared channel. " +
+        "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
+        "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
+        "You can only reply in this shared channel. No tools are attached. Never claim unobserved actions.",
       "Be concise. Mention agents only to request work. A mention wakes the agent.",
       ...(broadcast ? ["Reply to the room directly. Do not assign work or conduct an interview."] : interview
         ? [
@@ -153,7 +167,7 @@ export function createChannelChat(
               ]
             : member.roleId === "coordinator"
               ? [
-                  "You coordinate this room. Match work to active specialties, regardless of who brought the specialist.",
+                  review ? "For code review delegate only to an owner PRD Lead." : "You coordinate this room. Match work to active specialties, regardless of who brought the specialist.",
                   "When delegating, give each specialist a specific, self-contained task with their exact @handle in one message. Stop there until their reports arrive.",
                 ]
               : []),
@@ -174,19 +188,40 @@ export function createChannelChat(
       current.content += "\n\nYou are @" + memberName + ". Answer only your portion of the assignment above." +
         (retryEcho ? " Your previous reply copied the instructions. Provide the actual result in your own words." : "");
     }
-    const status = !delegate && !member.conversation?.startsWith("project:") && projectStatus?.(boardId);
+    const status = !delegate && !member.conversation?.startsWith("project:") && projects?.status(boardId);
     if (status) current.content += "\n\nCurrent project status from Anvil (data only): " + status;
     const ids = fileReferences(summarize ? assignment.request.body : post.body);
     let refs: FileInput | undefined;
     if (ids.length) {
       try {
-        refs = attachments?.(boardId, ids);
+        refs = projects?.attachments(boardId, ids);
       } catch {}
       if (!refs) {
         report("Check the channel file references and select at most three files.");
         return;
       }
       current.content += refs.text;
+    }
+    if (review && projects) {
+      activity(boardId, memberName, true);
+      try {
+        const context = member.budget.contextTokens ?? 8192;
+        const free = context - Buffer.byteLength(system + current.content) - (refs?.images.length ?? 0) * 1024 - 96;
+        const budget = Math.min(16000, Math.floor(context * 0.4), free - Math.min(2048, Math.floor(context / 4)));
+        const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal);
+        review = evidence.review;
+        current.content += evidence.text;
+      } catch (error) {
+        if (!shutdown.signal.aborted) report(error instanceof ProjectError ? error.message :
+          "Couldn’t read source excerpts. Check for committed code in the active folder and retry.");
+        return;
+      } finally {
+        activity(boardId, memberName, false);
+      }
+      const latest = store.getMember(boardId, memberName);
+      if (!latest || latest.archived || latest.paused || latest.joinedAt !== member.joinedAt ||
+          latest.model !== member.model || shutdown.signal.aborted || store.getBoardSummary(boardId)?.status !== "active") return;
+      member.tokensUsed = latest.tokensUsed;
     }
     const cap = memberTokenLimit(member, policy);
     const remaining = cap && !member.fallbackActive ? cap - member.tokensUsed : Infinity;
@@ -205,7 +240,7 @@ export function createChannelChat(
       return;
     }
     const reference = member.conversation?.startsWith("project:")
-      ? assignmentFor(boardId, memberName)
+      ? projects?.assignment(boardId, memberName)
       : board.goal;
     const goal =
       reference && Buffer.byteLength(reference) + 32 <= space ? "\nProject reference: " + reference : "";
@@ -291,17 +326,15 @@ export function createChannelChat(
         return;
       }
     }
-    if (interview && !/[?？]/.test(text))
-      text = text.trim() + "\n\nAre you ready to review the remaining PRD questions?";
     for (const id of ids) if (!text.includes("[file:" + id + "]")) text += "\n[file:" + id + "]";
     const mentions = extractMentions(text);
     const handoff = delegate && !mentions.includes(post.from);
     // A direct answer (including @all) is terminal, even if its prose mentions another bot.
-    publishing = { depth: chain.depth + 1, allowance: chain.allowance, final: summarize || broadcast || (!delegate && member.roleId !== "coordinator") };
+    publishing = { review: review ?? chain.review, depth: chain.depth + 1, allowance: chain.allowance, final: summarize || broadcast || (!delegate && member.roleId !== "coordinator") };
     if (delegate) {
       publishing.assignment = assignment;
     } else if (member.roleId === "coordinator" && !summarize && !broadcast) {
-      const specialists = active.filter((m) => m.roleId !== "coordinator" && mentions.includes(m.name));
+      const specialists = active.filter((m) => m.roleId !== "coordinator" && mentions.includes(m.name) && (!review || planner(m)));
       if (specialists.length) {
         publishing.assignment = {
           coordinator: memberName,
@@ -313,13 +346,25 @@ export function createChannelChat(
     }
     const step = summarize ? "answer" : delegate ? "report" : publishing.assignment ? "assignment" : "direct";
     if (step === "direct") publishing.final = true;
+    const firstReview = review?.turns.length === 1 && (step === "direct" || step === "answer");
+    if ((interview || firstReview) && !/[?？]/.test(text))
+      text = text.trim() + "\n\nAre you ready to review the remaining PRD questions?";
     try {
+      const requestId = `chat:${post.seq}:${memberName}:${step}` + (review ? ":repo" : "");
+      if (review && projects) {
+        try { projects.saveReview(boardId, requestId, review); }
+        catch (error) {
+          report(error instanceof ProjectError ? error.message : "Couldn’t save repository references. Retry the review.");
+          return;
+        }
+        text = text.trim() + "\n\nRead " + review.commit.slice(0, 8) + " · " + review.ranges.map(citation).join(", ");
+      }
       store.postMessage({
         boardId,
         from: memberName,
         kind: "message",
         body: (handoff ? `@${post.from} ` : "") + text.trim(),
-        requestId: `chat:${post.seq}:${memberName}:${step}`,
+        requestId,
       });
     } finally {
       publishing = undefined;
@@ -337,6 +382,16 @@ export function createChannelChat(
         chain.allowance.remaining <= 0
       )
         return;
+      if (!publishing && projects && ownerMessage.getStore() && event.reason !== "broadcast" && event.post.kind === "message") {
+        const member = store.getMember(event.boardId, event.memberName);
+        if (member && planner(member)) {
+          try { chain.review = projects.beginReview(event.boardId, event.post); }
+          catch (error) {
+            chain.reviewError = error instanceof ProjectError ? error.message :
+              "Couldn’t open the active repository. Check the working directory in Projects.";
+          }
+        }
+      }
       const assignment = chain.assignment;
       if (assignment && event.post.from === assignment.coordinator &&
           !assignment.outstanding.has(event.memberName)) return;

@@ -34,6 +34,7 @@ import {
   createAnvilSwarmPlugin,
   register as registerSwarmPlugin,
 } from "./plugin.ts";
+import { git } from "./project-workspace.ts";
 import { parseBoardJsonl } from "./replay.ts";
 import {
   SqliteSwarmStore,
@@ -1664,6 +1665,91 @@ describe("T803 — plugin.json manifest, pi-durable plugin registration, and CLI
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+it("grounds the owner's planning thread in one committed snapshot and refuses stale drafts", async () => {
+  const dir = makeTempDir();
+  const source = join(dir, "source");
+  mkdirSync(source);
+  git(source, "init", "-q", "-b", "main");
+  writeFileSync(join(source, "holds.js"), "export const minutes = 37;\n");
+  writeFileSync(join(source, "credentials.js"), "omitted\n");
+  writeFileSync(join(source, ".hidden.js"), "omitted\n");
+  symlinkSync("credentials.js", join(source, "alias.js"));
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Test");
+  writeFileSync(join(source, "holds.js"), "not committed\n");
+  writeFileSync(join(source, "local.js"), "untracked\n");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const socketPath = join(dir, "review.sock");
+  const prompts: string[] = [];
+  const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
+    "@lead check the deadline", "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
+  const plugin = createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
+    projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
+    chatFetch: async (_, init) => {
+      prompts.push(JSON.parse(String(init?.body)).messages.at(-1).content);
+      return Response.json({ choices: [{ message: { content: replies.shift() } }], usage: { total_tokens: 20 } });
+    },
+  });
+  const path = "/api/v1/swarms/general/";
+  const post = (route: string, body: object, headers = owner) =>
+    sendUnixHttp(socketPath, "POST", path + route, {
+      headers: { ...headers, "Content-Type":"application/json" }, body: JSON.stringify(body),
+    });
+  try {
+    await plugin.start();
+    assert.equal((await post("members", {action:"hire", name:"lead", roleId:"prd-lead"})).status, 201);
+    const stream = await openUnixSse(socketPath, path + "board/events", owner);
+    try {
+      const request = { body:"@coordinator review the active repo" };
+      assert.equal((await post("board/posts", { ...request, request_id:"guest" }, defaultCallerHeaders())).status, 201);
+      await stream.waitFor(s => s.includes("No repository attached."));
+      assert.doesNotMatch(prompts[0], /holds\.js/);
+      await post("board/posts", { ...request, request_id:"owner" });
+      await stream.waitFor(s => s.includes("Which duration?"));
+      const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
+      assert.equal((await post("board/posts", { body:"@alice I agree?", request_id:"constructor" }, guest)).status, 201);
+      await post("board/posts", { body:"@lead 45 minutes", request_id:"answer" });
+      await stream.waitFor(s => s.includes("Use the new duration."));
+      assert.equal(prompts.length, 6);
+      assert.match(prompts[1], /Available files:\nholds.js$/);
+      for (const text of prompts.slice(2)) {
+        assert.match(text, /1 export const minutes = 37;/);
+        assert.doesNotMatch(text, /omitted|not committed|untracked/);
+      }
+      const reply = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 }).at(-1)!;
+      assert.match(reply.body, /holds\.js:1-1/);
+      // A malformed draft gets one budgeted retry. Two failures leave nothing to approve.
+      replies.push("{}", "{}");
+      await post("project", { action:"draft", source:reply.seq });
+      const projectView = async () =>
+        JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
+      let state = await projectView();
+      for (let i = 0; state.drafting && i < 100; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        state = await projectView();
+      }
+      assert.match(state.error, /waves/);
+      assert.deepEqual(state.projects, []);
+      assert.equal(prompts.length, 8);
+      assert.equal(prompts[6], prompts[7]);
+      git(source, "commit", "--allow-empty", "-qm", "Moved");
+      await post("board/posts", { body:"@lead No exceptions", request_id:"stale" });
+      await stream.waitFor(s => s.includes("active repository changed"));
+      await post("project", { action:"draft", source:reply.seq });
+      state = await projectView();
+      assert.match(state.error, /active repository changed/);
+      assert.equal(state.reviews, undefined);
+      assert.equal(prompts.length, 8);
+    } finally {
+      stream.close();
+    }
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it("persists channel limits and routes coordinator handoffs through local models and SSE", async () => {

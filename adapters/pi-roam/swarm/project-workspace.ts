@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 
-const gitEnv = { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+export const gitEnv = { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
 const excludes = "/.anvil-rs/\n/.state-home/\n";
 
 export function git(cwd: string, ...args: string[]) {
@@ -77,8 +77,14 @@ export function initWorkspace(dir: string, markdown: string) {
   git(dir, "commit", "-qm", "Channel project draft");
 }
 
+export function checkedSource(origin: string) {
+  if (!isAbsolute(origin) || realpathSync(origin) !== origin || git(origin, "rev-parse", "--show-toplevel") !== origin)
+    throw new Error("Configured source must be a local repository root.");
+  return origin;
+}
+
 // A named checkout and the default channel repository share the same worktree layout.
-export function projectWorktree(root: string, source: number, markdown: string, origin?: string, repo = join(root, "repository")) {
+export function projectWorktree(root: string, source: number, markdown: string, origin?: string, repo = join(root, "repository"), expectedBase?: string) {
   const branch = "project/plan-" + source;
   const dir = join(root, "plan-" + source);
   if (!existsSync(join(repo, ".git"))) {
@@ -87,13 +93,7 @@ export function projectWorktree(root: string, source: number, markdown: string, 
   }
   if (!git(repo, "branch", "--list", "main")) {
     if (origin) {
-      if (
-        !isAbsolute(origin) ||
-        realpathSync(origin) !== origin ||
-        git(origin, "rev-parse", "--show-toplevel") !== origin
-      )
-        throw new Error("Configured source must be a local repository root.");
-      git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--", origin, "HEAD");
+      git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--", checkedSource(origin), "HEAD");
       if (
         git(repo, "ls-tree", "--name-only", "FETCH_HEAD", "--", "bench-projects", ".state-home", ".anvil-rs")
       )
@@ -102,7 +102,10 @@ export function projectWorktree(root: string, source: number, markdown: string, 
     } else git(repo, "commit", "--allow-empty", "-qm", "Channel workspace");
     writeFileSync(join(repo, ".git", "info", "exclude"), excludes);
   }
-  if (!existsSync(join(dir, ".git"))) git(repo, "worktree", "add", "-q", "-b", branch, dir, "main");
+  const base = git(repo, "rev-parse", "refs/heads/main");
+  if (expectedBase && base !== expectedBase) throw new Error("Review is stale.");
+  if (!existsSync(join(dir, ".git"))) git(repo, "worktree", "add", "-q", "-b", branch, dir, base);
+  if (expectedBase) git(dir, "merge-base", "--is-ancestor", base, "HEAD");
   if (
     git(dir, "branch", "--show-current") !== branch ||
     realpathSync(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
@@ -117,7 +120,7 @@ export function projectWorktree(root: string, source: number, markdown: string, 
   git(dir, "add", "-f", "--", draftPath);
   if (git(dir, "diff", "--cached", "--name-only", "--", draftPath))
     git(dir, "commit", "-qm", "Channel project draft", "--", draftPath);
-  return { repo, branch, base: git(repo, "rev-parse", "main"), draftPath };
+  return { repo, branch, base, draftPath };
 }
 
 export async function sandboxTest(files: string[], shared: string[], signal: AbortSignal) {
