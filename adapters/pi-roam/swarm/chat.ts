@@ -98,6 +98,7 @@ export function createChannelChat(
     depth: number;
     allowance: { remaining: number };
     assignment?: Assignment;
+    retrySummary?: boolean;
     final?: boolean;
   };
   let publishing: Chain | undefined;
@@ -161,7 +162,7 @@ export function createChannelChat(
       report(chain.reviewError);
       return;
     }
-    const canRead = review && reads < 2 && review.ranges.length < 12;
+    const canRead = review && !chain.retrySummary && reads < 2 && review.ranges.length < 12;
     const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
       ...(canRead ? [
         'If evidence is missing, request up to three more committed excerpts BEFORE answering. Return ONLY READ [{"path":"src/main.rs","find":"fn list("},{"path":"src/main.rs","line":810}]. Use exact paths and a literal symbol or line number per item. Check definitions, not just call sites.',
@@ -183,6 +184,9 @@ export function createChannelChat(
         : summarize
           ? [
               "All requested reports are in. Deliver the final answer to the original request now.",
+              ...(chain.retrySummary ? [
+                "Your previous answer was cut off. Give a fresh, concise answer from the completed reports and available evidence only. No more reads. Preserve every requested task ID, wave and dependency on one line per task. Keep citations and unresolved questions short.",
+              ] : []),
               "Speak for the team in one concise answer. Preserve unresolved questions and ask the user directly. Do not repeat the assignment, quote the reports, delegate or use @mentions.",
             ]
           : delegate
@@ -281,7 +285,7 @@ export function createChannelChat(
       96 -
       Buffer.byteLength(system) -
       Buffer.byteLength(current.content);
-    const output = Math.min(8192, Math.floor(context / 4), available);
+    const output = Math.min(chain.retrySummary ? 16384 : 8192, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -345,7 +349,7 @@ export function createChannelChat(
     if (!latest || latest.joinedAt !== member.joinedAt) return;
     const usage = result?.usage?.total_tokens;
     // Missing accounting must never grant unlimited free turns.
-    store.recordUsage({ ...target, deltaTokens: Number.isSafeInteger(usage) && usage > 0 ? usage : context });
+    const usageResult = store.recordUsage({ ...target, deltaTokens: Number.isSafeInteger(usage) && usage > 0 ? usage : context });
     if (
       latest.archived ||
       latest.paused ||
@@ -356,9 +360,12 @@ export function createChannelChat(
       return;
     const choice = result?.choices?.[0];
     if (choice?.finish_reason === "length") {
-      report(
-        "The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.",
-      );
+      // Re-enter only the final turn so policy, remaining budget and pinned sources are checked again.
+      if (summarize && !chain.retrySummary && !usageResult.limitReached)
+        return respond(event, { ...chain, retrySummary: true });
+      report(chain.retrySummary
+        ? "The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary."
+        : "The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
       return;
     }
     let text = choice?.message?.content;

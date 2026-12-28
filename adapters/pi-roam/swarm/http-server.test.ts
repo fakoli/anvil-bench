@@ -1901,20 +1901,21 @@ it("persists channel limits and routes coordinator handoffs through local models
   }
 });
 
-for (const truncated of [false, true]) {
-  it(truncated ? "holds the plan when one report hits its limit" : "waits for every delegated report, then produces exactly one plan", async () => {
+for (const scenario of ["complete", "short report", "retry", "retry exhausted", "budget exhausted"]) {
+  it("waits for every delegated report and publishes at most one plan: " + scenario, async () => {
     const dir = makeTempDir();
     const delayed = Promise.withResolvers<void>();
     const calls: string[] = [];
     const summaries: string[] = [];
+    const limits: number[] = [];
     let echoed = false;
     const plugin = createAnvilSwarmPlugin({
       dbPath: join(dir, "chat.db"), socketPath: join(dir, "chat.sock"), startStallMonitor: false,
       chatFetch: async (_, init) => {
-        const { messages } = JSON.parse(String(init?.body));
+        const { messages, max_tokens } = JSON.parse(String(init?.body));
         const name = messages[0].content.match(/^You are @(\w+)/)[1];
-        const reply = (content: string, finish_reason = "stop") => Response.json({
-          choices: [{ message: { content }, finish_reason }], usage: { total_tokens: 30 },
+        const reply = (content: string, finish_reason = "stop", usage = 30) => Response.json({
+          choices: [{ message: { content }, finish_reason }], usage: { total_tokens: usage },
         });
         if (name === "motion" && !echoed) {
           echoed = true;
@@ -1924,11 +1925,15 @@ for (const truncated of [false, true]) {
         if (name === "motion") {
           assert.match(messages.at(-1).content, /previous reply copied/);
           await delayed.promise;
-          return reply("Storyboard with a dolly shot", truncated ? "length" : "stop");
+          return reply("Storyboard with a dolly shot", scenario === "short report" ? "length" : "stop");
         }
         if (name === "lead") return reply("@coordinator PRD for @motion");
         if (calls.length === 1) return reply("@motion storyboard, @lead write the PRD");
         summaries.push(messages.at(-1).content);
+        limits.push(max_tokens);
+        if (scenario === "budget exhausted") return reply("partial", "length", 10000000);
+        if (scenario === "retry exhausted" || (scenario === "retry" && summaries.length === 1))
+          return reply("partial @motion", "length");
         return reply("Combined plan from @lead and @motion");
       },
     });
@@ -1946,13 +1951,26 @@ for (const truncated of [false, true]) {
       delayed.resolve();
       await flush();
       const posts = store.getPosts(boardId);
-      if (truncated) {
+      assert.ok(posts.every(p => !p.body.includes("partial")));
+      if (scenario === "short report") {
         assert.equal(calls.length, 3);
         assert.equal(posts.at(-1)?.kind, "system");
         assert.match(posts.at(-1)!.body, /token limit/);
       } else {
-        assert.deepEqual(calls, ["coordinator", "lead", "motion", "coordinator"]);
-        assert.deepEqual(posts.map((p) => p.from), ["alice", "coordinator", "lead", "motion", "coordinator"]);
+        const retried = scenario.startsWith("retry");
+        assert.deepEqual(limits, retried ? [8192,16384] : [8192]);
+        assert.deepEqual(calls, ["coordinator", "lead", "motion", "coordinator", ...(retried ? ["coordinator"] : [])]);
+        if (retried) {
+          assert.equal(summaries[1], summaries[0]);
+          assert.equal(store.getMember(boardId, "coordinator")!.tokensUsed, 90);
+        }
+        if (scenario.endsWith("exhausted")) {
+          assert.equal(posts.at(-1)?.kind, "system");
+          assert.match(posts.at(-1)!.body, retried ? /twice/ : /token limit/);
+        } else {
+          assert.deepEqual(posts.map((p) => p.from), ["alice", "coordinator", "lead", "motion", "coordinator"]);
+          assert.equal(posts.at(-1)!.requestId, "chat:4:coordinator:answer");
+        }
         assert.match(summaries[0], /Plan a commercial/);
         assert.match(summaries[0], /PRD for @motion/);
         assert.match(summaries[0], /Storyboard with a dolly shot/);
