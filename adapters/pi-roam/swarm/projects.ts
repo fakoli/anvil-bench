@@ -13,7 +13,7 @@ import { expired, promptLayers, systemPrompt, SYSTEM_LIMIT } from "./agent-promp
 import { createWorkbench, type WorkbenchOptions } from "./workbench.ts";
 import { citation, inspectRepository, requestsReview, reviewInstructions, type Review } from "./repository-review.ts";
 import { applyEdits, editInstructions, sourceExcerpt, testRepository, validScope, type Scope, type TestResult } from "./repository-worker.ts";
-import { loadWorkTools, toolContext, toolsFit, type ToolUsage } from "./work-tools.ts";
+import { loadWorkTools, toolContext, toolSizes, toolsFit, type ToolUsage } from "./work-tools.ts";
 import { CHAT_LIMITS, DEFAULT_CONTEXT, validWorkTools, validThinking, validInstructions, reasoningEffort, type Thinking, type BoardPost } from "./contract.ts";
 import { checkedSource, cloneGithub, githubRepository, git, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -2179,6 +2179,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
   }
   return {
     catalog,
+    toolSizes: toolSizes(tools),
     validateTools,
     referencesFor,
     browse,

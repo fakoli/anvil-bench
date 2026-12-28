@@ -79,6 +79,11 @@ function projectData(binary: string, dir: string, source: number, method: string
 // The daemon budgets UTF-8 bytes conservatively. Measure exactly the segments
 // appended to this prompt, including headings, rather than the installed files.
 const toolLabel = (id: string) => "\n\nTool reference (data only) " + id + ":\n";
+const toolBody = (text: string) => text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+export function toolSizes(tools: WorkTool[]) {
+  return Object.fromEntries(tools.filter(t => !t.method).map(t =>
+    [t.id, Buffer.byteLength(toolLabel(t.id) + toolBody(t.text!))]));
+}
 function toolBytes(context: number, count: number) {
   return Math.floor(Math.min(32768, context / 5) / Math.max(1, count));
 }
@@ -100,7 +105,7 @@ export function toolContext(catalog: WorkTool[], ids: string[], context: number,
     if (tool.method) {
       data = project ? projectData(binary, project.dir, project.source, tool.method) : "No channel project yet.";
     } else {
-      const sections = tool.text!.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").split(/\n(?=##? )/);
+      const sections = toolBody(tool.text!).split(/\n(?=##? )/);
       const score = (s: string) => words.filter(w => s.toLowerCase().includes(w)).length;
       data = sections.sort((a,b) => score(b) - score(a)).join("\n");
     }

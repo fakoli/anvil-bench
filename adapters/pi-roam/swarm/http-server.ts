@@ -1743,6 +1743,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         res,
         200,
         {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),
+          toolSizes: this.#projects?.toolSizes,
           promptLayers: this.#agentChat ? Object.fromEntries(board.members.filter(m => !m.archived &&
             (m.owner?.id ?? "bench") === caller.viewerId && this.#store.getRole(m.roleId))
             .map(m => [m.name, promptLayers(this.#store, swarmId, m)])) : undefined,
