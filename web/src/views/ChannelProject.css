@@ -229,8 +229,17 @@ fieldset.tool-picker label, .tool-key {
 }
 .tool-picker input { margin: 0; accent-color: var(--teal); }
 .tool-meter small { color: var(--muted); line-height: 1.45; }
+.tool-group { position: relative; border-bottom: 1px solid var(--hair); }
+.tool-group summary, .tool-meter summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+.tool-group:has(.tool-all) summary { padding-right: 68px; }
+.tool-group summary span { color: var(--muted); margin-left: 4px; font-size: var(--text-xs); }
+.tool-group .tool-all { position: absolute; top: 0; right: 0; padding: 8px 4px; cursor: pointer; }
+.tool-options { max-height: 210px; overflow-y: auto; }
+.tool-options label { cursor: pointer; padding: 8px 4px; }
+.tool-group label:hover { background: var(--teal-bg); }
 .tool-key { font-size: var(--text-xs); }
+.tool-meter details .tool-key { margin-top: 6px; }
 .tool-key span:last-child { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tool-key i { flex: 0 0 9px; height: 9px; border-radius: 2px; }
 .tool-stack { display: flex; height: 12px; border-radius: 4px; background: var(--hair); overflow: hidden; }
-.tool-stack span { min-width: 1px; border-right: 1px solid var(--vellum); }
+.tool-stack span { min-width: 3px; border-right: 1px solid var(--vellum); }

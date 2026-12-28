@@ -2,6 +2,43 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { expect, it, vi } from "vitest";
 import { AnvilApiClient } from "../api";
 import { ChannelProject } from "./ChannelProject";
+import { ToolPicker } from "./WorkTools";
+
+it("selects a whole MCP server, keeps hidden choices and shows partial selection", () => {
+  const methods = ["mcp:anvil-rs.status", "mcp:anvil-rs.list_tasks"];
+  const catalog = [...methods, ...Array.from({ length: 7 }, (_, i) => "skill:guide" + i)];
+  const view = render(<form><ToolPicker catalog={catalog} workers selected={["skill:guide1"]} /></form>);
+  try {
+    const values = () => new FormData(view.container.querySelector("form")!).getAll("workTools");
+    const all = screen.getByRole("checkbox", { name: "All methods on anvil-rs" }) as HTMLInputElement;
+    fireEvent.click(all);
+    expect(values()).toEqual(["skill:guide1", ...methods]);
+    fireEvent.change(screen.getByLabelText("Find tools"), {target:{value:"list_tasks"}});
+    fireEvent.click(screen.getByRole("checkbox", { name: "MCP · anvil-rs.list_tasks" }));
+    expect(all.indeterminate).toBe(true);
+    expect(values()).toEqual(["skill:guide1", methods[0]]);
+    fireEvent.click(all);
+    expect(all.checked).toBe(true);
+    fireEvent.click(all);
+    expect(values()).toEqual(["skill:guide1"]);
+  } finally { cleanup(); }
+});
+
+it("can save an empty selection when the last installed tool goes away", () => {
+  const form = (catalog: string[]) => <form>
+    <ToolPicker selected={["skill:removed", "plugin:docs"]} catalog={catalog} />
+  </form>;
+  const view = render(form(["plugin:docs"]));
+  try {
+    expect(screen.getByRole("img").children).toHaveLength(1);
+    expect(screen.getByRole("status").textContent).toContain("Skill · removed");
+    view.rerender(form([]));
+    expect(screen.queryByRole("img")).toBeNull();
+    const fields = new FormData(view.container.querySelector("form")!);
+    expect(fields.has("toolCatalog")).toBe(true);
+    expect(fields.getAll("workTools")).toEqual([]);
+  } finally { cleanup(); }
+});
 
 it("shows the draft to participants and keeps approval separate from Start", async () => {
   const api = new AnvilApiClient();
@@ -301,6 +338,6 @@ it("ties the owner's decision to the displayed diff, tested commit and target", 
     expect(actions).toHaveLength(0);
     fireEvent.click(screen.getByText("Approve & merge"));
     await waitFor(() => expect(actions).toEqual([{...revision, action: "review-task", task: "T001",
-      decision: "merge", commit, base, feedback: ""}]));
+      decision: "merge", commit, base}]));
   } finally { cleanup(); }
 });

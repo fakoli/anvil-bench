@@ -68,7 +68,9 @@ Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB m
 
 ### Choose tools and check context
 
-Choose **Work tools** when adding an agent or editing its settings in **Members**. In **Projects → Dynamic agent settings**, select the tools the coordinator may assign. It can choose fewer or none for each task. Clear every box and save to turn them off. Only tools installed on the bench appear.
+Choose **Work tools** when adding an agent or editing its settings in **Members**. In **Projects → Dynamic agent settings**, select the tools the coordinator may assign. It can choose fewer or none for each task. Clear every box and save to turn them off. Expand **Skills**, **Plugins** or an MCP server to pick individual tools. **All** beside a server selects or clears every method on that server, even during a search. A dash means some methods are selected. Search appears for catalogs with more than eight entries. Saving clears unavailable tools. Choose up to 16 tools. When bringing an agent from another bench, select its tools again here.
+
+Bench checks that every selected tool has room for its label and at least 64 bytes of content. Increase the context window or select fewer tools if saving fails. Regular bots default to 131,072 tokens. New channels give workers a 65,536-token ceiling. Both controls go up to 1,048,576. Choose a value your model route supports. Existing saved limits and cumulative token budgets still apply.
 
 The bar in settings previews the maximum space shared by your selection. After a turn, open the agent profile or a task for the recorded breakdown. Each segment includes its label and reference text. Bench budgets one token per UTF-8 byte, so the percentages show a conservative share of the configured window. The model may use fewer tokens. The gray remainder includes all other prompt content and output space.
 
@@ -79,6 +81,8 @@ Open **Projects → Review changes**. Check the test output, branch, commit and 
 - **Approve & merge** applies the reviewed change locally. The next wave waits for all its prerequisites.
 - **Request changes** sends your notes to a worker for a fresh attempt. Review the new commit.
 - **Reject** holds the task until you request changes. The channel’s main branch stays unchanged.
+
+If Anvil has accepted the work but publication was interrupted, reopen the task and choose **Retry local merge**. This finishes the accepted change without generating a replacement.
 
 **Shared workspace → Local merge** defaults to owner review. You can opt into automatic local merges before Start. Tests run on the worker snapshot, without network access, installation steps or host caches. Choose Node’s test runner, npm test, Python unittest or Go. Provide dependencies in the repository when necessary. A successful npm command relies on the repository’s test script. Inspect the test coverage yourself.
 

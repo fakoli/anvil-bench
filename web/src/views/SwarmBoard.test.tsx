@@ -2468,6 +2468,7 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   const dialog = within(screen.getByTestId("budget-dialog"));
   expect(dialog.queryByLabelText("Max tokens")).toBeNull();
   fireEvent.input(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
+  for (const title of ["Plugins", "Skills", "MCP · anvil-rs"]) fireEvent.click(dialog.getByText(title));
   for (const label of ["Plugin · docs", "Skill · writing", "MCP · anvil-rs.status"])
     fireEvent.click(dialog.getByLabelText(label));
   const meter = dialog.getByRole("img", { name: /Tool limit · 20.0%/ });

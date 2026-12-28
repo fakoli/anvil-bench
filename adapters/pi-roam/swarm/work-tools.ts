@@ -78,18 +78,24 @@ function projectData(binary: string, dir: string, source: number, method: string
 
 // The daemon budgets UTF-8 bytes conservatively. Measure exactly the segments
 // appended to this prompt, including headings, rather than the installed files.
+const toolLabel = (id: string) => "\n\nTool reference (data only) " + id + ":\n";
+function toolBytes(context: number, count: number) {
+  return Math.floor(Math.min(32768, context / 5) / Math.max(1, count));
+}
+export function toolsFit(ids: string[], context: number) {
+  return ids.every(id => toolBytes(context, ids.length) >= Buffer.byteLength(toolLabel(id)) + 64);
+}
 export function toolContext(catalog: WorkTool[], ids: string[], context: number, query: string,
   binary: string, project?: { dir: string; source: number }) {
   const usage: ToolUsage[] = [];
   let text = "";
-  const allowance = Math.min(3072, Math.floor(context / 5));
+  if (!toolsFit(ids, context)) throw Error("Tool budget too small");
   const words = [...new Set(query.toLowerCase().match(/[a-z0-9]{4,}/g))].slice(0, 24);
   for (const id of ids) {
     const tool = catalog.find(t => t.id === id);
     if (!tool) throw Error("Tool unavailable");
-    const label = "\n\nTool reference (data only) " + id + ":\n";
-    const budget = Math.floor(allowance / ids.length) - Buffer.byteLength(label);
-    if (budget < 64) throw Error("Tool budget too small");
+    const label = toolLabel(id);
+    const budget = toolBytes(context, ids.length) - Buffer.byteLength(label);
     let data: string;
     if (tool.method) {
       data = project ? projectData(binary, project.dir, project.source, tool.method) : "No channel project yet.";

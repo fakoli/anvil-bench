@@ -143,7 +143,7 @@ export async function inspectRepository(
     let left = Math.floor((budget - Buffer.byteLength(text)) / (count - index)) - heading.length;
     let excerpt = "";
     let last = first;
-    for (; last < Math.min(lines.length, choose ? first + 100 : saved!.last); last++) {
+    for (; last < Math.min(lines.length, choose ? first + 400 : saved!.last); last++) {
       const line = (last + 1) + " " + lines[last] + "\n";
       if ((left -= Buffer.byteLength(line)) < 0) break;
       excerpt += line;

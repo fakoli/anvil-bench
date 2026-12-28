@@ -2,13 +2,14 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactN
 import { AnvilApiClient, ApiError } from "../api";
 import { DirectoryPicker } from "../components/DirectoryPicker";
 import { Icon } from "../components/Icon";
-import { ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
+import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
 import "./ChannelProject.css";
 
 type Task = {
   scope?: { paths: string[]; suite: string };
   testResult?: { command: string; log: string; durationMs: number; passed: boolean };
   reviewBase?: string;
+  approvedCommit?: string;
   feedback?: string;
   toolUsage?: ToolUsage[];
   workerContext?: number;
@@ -894,7 +895,7 @@ export function ChannelProject({
                   name="context"
                   required
                   min={2048}
-                  max={65536}
+                  max={MAX_CONTEXT}
                   defaultValue={limits.contextTokens}
                 />
               </label>
@@ -964,7 +965,7 @@ export function ChannelProject({
                         <pre>{task.testResult.log}</pre>
                       </details>
                     )}
-                    <ToolMeter usage={task.toolUsage} context={task.workerContext ?? limits?.contextTokens ?? 8192} />
+                    <ToolMeter usage={task.toolUsage} context={task.workerContext ?? limits?.contextTokens ?? DEFAULT_CONTEXT} />
                     {task.feedback && <p>{task.feedback}</p>}
                     {!!task.diff && (
                       <details open={task.status === "review"}>
@@ -983,19 +984,19 @@ export function ChannelProject({
                         void refresh({
                           action: "review-task", source: project.source, task: task.id,
                           digest: project.digest, revision: project.revision, commit: document.commit,
-                          base: document.reviewBase, decision, feedback: new FormData(event.currentTarget).get("feedback"),
+                          base: document.reviewBase, decision, ...(decision === "changes" && { feedback: new FormData(event.currentTarget).get("feedback") }),
                         });
                       }}>
-                        <label>Revision notes
+                        {!task.approvedCommit && <label>Revision notes
                           <textarea className="input" name="feedback" rows={2} maxLength={1200} required
                             placeholder="What should the worker change?" />
-                        </label>
+                        </label>}
                         <div className="review-actions">
                           {task.status === "review" && <>
-                            <button className="btn btn-primary" value="merge" disabled={busy || !task.reviewBase || !task.diff}>Approve &amp; merge</button>
-                            <button className="btn" value="reject" disabled={busy}>Reject</button>
+                            <button className="btn btn-primary" value="merge" disabled={busy || !task.reviewBase || !task.diff}>{task.approvedCommit ? "Retry local merge" : "Approve & merge"}</button>
+                            {!task.approvedCommit && <button className="btn" value="reject" disabled={busy}>Reject</button>}
                           </>}
-                          <button className="btn" value="changes" disabled={busy}>Request changes</button>
+                          {!task.approvedCommit && <button className="btn" value="changes" disabled={busy}>Request changes</button>}
                         </div>
                       </form>
                     )}

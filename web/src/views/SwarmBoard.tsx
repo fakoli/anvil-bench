@@ -26,7 +26,7 @@ import {
   type RuntimeBridgeMessage,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
-import { ToolPicker } from "./WorkTools";
+import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolPicker } from "./WorkTools";
 import { AgentProfile, agentLabel } from "./AgentProfile";
 import { channelTimeline, type ChannelPost } from "./channelThreads";
 import { ChannelProject } from "./ChannelProject";
@@ -319,8 +319,8 @@ function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolea
       {!enabled && <p className="hint">This board doesn’t run agents. These settings require agent chat.</p>}
       <div className="form-grid-2">
         <label>Context window (tokens)
-          <input className="input" name="contextTokens" type="number" required min={1024} max={131072}
-            defaultValue={budget?.contextTokens ?? 8192} />
+          <input className="input" name="contextTokens" type="number" required min={1024} max={MAX_CONTEXT}
+            defaultValue={budget?.contextTokens ?? DEFAULT_CONTEXT} />
         </label>
         <label>Memory (prior messages)
           <input className="input" name="memoryMessages" type="number" required min={0} max={200}
@@ -4114,7 +4114,7 @@ export function SwarmBoard({
                     @{member.name} · {member.roleTitle} · #{channel}
                   </option>)}
                 </select>
-                {profile && <span className="hint">Copies settings only. Runs here with this channel’s history.</span>}
+                {profile && <span className="hint">Copies settings and starts with this channel’s history. Select tools from this bench separately.</span>}
               </label>}
               <div className="form-grid-2">
                 <div>

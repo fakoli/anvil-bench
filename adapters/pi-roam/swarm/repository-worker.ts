@@ -22,14 +22,14 @@ export const editInstructions = 'Return ONLY JSON {"summary":"what changed","edi
 
 function source(dir: string, path: string) {
   let current = dir;
+  let stat;
   for (const part of path.split("/")) {
     current = join(current, part);
-    const stat = lstatSync(current, { throwIfNoEntry: false });
+    stat = lstatSync(current, { throwIfNoEntry: false });
     if (!stat) return;
     if (stat.isSymbolicLink()) throw Error("Links cannot be edited");
   }
-  const stat = lstatSync(current);
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024 || !git(dir, "ls-files", "--", path))
+  if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024 || !git(dir, "ls-files", "--", path))
     throw Error("Expected a small tracked source");
   const text = readFileSync(current, "utf8");
   if (sensitiveContent(text)) throw Error("Restricted file");

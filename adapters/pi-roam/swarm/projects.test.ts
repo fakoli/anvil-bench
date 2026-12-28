@@ -509,7 +509,7 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       assert.equal(existsSync(join(dir, "approved")), false);
       assert.throws(() => change("approve", { revision: 1 }), /current PRD/);
       const current = { digest: revised.digest, revision: 2 };
-      change("merge-policy", { ...current, autoMerge: true });
+      if (layout !== "channel") change("merge-policy", { ...current, autoMerge: true });
       assert.throws(() => change("start", current), /Approve first/);
       assert.throws(() => change("approve", { ...current, revision: 1 }), /Review this draft/);
       change("approve", current);
@@ -568,6 +568,21 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       change("start", current);
       assert.equal(existsSync(join(dir, "planned")), true);
       await new Promise((resolve) => setImmediate(resolve));
+      if (layout === "channel") {
+        for (let index = 0; index < 3; index++) {
+          const pending = runtime.view("general").projects[0];
+          assert.equal(pending.status, "review");
+          const t = pending.tasks[index];
+          assert.equal(t.status, "review");
+          assert.ok(t.diff && t.commit && t.reviewBase);
+          const patch = { ...current, task:t.id, commit:t.commit, base:t.reviewBase };
+          assert.throws(() => change("review-task", { ...patch, decision:"changes", feedback:"  " }), /notes/);
+          assert.throws(() => change("review-task", { ...patch, decision:"merge", base:"stale" }), /diff/);
+          assert.equal(git(primary, "rev-parse", "HEAD"), t.reviewBase);
+          change("review-task", { ...patch, decision:"merge" });
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
       const result = runtime.view("general").projects[0];
       assert.equal(result.status, "complete", result.tasks.map((t) => t.error).join(","));
       const [a, integration, b] = result.tasks;

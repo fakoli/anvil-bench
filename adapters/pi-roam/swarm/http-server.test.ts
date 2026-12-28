@@ -1759,6 +1759,9 @@ it("persists channel limits and routes coordinator handoffs through local models
   const folder = join(dir, ".bench-tools", "skills", "writing");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "SKILL.md"), "Explain with concrete examples.");
+  const other = join(dir, ".bench-tools", "skills", "editing");
+  mkdirSync(other);
+  writeFileSync(join(other, "SKILL.md"), "Check spelling.");
   const replies = ["@lead outline the project", "Start with a draft.", "Draft first.", "Still here."];
   const open = () => createAnvilSwarmPlugin({
     dbPath: join(dir, "chat.db"), socketPath, startStallMonitor: false,
@@ -1784,6 +1787,9 @@ it("persists channel limits and routes coordinator handoffs through local models
     const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
     assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);
     assert.equal((await post("members", { ...hire, budget: { workTools: ["skill:absent"] } })).status, 409);
+    assert.equal((await post("members", { ...hire, budget: {
+      workTools:["skill:editing","skill:writing"], contextTokens:1024,
+    }})).status, 409);
     assert.equal((await post("members", hire)).status, 201);
     const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", defaultCallerHeaders());
     try {
@@ -1807,6 +1813,8 @@ it("persists channel limits and routes coordinator handoffs through local models
     assert.equal(lead.tokensUsed, 50);
     assert.equal((await post("members", {action:"update_budget", name:"lead", budget:{workTools:[]}})).status,200);
     assert.deepEqual(plugin.store.getMember("general", "lead")!.budget.workTools, []);
+    assert.equal((await post("members", {action:"update_budget", name:"lead", budget:{contextTokens:1048576}})).status,200);
+    assert.equal(plugin.store.getMember("general", "lead")!.budget.contextTokens,1048576);
     assert.equal(plugin.store.getPosts("general").length, 4);
     await post("board/posts", { body: "@coordinator remind me", request_id: "second" });
     assert.ok(calls[3].messages.some((m) => m.content.includes("Plan our release")));
@@ -2056,6 +2064,8 @@ it("restricts project changes to the owner and keeps worker routes and limits ch
     assert.equal((await post({ action: "select-folder", name: "" })).status, 200);
     assert.equal((await post(settings, defaultCallerHeaders())).status, 403);
     assert.equal((await post({ ...settings, parallelism: 0 })).status, 409);
+    assert.equal((await post({ ...settings, contextTokens: 1048577 })).status, 409);
+    assert.equal(JSON.parse((await post({ ...settings, contextTokens: 1048576 })).body).limits.contextTokens, 1048576);
     assert.equal((await post({ ...settings, workerModel: "anvil/llm.unknown" })).status, 409);
     const response = await post(settings);
     assert.equal(response.status, 200);

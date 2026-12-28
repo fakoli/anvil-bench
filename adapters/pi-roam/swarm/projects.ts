@@ -11,8 +11,8 @@ import {
 } from "./channel-files.ts";
 import { citation, inspectRepository, requestsReview, reviewInstructions, type Review } from "./repository-review.ts";
 import { applyEdits, editInstructions, sourceExcerpt, testRepository, validScope, type Scope, type TestResult } from "./repository-worker.ts";
-import { loadWorkTools, toolContext, type ToolUsage } from "./work-tools.ts";
-import type { BoardPost } from "./contract.ts";
+import { loadWorkTools, toolContext, toolsFit, type ToolUsage } from "./work-tools.ts";
+import { CHAT_LIMITS, DEFAULT_CONTEXT, validWorkTools, type BoardPost } from "./contract.ts";
 import { checkedSource, cloneGithub, githubRepository, git, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
@@ -583,9 +583,9 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   const channels = new Map<string, Channel>();
   const tools = loadWorkTools(options.root);
   const catalog = tools.map(t => t.id);
-  function validateTools(ids: unknown): string[] {
-    check(Array.isArray(ids) && ids.length <= 16 && ids.every(id => catalog.includes(id)) &&
-      new Set(ids).size === ids.length, "Choose available tools from this bench.");
+  function validateTools(ids: unknown, context = DEFAULT_CONTEXT): string[] {
+    check(validWorkTools(ids) && ids.every(id => catalog.includes(id)), "Choose available tools from this bench.");
+    check(toolsFit(ids, context), "Increase the context window or select fewer tools.");
     return ids;
   }
   function referencesFor(id: string, name: string, query: string, plan?: Project) {
@@ -597,8 +597,8 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       ? state.projects.find(p => member.conversation?.startsWith("project:plan-" + p.source + ":"))
       : state.projects.find(p => p.status === "running") ?? state.projects[0]);
     try {
-      const context = member?.budget.contextTokens ?? 8192;
-      const refs = toolContext(tools, validateTools(ids), context, query,
+      const context = member?.budget.contextTokens ?? DEFAULT_CONTEXT;
+      const refs = toolContext(tools, validateTools(ids, context), context, query,
         options.binary, project && { dir: repo(id, project.source), source: project.source });
       state.toolUsage = { ...state.toolUsage, [name]: { context, segments: refs.usage } };
       persist(id);
@@ -699,7 +699,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
         : {
             limits: {
               parallelism: Math.min(2, store.getPolicy().maxWorkers),
-              contextTokens: 16384,
+              contextTokens: 65536,
               lifetimeMinutes: 60,
               idleMinutes: 5,
               workerModel: routes.includes("anvil/llm.secondary") ? "anvil/llm.secondary" : routes[0],
@@ -849,7 +849,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       "This model is outside the author's budget.",
     );
     const cap = memberTokenLimit(member, policy);
-    const context = Math.min(member.budget.contextTokens ?? 8192, cap ? cap - member.tokensUsed : Infinity);
+    const context = Math.min(member.budget.contextTokens ?? DEFAULT_CONTEXT, cap ? cap - member.tokensUsed : Infinity);
     const result = await generateText(
       router,
       model,
@@ -966,11 +966,11 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       : "";
     const ids = fileReferences(post.body);
     const refs = attachments(id, ids);
-    const context = user?.budget.contextTokens ?? 8192;
+    const context = user?.budget.contextTokens ?? DEFAULT_CONTEXT;
     const reply = reviewed ? post.body.split("\n\nRead " + reviewed.commit.slice(0, 8) + " · ")[0] : post.body;
     // Limit repeated source to leave room for the structured response.
     const evidence = reviewed && await reviewCode(id, author, reviewed, reply,
-      Math.min(16000, Math.max(1024, Math.floor(context / 2) - Buffer.byteLength(instructions + history + reply))), shutdown.signal);
+      Math.min(131072, Math.max(1024, Math.floor(context / 2) - Buffer.byteLength(instructions + history + reply))), shutdown.signal);
     const requestPlan = (hint = "") => askPlanner(
       id,
       instructions + hint + (ids.length
@@ -1070,7 +1070,8 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
           const { base, diff } = preview(id, project, task);
           task.reviewBase = base;
           task.diff = diff;
-          delete task.error;
+          if (task.approvedCommit) task.error = "Anvil accepted this commit. Retry the local merge to finish publication.";
+          else delete task.error;
         } catch {
           delete task.reviewBase;
           task.error = "Cannot merge cleanly. Request changes or check the project branch.";
@@ -1267,10 +1268,11 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       check(!executing.has(id), "Pause the project before changing worker settings.");
       check(typeof input.workerModel === "string", "Choose a worker model.");
       requireRoute(input.workerModel);
+      const contextTokens = numberIn(input.contextTokens, 2048, CHAT_LIMITS.contextTokens[1]);
       state.limits = {
         workerModel: input.workerModel,
-        workTools: validateTools(input.workTools ?? state.limits.workTools ?? []),
-        contextTokens: numberIn(input.contextTokens, 2048, 65536),
+        workTools: validateTools(input.workTools ?? state.limits.workTools ?? [], Math.min(contextTokens, 32768)),
+        contextTokens,
         lifetimeMinutes: numberIn(input.lifetimeMinutes, 1, 1440),
         idleMinutes: numberIn(input.idleMinutes ?? state.limits.idleMinutes, 1, 60),
         parallelism: numberIn(input.parallelism, 1, Math.min(8, store.getPolicy().maxWorkers)),
@@ -1318,12 +1320,17 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
             catch (error) {
               release(id, project, task);
               persist(id);
+              if (task.approvedCommit) throw new ProjectError("Anvil accepted this commit. Check the branches, then reopen Projects to retry the local merge.");
               throw error instanceof ProjectError ? error : new ProjectError("Merge blocked. Refresh the diff and check the branches.");
             }
           } else {
             check(!task.approvedCommit && (input.decision === "reject" || input.decision === "changes"),
               "Choose a decision for an unapproved commit.");
-            task.feedback = input.decision === "changes" ? line(input.feedback, 1200) : "Rejected by the owner.";
+            if (input.decision === "changes") {
+              check(typeof input.feedback === "string" && input.feedback.trim() && input.feedback.length <= 1200,
+                "Enter revision notes before requesting changes.");
+              task.feedback = input.feedback.trim();
+            } else task.feedback = "Rejected by the owner.";
             task.status = input.decision === "changes" ? "queued" : "rejected";
           }
           if (project.status !== "paused" && project.tasks.some(t => t.status === "review" || t.status === "rejected")) project.status = "review";
@@ -1522,13 +1529,14 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       }
     return latest;
   }
+  const reusable = (task?: Task) => !!task && ["done", "review", "rejected", "queued"].includes(task.status);
   function workerSlots(id: string, state: Channel) {
     const members = store.listMembers(id, { includeArchived: false });
     const last = latestAssignments(state);
     const idle = members.filter(
       (member) =>
         member.conversation?.startsWith("project:") &&
-        ["done", "review", "rejected", "queued"].includes(last.get(member.name)?.status ?? "") &&
+        reusable(last.get(member.name)) &&
         !chatting.has(JSON.stringify([id, member.name])),
     );
     return { idle, free: store.getPolicy().maxWorkers - members.length };
@@ -1611,7 +1619,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
         );
       }
       const windowSize =
-        task.scope || task.context === "project" ? limits.contextTokens : Math.min(limits.contextTokens, 8192);
+        task.scope || task.context === "project" ? limits.contextTokens : Math.min(limits.contextTokens, 32768);
       const member = assignWorker(id, state, project, task, windowSize);
       const agent = member.name;
       if (unacceptedCommit) {
@@ -1711,7 +1719,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
         let selected;
         try { selected = JSON.parse(choice.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
         catch { throw new ProjectError("Coordinator tool selection was invalid. Resume to retry."); }
-        const workTools = validateTools(selected);
+        const workTools = validateTools(selected, windowSize);
         check(workTools.every(key => allowed.includes(key)), "Coordinator selected tools outside the allowed set.");
         store.updateMemberBudget({ boardId: id, memberName: agent, budget: { workTools } });
       }
@@ -1980,7 +1988,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       for (const [name, task] of latestAssignments(state)) {
         const idleSince = Math.max(task.lastChatAt ?? 0, task.finishedAt ?? 0);
         const idle =
-          ["done", "review", "rejected", "queued"].includes(task.status) &&
+          reusable(task) &&
           idleSince &&
           !chatting.has(JSON.stringify([id, name])) &&
           Date.now() - idleSince >= state.limits.idleMinutes * 60000;

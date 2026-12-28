@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1522,6 +1523,8 @@ func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]b
 	return encoded, reqID, nil
 }
 
+var workToolID = regexp.MustCompile(`^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$`)
+
 func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 	fields, err := decodeStrictJSONObject(raw, allowedMemberBudgetFields)
 	if err != nil {
@@ -1535,16 +1538,18 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 		if err != nil || len(tools) > 16 {
 			return nil, errors.New("invalid work tool selection")
 		}
+		seen := make(map[string]bool, len(tools))
 		for _, id := range tools {
-			if len(id) < 1 || len(id) > 72 || hasControlChars(id) {
-				return nil, errors.New("invalid work tool ID")
+			if seen[id] || !workToolID.MatchString(id) {
+				return nil, errors.New("invalid or duplicate work tool ID")
 			}
+			seen[id] = true
 		}
 		canonical["workTools"] = tools
 	}
 
 	for key, limits := range map[string][2]int64{
-		"contextTokens":   {1024, 131072},
+		"contextTokens":   {1024, 1048576},
 		"memoryMessages":  {0, 200},
 		"lifetimeMinutes": {0, 525600},
 	} {
