@@ -1044,7 +1044,7 @@ it("checks facts beyond the initial excerpts and pins only product choices into 
       return reply({...plan, questions:["Where is the reported count?"]});
     });
   try {
-    const request = "Verify reported bytes.\nPreserve the seven-file bundle.";
+    const request = "@coordinator, please verify reported bytes. Preserve the seven-file bundle.";
     const initial = {commit, ranges:[{path:"draft.md",first:1,last:1}],turns:[]};
     const example = "Reads `value?.count` from /api?limit=10.\n```ts\nconst n = ok ? x : y;\n```\n";
     const check = () => runtime.verifyQuestions("general",initial,request,
@@ -1056,14 +1056,20 @@ it("checks facts beyond the initial excerpts and pins only product choices into 
     assert.deepEqual(result.review.ranges.map(r=>r.path).sort(),["bundle.test.js","draft.md","metrics.js"]);
     const verified = await check();
     assert.ok(verified.body.startsWith(example + "Verified · "));
-    const requestId = "chat:1:coordinator:answer:repo";
-    runtime.saveReview("general",requestId,verified.review);
-    const post = plugin.store.postMessage({boardId:"general",from:"coordinator",kind:"message",requestId,body:verified.body});
-    runtime.change("general",{action:"draft",source:post.seq});
-    for(let i=0; i<100 && runtime.view("general").drafting; i++) await new Promise(resolve=>setTimeout(resolve,10));
-    const preview = runtime.view("general").draftPreview!;
+    const previewFor = async (requestId: string, answer: typeof verified) => {
+      runtime.saveReview("general",requestId,answer.review);
+      const post = plugin.store.postMessage({boardId:"general",from:"coordinator",kind:"message",requestId,body:answer.body});
+      runtime.change("general",{action:"draft",source:post.seq});
+      for(let i=0; i<100 && runtime.view("general").drafting; i++) await new Promise(resolve=>setTimeout(resolve,10));
+      return runtime.view("general").draftPreview!;
+    };
+    const preview = await previewFor("chat:1:coordinator:answer:repo",verified);
     assert.deepEqual(preview.plan.questions,["Should we show them on mobile?"]);
     assert.equal(preview.plan.evidence!.ranges.at(-1)?.path,"metrics.js");
+    runtime.change("general",{action:"discard-draft",source:preview.source,digest:preview.digest});
+    const settled = await runtime.verifyQuestions("general",initial,request,example);
+    const second = await previewFor("chat:2:coordinator:answer:repo",settled);
+    assert.deepEqual(second.plan.questions,[]);
     mode = "invalid";
     await assert.rejects(check, /verify the proposed questions/);
     mode = "stale";

@@ -1150,7 +1150,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     if (verify && !review.allowedPaths) {
       // Independently check explicit constraints before synthesis, even if both
       // reports missed them. Leave room for pinned excerpts on subsequent turns.
-      const checks = verify.split("\n").filter(line =>
+      const checks = verify.replace(/^\s*@coordinator\b[,:]?/i, "").split(/\n|[.!?;]\s+/).filter(line =>
         /^\s*[-*•]?\s*(?:please )?(?:verify|check|confirm|preserve|ensure|validate)\b/i.test(line) &&
         !line.trim().endsWith(":")).slice(0, 6);
       const space = Math.min(12000, budget - Buffer.byteLength(result.text));
