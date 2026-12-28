@@ -29,7 +29,7 @@ The collaboration trial used test provisioning. The guest entrypoint supervises 
 
 ## Acceptance Criteria
 
-- Start with clean guest storage under the existing T1012 authority in each mode. Preserve both subject-to-owner bindings. Do not reinstall identity services or transfer accounts. Open two tabs for the first member, then sign the second into a different profile. Verify two distinct owners, receipts, storage mounts and working desktops.
+- Start with clean guest storage under the existing T1012 authority in each mode. Preserve both subject-to-owner bindings. Do not reinstall identity services or transfer accounts. Add two disposable load-test members under the same authority. Start all four concurrently in separate profiles, with a second tab for one member. Verify exactly four owners, receipts, mounts and working desktops. Keep the original pair for subsequent journeys.
 - Create a channel, send a local model request, load a project, run a disposable approved code task under the installed sandbox and inspect the test result. Confirm missing isolation blocks execution.
 - Check the configured byte and inode limits against the real mounts. Compare file contents, permissions and branch tips after each lifecycle transition. Record click-to-ready time, stage durations, first reply latency and recovery time. A missing measurement or skipped step blocks acceptance.
 
@@ -42,10 +42,10 @@ The collaboration trial used test provisioning. The guest entrypoint supervises 
 
 Start with two dedicated staging members and the proposed release image. Keep the previous image pinned. Stop rollout on any ownership mismatch or persistence error. Roll back a single guest before retrying the rest. Keep the four service identities separate throughout, following the process and UID matrix in `docs/design/13-project-structure-and-architecture.md`.
 
-## Open Questions
+## Decisions
 
-- OQ001: What cold-start limit and initial simultaneous member count should the first supported host meet?
-- OQ002: Should new guests have projects enabled by default after the dependency and isolation checks pass, or should operators opt in per deployment?
+- D001: With the release image already installed, four members must be able to start at once. Each must reach a usable desktop and project chat within 60 seconds of the first authenticated request. Measure time to first model reply separately.
+- D002: Enable Projects for new guests by default only after local inference, Anvil, writable storage, scoring and sandbox isolation checks pass. Operators may disable Projects. Keep chat available with a clear reason when a check fails and block project execution.
 
 ## Features
 
@@ -92,11 +92,11 @@ Pin the existing runtime inputs, Git, Python scorer environment, Anvil RS, Node,
 **Likely files:** adapters/pi-roam/guest/entrypoint.sh, adapters/pi-roam/guest/policy.yaml, tests/qualification/test_guest_images.py
 **Dependencies:** T1101
 
-Validate the opt-in project root, scorer and runtime isolation under OpenShell. Distinguish chat-only mode from explicitly requested project support.
+Check the configured project directory, Anvil, local inference, scorer and runtime isolation under OpenShell. Honor an explicit operator opt-out.
 
 **Acceptance criteria:**
-- The requested project mode can score a fixture and run Python and CommonJS tests with no direct network access.
-- A missing isolation feature blocks code tasks with a clear reason. No test executes directly on the host as a fallback.
+- A healthy new guest enables Projects automatically and can score a fixture and run Python and CommonJS tests with no direct network access.
+- Fail each prerequisite in turn. The chat stays available, explains what failed and blocks Projects. Verify operator opt-out on a healthy guest. No test executes directly on the host as a fallback.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_guest_images.py` (covers 1, 2)
@@ -172,10 +172,10 @@ Record the prior runnable image and persistent mount before upgrading. Check com
 **Likely files:** tests/qualification/test_guest_runtime.py, tests/qualification/test_mvp_e2e.py, docs/getting-started.md
 **Dependencies:** T1106
 
-For each mode require T1012’s validator and passing report before live testing. Keep the same identity services, subjects and owner mappings. Only T1306 reconstructs the bundled authority after loss. Keep the earlier test workspace intact. Begin with empty guest storage and no assignments on the new deployment. Verify all PRD acceptance criteria including concurrent tabs, distinct owners and mounts, byte and inode limits, journaled grants and refusal when isolation is missing. Record the two first logins, toolchain probes, local inference, desktop and project activity. Compare unique files, modes, chat sequence and Git history at every transition.
+For each mode require T1012’s validator and passing report before live testing. Keep the same identity services, subjects and owner mappings. Only T1306 reconstructs the bundled authority after loss. Keep the earlier test workspace intact. Begin with empty guest storage and no assignments on the new deployment. Verify all PRD acceptance criteria including concurrent tabs, distinct owners and mounts, byte and inode limits, journaled grants and refusal when isolation is missing. Record all four cold starts, toolchain probes, local inference, desktop and project activity. Compare unique files, modes, chat sequence and Git history at every transition.
 
 **Acceptance criteria:**
-- Each report shows both members on a real backend, all required timings within budget, successful project checks and matching data after stop/start, host restart, upgrade and rollback.
+- Each report proves desktop and chat readiness within 60 seconds for every member, separate first reply measurements, automatic project enablement and safe chat-only operation, successful project checks and matching data after stop/start, host restart, upgrade and rollback.
 - The offline check rejects missing or mismatched identity evidence, test provisioning, skipped actions, missing original files or a new empty volume even when used bytes are positive.
 
 **Verification:**

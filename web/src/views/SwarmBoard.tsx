@@ -334,6 +334,34 @@ function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolea
   );
 }
 
+function TokenBudgetFields({ prefix, disabled, maxTokens, setMaxTokens, onLimit, setOnLimit }: {
+  prefix: "hire" | "budget";
+  disabled: boolean;
+  maxTokens: string;
+  setMaxTokens: (value: string) => void;
+  onLimit: BudgetLimitAction;
+  setOnLimit: (value: BudgetLimitAction) => void;
+}) {
+  if (disabled) return <p className="muted">Token budgets are off in Members. Saved limits are unchanged.</p>;
+  return (
+    <div className="form-grid-2">
+      <div>
+        <label className="label" htmlFor={prefix + "-max-tokens"}>Max tokens</label>
+        <input id={prefix + "-max-tokens"} className="input tabular" type="number" min={0} step={1}
+          value={maxTokens} onChange={event => setMaxTokens(event.target.value)} required />
+      </div>
+      <div>
+        <label className="label" htmlFor={prefix + "-on-limit"}>On token limit</label>
+        <select id={prefix + "-on-limit"} className="input" value={onLimit}
+          onChange={event => setOnLimit(event.target.value as BudgetLimitAction)}>
+          <option value="pause">pause (halt &amp; alert)</option>
+          <option value="fallback-local">fallback-local (switch to local default)</option>
+        </select>
+      </div>
+    </div>
+  );
+}
+
 function readAgentLimits(form: HTMLFormElement) {
   const data = new FormData(form);
   return {
@@ -963,6 +991,11 @@ export function SwarmBoard({
   const [goal, setGoal] = useState("");
   const [swarmStatus, setSwarmStatus] = useState<SwarmStatus>("active");
   const [policy, setPolicy] = useState<PolicyConfig>(DEFAULT_POLICY);
+  // One preference per bench, independent of the selected channel.
+  const [ownerBudgets, setOwnerBudgets] = useState<boolean>();
+  const [savingOwnerBudgets, setSavingOwnerBudgets] = useState(false);
+  const [ownerBudgetError, setOwnerBudgetError] = useState("");
+  const budgetRequest = useRef<AbortController | null>(null);
   const [responders, setResponders] = useState<string[]>([]);
   const [sseState, setSseState] = useState<SseState>("offline");
   const [sseBanner, setSseBanner] = useState<string | null>(null);
@@ -1072,6 +1105,9 @@ export function SwarmBoard({
   // apiClient (activeBenchId) changes so SSE never connects with a stale swarm ID or ?since=.
   useEffect(() => {
     setSwarms([]);
+    setOwnerBudgets(undefined);
+    setOwnerBudgetError("");
+    setSavingOwnerBudgets(false);
     syncDialogOpen(inviteDialog.current, false);
     setResponders([]);
     setAgentChat(false);
@@ -1090,6 +1126,7 @@ export function SwarmBoard({
     setPolicy(DEFAULT_POLICY);
     lastPostSeqRef.current = 0;
     lastEventIdRef.current = null;
+    return () => budgetRequest.current?.abort();
   }, [apiClient]);
 
   // Load swarm list
@@ -1104,6 +1141,8 @@ export function SwarmBoard({
         if (controller.signal.aborted) return;
         const list = normalizeSwarms(raw).filter(board=>!invitedChannel || board.id===invitedChannel);
         const info = asRecord(raw);
+        const enabled = asRecord(info?.policy)?.ownerTokenBudgetsEnabled;
+        setOwnerBudgets(typeof enabled === "boolean" ? enabled : undefined);
         setAgentChat(info?.agentChat === true);
         setChannelProjects(info?.channelProjects === true);
         setViewerId(typeof info?.viewerId === "string" ? info.viewerId : "");
@@ -1270,6 +1309,10 @@ export function SwarmBoard({
       const rec = asRecord(parsed);
       const evtType = evt.event.toLowerCase();
 
+      if (evtType === "policy.updated" || evtType === "board.snapshot" || evtType === "snapshot") {
+        const enabled = asRecord(rec?.policy)?.ownerTokenBudgetsEnabled;
+        if (typeof enabled === "boolean") setOwnerBudgets(enabled);
+      }
       if (evtType === "project.changed") {
         setProjectUpdate(update => update + 1);
         continue;
@@ -1743,6 +1786,30 @@ export function SwarmBoard({
   const canManage = (member: SwarmMember) => !agentChat ||
     (!member.conversation?.startsWith("project:") && (member.owner?.id ?? "bench") === viewerId);
   const ownerOf = (member: SwarmMember) => member.owner?.username ?? benchOwner ?? "channel";
+  const unlimited = (owner: string, model: string | null) =>
+    ownerBudgets === false && owner === "bench" &&
+    (model ?? policy.defaultModel).startsWith("anvil/") && !policy.meteredProviders.includes("anvil");
+  const budgetOff = (member: SwarmMember) =>
+    unlimited(member.owner?.id ?? "bench", memberRoleMap.get(member.name)?.model ?? member.model);
+
+  async function changeOwnerBudgets(enabled: boolean) {
+    if (!selectedSwarmId || viewerId !== "bench" || savingOwnerBudgets) return;
+    const controller = new AbortController();
+    budgetRequest.current = controller;
+    setSavingOwnerBudgets(true);
+    setOwnerBudgetError("");
+    try {
+      const response = await apiClient.mutateSwarmMember<{ policy: { ownerTokenBudgetsEnabled: boolean } }>(
+        selectedSwarmId, { action: "set_owner_budgets", enabled }, controller.signal,
+      );
+      if (response.policy?.ownerTokenBudgetsEnabled !== enabled) throw new Error("Budget setting not confirmed");
+      if (!controller.signal.aborted) setOwnerBudgets(enabled);
+    } catch (error) {
+      if (!controller.signal.aborted) setOwnerBudgetError(error instanceof ApiError ? error.userMessage : "Couldn’t save token budgets. Try again.");
+    } finally {
+      if (!controller.signal.aborted) setSavingOwnerBudgets(false);
+    }
+  }
   const personalCoordinator = activeMembers.find((member) => member.roleId === "coordinator" && canManage(member));
   const participants = new Set<string>();
   if (benchOwner) participants.add(benchOwner);
@@ -2213,7 +2280,9 @@ export function SwarmBoard({
     if (!targetSwarmId || !budgetTarget || budgetSubmitting) return;
 
     const limits = agentChat ? readAgentLimits(event.currentTarget) : {};
-    const parsedMaxTokens = Number.parseInt(budgetMaxTokens.trim(), 10);
+    const keepBudget = budgetOff(budgetTarget);
+    const parsedMaxTokens = keepBudget ? budgetTarget.budget.maxTokens : Number.parseInt(budgetMaxTokens.trim(), 10);
+    const onLimit = keepBudget ? budgetTarget.budget.onLimit : budgetOnLimit;
     if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
       setBudgetError("Max tokens must be a non-negative integer.");
       return;
@@ -2234,9 +2303,8 @@ export function SwarmBoard({
         name: target.name,
         budget: {
           allowedProviders: target.budget.allowedProviders,
-          maxTokens: parsedMaxTokens,
+          ...(!keepBudget && { maxTokens: parsedMaxTokens, onLimit }),
           ...limits,
-          onLimit: budgetOnLimit,
         },
         ...(budgetForceResume ? { force: true } : {}),
       };
@@ -2290,7 +2358,7 @@ export function SwarmBoard({
                     ...m.budget,
                     maxTokens: parsedMaxTokens,
                     ...limits,
-                    onLimit: budgetOnLimit,
+                    onLimit,
                   },
                   paused: budgetForceResume ? false : m.paused,
                 }
@@ -2499,7 +2567,9 @@ export function SwarmBoard({
     }
 
     const limits = agentChat ? readAgentLimits(event.currentTarget) : {};
-    const parsedMaxTokens = Number.parseInt(hireMaxTokens.trim(), 10);
+    const keepBudget = unlimited(viewerId, hireModel);
+    const parsedMaxTokens = keepBudget ? profile?.budget.maxTokens ?? policy.defaultMaxTokens ?? 200000 : Number.parseInt(hireMaxTokens.trim(), 10);
+    const onLimit = keepBudget ? profile?.budget.onLimit ?? policy.defaultOnLimit : hireOnLimit;
     if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
       setHireError("Max tokens must be a non-negative integer.");
       return;
@@ -2535,7 +2605,7 @@ export function SwarmBoard({
           allowedProviders: policy.allowedProviders,
           maxTokens: parsedMaxTokens,
           ...limits,
-          onLimit: hireOnLimit,
+          onLimit,
         },
         meteredOptIn: hireNeedsMeteredOptIn ? hireMeteredOptIn : false,
         request_id: requestId,
@@ -2566,7 +2636,7 @@ export function SwarmBoard({
             allowedProviders: policy.allowedProviders,
             maxTokens: parsedMaxTokens,
             ...limits,
-            onLimit: hireOnLimit,
+            onLimit,
           },
           tokensUsed: 0,
           paused: false,
@@ -3441,6 +3511,16 @@ export function SwarmBoard({
               </div>
             ) : (
               <>
+                {agentChat && viewerId === "bench" && ownerBudgets !== undefined && (
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={ownerBudgets} disabled={savingOwnerBudgets}
+                      onChange={event => void changeOwnerBudgets(event.currentTarget.checked)} />
+                    <span>Limit tokens for my local agents<br />
+                      <span className="muted">{savingOwnerBudgets ? "Saving…" : "All channels on this bench"}</span>
+                    </span>
+                  </label>
+                )}
+                {ownerBudgetError && <div className="inline-alert error" role="alert">{ownerBudgetError}</div>}
                 {Array.from(participants).map((person) => (
                   <div key={person} className="member-group">
                     <div className="person-row">
@@ -3460,7 +3540,7 @@ export function SwarmBoard({
                         const isBotBusy = Boolean(pendingAction);
                         const botError = botErrorByName.get(member.name);
                         const pendingMetered = pendingMeteredModel.get(member.name);
-                        const maxTokens = member.budget.maxTokens;
+                        const maxTokens = budgetOff(member) ? 0 : member.budget.maxTokens || policy.defaultMaxTokens || 0;
                         const ratio =
                           maxTokens > 0
                             ? Math.min(100, Math.round((member.tokensUsed / maxTokens) * 100))
@@ -3528,25 +3608,25 @@ export function SwarmBoard({
                                       data-testid={`bot-tokens-${member.name}`}
                                     >
                                       {formatTokens(member.tokensUsed)} /{" "}
-                                      {maxTokens > 0
-                                        ? formatTokens(maxTokens)
-                                        : "policy"}
+                                      {maxTokens > 0 ? formatTokens(maxTokens) : "Unlimited"}
                                     </span>
                                   </div>
-                                  <div
-                                    className={meterClass}
-                                    role="progressbar"
-                                    aria-label={`Token budget for @${member.name}`}
-                                    aria-valuenow={member.tokensUsed}
-                                    aria-valuemin={0}
-                                    aria-valuemax={maxTokens || 1}
-                                  >
-                                    <span style={{ width: `${ratio}%` }} />
-                                  </div>
-                                  <div className="bot-budget-row">
-                                    <span>On limit: {member.budget.onLimit}</span>
-                                    <span>{ratio}%</span>
-                                  </div>
+                                  {maxTokens > 0 && <>
+                                    <div
+                                      className={meterClass}
+                                      role="progressbar"
+                                      aria-label={`Token budget for @${member.name}`}
+                                      aria-valuenow={Math.min(member.tokensUsed, maxTokens)}
+                                      aria-valuemin={0}
+                                      aria-valuemax={maxTokens}
+                                    >
+                                      <span style={{ width: `${ratio}%` }} />
+                                    </div>
+                                    <div className="bot-budget-row">
+                                      <span>On limit: {member.budget.onLimit}</span>
+                                      <span>{ratio}%</span>
+                                    </div>
+                                  </>}
                                 </div>
 
                                 <div className="bot-model-row">
@@ -3871,7 +3951,7 @@ export function SwarmBoard({
                 </strong>{" "}
                 /{" "}
                 <span className="tabular">
-                  {formatTokens(budgetTarget.budget.maxTokens)}
+                  {budgetOff(budgetTarget) ? "Unlimited" : formatTokens(budgetTarget.budget.maxTokens || policy.defaultMaxTokens || 0)}
                 </span>{" "}
                 tokens.
               </p>
@@ -3887,42 +3967,9 @@ export function SwarmBoard({
                 </label>
               )}
               <AgentLimits enabled={agentChat} budget={budgetTarget.budget} />
-              <div className="form-grid-2">
-                <div>
-                  <label className="label" htmlFor="budget-max-tokens">
-                    Max tokens
-                  </label>
-                  <input
-                    id="budget-max-tokens"
-                    className="input tabular"
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={budgetMaxTokens}
-                    onChange={(e) => setBudgetMaxTokens(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="label" htmlFor="budget-on-limit">
-                    On token limit
-                  </label>
-                  <select
-                    id="budget-on-limit"
-                    className="input"
-                    value={budgetOnLimit}
-                    onChange={(e) =>
-                      setBudgetOnLimit(e.target.value as BudgetLimitAction)
-                    }
-                  >
-                    <option value="pause">pause (halt &amp; alert)</option>
-                    <option value="fallback-local">
-                      fallback-local (switch to local default)
-                    </option>
-                  </select>
-                </div>
-              </div>
+              <TokenBudgetFields prefix="budget" disabled={budgetOff(budgetTarget)}
+                maxTokens={budgetMaxTokens} setMaxTokens={setBudgetMaxTokens}
+                onLimit={budgetOnLimit} setOnLimit={setBudgetOnLimit} />
 
               <label className="checkbox-row">
                 <input
@@ -4160,43 +4207,9 @@ export function SwarmBoard({
               </div>
 
               <AgentLimits key={profileIndex} enabled={agentChat} budget={profile?.budget} />
-              <div className="form-grid-2">
-                <div>
-                  <label className="label" htmlFor="hire-max-tokens">
-                    Max tokens
-                  </label>
-                  <input
-                    id="hire-max-tokens"
-                    className="input tabular"
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={hireMaxTokens}
-                    onChange={(e) => setHireMaxTokens(e.target.value)}
-                    required
-                  />
-
-                </div>
-
-                <div>
-                  <label className="label" htmlFor="hire-on-limit">
-                    On token limit
-                  </label>
-                  <select
-                    id="hire-on-limit"
-                    className="input"
-                    value={hireOnLimit}
-                    onChange={(e) =>
-                      setHireOnLimit(e.target.value as BudgetLimitAction)
-                    }
-                  >
-                    <option value="pause">pause (halt &amp; alert)</option>
-                    <option value="fallback-local">
-                      fallback-local (switch to local default)
-                    </option>
-                  </select>
-                </div>
-              </div>
+              <TokenBudgetFields prefix="hire" disabled={unlimited(viewerId, hireModel)}
+                maxTokens={hireMaxTokens} setMaxTokens={setHireMaxTokens}
+                onLimit={hireOnLimit} setOnLimit={setHireOnLimit} />
 
               {hireNeedsMeteredOptIn && (
                 <div className="inline-alert warn" role="alert">

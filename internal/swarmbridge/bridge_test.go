@@ -2674,3 +2674,25 @@ func TestSharedChannelRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerBudgetControl(t *testing.T) {
+	const valid = `{"action":"set_owner_budgets","enabled":false}`
+	payload, _, err := validateMemberControlBody([]byte(valid), "", "")
+	if err != nil || string(payload) != valid {
+		t.Fatalf("owner budget control: %s, %v", payload, err)
+	}
+	for _, body := range []string{
+		`{"action":"set_owner_budgets"}`,
+		`{"action":"set_owner_budgets","enabled":null}`,
+		`{"action":"set_owner_budgets","enabled":"false"}`,
+		`{"action":"set_owner_budgets","enabled":false,"name":"lead"}`,
+		`{"action":"join","enabled":true}`,
+	} {
+		if _, _, err := validateMemberControlBody([]byte(body), "", ""); err == nil {
+			t.Errorf("accepted %s", body)
+		}
+	}
+	if _, _, err := validateMemberControlBody([]byte(valid), "lead", ""); err == nil {
+		t.Error("accepted owner setting on individual member")
+	}
+}

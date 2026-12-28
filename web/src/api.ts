@@ -212,9 +212,11 @@ export interface SwarmMemberBudgetPatch {
 }
 
 export interface MutateSwarmMemberRequest {
+  enabled?: boolean;
   specialty?: string;
   action:
     | "join"
+    | "set_owner_budgets"
     | "hire"
     | "pause"
     | "resume"

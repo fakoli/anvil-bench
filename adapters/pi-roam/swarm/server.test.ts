@@ -54,6 +54,7 @@ import {
   createDefaultPolicyConfig,
   createDefaultRoleBudget,
   effectiveMaxTokens,
+  memberTokenLimit,
   evaluateModelAccess,
   extractModelProvider,
   mergePolicyConfig,
@@ -473,6 +474,7 @@ describe("policy.ts — defaults, provider allowlist, and metered opt-in", () =>
       maxWorkers: 4,
       defaultOnLimit: "pause",
       defaultMaxTokens: 200000,
+      ownerTokenBudgetsEnabled: true,
       monitorIntervalSeconds: 300,
       autoCreateBoardOnPrdInit: true,
     });
@@ -570,6 +572,12 @@ describe("policy.ts — defaults, provider allowlist, and metered opt-in", () =>
         err instanceof PolicyViolationError &&
         err.code === "INVALID_DEFAULT_MODEL",
     );
+
+    const uncapped = { ...policy, ownerTokenBudgetsEnabled: false };
+    const worker = makeMember({ conversation: "project:example" });
+    assert.equal(memberTokenLimit(worker, uncapped), 0);
+    assert.equal(memberTokenLimit(worker, { ...uncapped, meteredProviders: ["anvil"] }), 200000);
+    assert.equal(memberTokenLimit(makeMember({ model: "external/model" }), uncapped), 200000);
 
     // effectiveMaxTokens falls back to policy.defaultMaxTokens when budget.maxTokens === 0
     assert.equal(
@@ -706,6 +714,24 @@ describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and sn
     assert.equal(second.seq, 2);
     assert.deepEqual(second.mentions, ["all"]);
     assert.equal(store.getPosts("b1", { sinceSeq: 1 }).length, 1);
+  });
+
+  it("uses the destination model's budget when the owner changes providers", () => {
+    const store = new SwarmStore();
+    const allowedProviders = ["anvil", "external"];
+    store.updatePolicy({ allowedProviders, meteredProviders: ["external"], ownerTokenBudgetsEnabled: false });
+    store.putRole(makeRole({ budget: { allowedProviders, maxTokens: 10, onLimit: "fallback-local" } }));
+    const target = { boardId: "general", memberName: "impl" };
+    store.createBoard({ boardId: target.boardId });
+    store.hireMember({ boardId: target.boardId, name: target.memberName, roleId: "implementer" });
+    store.recordUsage({ ...target, deltaTokens: 12 });
+    assert.throws(
+      () => store.setMemberModel({ ...target, model: "external/model", meteredOptIn: true }),
+      (err: unknown) => err instanceof SwarmStoreError && err.code === "BUDGET_EXCEEDED",
+    );
+    const member = store.setMemberModel({ ...target, model: "anvil/llm.secondary" });
+    assert.equal(member.model, "anvil/llm.secondary");
+    assert.equal(member.tokensUsed, 12);
   });
 
   it("enforces recordUsage pause & fallback-local budgets with idempotent @coordinator alerts", () => {

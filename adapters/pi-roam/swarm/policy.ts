@@ -12,6 +12,7 @@ import type {
   PolicyConfig,
   ResolvedPolicyConfig,
   RoleBudget,
+  SwarmMember,
 } from "./contract.ts";
 
 export type PolicyErrorCode =
@@ -40,6 +41,7 @@ export const DEFAULT_POLICY_CONFIG: Readonly<ResolvedPolicyConfig> = Object.free
   maxWorkers: 4,
   defaultOnLimit: "pause",
   defaultMaxTokens: CONTRACT_LIMITS.defaultMaxTokensDefault,
+  ownerTokenBudgetsEnabled: true,
   monitorIntervalSeconds: CONTRACT_LIMITS.monitorIntervalDefaultSeconds,
   autoCreateBoardOnPrdInit: true,
 });
@@ -65,6 +67,7 @@ export function createDefaultPolicyConfig(): ResolvedPolicyConfig {
     maxWorkers: DEFAULT_POLICY_CONFIG.maxWorkers,
     defaultOnLimit: DEFAULT_POLICY_CONFIG.defaultOnLimit,
     defaultMaxTokens: DEFAULT_POLICY_CONFIG.defaultMaxTokens,
+    ownerTokenBudgetsEnabled: DEFAULT_POLICY_CONFIG.ownerTokenBudgetsEnabled,
     monitorIntervalSeconds: DEFAULT_POLICY_CONFIG.monitorIntervalSeconds,
     autoCreateBoardOnPrdInit: DEFAULT_POLICY_CONFIG.autoCreateBoardOnPrdInit,
   };
@@ -98,6 +101,7 @@ export function resolvePolicyConfig(policy: PolicyConfig): ResolvedPolicyConfig 
     requireOptInForMetered: policy.requireOptInForMetered,
     maxWorkers: policy.maxWorkers,
     defaultOnLimit: policy.defaultOnLimit,
+    ownerTokenBudgetsEnabled: policy.ownerTokenBudgetsEnabled ?? true,
     defaultMaxTokens:
       policy.defaultMaxTokens ?? DEFAULT_POLICY_CONFIG.defaultMaxTokens,
     monitorIntervalSeconds:
@@ -131,6 +135,7 @@ export function mergePolicyConfig(
       override.requireOptInForMetered ?? resolvedBase.requireOptInForMetered,
     maxWorkers: override.maxWorkers ?? resolvedBase.maxWorkers,
     defaultOnLimit: override.defaultOnLimit ?? resolvedBase.defaultOnLimit,
+    ownerTokenBudgetsEnabled: override.ownerTokenBudgetsEnabled ?? resolvedBase.ownerTokenBudgetsEnabled,
     defaultMaxTokens:
       override.defaultMaxTokens ?? resolvedBase.defaultMaxTokens,
     monitorIntervalSeconds:
@@ -262,4 +267,12 @@ export function effectiveMaxTokens(
     return budget.maxTokens;
   }
   return policy.defaultMaxTokens ?? DEFAULT_POLICY_CONFIG.defaultMaxTokens;
+}
+
+// The owner preference never travels with an imported role or changes a visitor's budget.
+export function memberTokenLimit(member: SwarmMember, policy: PolicyConfig): number {
+  if (policy.ownerTokenBudgetsEnabled === false && (member.owner?.id ?? "bench") === "bench" &&
+      extractModelProvider(member.model ?? policy.defaultModel) === "anvil" &&
+      !policy.meteredProviders.includes("anvil")) return 0;
+  return effectiveMaxTokens(member.budget, policy);
 }

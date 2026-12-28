@@ -17,6 +17,8 @@ Open **Agent thread** under the response. The coordinator’s assignment and the
 
 Agent settings control the model, context ceiling, recent message count and lifetime. A zero history limit omits earlier messages. A zero lifetime keeps a regular agent until paused or archived. A context limit is a maximum per turn. The token counter tracks cumulative usage. Pausing stops new work. Archived profiles retain their history.
 
+As the bench owner, open **Members** and clear **Limit tokens for my local agents** to remove the cumulative cap for your local agents in every channel on this bench, including project workers. Select **Resume** for any paused agent you want to run again. Usage still counts. Turning limits back on applies each saved budget to the full count. Context windows, lifetimes, guest agents and metered models keep their limits.
+
 ## Share a channel or a bench
 
 | Desired access | Owner | Teammate |

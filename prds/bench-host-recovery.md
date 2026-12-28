@@ -19,20 +19,20 @@ A working guest restore assumes a surviving control plane. Losing the host also 
 
 - R001: The operator can select a complete off-host set without the original control database and verify all prerequisites before changing the destination.
 - R002: The operator can recover the bundled identity authority or reconnect a surviving shared authority. Current access must come from a source that survives host loss and advances after each backup. Keep the target closed until the operator verifies that record through the loss and applies all changes.
-- R003: The operator can restore the control plane and every included guest to a private target, reconcile names, volumes and linked worktrees, and validate all four service identities.
+- R003: The operator can restore the control plane, every included guest and the operator desktop to a private target, reconcile names, volumes and linked worktrees, and validate all four service identities.
 - R004: A reviewer can verify a staged cutover, rollback, post-recovery backup and independent readback. Members never write to two active copies.
 
 ## Non-Goals
 
 - No automatic failover, multi-node scheduler, DNS change or customer cutover during a drill. An isolated test hostname and private mailbox are mandatory.
-- Do not copy provider secrets into product metadata, restore a shared provider over other applications or reconstruct external model and memory services from guest files. The serving operator owns the external inference service and its recovery. Bench must reconnect to the approved local route.
+- Do not copy provider secrets into product metadata, restore a shared provider over other applications or reconstruct external model and memory services from guest files. The serving operator owns the external inference service and its recovery. Bench must reconnect to the approved local route and external memory service. The recovery set excludes the external memory database.
 
 ## Acceptance Criteria
 
 - Run the drill twice on blank targets. One run restores a bundled Connect and Authelia installation. The other reattaches to an existing shared authority. Start with no source files, source mounts, saved sessions or local snapshot catalog available to either target.
-- Compare owners, quotas and guests with the pre-capture inventory and access with the current authority. Verify real login, both personal desktops, scoped channel sharing, chat history, PRD revisions, task evidence, linked branches and a local model reply. Reboot and verify new writes persist.
+- Compare owners, quotas and guests with the pre-capture inventory and access with the current authority. Verify real login, both personal desktops, scoped channel sharing, chat history, PRD revisions, task evidence, linked branches and a local model reply. Require an operator login to the restored desktop and compare its existing workspace, settings and file markers. Reboot and verify new writes persist on every desktop. Verify scoped external memory readback and reject access by the other member.
 - Before capture, use T1012’s setup step. Verify all three objects are valid against the authority and journal. After capture, revoke the recorded invitation, let the recorded temporary grant expire and disable the recorded test subject’s Bench access. Verify all three denials after recovery in both modes. Missing, stale or incomplete current access evidence keeps the target closed. No pre-loss session, job or claim may silently resume.
-- Rehearse the switch and reversal with isolated traffic. Record the last durable transaction restored and time to all required write/read checks. Produce a fresh backup on the rebuilt host and restore a selected bench from it to another isolated target.
+- Rehearse the switch and reversal with isolated traffic. Reject data loss over one hour or completion over four hours, including operator desktop readback and both external service checks. Produce a fresh backup on the rebuilt host and restore a selected bench from it to another isolated target.
 
 ## Risks
 
@@ -44,10 +44,10 @@ A working guest restore assumes a surviving control plane. Losing the host also 
 
 Keep the original deployment untouched and unreachable from the recovery network. Check release compatibility, restore the authority and control data, recover guests and validate privately before admitting test traffic. Fence writes before any switch. On failure isolate the target, retain diagnostics and recover the last accepted state without losing writes made after promotion. A real incident requires separate operator authorization.
 
-## Open Questions
+## Decisions
 
-- OQ001: What is the maximum service-wide recovery time and acceptable data-loss window after total host loss?
-- OQ002: Does the first deployment require recovery of an optional operator desktop or external memory content in addition to reconnecting those services?
+- D001: After total loss, recover state no more than one hour old and complete authenticated writes and readbacks within four hours of declared loss. Include the operator desktop and every required bench. Current access restrictions apply even if the backup predates them.
+- D002: Restore the operator desktop along with member workspaces, files, chat, projects and agent state. Reconnect to existing inference and external memory services and test both. Their owners recover the underlying services and databases separately.
 
 ## Features
 
@@ -81,7 +81,7 @@ Validate the restored environment and its next backup before accepting recovery.
 Extend the recovery record with the host profile, release and image digests, service configuration, inventory of required owners, custody records, proxy revocation state and provider recovery references. Bind the T1013 journal version, location and sequence to the recovery record from T1201. Require the T1203 capture boundary. For the required external inference service, record the responsible operator, route and protected reference for fresh credentials.
 
 **Acceptance criteria:**
-- A reviewer can account for each required component from an off-host inventory. A complete set identifies every guest recovery point.
+- A reviewer can account for each required component from an off-host inventory. A complete set identifies every guest recovery point, the operator desktop’s independent backup and the approved external memory endpoint and custody references.
 - A missing authority reference, incompatible version or volume-only set blocks a full restore. No raw secrets enter the inventory.
 
 **Verification:**
@@ -94,7 +94,7 @@ Extend the recovery record with the host profile, release and image digests, ser
 **Likely files:** internal/storage/host_backup.go, internal/storage/host_backup_test.go, cmd/anvil-bench/commands_backup.go, cmd/anvil-bench/main_test.go
 **Dependencies:** T1301
 
-Coordinate supported provider exports and protected configuration capture with the existing set writer. Bundle the required durable state for local providers. For shared mode preserve the approved mapping and a reconnection procedure. Bind the set to the matching access sequence and verify that later records remain independently retrievable.
+Capture a consistent off-host set every 30 minutes, including protected configuration, provider exports and the operator desktop’s durable workspace and settings. Exclude login sessions and credentials. Verify each component before publishing the set. Bundle the required durable state for local providers. For shared mode preserve the approved mapping and a reconnection procedure. Bind the set to the matching access sequence and verify that later records remain independently retrievable.
 
 **Acceptance criteria:**
 - The off-host copy resolves configuration, control state, all guest objects and provider recovery material using independently supplied access.
@@ -151,17 +151,33 @@ Start from T1304’s reconciled state without reloading the older snapshot. Use 
 **Verification:**
 - `go test -race ./cmd/anvil-bench ./internal/provisioner` (covers 1, 2)
 
+### T1307: Restore the operator desktop and reconnect external memory
+
+**Feature:** F002
+**Priority:** high
+**Likely files:** internal/provisioner/recovery.go, internal/provisioner/recovery_test.go, cmd/anvil-bench/host_restore.go, cmd/anvil-bench/main_test.go
+**Dependencies:** T1305
+
+Restore the operator workspace, settings and original ownership from the verified recovery set. Require fresh authentication. Reattach external memory using protected deployment references.
+
+**Acceptance criteria:**
+- The operator can read a pre-loss marker, save a change and read it again after reboot. Guest identities cannot access the operator desktop.
+- Verify the authorized memory test record, deny cross-member reads and block acceptance if the desktop, inference or memory check fails. Do not replace external memory contents.
+
+**Verification:**
+- `go test -race ./internal/provisioner ./cmd/anvil-bench` (covers 1, 2)
+
 ### T1306: Rehearse cutover and reversal in isolation
 
 **Feature:** F003
 **Priority:** high
 **Likely files:** tests/qualification/test_host_recovery.py, docs/recovery.md, docs/design/04-runtime-storage-and-toolchains.md, docs/design/08-edge-ingress-and-identity-stack.md
-**Dependencies:** T1305
+**Dependencies:** T1307
 
 In each mode require the ordered T1012, T1107 and T1209 reports before the live rebuild. Validate authority and subject continuity against that chain. Exercise every PRD acceptance criterion including source fencing, inventory comparison, both desktop and project journeys, all three access denials, private promotion and reversal. Add an opt-in drill with isolated routing and offline report checks. Enforce the roadmap’s recovery measurements and limits. For each denial verify the original binding and sequence, post-capture revocation or disable sequence or expiry time, and observed refusal after recovery. Test the offline verifier with missing, incomplete, mismatched and substituted records for each case in both modes. Exercise the post-capture denials, a missing log segment and a stale sequence. Withhold the inference route and verify activation stops without fallback, then restore the route and require a local reply.
 
 **Acceptance criteria:**
-- Each mode completes sign-in, write, reboot and readback, followed by a new backup and a successful independent restore from it. The offline check requires every step and comparison.
+- Each mode completes sign-in, write, reboot and readback, followed by a new backup and a successful independent restore from it. The offline check requires every step and comparison including current access, operator desktop recovery, both external services, at most one hour of data loss and completion within four hours.
 - The verifier rejects skipped stages, concurrent writers, old-host dependencies, lost post-switch writes, silent fallback or stale permissions. Reversal is tested before accepting the result.
 
 **Verification:**

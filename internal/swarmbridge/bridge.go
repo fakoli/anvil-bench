@@ -1122,6 +1122,7 @@ var (
 	}
 	allowedMemberControlFields = map[string]struct{}{
 		"action":         {},
+		"enabled":        {},
 		"name":           {},
 		"member":         {},
 		"memberName":     {},
@@ -1346,7 +1347,7 @@ func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]b
 	var bodyAction string
 	if rawAction, ok := fields["action"]; ok {
 		action, err := decodeStrictString(rawAction)
-		if err != nil || !isAllowedMemberAction(action) {
+		if err != nil || (action != "set_owner_budgets" && !isAllowedMemberAction(action)) {
 			return nil, "", errors.New("unsupported or invalid member control action")
 		}
 		bodyAction = canonicalMemberAction(action)
@@ -1364,6 +1365,18 @@ func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]b
 		canonical["action"] = bodyAction
 	}
 
+	if canonical["action"] == "set_owner_budgets" {
+		enabled, err := decodeStrictBool(fields["enabled"])
+		if urlMemberName != "" || urlAction != "" || len(fields) != 2 || err != nil {
+			return nil, "", errors.New("set_owner_budgets requires only action and a boolean enabled")
+		}
+		canonical["enabled"] = enabled
+		payload, err := json.Marshal(canonical)
+		return payload, "", err
+	}
+	if _, ok := fields["enabled"]; ok {
+		return nil, "", errors.New("enabled requires set_owner_budgets")
+	}
 	if bodyAction == "join" {
 		if urlMemberName != "" || len(fields) != 1 {
 			return nil, "", errors.New("join accepts only the action field")

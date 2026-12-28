@@ -136,12 +136,14 @@ export interface PolicyConfig {
   maxWorkers: number;
   defaultOnLimit: BudgetLimitAction;
   defaultMaxTokens?: number;
+  ownerTokenBudgetsEnabled?: boolean;
   monitorIntervalSeconds?: number;
   autoCreateBoardOnPrdInit?: boolean;
 }
 
 export interface ResolvedPolicyConfig extends PolicyConfig {
   defaultMaxTokens: number;
+  ownerTokenBudgetsEnabled: boolean;
   monitorIntervalSeconds: number;
   autoCreateBoardOnPrdInit: boolean;
 }
@@ -532,6 +534,7 @@ const POLICY_CONFIG_REQUIRED = [
 const POLICY_CONFIG_ALLOWED = new Set<string>([
   ...POLICY_CONFIG_REQUIRED,
   "defaultMaxTokens",
+  "ownerTokenBudgetsEnabled",
   "monitorIntervalSeconds",
   "autoCreateBoardOnPrdInit",
 ]);
@@ -585,6 +588,9 @@ function collectPolicyConfigIssues(
   }
   if (value.defaultOnLimit !== undefined) {
     checkEnum(value.defaultOnLimit, `${path}.defaultOnLimit`, BUDGET_LIMIT_ACTIONS, issues);
+  }
+  if (value.ownerTokenBudgetsEnabled !== undefined) {
+    checkBoolean(value.ownerTokenBudgetsEnabled, `${path}.ownerTokenBudgetsEnabled`, issues);
   }
   if (value.defaultMaxTokens !== undefined) {
     checkInteger(value.defaultMaxTokens, `${path}.defaultMaxTokens`, 0, undefined, issues);

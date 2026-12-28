@@ -418,8 +418,12 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["action"],
+      "if": { "properties": { "action": { "const": "set_owner_budgets" } } },
+      "then": { "required": ["enabled"], "maxProperties": 2 },
+      "else": { "not": { "required": ["enabled"] } },
       "properties": {
-        "action": { "enum": ["join", "hire", "pause", "resume", "archive", "restore", "set_model", "update", "update_budget"] },
+        "enabled": { "type": "boolean", "description": "Only the verified bench owner can toggle cumulative budgets for their local agents across this bench. Returns the updated policy." },
+        "action": { "enum": ["join", "set_owner_budgets", "hire", "pause", "resume", "archive", "restore", "set_model", "update", "update_budget"] },
         "name": { "type": "string", "minLength": 1, "maxLength": 32 },
         "member": { "type": "string", "minLength": 1, "maxLength": 32 },
         "memberName": { "type": "string", "minLength": 1, "maxLength": 32 },

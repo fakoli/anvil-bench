@@ -87,11 +87,11 @@ flowchart LR
 | [Channel workspaces](prds/bench-channel-workspaces.md) | Channels | 1 | Draft | 2 | Local integration, project branches and task diffs. |
 | [Channel files](prds/bench-channel-files.md) | Channels | 1 | Draft | 1 | Selective file access for agents. |
 | [Channel invitations](prds/bench-channel-invitations.md) | Channels | 1 | Draft | 2 | Expiring grants for one channel and switching back home. |
-| [Real SSO](prds/bench-production-sso.md) | Production 1A | 5 | Draft | 2 | Enroll members through bundled and shared Connect with Authelia. |
-| [Guest provisioning](prds/bench-guest-provisioning.md) | Production 1B | 3 | Draft | 2 | Prove first login, desktop access and persistence on real guests. |
-| [Single-bench recovery](prds/bench-backup-restore.md) | Production 1C | 3 | Draft | 2 | Recover one owner from a scheduled backup while another stays active. |
-| [Full-host recovery](prds/bench-host-recovery.md) | Production 2 | 4 | Draft | 2 | Rebuild both identity configurations without access to the original host. |
-| [Release qualification](prds/bench-release-qualification.md) | Production 3 | 3 | Draft | 2 | Check browser journeys, worker results, upgrade and rollback on one candidate. |
+| [Real SSO](prds/bench-production-sso.md) | Production 1A | 6 | Approved | 0 | Enroll members through bundled and shared Connect with Authelia. |
+| [Guest provisioning](prds/bench-guest-provisioning.md) | Production 1B | 4 | Approved | 0 | Prove first login, desktop access and persistence on real guests. |
+| [Single-bench recovery](prds/bench-backup-restore.md) | Production 1C | 4 | Approved | 0 | Recover one owner from a scheduled backup while another stays active. |
+| [Full-host recovery](prds/bench-host-recovery.md) | Production 2 | 5 | Approved | 0 | Rebuild both identity configurations without access to the original host. |
+| [Release qualification](prds/bench-release-qualification.md) | Production 3 | 4 | Approved | 0 | Check browser journeys, worker results, upgrade and rollback on one candidate. |
 
 </details>
 

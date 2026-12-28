@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { SwarmStore } from "./server.ts";
-import { effectiveMaxTokens, evaluateModelAccess } from "./policy.ts";
+import { memberTokenLimit, evaluateModelAccess } from "./policy.ts";
 
 export type ProjectOptions = {
   root: string;
@@ -761,7 +761,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       evaluateModelAccess(model, policy, { budget: member.budget }).allowed,
       "This model is outside the author's budget.",
     );
-    const cap = effectiveMaxTokens(member.budget, policy);
+    const cap = memberTokenLimit(member, policy);
     const context = Math.min(member.budget.contextTokens ?? 8192, cap ? cap - member.tokensUsed : Infinity);
     const result = await generateText(
       router,
@@ -1378,9 +1378,9 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
           : "",
         retrying && code ? "The prior attempt failed. Independently check syntax, filenames and imports before returning JSON." : "",
       ].join("\n");
-      const max = effectiveMaxTokens(member.budget, store.getPolicy());
       const currentWorker = store.getMember(id, agent);
       check(currentWorker && !currentWorker.paused && !currentWorker.archived, "Worker expired or paused.");
+      const max = memberTokenLimit(currentWorker, store.getPolicy());
       const context = Math.min(windowSize, max ? max - currentWorker.tokensUsed : Infinity);
       const refs = attachments(id, task.fileIds ?? []);
       if (code && refs.paths.length)

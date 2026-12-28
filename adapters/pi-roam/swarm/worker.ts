@@ -8,7 +8,7 @@
  * - Git worktree lifecycle integration (`inherit` / `branch` / `share`) via
  *   `WorktreeManager` with rollback on failed hire and fail-closed cleanup
  * - Pre-turn & post-turn token budget hooks backed by `SwarmStore.recordUsage`
- *   and `effectiveMaxTokens` (`200000` default):
+ *   and `memberTokenLimit` (`200000` default):
  *     - `pause`: halts the turn, marks member paused, and appends `kind: "budget"` alert
  *     - `fallback-local`: switches model via `AgentKind.setModel(policy.defaultModel)`
  *       and appends `kind: "budget"` alert
@@ -25,7 +25,7 @@ import type {
   SwarmMember,
   WorkspaceMode,
 } from "./contract.ts";
-import { effectiveMaxTokens } from "./policy.ts";
+import { memberTokenLimit } from "./policy.ts";
 import {
   RoleInheritanceRegistry,
   RoleOverrideError,
@@ -783,7 +783,7 @@ export class SwarmWorkerExtension {
    * Pre-turn hook:
    * - Injects this bot's isolated role prompt section (when `prompt` is supplied)
    * - Enforces tool allowlist via `AgentKind.setTools`
-   * - Inspects `effectiveMaxTokens` (`200000` default) and invokes
+   * - Inspects `memberTokenLimit` (`200000` default) and invokes
    *   `SwarmStore.recordUsage` when `deltaTokens > 0` or the limit is reached:
    *     - `onLimit: "pause"` blocks the turn and marks the member paused
    *       (appending a `kind: "budget"` alert post)
@@ -837,7 +837,7 @@ export class SwarmWorkerExtension {
       }
 
       const policy = this.#store.getPolicy();
-      const limit = effectiveMaxTokens(currentMember.budget, policy);
+      const limit = memberTokenLimit(currentMember, policy);
 
       if (currentMember.archived) {
         return {

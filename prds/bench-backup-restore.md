@@ -23,7 +23,7 @@ The backup timer runs `backup --verify`. Restic is the default, yet `cmd/anvil-b
 ## Requirements
 
 - R001: Operators can identify a complete recovery set by an immutable ID, capture interval, release, schema, method, owner and sandbox binding, artifact references, checksums and sizes. An incomplete set stays unavailable.
-- R002: The daily timer and manual backup can create and verify a default Restic set including control state, ownership receipts and the selected persistent guest data. Verification must work with the source host unavailable.
+- R002: The 30-minute timer and manual backup can create and verify a default Restic set including control state, ownership receipts and the selected persistent guest data. Verification must work with the source host unavailable.
 - R003: The operator can preview and stage one bench, validate current ownership and grants, start the replacement privately and switch only that bench after explicit confirmation. Every failed attempt preserves a working return path.
 - R004: Members can resume work after recovery. Operators can distinguish creation, integrity verification and a successful running restore drill, including recovery time and observed data loss.
 
@@ -43,10 +43,10 @@ The backup timer runs `backup --verify`. Restic is the default, yet `cmd/anvil-b
 
 Verify the scheduled path against a private off-host repository. Compare the last durable marker with the recovered marker to measure the recovery point. Measure time from declared loss to a successful authenticated write and readback. Keep the original volume and route quarantined until the operator accepts the replacement. Stop writes and preserve any new work before reversal.
 
-## Open Questions
+## Decisions
 
-- OQ001: What maximum data loss and time to reopen are acceptable for one bench? The existing daily timer describes cadence only.
-- OQ002: How many recovery points must survive, for how long, and who holds the independent restore credentials?
+- D001: Recover a point no more than one hour before declared loss. Within 30 minutes of that declaration the member must sign in, write and read the result back. Capture every 30 minutes and alert before a missed or failed run puts the one-hour limit at risk.
+- D002: Keep every 30-minute point for 48 hours, then 30 daily and 12 monthly points in encrypted off-host storage. The deployment owner alone holds the independent restore credentials in a separate vault with an offline recovery copy. Scheduled jobs receive only the access needed for their work.
 
 ## Features
 
@@ -128,7 +128,7 @@ Coordinate supported application quiescence with ownership and volume capture. I
 Route CLI and timer through the same set verification, honor the configured repository and retention policy and keep credential delivery scoped. Preserve explicit support errors for unqualified methods.
 
 **Acceptance criteria:**
-- The installed timer invocation verifies the default control and volume snapshots. Manual and scheduled receipts agree on the set ID.
+- The installed timer runs every 30 minutes. Verify encrypted off-host control and volume snapshots, matching receipts and the 48-hour, 30-day and 12-month retention tiers. A simulated missed run alerts before the one-hour limit.
 - A failed verification exits nonzero and cannot advance last success or prune the last usable set. A missing backend never triggers a silent method change.
 
 **Verification:**
@@ -208,7 +208,7 @@ Wire the existing backup health lookup to durable, scoped provisioner records. K
 Document preview, stage, verify, promotion and rollback using supported commands. Add an opt-in drill and offline validation of the before/after report. In each mode validate the ordered T1012 and T1107 reports with the shared validator before starting. Use that pair’s actual guests. Exercise every PRD acceptance criterion on an isolated copy, including all file, project and history markers, loss of source access, absence of the later edit, revoked access, Chrome inspection, restart readback and promotion reversal.
 
 **Acceptance criteria:**
-- Each report proves the timer run, all comparisons, fresh sign-in, new durable write and uninterrupted peer. Enforce the roadmap’s recovery measurements and limits. Require denial of promotion with missing or damaged data, wrong owner and interrupted staging.
+- Each report proves the timer run, all comparisons, fresh sign-in, new durable write and uninterrupted peer. Reject data loss over one hour or restoration over 30 minutes using the roadmap’s measurements. Rehearse recovery from the owner’s offline copy without relying on the source host or online vault. Require denial of promotion with missing or damaged data, wrong owner and interrupted staging.
 - The release check rejects missing or mismatched prerequisite reports, health-only evidence, stale worker activity, an accepted revoked invite, missing data or a peer interruption.
 
 **Verification:**
