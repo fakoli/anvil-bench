@@ -1,3 +1,4 @@
+import { clearLocations } from "./chatLocation";
 import { clearChatDrafts } from "./chatDrafts";
 import { channelTimeline } from "./channelThreads";
 import { chatQuestions } from "./InlineQuestions";
@@ -25,6 +26,7 @@ import type { WorkspaceSlotContext } from "../App";
 
 afterEach(() => {
   clearChatDrafts();
+  clearLocations();
   cleanup();
   vi.restoreAllMocks();
 });
@@ -2676,7 +2678,7 @@ it("groups specialists under their owner and sends a single broadcast with Enter
   expect(posted.mock.calls[0][0].body).toBe("@all progress?");
 });
 
-it("opens a channel invitation without listing the other bench's channels or state", async () => {
+it("restores a shared channel and its own draft without opening the other bench, then falls back on revocation", async () => {
   const requests: string[] = [];
   const fetchImpl: typeof fetch = async (input) => {
     const url = String(input);
@@ -2685,8 +2687,8 @@ it("opens a channel invitation without listing the other bench's channels or sta
     if (url.includes("/board/events")) return new Response(createSseStream().stream, {
       headers: { "Content-Type": "text/event-stream" },
     });
-    if (url.includes("/swarms/design?bench_id=sb-alice"))
-      return Response.json({id: "design", agentChat:true, viewerId:"guest", policy:{ownerTokenBudgetsEnabled:true}, goal:"Design a new map", members:[],posts:[]});
+    if (url.includes("/swarms/general?bench_id=sb-alice"))
+      return Response.json({id: "general", agentChat:true, viewerId:"guest", policy:{ownerTokenBudgetsEnabled:true}, goal:"Design a new map", members:[],posts:[]});
     if (url.includes("/swarms?bench_id=sb-bob"))
       return Response.json({swarms:[{id:"general",members:[],posts:[]}],agentChat:true,viewerId:"bench"});
     return Response.json({});
@@ -2694,25 +2696,46 @@ it("opens a channel invitation without listing the other bench's channels or sta
   const api = new AnvilApiClient({ fetchImpl });
   api.setCsrfToken("csrf1.valid.sig");
   const context: WorkspaceSlotContext = {
-    api,session:null,bench:null,activeBenchId:"sb-bob",theme:"light",
+    api, session:{principal:"bob", username:"bob", role:"member", csrf_token:"", expires_at:""},
+    bench:null, activeBenchId:"sb-bob",theme:"light",
     benches:{owned:[{sandbox_id:"sb-bob",owner_principal:"bob",owner_username:"bob",track:"guest",relationship:"owner",switch_path:"/",status:"running"}],
-      invited:[],invites:[],channel_invites:[{invite_id:"one",sandbox_id:"sb-alice",owner_username:"alice",recipient:"bob",channel_id:"design",expires_at:"2099-01-01T00:00:00Z"}]},
+      invited:[],invites:[],channel_invites:[{invite_id:"one",sandbox_id:"sb-alice",owner_username:"alice",recipient:"bob",channel_id:"general",expires_at:"2099-01-01T00:00:00Z"}]},
     navigate:vi.fn(),selectBench:vi.fn(async()=>true),refreshBench:vi.fn(async()=>{}),notify:vi.fn(),
   };
-  render(<SwarmBoard context={context} fetchImpl={fetchImpl}/>);
+  const open = () => render(<SwarmBoard context={context} fetchImpl={fetchImpl}/>);
+  const first = open();
+  const typeDraft = (text:string, category:string) => {
+    fireEvent.change(screen.getByLabelText("Board message"), {target:{value:text}});
+    fireEvent.change(screen.getByLabelText("Post category"), {target:{value:category}});
+  };
   await screen.findByText("#general");
   fireEvent.click(screen.getByRole("button",{name:"Invite"}));
   expect(screen.getByLabelText("Registered username")).toBeTruthy();
   fireEvent.click(within(screen.getByRole("dialog",{name:"Invite to channel"})).getByText("Close"));
+  typeDraft("My channel", "brief");
   const switcher = screen.getByLabelText("Switch bench or shared channel");
   fireEvent.change(switcher, {target:{value:"channel:one"}});
-  await screen.findByText("#design");
-  await waitFor(()=>expect(requests.some(url=>url.includes("/design/board/events?bench_id=sb-alice"))).toBe(true));
-  expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/design"))).toBe(true);
+  await screen.findByText("#general");
+  await waitFor(()=>expect(requests.some(url=>url.includes("/general/board/events?bench_id=sb-alice"))).toBe(true));
+  expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/general"))).toBe(true);
   expect(screen.queryByRole("button",{name:"Invite"})).toBeNull();
   expect(screen.queryByLabelText(/Limit tokens for my local agents/)).toBeNull();
-  fireEvent.change(switcher, {target:{value:"bench:sb-bob"}});
-  await screen.findByText("#general");
+  const text = "@lead\n\nShared decision  ";
+  typeDraft(text, "decision");
+  first.unmount();
+  requests.length = 0;
+  const restored = open();
+  await waitFor(() => expect((screen.getByLabelText("Board message") as HTMLTextAreaElement).value).toBe(text));
+  expect((screen.getByLabelText("Post category") as HTMLSelectElement).value).toBe("decision");
+  expect(requests.some(url => url.includes("/swarms/general?bench_id=sb-alice"))).toBe(true);
+  expect(requests.some(url => url.includes("bench_id=sb-bob"))).toBe(false);
+  expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/general"))).toBe(true);
+  restored.unmount();
+  requests.length = 0;
+  render(<SwarmBoard context={{...context,benches:{...context.benches!,channel_invites:[]}}} fetchImpl={fetchImpl}/>);
+  await screen.findByDisplayValue("My channel");
+  expect((screen.getByLabelText("Post category") as HTMLSelectElement).value).toBe("brief");
+  expect(requests.some(url => url.includes("sb-alice"))).toBe(false);
 });
 
 it("brings back a thread outside the window only for replies newer than the last clear", async () => {

@@ -33,6 +33,8 @@ As the bench owner, open **Members** and clear **Limit tokens for my local agent
 
 ## Share a channel or a bench
 
+Refresh the same tab to reopen the last bench and channel, including a shared channel. The draft and its post category stay with that channel. Choose **Back to my channels** to return to your previous conversation. If the invitation ends, Bench returns to a channel you can still access.
+
 | Desired access | Owner | Teammate |
 | --- | --- | --- |
 | One channel | In a guest bench, choose **Invite**, a registered username and duration, then **Grant channel access**. | Select the shared channel in the switcher. Other tools stay on your own bench. |
