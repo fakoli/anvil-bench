@@ -29,7 +29,7 @@ The collaboration trial used test provisioning. The guest entrypoint supervises 
 
 ## Acceptance Criteria
 
-- On a clean release installation use the two real identities from the SSO journey. Open two tabs for the first member, then sign the second into a different profile. Verify two distinct owners, receipts, storage mounts and working desktops.
+- Start with clean guest storage under the existing T1012 authority in each mode. Preserve both subject-to-owner bindings. Do not reinstall identity services or transfer accounts. Open two tabs for the first member, then sign the second into a different profile. Verify two distinct owners, receipts, storage mounts and working desktops.
 - Create a channel, send a local model request, load a project, run a disposable approved code task under the installed sandbox and inspect the test result. Confirm missing isolation blocks execution.
 - Check the configured byte and inode limits against the real mounts. Compare file contents, permissions and branch tips after each lifecycle transition. Record click-to-ready time, stage durations, first reply latency and recovery time. A missing measurement or skipped step blocks acceptance.
 
@@ -40,7 +40,7 @@ The collaboration trial used test provisioning. The guest entrypoint supervises 
 
 ## Rollout, Observability & Rollback
 
-Start with two dedicated staging members and the proposed release image. Keep the previous image pinned. Stop rollout on any ownership mismatch or persistence error. Roll back a single guest before retrying the rest. Keep the four service identities separate throughout.
+Start with two dedicated staging members and the proposed release image. Keep the previous image pinned. Stop rollout on any ownership mismatch or persistence error. Roll back a single guest before retrying the rest. Keep the four service identities separate throughout, following the process and UID matrix in `docs/design/13-project-structure-and-architecture.md`.
 
 ## Open Questions
 
@@ -165,18 +165,18 @@ Record the prior runnable image and persistent mount before upgrading. Check com
 **Verification:**
 - `go test -race ./internal/provisioner ./internal/sandbox` (covers 1, 2)
 
-### T1107: Qualify the full guest lifecycle on a fresh host
+### T1107: Qualify the full lifecycle with empty guest storage
 
 **Feature:** F003
 **Priority:** high
 **Likely files:** tests/qualification/test_guest_runtime.py, tests/qualification/test_mvp_e2e.py, docs/getting-started.md
 **Dependencies:** T1106
 
-Add an opt-in real-guest exercise and offline checks for its evidence. Record the two first logins, toolchain probes, local inference, desktop and project activity. Compare unique files, modes, chat sequence and Git history at every transition.
+For each mode require T1012’s validator and passing report before live testing. Keep the same identity services, subjects and owner mappings. Only T1306 reconstructs the bundled authority after loss. Keep the earlier test workspace intact. Begin with empty guest storage and no assignments on the new deployment. Verify all PRD acceptance criteria including concurrent tabs, distinct owners and mounts, byte and inode limits, journaled grants and refusal when isolation is missing. Record the two first logins, toolchain probes, local inference, desktop and project activity. Compare unique files, modes, chat sequence and Git history at every transition.
 
 **Acceptance criteria:**
-- The live report shows both members on a real backend, successful project checks and matching data after stop/start, host restart, upgrade and rollback.
-- The release check rejects test provisioning, skipped actions, missing original files or a new empty volume even when used bytes are positive.
+- Each report shows both members on a real backend, all required timings within budget, successful project checks and matching data after stop/start, host restart, upgrade and rollback.
+- The offline check rejects missing or mismatched identity evidence, test provisioning, skipped actions, missing original files or a new empty volume even when used bytes are positive.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_guest_runtime.py` (covers 1, 2)

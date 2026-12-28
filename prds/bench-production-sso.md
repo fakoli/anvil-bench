@@ -17,18 +17,18 @@ The API assembly in `cmd/anvil-bench/commands_daemons.go` passes neither the ide
 
 ## Non-Goals
 
-- No new identity provider, change to shared identity administration or new service with unrestricted host access. No real customer messages in qualification.
+- No new identity provider, change to shared identity administration or new service with unrestricted host access. No real customer messages in qualification. Shared account creation, factor policy, enrollment and recovery stay with the authority owner and member. Bench can invite an existing shared subject and change only that subject’s Bench roles and grants.
 
 ## Requirements
 
 - R001: The operator can preview changes, install a pinned bundled stack on a clean host and rerun setup. Shared mode registers only the Bench resource with the existing authority.
 - R002: The operator can distinguish pending identity setup, delivery failure, enrollment and disabled access. A retry preserves the original principal and grant set.
 - R003: A member can follow the real setup flow, register a supported factor, sign in and sign out. Verified identity links to exactly one owner across retries and restarts.
-- R004: A disabled account loses access across the API, chat streams and desktop. A revoked channel stops working while the member's personal bench stays available.
+- R004: Disabling a bundled account or removing a shared subject’s Bench grant ends access across the API, chat streams and desktop. A revoked channel stops working while the member's personal bench stays available.
 
 ## Acceptance Criteria
 
-- For **each** installation mode, give the reviewer a clean-install or attachment record and two independent browser journeys through the real HTTPS edge and a controlled test mailbox. Show the first operator, invitation, factor setup, login, logout, recovery, role change, channel revocation and account disablement.
+- For **each** installation mode, give the reviewer a clean-install or attachment record and two independent browser journeys through the real HTTPS edge and a controlled test mailbox. Show the first operator, invitation, factor setup, login, logout, recovery, role change, channel revocation and loss of Bench access. In shared mode verify unrelated accounts, registrations and grants are unchanged.
 - Record delivery, first login and revocation times along with the release and provider versions. The reviewer must reject a supplied browser session or synthetic identity as enrollment evidence.
 
 ## Risks
@@ -38,7 +38,7 @@ The API assembly in `cmd/anvil-bench/commands_daemons.go` passes neither the ide
 
 ## Rollout, Observability & Rollback
 
-Test with an isolated resource and disposable identities. On failure, stop new enrollment, preserve the last working operator path and revert only the Bench changes from this run. Never remove a shared account or roll back unrelated grants. End-to-end admission to a real guest must also pass the guest PRD.
+Test with an isolated resource and disposable identities. On failure, stop new enrollment, preserve the last working operator path and revert only the Bench changes from this run. Never remove a shared account or roll back unrelated grants. T1012 qualifies identity first on a working staging installation. T1107 then checks first access with fresh guest storage on the same authority. Both are required for release.
 
 ## Open Questions
 
@@ -74,7 +74,7 @@ Validate browser sign-out, scoped revocation and isolation through the full stac
 **Likely files:** contracts/bench-manifest.schema.json, contracts/sso-contract.v1.json, docs/design/08-edge-ingress-and-identity-stack.md, docs/design/02-identity-sso-and-routing.md
 **Dependencies:** None
 
-Specify ownership of bootstrap, verified subject mapping, logout, mail delivery and revocation. Use protected references and document the upstream version requirements.
+Specify ownership of bootstrap, verified subject mapping, logout, mail delivery and revocation. Specify the access journal version, ordering, acknowledgments and readback contract. The operator assigns independent custody and supplies protected references. Document required provider versions. In shared mode the provider handles factors and recovery. Bench checks the resulting assurance and manages access to its own resource only.
 
 **Acceptance criteria:**
 - Both modes have an example with an operator recovery path and an explicit owner of each operation.
@@ -106,7 +106,7 @@ Validate the mode-specific inputs. Preview the intended changes, missing prerequ
 **Likely files:** internal/initcli/render.go, internal/initcli/identity.go, internal/initcli/identity_test.go
 **Dependencies:** T1002
 
-Implement reversible setup through versioned provider interfaces. In bundled mode install pinned services, configure the edge and enroll the first operator. In shared mode validate the operator and register the scoped resource.
+Implement reversible setup through versioned provider interfaces. In bundled mode install pinned services, configure the edge and enroll the first operator. In shared mode validate the operator and register only the Bench resource. Compare unrelated registrations and grants before and after setup. For either mode, configure the independently hosted access journal and check its version and custody before enabling sign-in.
 
 **Acceptance criteria:**
 - Second setup preserves the operator, grants and existing keys without duplicate resources.
@@ -173,20 +173,36 @@ Persist pending work through the provisioner. Reconcile provider identity and ef
 Wire the supported provider operations into the real service path. Route setup mail through the configured authority or scoped sender and return accurate delivery state.
 
 **Acceptance criteria:**
-- A compiled daemon uses the selected authority on create, resend, role change and disable.
+- The daemon can create, resend, change roles and disable access. Shared mode binds an existing subject and limits every change to Bench. Tests reject provider-wide mutations.
 - A missing adapter or delivery error never reports a sent invitation. The unprivileged service receives no provider administration credentials.
 
 **Verification:**
 - `go test -race ./cmd/anvil-bench ./internal/service` (covers 1, 2)
+
+### T1013: Preserve current access outside the host
+
+**Feature:** F003
+**Priority:** high
+**Likely files:** internal/provisioner/access_journal.go, internal/provisioner/access_journal_test.go, internal/initcli/identity.go, internal/initcli/identity_test.go
+**Dependencies:** T1007
+
+Require an independently administered, durable off-host record of Bench subjects, grants, invitation changes and revocations in both modes. Record each change before acknowledging it. Include bundled provider account and factor invalidations through the authority’s supported integration. Use the surviving provider for current shared identity status.
+
+**Acceptance criteria:**
+- The recovery operator can read a baseline and ordered changes through the latest independently confirmed sequence without the source host. The authority owner must independently confirm current rights through the loss, including actions pending when the writer stopped. The record continues advancing between backups.
+- An unavailable writer cannot silently accept a change. Deny affected access locally on failure. A gap, unresolved operation or unverifiable latest sequence blocks recovery. Require operator reconciliation and verified readback before resuming.
+
+**Verification:**
+- `go test -race ./internal/provisioner ./internal/initcli` (covers 1, 2)
 
 ### T1008: Complete provider logout and revoke live access
 
 **Feature:** F003
 **Priority:** high
 **Likely files:** internal/api/server.go, internal/api/api_test.go, cmd/anvil-bench/commands_daemons.go, cmd/anvil-bench/main_test.go
-**Dependencies:** T1007
+**Dependencies:** T1013
 
-Wire the trusted same-origin logout route and verify session termination through Connect. Exercise existing revocation propagation for channel and account changes, including reconnects.
+Wire the trusted same-origin logout route and verify session termination through Connect. Exercise existing revocation propagation for channel and account changes, including reconnects. In shared mode revoke only the affected Bench grant.
 
 **Acceptance criteria:**
 - Sign-out requires fresh authentication. Revoking a channel ends its stream while the personal bench still works.
@@ -247,14 +263,14 @@ Regenerate the production client and verify the Go binary serves the new console
 
 **Feature:** F003
 **Priority:** high
-**Likely files:** tests/qualification/test_identity_journey.py, docs/getting-started.md
+**Likely files:** tests/qualification/test_identity_journey.py, tests/qualification/reports.py, docs/getting-started.md
 **Dependencies:** T1011
 
-Add an opt-in staging journey and a check for its sanitized results. Exercise sign-in from a clean profile, setup mail, reset, sign-out, scope loss and disabling one member while the second stays connected.
+Define the roadmap’s versioned evidence format and shared validator. For each mode verify every acceptance criterion with a distinct pair. Record initial operator setup or attachment, invitation delivery, factor enrollment, role change and channel revocation, including journal readback. Bind a separate disposable denial subject and its active Bench grant to this authority for T1306. Record its pseudonymous identifiers and journal sequence without giving it a guest. Exercise sign-in from a clean profile, setup mail, provider-led recovery, sign-out and scope loss. Disable one bundled account or withdraw one shared Bench grant while the second member stays connected. Verify unrelated shared access still works. After the denial check, explicitly restore the test member’s access and verify the same subject before handing both identities to T1107.
 
 **Acceptance criteria:**
-- Both modes produce distinct successful records. Each confirms stable ownership, fresh authentication after logout and observed stream closure times.
-- The release check rejects fixtures, skipped steps, stale results, missing mail or a still-connected revoked user. Offline tests cover those rejections.
+- Both records include provider and release versions, delivery and first-login times, stable ownership, fresh authentication after logout and stream closure within the agreed revocation deadline.
+- The release check rejects fixtures, skipped steps, stale results, missing times or mail, unredacted evidence, missed deadlines or a still-connected revoked user. Test all rejections, including the roadmap’s freshness rule, incomplete reports and mismatched modes, authorities, releases, subjects, owners and grants.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_identity_journey.py` (covers 1, 2)

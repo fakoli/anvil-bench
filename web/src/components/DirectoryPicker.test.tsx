@@ -16,16 +16,18 @@ it("browses, cancels and creates a working directory without leaving the picker"
   dialog.close = () => { dialog.open = false; fireEvent(dialog, new Event("close")); };
   const browse = screen.getByRole("button", { name: /Browse/ });
   const picker = within(dialog);
-  fireEvent.click(browse);
-  fireEvent.click(await picker.findByRole("button", { name: "Studio" }));
-  await picker.findByText("No subfolders");
+  async function browseStudio() {
+    fireEvent.click(browse);
+    fireEvent.click(await picker.findByRole("button", { name: "Studio" }));
+    await picker.findByText("No subfolders");
+  }
+
+  await browseStudio();
   fireEvent.click(picker.getByRole("button", { name: "Cancel" }));
   expect(select).not.toHaveBeenCalled();
   expect(dialog.open).toBe(false);
 
-  fireEvent.click(browse);
-  fireEvent.click(await picker.findByRole("button", { name: "Studio" }));
-  await picker.findByText("No subfolders");
+  await browseStudio();
   fireEvent.click(picker.getByRole("button", { name: /New folder/ }));
   fireEvent.change(picker.getByLabelText("New folder name"), { target: { value: "Launch" } });
   fireEvent.click(picker.getByRole("button", { name: "Create folder" }));

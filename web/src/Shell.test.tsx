@@ -1086,6 +1086,7 @@ describe("Shell and pluggable App workspace slots", () => {
         slots={{ active: <div>runtime</div>, swarm: <div>chat</div> }} />,
     );
     expect(screen.getByText(expected)).toBeTruthy();
+    expect(screen.queryByText(expected === "chat" ? "runtime" : "chat")).toBeNull();
   });
 
   it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {

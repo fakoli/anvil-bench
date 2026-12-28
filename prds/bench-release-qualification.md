@@ -43,7 +43,7 @@ Use disposable tenants and private staging data. Prepare the prior release, comp
 
 ## Open Questions
 
-- OQ001: What representative workload, response-time targets and availability window should block the first release?
+- OQ001: What representative workload, response-time targets, availability window and maximum evidence age must the first release meet?
 - OQ002: Which local vision route and maximum simultaneous worker count should be qualified for the first deployment?
 
 ## Features
@@ -75,7 +75,7 @@ Combine operational drills, timing and CI with a manual release decision.
 **Likely files:** scripts/package_release.py, tests/qualification/test_release_package.py
 **Dependencies:** None
 
-Extend the existing packager with a version inventory for the embedded client, guest image, edge dependencies, identity providers, toolchain, policy and project runtime. Verify the documented clean installation path.
+Inventory build and artifact digests, embedded client, guest image, edge dependencies, identity providers, T1013 journal interface, toolchain, policy and project runtime. Match the private deployment report to those versions and its mode, configuration, local route and concurrency. Record when the candidate was packaged and verify the documented clean installation path.
 
 **Acceptance criteria:**
 - A clean host can preview, install and validate the selected build from the published package and declared inputs. Running setup again preserves ownership.
@@ -91,7 +91,7 @@ Extend the existing packager with a version inventory for the embedded client, g
 **Likely files:** tests/qualification/test_ui_viewports.py, tests/qualification/test_collaboration_journey.py
 **Dependencies:** T1401
 
-Follow a fresh owner and guest through enrollment, desktop, folder creation, invite, bench switch, guest agent selection and return home. Test direct mentions, room broadcast, two specialist reports under one coordinator answer and a revoked channel while both profiles remain open.
+Record all desktop and mobile waits in the acceptance criteria, including retries and reloads. Follow a fresh owner and guest through enrollment, desktop, folder creation, invite, bench switch, guest agent selection and return home. Test direct mentions, room broadcast, two specialist reports under one coordinator answer and a revoked channel while both profiles remain open.
 
 **Acceptance criteria:**
 - Both viewport sizes support the journey with keyboard access, readable controls, no overflow and recorded waits. Each member retains their own bench and bot settings.
@@ -107,7 +107,7 @@ Follow a fresh owner and guest through enrollment, desktop, folder creation, inv
 **Likely files:** tests/qualification/test_project_journey.py, docs/guide.md
 **Dependencies:** T1401
 
-Use a disposable checkout at a known commit and a novel synthetic image. Ask the PRD lead for a draft with an open question. Resolve it, score, revise a task above five Fibonacci points and request separate approval for the revision. Observe explicit Start.
+Use a disposable checkout at a known commit and a novel synthetic image. Ask the PRD lead for a draft with an open question. Resolve it, score, revise a task above five Fibonacci points and request separate approval for the revision. Observe explicit Start. Measure approval to score on both viewports, with retries and reloads.
 
 **Acceptance criteria:**
 - The selected worker identifies image detail absent from the text. Two projects share a source while retaining independent branches. Approval and Start are distinct recorded actions.
@@ -123,7 +123,7 @@ Use a disposable checkout at a known commit and a novel synthetic image. Ask the
 **Likely files:** tests/qualification/test_project_journey.py, tests/qualification/test_worker_evidence.py
 **Dependencies:** T1403
 
-Use three eligible tasks and a dependent wave. Set parallelism to two, capture overlapping claim intervals on separate worktrees and compare with an owner-approved shared-mode run. Include a paused task and retry.
+Use three eligible tasks and a dependent wave. Set parallelism to two, capture overlapping claim intervals on separate worktrees and compare with an owner-approved shared-mode run. Include a paused task and retry. Measure Start to first claim, retries and reloads on both viewports.
 
 **Acceptance criteria:**
 - The isolated run reaches two simultaneous claims without a third. Shared mode peaks at one. The dependent wave starts only after its prerequisites finish.
@@ -139,7 +139,7 @@ Use three eligible tasks and a dependent wave. Set parallelism to two, capture o
 **Likely files:** tests/qualification/test_worker_evidence.py, tests/qualification/test_project_journey.py
 **Dependencies:** T1404
 
-Match profile, thread, Anvil claim, completion event, branch, commit and changed paths. Run an independent downstream check against the original module. In a disposable copy remove that module and require the dependent check to fail.
+Attribute both viewport timing records to the corresponding task events. Match profile, thread, Anvil claim, completion event, branch, commit and changed paths. Run an independent downstream check against the original module. In a disposable copy remove that module and require the dependent check to fail.
 
 **Acceptance criteria:**
 - The original passes. The negative control fails. A reviewer can trace the change after a worker is reused and later archived.
@@ -155,7 +155,7 @@ Match profile, thread, Anvil claim, completion event, branch, commit and changed
 **Likely files:** tests/qualification/test_release_operations.py, docs/getting-started.md
 **Dependencies:** T1401
 
-Check the four distinct service identities, startup dependencies, certificate renewal, quota and inode warnings, stale-backup alert, dependency outage and recovery. Exercise one guest before a staged fleet upgrade and rollback.
+Repeat T1305’s checks against the process and UID matrix in `docs/design/13-project-structure-and-architecture.md` before and after rollback. Reject shared service UIDs or unexpected credential access. Verify journal continuity across upgrade, outage and rollback. Check startup dependencies, certificate renewal, quota and inode warnings, stale-backup alert, dependency outage and recovery. Exercise one guest before a staged fleet upgrade and rollback. Then reinstall the identical candidate. Record its digests, unchanged ownership, fresh sign-in, desktop access and a durable write and readback for both members.
 
 **Acceptance criteria:**
 - Operator-visible failures identify the affected service or guest, recovery clears the alert and every guest retains its files, quotas and grants across rollback.
@@ -171,7 +171,7 @@ Check the four distinct service identities, startup dependencies, certificate re
 **Likely files:** scripts/qualify_release.py, tests/qualification/test_release_verdict.py
 **Dependencies:** T1402, T1405, T1406
 
-Provide a short offline command to check sanitized reports against one release and the approved targets. Require separate receipts for both identity modes, real guests, single-bench recovery and both full rebuilds. Include CI, review and rollback status.
+Provide a short offline command to check sanitized reports against one release and the approved targets. Apply T1012’s validator and the roadmap’s version, identity and recovery checks. Require a complete T1012 → T1107 → T1209 → T1306 chain for each mode. Reject cross-authority matches, missing prerequisites or incorrect order. Check every required wait, retry and reload on both viewports. Reject unattributed, missing or over-budget results. Verify the bound denial subject and journal sequences per authority. Recheck freshness at the verdict against the owner’s age limit. Require passing CI, independent review, rollback and reinstallation evidence including the original digests, preserved ownership and successful live checks.
 
 **Acceptance criteria:**
 - A complete report lists each journey, result, measurements, build identity and reviewer evidence. Validation has no deployment or approval side effects.

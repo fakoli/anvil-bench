@@ -18,25 +18,25 @@ A working guest restore assumes a surviving control plane. Losing the host also 
 ## Requirements
 
 - R001: The operator can select a complete off-host set without the original control database and verify all prerequisites before changing the destination.
-- R002: The operator can recover the bundled identity authority or reconnect a surviving shared authority. The operator can validate current grants and disable stale access before serving traffic.
+- R002: The operator can recover the bundled identity authority or reconnect a surviving shared authority. Current access must come from a source that survives host loss and advances after each backup. Keep the target closed until the operator verifies that record through the loss and applies all changes.
 - R003: The operator can restore the control plane and every included guest to a private target, reconcile names, volumes and linked worktrees, and validate all four service identities.
 - R004: A reviewer can verify a staged cutover, rollback, post-recovery backup and independent readback. Members never write to two active copies.
 
 ## Non-Goals
 
 - No automatic failover, multi-node scheduler, DNS change or customer cutover during a drill. An isolated test hostname and private mailbox are mandatory.
-- Do not copy provider secrets into product metadata, restore a shared provider over other applications or reconstruct external model and memory services from guest files.
+- Do not copy provider secrets into product metadata, restore a shared provider over other applications or reconstruct external model and memory services from guest files. The serving operator owns the external inference service and its recovery. Bench must reconnect to the approved local route.
 
 ## Acceptance Criteria
 
 - Run the drill twice on blank targets. One run restores a bundled Connect and Authelia installation. The other reattaches to an existing shared authority. Start with no source files, source mounts, saved sessions or local snapshot catalog available to either target.
-- Compare every expected owner, quota, grant and guest with the pre-capture inventory. Verify real login, both personal desktops, scoped channel sharing, chat history, PRD revisions, task evidence, linked branches and a local model reply. Reboot and verify new writes persist.
-- A revoked invitation, expired grant and account disabled after capture must stay denied. With missing current authority evidence the target stays closed. No pre-loss session, job or claim may silently resume.
+- Compare owners, quotas and guests with the pre-capture inventory and access with the current authority. Verify real login, both personal desktops, scoped channel sharing, chat history, PRD revisions, task evidence, linked branches and a local model reply. Reboot and verify new writes persist.
+- Before capture verify T1012’s separate denial subject and active grant against this authority and its journal. After capture, revoke an invitation, let a different grant expire and disable that subject’s Bench access. Verify all three denials after recovery in both modes. Missing, stale or incomplete current access evidence keeps the target closed. No pre-loss session, job or claim may silently resume.
 - Rehearse the switch and reversal with isolated traffic. Record the last durable transaction restored and time to all required write/read checks. Produce a fresh backup on the rebuilt host and restore a selected bench from it to another isolated target.
 
 ## Risks
 
-- A restored identity snapshot can predate an access change. Reconcile against independent current revocation and grant records. If freshness is unknown, suspend affected access until the operator revalidates it.
+- A restored identity snapshot can predate an access change. Reconcile against independent current revocation and grant records. If freshness is unknown, keep the target closed. A capture-time snapshot alone cannot establish current access.
 - Duplicating an active host could send mail, publish routes, run project work or mutate external memory. Keep those effects disabled until the appropriate test or promotion gate. Use the provider's supported backup, restore and credential rotation mechanisms.
 - A recovery set that depends on its own decryption material cannot be used after disk loss. Rehearse the documented independent custody path with test material.
 
@@ -78,7 +78,7 @@ Validate the restored environment and its next backup before accepting recovery.
 **Likely files:** contracts/backup-set.v1.json, tests/qualification/test_backup_contract.py
 **Dependencies:** None
 
-Extend the recovery record with the host profile, release and image digests, service configuration, inventory of required owners, custody records, proxy revocation state and provider recovery references. Mark external dependencies explicitly.
+Extend the recovery record with the host profile, release and image digests, service configuration, inventory of required owners, custody records, proxy revocation state and provider recovery references. Bind the T1013 journal version, location and sequence to the recovery record from T1201. Require the T1203 capture boundary. For the required external inference service, record the responsible operator, route and protected reference for fresh credentials.
 
 **Acceptance criteria:**
 - A reviewer can account for each required component from an off-host inventory. A complete set identifies every guest recovery point.
@@ -94,7 +94,7 @@ Extend the recovery record with the host profile, release and image digests, ser
 **Likely files:** internal/storage/host_backup.go, internal/storage/host_backup_test.go, cmd/anvil-bench/commands_backup.go, cmd/anvil-bench/main_test.go
 **Dependencies:** T1301
 
-Coordinate supported provider exports and protected configuration capture with the existing set writer. Bundle the required durable state for local providers. For shared mode preserve the approved mapping and a reconnection procedure.
+Coordinate supported provider exports and protected configuration capture with the existing set writer. Bundle the required durable state for local providers. For shared mode preserve the approved mapping and a reconnection procedure. Bind the set to the matching access sequence and verify that later records remain independently retrievable.
 
 **Acceptance criteria:**
 - The off-host copy resolves configuration, control state, all guest objects and provider recovery material using independently supplied access.
@@ -110,7 +110,7 @@ Coordinate supported provider exports and protected configuration capture with t
 **Likely files:** cmd/anvil-bench/host_restore.go, cmd/anvil-bench/main_test.go, internal/storage/restore_plan.go, internal/storage/restore_plan_test.go
 **Dependencies:** T1302
 
-Add a read-only host plan to the restore command. Validate release compatibility, artifact integrity, capacity, expected paths, identity mode, credential availability and an empty isolated target without reaching the old machine.
+Add a read-only host plan to the restore command. Validate release compatibility, artifact integrity, capacity, expected paths, identity mode, credential availability and an empty isolated target without reaching the old machine. Verify that the current access record and the operator-supplied inference route are reachable from the target.
 
 **Acceptance criteria:**
 - The operator can enumerate the entire recovery order from a protected repository on a blank host. The plan writes no service or tenant data.
@@ -126,7 +126,7 @@ Add a read-only host plan to the restore command. Validate release compatibility
 **Likely files:** internal/initcli/identity.go, internal/initcli/identity_test.go, internal/provisioner/recovery.go, internal/provisioner/recovery_test.go
 **Dependencies:** T1303
 
-Use provider-native recovery for bundled mode and scoped re-registration for shared mode. Invalidate pre-loss sessions, restore current revocation cutoffs and reconcile subject bindings and grants before allowing access.
+Use provider-native recovery for bundled mode and scoped re-registration for shared mode. Stage the control data and ownership receipts together and invalidate pre-loss sessions. Reconcile the staged control data against the independent baseline and all later changes through the confirmed sequence. Recheck expirations and current provider status before enabling access. Require fresh enrollment for invalidated factors. Recheck for newer changes before cutover.
 
 **Acceptance criteria:**
 - Fresh sign-in maps both members to their original owners. A surviving shared authority retains unrelated registrations.
@@ -142,11 +142,11 @@ Use provider-native recovery for bundled mode and scoped re-registration for sha
 **Likely files:** cmd/anvil-bench/host_restore.go, cmd/anvil-bench/main_test.go, internal/provisioner/recovery.go, internal/provisioner/recovery_test.go
 **Dependencies:** T1304
 
-Restore control state and ownership receipts together. Recreate service identities, mount units, sockets and private routes from configuration. Stage each guest through the single-bench restore path with scheduling paused. Reconcile Anvil through its supported interfaces.
+Start from T1304’s reconciled state without reloading the older snapshot. Use the process and UID matrix in `docs/design/13-project-structure-and-architecture.md` and pinned unit configuration. Verify four distinct UIDs. `bench-proxy` handles signing and cookies. `bench-egress` filters outbound connections without provider credentials. `bench-api` serves the UI with its own resource key. The provisioner runs as root to manage volumes and protected router access. Recreate mount units, sockets and private routes. Reconnect the approved model route with fresh scoped credentials and verify an authenticated reply. Stage each guest through the single-bench restore path with scheduling paused. Reconcile Anvil through its supported interfaces.
 
 **Acceptance criteria:**
 - After private boot each expected guest has exactly one valid mount, owner, route and working State and swarm bridge. The operator can resume an interrupted rebuild.
-- A missing receipt, unresolved claim or invalid branch link blocks activation. No empty replacement or duplicate task is created.
+- A missing receipt, unresolved claim, invalid branch link, repeated UID, unexpected credential access or failed inference check blocks activation. No empty replacement or duplicate task is created.
 
 **Verification:**
 - `go test -race ./cmd/anvil-bench ./internal/provisioner` (covers 1, 2)
@@ -158,11 +158,11 @@ Restore control state and ownership receipts together. Recreate service identiti
 **Likely files:** tests/qualification/test_host_recovery.py, docs/recovery.md, docs/design/04-runtime-storage-and-toolchains.md, docs/design/08-edge-ingress-and-identity-stack.md
 **Dependencies:** T1305
 
-Document the cold start, source fencing, private validation, manual promotion and reversal. Add an opt-in drill with isolated routing and offline report checks. Capture step durations and recovery objectives.
+In each mode require the ordered T1012, T1107 and T1209 reports before the live rebuild. Validate authority and subject continuity against that chain. Exercise every PRD acceptance criterion including source fencing, inventory comparison, both desktop and project journeys, all three access denials, private promotion and reversal. Add an opt-in drill with isolated routing and offline report checks. Enforce the roadmap’s recovery measurements and limits. Require the denial subject’s binding, pre-capture grant and later disabling sequence from the same authority. Reject substitutions. Exercise the post-capture denials, a missing log segment and a stale sequence. Withhold the inference route and verify activation stops without fallback, then restore the route and require a local reply.
 
 **Acceptance criteria:**
-- Both installation modes complete a real sign-in, write, reboot and readback, followed by a new backup and a successful independent restore from it.
-- The verifier rejects skipped stages, concurrent writers, old-host dependencies, lost post-switch writes or stale permissions. Reversal is tested before accepting the result.
+- Each mode completes sign-in, write, reboot and readback, followed by a new backup and a successful independent restore from it. The offline check requires every step and comparison.
+- The verifier rejects skipped stages, concurrent writers, old-host dependencies, lost post-switch writes, silent fallback or stale permissions. Reversal is tested before accepting the result.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_host_recovery.py` (covers 1, 2)

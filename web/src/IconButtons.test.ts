@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { expect, it } from "vitest";
 
-it("declares accessible names for icon-only buttons across the web client", () => {
+it("requires a name attribute on buttons containing only direct icons or symbols", () => {
   const files = import.meta.glob<string>(["./**/*.tsx", "!./**/*.test.tsx"], {
     eager: true, import: "default", query: "?raw",
   });

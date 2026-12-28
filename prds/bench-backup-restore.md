@@ -205,11 +205,11 @@ Wire the existing backup health lookup to durable, scoped provisioner records. K
 **Likely files:** tests/qualification/test_bench_recovery.py, tests/qualification/test_mvp_e2e.py, docs/recovery.md
 **Dependencies:** T1206, T1208
 
-Document preview, stage, verify, promotion and rollback using supported commands. Add an opt-in drill and offline validation of the before/after report. Reuse the two real guest fixtures.
+Document preview, stage, verify, promotion and rollback using supported commands. Add an opt-in drill and offline validation of the before/after report. In each mode validate the ordered T1012 and T1107 reports with the shared validator before starting. Use that pair’s actual guests. Exercise every PRD acceptance criterion on an isolated copy, including all file, project and history markers, loss of source access, absence of the later edit, revoked access, Chrome inspection, restart readback and promotion reversal.
 
 **Acceptance criteria:**
-- The live report includes the timer run, restored file and Git comparisons, fresh sign-in, new durable write, unchanged peer and measured recovery intervals.
-- The release check rejects health-only evidence, stale worker activity, an accepted revoked invite, missing data or a peer interruption.
+- Each report proves the timer run, all comparisons, fresh sign-in, new durable write and uninterrupted peer. Enforce the roadmap’s recovery measurements and limits. Require denial of promotion with missing or damaged data, wrong owner and interrupted staging.
+- The release check rejects missing or mismatched prerequisite reports, health-only evidence, stale worker activity, an accepted revoked invite, missing data or a peer interruption.
 
 **Verification:**
 - `python3 -m unittest tests/qualification/test_bench_recovery.py` (covers 1, 2)

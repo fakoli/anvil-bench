@@ -17,7 +17,13 @@ Before opening a deployment to production users, collect evidence for these rema
 
 ## Production readiness PRDs
 
-These are drafts. Each PRD lists the decisions the owner needs to make before approval. The first three can proceed in parallel. Use the same two disposable members for the live sign-in, guest and recovery journeys so that the reviewer can follow ownership from enrollment through recovery.
+These are drafts. Each PRD lists the decisions the owner needs to make before approval. Implementation and offline tests for 1A–1C can run in parallel. Live tests run in order. For each mode, run T1012 → T1107 → T1209 → T1306. Use a different disposable pair for each authority. Keep the authority and subjects from T1012 when starting with fresh guest storage. Never transfer identities between authorities.
+
+### Evidence required for each run
+
+- T1012 defines a versioned report shared by the later live checks. Record the build and image digests, mode, stable logical authority ID, two pseudonymous subject and owner bindings, provider versions, policy, configuration version, model route, context and concurrency limits. Include step times, outcomes, prerequisite report IDs and a redacted reference to private evidence. Keep the bindings private. A rebuilt authority must prove continuity with its original identity. In each mode keep a separate disposable grant for testing denial. Record its pseudonymous subject, grant ID and journal sequence alongside the pair.
+- T1209 and T1306 record the snapshot ID, cutoff, time of declared loss, last recovered durable transaction and timestamp, excluded later writes and completion of authenticated write and readback. Measure data loss from the last recovered durable transaction to declared loss. Measure downtime from declared loss through the first successful write and readback for each required bench, using the last completion for a host. Both checks and T1407 reject missing measurements, unset limits and results exceeding the owner’s limits.
+- Each live verifier must check every acceptance criterion of its PRD and reject missing steps. Record packaging time, start and completion in UTC. A run must follow packaging of the exact candidate and finish by the verdict. The owner sets a maximum report age before testing. The shared validator rejects missing limits, expired evidence, clock inversions or changes to the candidate and its declared inputs. Recheck age at the verdict. T1407 requires two complete ordered chains for the same release, one for each mode. Tests for the verifiers must include incomplete and mismatched reports.
 
 | Order | PRD | What proves it works | Decisions still open |
 | --- | --- | --- | --- |
