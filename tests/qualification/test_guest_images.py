@@ -52,6 +52,7 @@ ANVIL_SWARM_PLUGIN_FILES = (
     "plugin.json",
     "plugin.ts",
     "contract.ts",
+    "chat-lexer.mjs",
     "mentions.ts",
     "policy.ts",
     "replay.ts",

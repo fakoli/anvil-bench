@@ -1,5 +1,6 @@
 import { Fragment, memo, type ReactNode } from "react";
-import { marked, type Token, type MarkedToken } from "marked";
+import type { Token, MarkedToken } from "marked";
+import { isAddress, lexMessage } from "../../../adapters/pi-roam/swarm/chat-lexer.mjs";
 import "./ChatMarkdown.css";
 
 type Props = { body: string; id?: string; renderText?: (text: string, inLink: boolean) => ReactNode };
@@ -29,9 +30,12 @@ export const ChatMarkdown = memo(function ChatMarkdown({ body, id, renderText }:
       case "del": return <del>{render(token.tokens, inLink)}</del>;
       case "code": return <pre><code>{token.text}</code></pre>;
       case "codespan": return <code>{token.text}</code>;
-      case "link": return /^https?:\/\//i.test(token.href)
-        ? <a href={token.href} title={token.href} rel="noopener noreferrer" target="_blank">{render(token.tokens, true)}</a>
-        : token.raw;
+      case "link": {
+        const label = isAddress(token) ? token.text : render(token.tokens, true);
+        return !inLink && /^https?:\/\//i.test(token.href)
+          ? <a href={token.href} title={token.href} rel="noopener noreferrer" target="_blank">{label}</a>
+          : label;
+      }
       case "table": return <div className="chat-table"><table>
         <thead><tr>{token.header.map((c,i) => <th key={i}>{render(c.tokens)}</th>)}</tr></thead>
         <tbody>{token.rows.map((row,i) => <tr key={i}>{row.map((c,j) => <td key={j}>{render(c.tokens)}</td>)}</tr>)}</tbody>
@@ -43,7 +47,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ body, id, renderText }:
   }
   let content: ReactNode;
   try {
-    content = render(marked.lexer(body, { gfm: true, breaks: true }));
+    content = render(lexMessage(body));
   } catch {
     // A malformed or deeply nested post must not take down the feed.
     content = <pre>{body}</pre>;
