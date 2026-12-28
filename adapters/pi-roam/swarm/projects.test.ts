@@ -1016,11 +1016,11 @@ it("finds inline checks for existing output conventions despite repeated generic
     initWorkspace(repo, "Existing formats");
     writeFileSync(join(repo,"dump.rs"), "let report = json!({});\n".repeat(25));
     writeFileSync(join(repo,"cli.rs"), "#[test]\nfn missing_usage() { assert!(json_output.usage.is_null()); }");
-    writeFileSync(join(repo,"status.rs"), "fn missing_usage_json() { let usage = null; }");
+    writeFileSync(join(repo,"status.rs"), "fn status() { assert!(valid()); let value = json!(null); }");
     git(repo, "add", ".");
     git(repo, "commit", "-qm", "Output convention");
     const review = { commit: git(repo, "rev-parse", "HEAD"), ranges: [], turns: [] };
-    const hits = await questionEvidence(repo,review,["Should missing usage be null in JSON?"],4096,new AbortController().signal);
+    const hits = await questionEvidence(repo,review,["Should JSON be null?"],4096,new AbortController().signal);
     assert.deepEqual(hits.map(h => h.range.path), ["status.rs","cli.rs"]);
   } finally {
     rmSync(repo,{recursive:true,force:true});
