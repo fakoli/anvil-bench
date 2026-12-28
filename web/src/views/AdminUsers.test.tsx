@@ -144,6 +144,21 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("AdminUsers — Create user, search, row drawer, dirty Save, and typed-username Delete", () => {
+  it("explains the Connect username rule before submission and blocks a leading digit", async () => {
+    const fetchUsers = vi.fn(async () => jsonResponse({ users: makeUsers(), connect_enrollment: true }));
+    const { context } = makeContext(fetchUsers);
+    render(<AdminUsers context={context} />);
+    fireEvent.click(await screen.findByRole("button", { name: "+ Invite member" }));
+    const form = within(screen.getByRole("dialog", { name: "Invite member" }));
+    const username = form.getByRole("textbox", { name: "Username", description: /Start with a lowercase letter/ });
+    fireEvent.change(username, { target: { value: "3bob" } });
+    fireEvent.change(form.getByLabelText("Email address"), { target: { value: "bob@example.test" } });
+    fetchUsers.mockClear();
+    fireEvent.click(form.getByRole("button", { name: "Send invitation" }));
+    expect(form.getByRole("alert").textContent).toMatch(/Start with a lowercase letter/);
+    expect(fetchUsers).not.toHaveBeenCalled();
+  });
+
   it("validates + Create user inline and posts a schema-valid CreateUserRequest payload", async () => {
     const schemaRaw = readFileSync(
       resolve(process.cwd(), "../contracts/control-api.v1.json"),
