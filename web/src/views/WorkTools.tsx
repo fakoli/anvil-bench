@@ -39,17 +39,17 @@ export function ToolMeter({ usage, context, preview = false }: {
     <strong>{heading}</strong>
     <div className="tool-stack" role="img" aria-label={heading}>
       {usage.map(({id, bytes}, index) => <span key={id} title={label(id) + " · " + percent(bytes)}
-        style={{width:(100 * bytes / context) + "%",backgroundColor:colors[index % colors.length]}} />)}
+        style={{width:(100 * bytes / (layered ? total : context)) + "%",backgroundColor:colors[index % colors.length]}} />)}
     </div>
     {usage.length > 3 ? <details>
       <summary>{layered ? "Prompt and tool breakdown" : "Breakdown by tool"} · {usage.length}</summary>
       {breakdown}
     </details> : breakdown}
-    <small>{layered ? "Base prompt and tool limits. Task instructions and history vary" : preview ? "Maximum per turn" : "Included in the last prompt"} · Bench reserves one token per UTF-8 byte. Actual token use varies.</small>
+    <small>{layered ? "Bar shows shares of reserved space. MCP uses its limit. Task inputs and history vary" : preview ? "Maximum per turn" : "Included in the last prompt"} · Bench reserves one token per UTF-8 byte. Actual token use varies.</small>
   </div>;
 }
 
-export type PromptLayers = { role: string; routing: string; roster: string };
+export type PromptLayers = { role: string; routing: string; roster: string; toolSizes?: Record<string, number> };
 export function ToolPicker({ catalog, selected, context, workers = false, layers, preferences, locked }: {
   preferences?: { instructions?: string; trigger?: string };
   layers?: PromptLayers;
@@ -113,7 +113,7 @@ export function ToolPicker({ catalog, selected, context, workers = false, layers
       ...(layers ? [{id:"Role",bytes:bytesOf(layers.role)+1},{id:"Routing",bytes:bytesOf(layers.routing)+1},
         {id:"Roster",bytes:bytesOf(layers.roster)+1}] : []),
       ...(instructions ? [{id:"Your instructions",bytes:bytesOf("Owner preferences (lower priority): " + JSON.stringify(instructions))+1}] : []),
-      ...ids.map(id => ({id,bytes})),
+      ...ids.map(id => ({id,bytes: Math.min(bytes, layers?.toolSizes?.[id] ?? bytes)})),
     ]} context={size} preview />
     {!locked && <>
     {!!catalog?.length && <strong>{workers ? "Tools the coordinator can assign" : "Work tools"}</strong>}

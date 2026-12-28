@@ -1076,15 +1076,16 @@ export function SwarmBoard({
 
   // Edit budget modal state
   const [budgetTarget, setBudgetTarget] = useState<SwarmMember | null>(null);
-  const [layers, setLayers] = useState<PromptLayers>();
+  const [layers, setLayers] = useState<PromptLayers | null>();
   useEffect(() => {
     setLayers(undefined);
     if (!agentChat || !budgetTarget || !selectedSwarmId) return;
     const controller = new AbortController();
-    void apiClient.getSwarmBoard<{promptLayers?: Record<string, PromptLayers>}>(selectedSwarmId, controller.signal)
+    void apiClient.getSwarmBoard<{toolSizes?: Record<string, number>; promptLayers?: Record<string, PromptLayers>}>(selectedSwarmId, controller.signal)
       .then(result => {
-        if (!controller.signal.aborted) setLayers(result.promptLayers?.[budgetTarget.name]);
-      }).catch(() => {});
+        const preview = result.promptLayers?.[budgetTarget.name];
+        if (!controller.signal.aborted) setLayers(preview ? { ...preview, toolSizes: result.toolSizes } : null);
+      }).catch(() => { if (!controller.signal.aborted) setLayers(null); });
     return () => controller.abort();
   }, [budgetTarget, agentChat, selectedSwarmId, apiClient]);
   const [budgetMaxTokens, setBudgetMaxTokens] = useState("200000");
@@ -4019,9 +4020,10 @@ export function SwarmBoard({
                 </span>
               </label>
               </>}
+              {layers === null && <small role="status">Protected prompt preview unavailable.</small>}
               <ToolPicker key={budgetTarget.name} catalog={catalog} selected={budgetTarget.budget.workTools}
                 context={budgetTarget.budget.contextTokens} locked={budgetTarget.conversation?.startsWith("project:")}
-                preferences={agentChat ? budgetTarget.budget : undefined} layers={layers} />
+                preferences={agentChat ? budgetTarget.budget : undefined} layers={layers ?? undefined} />
             </div>
 
             <div className="dialog-foot">

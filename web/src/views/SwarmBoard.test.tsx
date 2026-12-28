@@ -2455,6 +2455,7 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   });
   render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
   vi.spyOn(api, "getSwarmBoard").mockResolvedValue({
+    toolSizes: {"skill:writing": 85},
     promptLayers: {"prd-lead":{role:"Lead requirements",routing:"Wait for answers",roster:"#1 @prd-lead"}},
   });
   const toggle = await screen.findByLabelText(/Limit tokens for my local agents/) as HTMLInputElement;
@@ -2483,6 +2484,9 @@ it("only removes the owner's local caps after saving the bench preference", asyn
     fireEvent.click(dialog.getByLabelText(label));
   const meter = dialog.getByRole("img", { name: /Context reserved/ });
   expect(meter.children).toHaveLength(7);
+  expect(dialog.getByText("85 B · 2.1%")).toBeTruthy();
+  const widths = Array.from(meter.children, el => parseFloat((el as HTMLElement).style.width));
+  expect(widths.reduce((total, width) => total + width, 0)).toBeCloseTo(100);
   fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(savedLimits).toMatchObject({
     thinking: "high", instructions:"Use bullets.", trigger:"Product discovery", contextTokens: 4096, workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
