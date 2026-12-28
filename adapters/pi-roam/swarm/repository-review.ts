@@ -9,7 +9,12 @@ import { gitEnv } from "./project-workspace.ts";
 export const ownerMessage = new AsyncLocalStorage<boolean>();
 
 export type SourceRange = { path: string; first: number; last: number };
-export type Review = { folder?: string; commit: string; ranges: SourceRange[]; turns: number[] };
+export type Review = {
+  folder?: string; commit: string; ranges: SourceRange[]; turns: number[];
+  // Only present on a temporary consultation. Applies to selection and every READ.
+  allowedPaths?: string[];
+  incomplete?: boolean;
+};
 export type SourceRequest = { path: string; find?: string; line?: number };
 export function sourceRequests(text: string): SourceRequest[] {
   let rows;
@@ -75,6 +80,7 @@ async function inventory(repo: string, review: Review, query: string, signal: Ab
       const entry = /^100(?:644|755) blob ([a-f0-9]+) +([0-9]+)\t([A-Za-z0-9_./+ -]{1,180})$/.exec(record);
       if (!entry || Number(entry[2]) > 256 * 1024 || Number(entry[2]) === 0) continue;
       const path = entry[3];
+      if (review.allowedPaths && !review.allowedPaths.includes(path)) continue;
       if (pinned.size && !pinned.has(path)) continue;
       if (readableSource(path)) files.push({ path, blob: entry[1] });
     }
@@ -179,7 +185,8 @@ export async function inspectRepository(
     text += heading + excerpt;
   }
   if (!ranges.length) throw new Error("No readable excerpts");
-  if (additional.length && (misses.length || count < choices.length))
+  const incomplete = misses.length > 0 || count < choices.length;
+  if (additional.length && incomplete)
     text += "\nSome requested excerpts were unavailable or already covered. Treat missing evidence as unknown.";
-  return { text, review: { ...review, ranges } };
+  return { text, review: { ...review, ranges, ...(review.allowedPaths && incomplete && { incomplete: true }) } };
 }
