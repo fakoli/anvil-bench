@@ -15,8 +15,9 @@ function helpRequests(text: string) {
   if (lines.length > 2) return;
   const requests = [];
   for (const line of lines) {
-    const match = /^REQUEST (@[a-z0-9][a-z0-9_-]{0,31}|\+[A-Za-z0-9][a-zA-Z0-9 -]{0,39})\s*\|\s*([^@|\r\n]{1,500})$/.exec(line.trim());
-    if (!match || !match[2].trim() || fileReferences(match[2]).length) return;
+    const match = /^REQUEST (@[a-z0-9][a-z0-9_-]{0,31}|\+[A-Za-z0-9][a-zA-Z0-9 -]{0,39})\s*\|\s*([^@|\r\n]{1,1024})$/.exec(line.trim());
+    if (!match || !match[2].trim() || fileReferences(match[2]).length ||
+        (match[1] === "@coordinator" && match[2].length > 500)) return;
     requests.push({ target:match[1].trim(), question: match[2].trim() });
   }
   return requests;
@@ -98,7 +99,7 @@ export function createChannelChat(
     depth: number;
     allowance: { remaining: number };
     assignment?: Assignment;
-    retrySummary?: boolean;
+    retryAfterLimit?: boolean;
     final?: boolean;
   };
   let publishing: Chain | undefined;
@@ -162,7 +163,7 @@ export function createChannelChat(
       report(chain.reviewError);
       return;
     }
-    const canRead = review && !chain.retrySummary && reads < 2 && review.ranges.length < 12;
+    const canRead = review && !chain.retryAfterLimit && reads < 2 && review.ranges.length < 12;
     const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
       ...(canRead ? [
         'If evidence is missing, request up to three more committed excerpts BEFORE answering. Return ONLY READ [{"path":"src/main.rs","find":"fn list("},{"path":"src/main.rs","line":810}]. Use exact paths and a literal symbol or line number per item. Check definitions, not just call sites.',
@@ -184,7 +185,7 @@ export function createChannelChat(
         : summarize
           ? [
               "All requested reports are in. Deliver the final answer to the original request now.",
-              ...(chain.retrySummary ? [
+              ...(chain.retryAfterLimit ? [
                 "Your previous answer was cut off. Give a fresh, concise answer from the completed reports and available evidence only. No more reads. Preserve every requested task ID, wave and dependency on one line per task. Keep citations and unresolved questions short.",
               ] : []),
               "Speak for the team in one concise answer. Preserve unresolved questions and ask the user directly. Do not repeat the assignment, quote the reports, delegate or use @mentions.",
@@ -197,13 +198,16 @@ export function createChannelChat(
             : member.roleId === "coordinator"
               ? [
                   review ? "For code review delegate only to an owner PRD Lead." : "You coordinate this room. Match work to active specialties, regardless of who brought the specialist.",
+                  ...(chain.retryAfterLimit ? [
+                    "Your first reply was cut off. Use the available evidence without further reads. If the owner requested delegation, send only a short assignment preserving their constraints and consultation request. Otherwise answer concisely.",
+                  ] : []),
                   "When delegating, give each specialist a specific, self-contained task with their exact @handle in one message. Stop there until their reports arrive.",
                   "Every @handle assigns separate work. If the Lead should consult specialists, address only the Lead. Refer to helpers by role or roster number without @ so they are not called twice.",
                 ]
               : []),
       ...(canAsk ? ["Only if blocked on project scope, return just REQUEST @coordinator | scope question. Never use this for staffing, agent handles or specialist requests."] : []),
       ...(canConsult ? [
-        "If asked to consult others or you need expertise, do this BEFORE interviewing or reporting. The coordinator routes REQUEST lines automatically. Address each specialist directly, never @coordinator. Output only one or two lines, one per specialist: REQUEST @handle | specific question. No other mentions or file references. Wait for the reports.",
+        "If asked to consult others or you need expertise, do this BEFORE interviewing or reporting. The coordinator routes REQUEST lines automatically. Address each specialist directly, never @coordinator. Output only one or two lines, one per specialist: REQUEST @handle | specific question. Keep each question under 60 words (1024 characters maximum). No other mentions, vertical bars or file references. Wait for the reports.",
         ...(chain.owner && projects ? [
           "Temporary specialists have no existing handle. Never ask for a handle. Create one through the coordinator with REQUEST +Role Name | specific question. Example for one existing and one new specialist (replace both and their questions):\nREQUEST @artist | Which palette?\nREQUEST +Sound Designer | Which ambience?",
         ] : []),
@@ -285,7 +289,7 @@ export function createChannelChat(
       96 -
       Buffer.byteLength(system) -
       Buffer.byteLength(current.content);
-    const output = Math.min(chain.retrySummary ? 16384 : 8192, Math.floor(context / 4), available);
+    const output = Math.min(chain.retryAfterLimit ? 16384 : 8192, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -360,12 +364,16 @@ export function createChannelChat(
       return;
     const choice = result?.choices?.[0];
     if (choice?.finish_reason === "length") {
-      // Re-enter only the final turn so policy, remaining budget and pinned sources are checked again.
-      if (summarize && !chain.retrySummary && !usageResult.limitReached)
-        return respond(event, { ...chain, retrySummary: true });
-      report(chain.retrySummary
-        ? "The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary."
-        : "The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
+      // Retry this turn before publishing anything. New assignments start with their own retry allowance.
+      const initialReview = chain.depth === 0 && chain.owner && review && member.roleId === "coordinator";
+      if ((initialReview || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
+        return respond(event, { ...chain, retryAfterLimit: true });
+      if (!chain.retryAfterLimit)
+        report("The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
+      else if (summarize)
+        report("The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary.");
+      else
+        report("The repository request hit its token limit twice. No assignment was sent. Try a shorter request.");
       return;
     }
     let text = choice?.message?.content;
@@ -403,6 +411,10 @@ export function createChannelChat(
         }
       }
       const coordinator = store.getMember(boardId, "coordinator");
+      if (canConsult && !requests) {
+        report("Invalid help request. Use one line per question without extra mentions or file references. A specialist question can have up to 1024 characters and a coordinator clarification up to 500.");
+        return;
+      }
       if (!canConsult || !requests || !coordinator || coordinator.roleId !== "coordinator" ||
           coordinator.archived || coordinator.paused || expired(coordinator) ||
           chain.allowance.remaining < requests.length + 1) {
@@ -522,6 +534,8 @@ export function createChannelChat(
         if (assignment.outstanding.size > 0) return;
         if (assignment.waitingLead) {
           const { event: original, chain: parent } = assignment.waitingLead;
+          // Share the evidence with the final coordinator without satisfying the Lead's outstanding assignment.
+          parent.assignment?.reports.push(...assignment.reports);
           chain = { ...parent, consultation: { seq: event.post.seq, reports: assignment.reports } };
           event = original;
         }

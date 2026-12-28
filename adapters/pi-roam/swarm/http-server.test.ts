@@ -1733,17 +1733,20 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const socketPath = join(dir, "review.sock");
   const prompts: string[] = [];
   const draftLimits: number[] = [];
+  const limits: number[] = [];
   const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
-    "@lead check the deadline", 'READ [{"path":"holds.js","find":"const verified"}]', "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
+    "partial @lead", "@lead check the deadline", 'READ [{"path":"holds.js","find":"const verified"}]',
+    "The default is 37.", "partial", "Which duration?", "Use the new duration. Any exceptions?"];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
     chatFetch: async (_, init) => {
       const { messages, max_tokens } = JSON.parse(String(init?.body));
       prompts.push(messages.at(-1).content);
+      limits.push(max_tokens);
       if (messages[0].content.includes("compact PRD JSON")) draftLimits.push(max_tokens);
       const content = replies.shift();
-      const finish_reason = content === "partial" ? "length" : "stop";
+      const finish_reason = content?.startsWith("partial") ? "length" : "stop";
       return Response.json({ choices: [{ finish_reason, message: { content } }], usage: { total_tokens: 20 } });
     },
   });
@@ -1767,9 +1770,14 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       assert.equal((await post("board/posts", { body:"@alice I agree?", request_id:"constructor" }, guest)).status, 201);
       await post("board/posts", { body:"@lead 45 minutes", request_id:"answer" });
       await stream.waitFor(s => s.includes("Use the new duration."));
-      assert.equal(prompts.length, 7);
-      assert.doesNotMatch(prompts[3], /512 export const verified/);
-      for (const text of prompts.slice(4)) assert.match(text, /512 export const verified/);
+      assert.deepEqual(limits.slice(2), [8192, 16384, 8192, 8192, 8192, 16384, 8192]);
+      assert.equal(prompts[2], prompts[3]);
+      assert.equal(prompts[6], prompts[7]);
+      const posts = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 });
+      assert.equal(posts.filter(p => p.requestId?.endsWith(":assignment:repo")).length, 1);
+      assert.ok(posts.every(p => !p.body.includes("partial")));
+      assert.doesNotMatch(prompts[4], /512 export const verified/);
+      for (const text of prompts.slice(5)) assert.match(text, /512 export const verified/);
       assert.match(prompts[1], /Available files:\nholds.js$/);
       for (const text of prompts.slice(2)) {
         assert.match(text, /1 export const minutes = 37;/);
@@ -1799,8 +1807,14 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       const state = await projectView();
       assert.match(state.error, /active repository changed/);
       assert.equal(state.reviews, undefined);
-      assert.equal(prompts.length, 13);
+      assert.equal(prompts.length, 15);
       assert.match(prompts.at(-1)!, /512 export const verified/);
+      replies.push('[{"path":"holds.js"}]', "partial @lead", "partial @lead");
+      await post("board/posts", { ...request, request_id:"exhausted" });
+      await stream.waitFor(s => s.includes("No assignment was sent"));
+      assert.deepEqual(limits.slice(15), [1536, 8192, 16384]);
+      assert.equal(plugin.store.getPosts("general", {sinceSeq:0, limit:30})
+        .filter(p => p.requestId?.endsWith(":assignment:repo")).length, 1);
     } finally {
       stream.close();
     }
@@ -2228,7 +2242,7 @@ it("keeps health probes available but rejects a same-UID peer in managed chat", 
   }
 });
 
-for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarified", "concurrent"]) {
+for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarified", "concurrent", "oversized", "long clarification"]) {
   const direct = scenario !== "delegated";
   it("handles named and temporary PRD Lead consultations (" + scenario + ")", async () => {
     const root = makeTempDir();
@@ -2250,11 +2264,14 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarif
           if (system.startsWith("Answer one blocker")) return reply("Use the role name.");
           if (calls.length === 1) return reply("@lead prepare requirements");
           assert.match(input, /The lead combined both/);
+          assert.match(input, /motion: @coordinator Storyboard/);
+          assert.match(input, /sound-designer: @coordinator Wind/);
           return reply("Final plan");
         }
         if (name === "lead") {
+          if (scenario === "long clarification") return reply("REQUEST @coordinator | " + "a".repeat(501));
           if (scenario === "clarified" && !input.includes("Coordinator guidance:"))
-            return reply("REQUEST @coordinator | What is the temporary handle?");
+            return reply("REQUEST @coordinator | " + "What is the temporary handle?".padEnd(500, "?"));
           if (scenario === "concurrent") {
             // A second turn hired this agent while the first model was thinking.
             plugin.store.hireMember({
@@ -2266,7 +2283,8 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarif
           if (scenario === "invalid" || scenario === "concurrent") return reply("REQUEST +Sound Designer | Suggest ambience\nREQUEST @missing | Suggest visuals");
           if (!input.includes("Consultation reports:")) {
             assert.match(system, /one per specialist/);
-            return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | Suggest ambience");
+            const question = "Suggest ambience".padEnd(scenario === "oversized" ? 1025 : 1024, ".");
+            return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | " + question);
           }
           assert.match(input, /Wind/);
           assert.match(input, /Storyboard/);
@@ -2291,12 +2309,13 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarif
       assert.equal(result.status,201);
       const flush = () => new Promise<void>(resolve=>setImmediate(resolve));
       await flush();
-      if (scenario === "invalid" || scenario === "concurrent") {
+      const tooLong = scenario === "oversized" || scenario === "long clarification";
+      if (scenario === "invalid" || scenario === "concurrent" || tooLong) {
         assert.deepEqual(calls, ["lead"]);
         const expected = ["coordinator","lead","motion"];
         if (scenario === "concurrent") expected.push("sound-designer");
         assert.deepEqual(store.listMembers("general",{includeArchived:false}).map(m => m.name), expected);
-        assert.match(store.getPosts("general").at(-1)!.body, /No available specialist/);
+        assert.match(store.getPosts("general").at(-1)!.body, tooLong ? /1024 characters.*500/ : /No available specialist/);
         return;
       }
       const first = [...(direct ? [] : ["coordinator"]), "lead", ...(scenario === "clarified" ? ["coordinator","lead"] : []), "motion", "sound-designer"];
