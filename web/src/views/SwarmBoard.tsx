@@ -2065,6 +2065,7 @@ export function SwarmBoard({
     });
   };
 
+  const stateUnavailable = bench?.runtime?.ui?.capabilities?.state_unavailable;
   const hasProjects = channelProjects && swarmsApiClient === apiClient && !!selectedSwarmId;
   const lead = activeMembers.find(m=>m.roleId==="prd-lead" && !m.paused && (m.owner?.id ?? "bench") === "bench");
   const canDraft = (post: ChannelPost) => post.kind === "message" && post.thread?.[0].seq !== post.seq &&
@@ -3152,8 +3153,8 @@ export function SwarmBoard({
             onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
             plans={timeline.filter(canDraft)} lead={lead?.name}
             onShare={body=>{setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
-            {bench && !invited && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
-          </ChannelProject> : invited || bench?.runtime?.ui?.capabilities?.state_unavailable ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
+            {bench && !invited && !stateUnavailable && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
+          </ChannelProject> : invited || stateUnavailable ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
             benchId={scopedBenchId}
             onFocusWorktree={handleFocusWorktree}

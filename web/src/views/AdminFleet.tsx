@@ -1009,6 +1009,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
                             {(
                               ["start", "stop", "revoke", "upgrade"] as const
                             ).map((action) => {
+                              if (action === "upgrade" && context.bench?.runtime?.ui?.capabilities?.host_managed_guests) return null;
                               const meta = getActionMeta(action);
                               const isThisActionPending =
                                 pendingAction === action;
