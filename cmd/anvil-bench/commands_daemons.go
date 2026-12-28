@@ -179,13 +179,14 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 	logger := newDaemonLogger(stderr)
 
 	p, err := proxy.New(proxy.Config{
-		PublicOrigin:   manifest.PublicOrigin,
-		ResourceID:     proxy.DefaultResourceID,
-		ACAIVerifier:   acaiVerifier,
-		ARISigner:      ariSigner,
-		HRTCodec:       hrtCodec,
-		RoutesPath:     strings.TrimSpace(opts.routesPath),
-		OperatorSocket: opts.operatorSocket, GuestSocketRoot: opts.guestSocketRoot,
+		PublicOrigin:        manifest.PublicOrigin,
+		ResourceID:          proxy.DefaultResourceID,
+		ACAIVerifier:        acaiVerifier,
+		ARISigner:           ariSigner,
+		HRTCodec:            hrtCodec,
+		RoutesPath:          strings.TrimSpace(opts.routesPath),
+		OperatorSocket:      opts.operatorSocket,
+		GuestSocketRoot:     opts.guestSocketRoot,
 		OperatorPrincipal:   manifest.Identity.AdminHostPrincipal,
 		ProvisionSocketPath: strings.TrimSpace(opts.provisionSocket),
 		RevocationStore:     revStore,
@@ -429,10 +430,11 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		RuntimeAdapter:        manifest.Runtime.Adapter,
 		AccountURL:            manifest.Identity.AuthOrigin,
 		DefaultModels:         defaultModels,
-		InternetEgressEnabled: !opts.guestUnits, ChannelInvitesOnly: opts.guestUnits,
-		AutoProvisionOnGet: true,
-		VolumeSizeBytes:    manifest.Storage.VolumeSizeBytes,
-		VolumeInodeLimit:   manifest.Storage.VolumeInodeLimit,
+		InternetEgressEnabled: !opts.guestUnits,
+		ChannelInvitesOnly:    opts.guestUnits,
+		AutoProvisionOnGet:    true,
+		VolumeSizeBytes:       manifest.Storage.VolumeSizeBytes,
+		VolumeInodeLimit:      manifest.Storage.VolumeInodeLimit,
 	})
 	if err != nil {
 		writeError(stderr, opts.jsonOutput, "api", &cliError{
@@ -661,7 +663,13 @@ func runProvisioner(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stder
 		return exitFailure
 	}
 
+	// Unit guests run in PID 1's mount namespace, outside the provisioner's.
+	var mountUnits string
+	if opts.guestUnits {
+		mountUnits = "/etc/systemd/system"
+	}
 	volEnsurer, err := service.NewStorageVolumeEnsurer(service.StorageVolumeEnsurerConfig{
+		UnitsDir:         mountUnits,
 		Manager:          volMgr,
 		DataRoot:         manifest.Storage.DataRoot,
 		OwnersPath:       ownersPath,

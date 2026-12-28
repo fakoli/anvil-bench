@@ -16,7 +16,7 @@ import (
 
 // GuestUnits selects a host-installed unit with fixed mounts, limits, image
 // and local model relay. Tenant input may select only a durable sandbox ID.
-// PID 1 waits for both the board and desktop in ExecStartPost.
+// PID 1 waits for both the board and desktop before marking the unit active.
 type GuestUnits struct{ DataRoot string }
 
 func (u GuestUnits) EnsureIdentityLayer(_ context.Context, spec IdentityLayerSpec) (IdentityLayerResult, error) {
