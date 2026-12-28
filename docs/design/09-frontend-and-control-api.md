@@ -42,7 +42,7 @@ flowchart LR
 
 Use the top bar to switch benches. The sidebar lists channels above Project chat, Desktop, Benches & Invites and My tools. On phones, open the navigation menu to see channels and administration. Projects and Members stay in the channel.
 
-Within the same bench and session, changing pages keeps the chat mounted and connected. Return to a channel to resume its unsent text, reading position, thread, panel and unfinished answers. This state lives in the tab and clears on reload, sign-out, detected access loss or a change of bench or identity. A chat-only installation uses the same navigation without platform controls.
+Within the same bench and session, changing pages keeps the chat mounted and connected. Return to a channel to resume its unsent text, reading position, thread, panel and unfinished answers. This state lives in the tab and clears on reload, sign-out, detected access loss or a change of bench or identity. For a server that provides only session and chat routes, build with `npm --prefix web run build -- --mode chat-only`. This hides unsupported controls. The server must authenticate each request and enforce its own route permissions. Use the default build for the full control plane.
 
 | View | Capabilities | Backend route(s) |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ The visible shell refreshes membership on focus and every 15 seconds. When acces
 
 On a guest bench, the owner opens **Invite** in chat and chooses a registered username and duration. The request to `POST /me/invites` includes `channel_id`, `recipient` and optional `ttl_seconds` (60–604800). The provisioner resolves one enabled account, records a grant immediately and returns no link. Reissuing replaces the previous grant for that recipient and channel. The owner can revoke it with `DELETE /me/invites/{invite_id}`. The separate bench link flow still grants bench membership.
 
-The chat switcher reads `channel_invites` from `GET /me/benches`. Choosing a shared channel keeps the visitor's own bench selected for other tools. Chat requests the exact channel using an explicit `bench_id`. The grant includes channel history, events, posts, members, project results and files. Guests can join with a personal coordinator and copy eligible agents from home. The grant excludes runtime access, bench state, channel enumeration, replay export and project mutations. Expiry or revocation denies subsequent requests. The bridge rechecks an open event stream every three seconds and closes it on denied or unavailable access. Existing bench memberships are independent.
+The sidebar and collapsed channel selector read `channel_invites` from `GET /me/benches`. Choosing a shared channel keeps the visitor's own bench selected for other tools. Chat requests the exact channel using an explicit `bench_id`. The grant includes channel history, events, posts, members, project results and files. Guests can join with a personal coordinator and copy eligible agents from home. The grant excludes runtime access, bench state, channel enumeration, replay export and project mutations. Expiry or revocation denies subsequent requests. The bridge rechecks an open event stream every three seconds and closes it on denied or unavailable access. Existing bench memberships are independent.
 
 ## Operator Console (Admin-Only)
 
@@ -71,10 +71,10 @@ The verified session role controls visibility. Bench ownership grants no platfor
 
 | View | Capabilities | Backend route(s) |
 | --- | --- | --- |
-| **Users & Grants** | Searchable table with collapsed row drawers, one-screen **`+ Create user`** modal (`username`, `email`, initial grants, password-setup email dispatch—closing the CLI-only gap), role/grant/disable editor (0 services allowed when disabled), dirty-checked inline Save, and typed-username `<dialog>` Delete. | `GET /api/v1/admin/users`<br>`POST /api/v1/admin/users`<br>`PATCH /api/v1/admin/users/{principal}`<br>`DELETE /api/v1/admin/users/{principal}` |
-| **Router Approvals** | Dedicated operator approval queue (separated from personal Router API Keys) with live nav badge count and `Approve` / `Decline` actions. | `GET /api/v1/admin/approvals`<br>`POST /api/v1/admin/approvals/{id}` |
-| **Fleet & Storage** | Live table of every guest bench (phase, runtime adapter, port, disk/inodes, image staleness, memory attached, WS count), confirmed **Start / Stop / Revoke / Upgrade** (`--upgrade-existing`), and global `max_sandboxes` + `/data` free-space bars. | `GET /api/v1/admin/fleet`<br>`POST /api/v1/admin/sandboxes/{id}/action` |
-| **Edge & Health** | Live status for Cloudflare Tunnel connectors, Caddy TLS leaf expiry, Connect gateway 24-hour cert restart window, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, and latest verified backup drill. | `GET /api/v1/admin/health` |
+| **Users & access** | Searchable table with collapsed row drawers, one-screen **`+ Create user`** modal (`username`, `email`, initial grants, password-setup email dispatch—closing the CLI-only gap), role/grant/disable editor (0 services allowed when disabled), dirty-checked inline Save, and typed-username `<dialog>` Delete. | `GET /api/v1/admin/users`<br>`POST /api/v1/admin/users`<br>`PATCH /api/v1/admin/users/{principal}`<br>`DELETE /api/v1/admin/users/{principal}` |
+| **Approvals** | Dedicated operator approval queue (separated from personal Router API Keys) with live nav badge count and `Approve` / `Decline` actions. | `GET /api/v1/admin/approvals`<br>`POST /api/v1/admin/approvals/{id}` |
+| **Benches & resources** | Live table of every guest bench (phase, runtime adapter, port, disk/inodes, image staleness, memory attached, WS count), confirmed **Start / Stop / Revoke / Upgrade** (`--upgrade-existing`), and global `max_sandboxes` + `/data` free-space bars. | `GET /api/v1/admin/fleet`<br>`POST /api/v1/admin/sandboxes/{id}/action` |
+| **System health** | Live status for Cloudflare Tunnel connectors, Caddy TLS leaf expiry, Connect gateway 24-hour cert restart window, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, and latest verified backup drill. | `GET /api/v1/admin/health` |
 
 ## Control API (`bench-api`) Contracts
 

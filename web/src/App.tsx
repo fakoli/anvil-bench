@@ -464,6 +464,7 @@ export function App({
   const [chatScope, setChatScope] = useState<string>();
   useEffect(() => {
     if (workspace === "swarm" && session) setChatScope(scope);
+    else setChatScope(previous => previous === scope ? previous : undefined);
   }, [workspace, scope, session]);
   const [linkedPrd, setLinkedPrd] = useState<string | undefined>(undefined);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);

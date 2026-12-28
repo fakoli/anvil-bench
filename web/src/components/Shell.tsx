@@ -115,7 +115,7 @@ const WORKSPACE_NAV: Array<{
   { id: "capabilities", label: "My tools", mobileLabel: "Tools" },
   {
     id: "admin",
-    label: "Operator Console",
+    label: "Administration",
     mobileLabel: "Admin",
     adminOnly: true,
   },
@@ -890,7 +890,7 @@ export function Shell({
               <div className="nav-group admin-links">
                 <div className="admin-heading">
                   <button type="button" className={`nav-item${workspace === "admin" && (collapsed || !adminExpanded) ? " active" : ""}`}
-                    aria-label="Operator Console" title={collapsed ? "Operator Console" : undefined}
+                    aria-label="Administration" title={collapsed ? "Administration" : undefined}
                     onClick={() => { setRailCollapsed(false); setAdminExpanded(true); showAdmin(adminPage); }}>
                     <Icon name="admin" /><span className="nav-text">Administration</span>
                   </button>

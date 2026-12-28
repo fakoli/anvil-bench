@@ -761,7 +761,7 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(screen.getByTestId("app-shell").className).toContain("rail-collapsed");
     expect(within(screen.getByLabelText("Primary navigation")).getByRole("button", { name: "Desktop" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Project chat" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Operator Console" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Administration" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Return to my bench" }));
     expect(onReturnOwnBench).toHaveBeenCalledTimes(1);
@@ -821,9 +821,15 @@ describe("Shell and pluggable App workspace slots", () => {
         initialSession={session}
         initialBenches={benches}
         onSwitchBench={onSwitchBench}
+        initialWorkspace="swarm"
+        slots={{ swarm: <textarea aria-label="Chat draft" />, active: <div>Desktop view</div> }}
       />
     );
 
+    const draft = screen.getByLabelText("Chat draft");
+    fireEvent.change(draft, { target: { value: "For this bench only" } });
+    fireEvent.click(within(screen.getByLabelText("Primary navigation")).getByRole("button", { name: "Desktop" }));
+    expect(draft.isConnected).toBe(true);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(screen.getByRole("option", { name: /@bob · bob's Bench/i }));
     await waitFor(() => {
@@ -836,7 +842,11 @@ describe("Shell and pluggable App workspace slots", () => {
     fireEvent.click(screen.getByRole("button", { name: "Return to my bench" }));
     await waitFor(() => {
       expect(onSwitchBench).toHaveBeenCalledWith("/_anvil/mine", "sbx-alice");
+      expect(screen.queryByTestId("guest-banner")).toBeNull();
     });
+    expect(screen.queryByLabelText("Chat draft")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Project chat" }));
+    expect((screen.getByLabelText("Chat draft") as HTMLTextAreaElement).value).toBe("");
   });
 
   it("handles sign-out callback and keeps recovery card visible on repeated 401 reauth (F2, F3)", async () => {
@@ -1106,13 +1116,13 @@ describe("Shell and pluggable App workspace slots", () => {
     await screen.findByRole("heading", { name: "Router Approvals" });
     open("Project chat");
     expect(screen.getByDisplayValue("unsent")).toBe(draft);
-    open("Operator Console");
+    open("Administration");
     await screen.findByRole("heading", { name: "Router Approvals" });
     await act(async () => {
       await expect(client.forBench(bench.sandbox_id).getSession()).rejects.toMatchObject({ status: 401 });
     });
     expect(draft.isConnected).toBe(false);
-    expect(screen.queryByRole("button", { name: "Operator Console" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Administration" })).toBeNull();
   });
 
   it("does not offer platform actions in a chat-only session", () => {
@@ -1121,9 +1131,10 @@ describe("Shell and pluggable App workspace slots", () => {
     render(<App skipBootstrap chatOnly initialBenches={benches} initialSession={session} initialBench={bench}
       initialWorkspace="admin" slots={{ swarm: <div>Channel</div> }} />);
     expect(screen.getByText("Channel")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Desktop|Operator Console|My tools/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Desktop|Administration|My tools/ })).toBeNull();
     fireEvent.keyDown(window, { key: "k", metaKey: true });
-    expect(screen.queryByRole("option", { name: /My Bench|Sign out|Operator/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /Project chat/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /My Bench|Sign out|Administration/ })).toBeNull();
   });
 
   it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
@@ -1156,7 +1167,7 @@ describe("Shell and pluggable App workspace slots", () => {
       "Hermes Runtime"
     );
     expect(
-      screen.queryByRole("button", { name: "Operator Console" })
+      screen.queryByRole("button", { name: "Administration" })
     ).toBeNull();
 
     fireEvent.click(
