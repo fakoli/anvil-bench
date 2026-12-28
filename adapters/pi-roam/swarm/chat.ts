@@ -534,6 +534,8 @@ export function createChannelChat(
         if (assignment.outstanding.size > 0) return;
         if (assignment.waitingLead) {
           const { event: original, chain: parent } = assignment.waitingLead;
+          // Share the evidence with the final coordinator without satisfying the Lead's outstanding assignment.
+          parent.assignment?.reports.push(...assignment.reports);
           chain = { ...parent, consultation: { seq: event.post.seq, reports: assignment.reports } };
           event = original;
         }

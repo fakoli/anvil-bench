@@ -2264,6 +2264,8 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarif
           if (system.startsWith("Answer one blocker")) return reply("Use the role name.");
           if (calls.length === 1) return reply("@lead prepare requirements");
           assert.match(input, /The lead combined both/);
+          assert.match(input, /motion: @coordinator Storyboard/);
+          assert.match(input, /sound-designer: @coordinator Wind/);
           return reply("Final plan");
         }
         if (name === "lead") {
