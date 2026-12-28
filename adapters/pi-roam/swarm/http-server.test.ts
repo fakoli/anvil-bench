@@ -1683,14 +1683,19 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
   const socketPath = join(dir, "review.sock");
   const prompts: string[] = [];
+  const draftLimits: number[] = [];
   const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
     "@lead check the deadline", "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
     chatFetch: async (_, init) => {
-      prompts.push(JSON.parse(String(init?.body)).messages.at(-1).content);
-      return Response.json({ choices: [{ message: { content: replies.shift() } }], usage: { total_tokens: 20 } });
+      const { messages, max_tokens } = JSON.parse(String(init?.body));
+      prompts.push(messages.at(-1).content);
+      if (messages[0].content.includes("compact PRD JSON")) draftLimits.push(max_tokens);
+      const content = replies.shift();
+      const finish_reason = content === "partial" ? "length" : "stop";
+      return Response.json({ choices: [{ finish_reason, message: { content } }], usage: { total_tokens: 20 } });
     },
   });
   const path = "/api/v1/swarms/general/";
@@ -1721,28 +1726,29 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       }
       const reply = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 }).at(-1)!;
       assert.match(reply.body, /holds\.js:1-1/);
-      // A malformed draft gets one budgeted retry. Two failures leave nothing to approve.
-      replies.push("{}", "{}");
-      await post("project", { action:"draft", source:reply.seq });
       const projectView = async () =>
         JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
-      let state = await projectView();
-      for (let i = 0; state.drafting && i < 100; i++) {
-        await new Promise(resolve => setTimeout(resolve, 10));
-        state = await projectView();
+      for (const first of ["partial", "", "{}"]) {
+        replies.push(first, "{}");
+        await post("project", { action:"draft", source:reply.seq });
+        let state = await projectView();
+        for (let i = 0; state.drafting && i < 100; i++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          state = await projectView();
+        }
+        assert.match(state.error, /waves/);
+        assert.deepEqual(state.projects, []);
+        assert.equal(prompts.at(-1), prompts.at(-2));
       }
-      assert.match(state.error, /waves/);
-      assert.deepEqual(state.projects, []);
-      assert.equal(prompts.length, 8);
-      assert.equal(prompts[6], prompts[7]);
+      assert.deepEqual(draftLimits, Array(6).fill(16384));
       git(source, "commit", "--allow-empty", "-qm", "Moved");
       await post("board/posts", { body:"@lead No exceptions", request_id:"stale" });
       await stream.waitFor(s => s.includes("active repository changed"));
       await post("project", { action:"draft", source:reply.seq });
-      state = await projectView();
+      const state = await projectView();
       assert.match(state.error, /active repository changed/);
       assert.equal(state.reviews, undefined);
-      assert.equal(prompts.length, 8);
+      assert.equal(prompts.length, 12);
     } finally {
       stream.close();
     }
