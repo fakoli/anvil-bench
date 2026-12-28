@@ -179,13 +179,13 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 	logger := newDaemonLogger(stderr)
 
 	p, err := proxy.New(proxy.Config{
-		PublicOrigin:        manifest.PublicOrigin,
-		ResourceID:          proxy.DefaultResourceID,
-		ACAIVerifier:        acaiVerifier,
-		ARISigner:           ariSigner,
-		HRTCodec:            hrtCodec,
-		RoutesPath:          strings.TrimSpace(opts.routesPath),
-		OperatorSocket:      opts.operatorSocket,
+		PublicOrigin:   manifest.PublicOrigin,
+		ResourceID:     proxy.DefaultResourceID,
+		ACAIVerifier:   acaiVerifier,
+		ARISigner:      ariSigner,
+		HRTCodec:       hrtCodec,
+		RoutesPath:     strings.TrimSpace(opts.routesPath),
+		OperatorSocket: opts.operatorSocket, GuestSocketRoot: opts.guestSocketRoot,
 		OperatorPrincipal:   manifest.Identity.AdminHostPrincipal,
 		ProvisionSocketPath: strings.TrimSpace(opts.provisionSocket),
 		RevocationStore:     revStore,
@@ -429,10 +429,10 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		RuntimeAdapter:        manifest.Runtime.Adapter,
 		AccountURL:            manifest.Identity.AuthOrigin,
 		DefaultModels:         defaultModels,
-		InternetEgressEnabled: true,
-		AutoProvisionOnGet:    true,
-		VolumeSizeBytes:       manifest.Storage.VolumeSizeBytes,
-		VolumeInodeLimit:      manifest.Storage.VolumeInodeLimit,
+		InternetEgressEnabled: !opts.guestUnits, ChannelInvitesOnly: opts.guestUnits,
+		AutoProvisionOnGet: true,
+		VolumeSizeBytes:    manifest.Storage.VolumeSizeBytes,
+		VolumeInodeLimit:   manifest.Storage.VolumeInodeLimit,
 	})
 	if err != nil {
 		writeError(stderr, opts.jsonOutput, "api", &cliError{
