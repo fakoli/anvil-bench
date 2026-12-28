@@ -509,6 +509,7 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       assert.equal(existsSync(join(dir, "approved")), false);
       assert.throws(() => change("approve", { revision: 1 }), /current PRD/);
       const current = { digest: revised.digest, revision: 2 };
+      if (layout !== "channel") change("merge-policy", { ...current, autoMerge: true });
       assert.throws(() => change("start", current), /Approve first/);
       assert.throws(() => change("approve", { ...current, revision: 1 }), /Review this draft/);
       change("approve", current);
@@ -567,6 +568,21 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       change("start", current);
       assert.equal(existsSync(join(dir, "planned")), true);
       await new Promise((resolve) => setImmediate(resolve));
+      if (layout === "channel") {
+        for (let index = 0; index < 3; index++) {
+          const pending = runtime.view("general").projects[0];
+          assert.equal(pending.status, "review");
+          const t = pending.tasks[index];
+          assert.equal(t.status, "review");
+          assert.ok(t.diff && t.commit && t.reviewBase);
+          const patch = { ...current, task:t.id, commit:t.commit, base:t.reviewBase };
+          assert.throws(() => change("review-task", { ...patch, decision:"changes", feedback:"  " }), /notes/);
+          assert.throws(() => change("review-task", { ...patch, decision:"merge", base:"stale" }), /diff/);
+          assert.equal(git(primary, "rev-parse", "HEAD"), t.reviewBase);
+          change("review-task", { ...patch, decision:"merge" });
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
       const result = runtime.view("general").projects[0];
       assert.equal(result.status, "complete", result.tasks.map((t) => t.error).join(","));
       const [a, integration, b] = result.tasks;
@@ -780,4 +796,125 @@ it("requires a completed non-empty framework run for both worker runtimes", {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("tests real repository edits and holds the exact commit until an owner decision", {
+  skip: !binary || process.env.ANVIL_TEST_DISPOSABLE_PRDS !== "1",
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-disposable-"));
+  const origin = join(root, "origin");
+  initWorkspace(origin, "Example");
+  writeFileSync(join(origin, "duration.js"), "module.exports = 37;\n");
+  writeFileSync(join(origin, "duration.test.js"), "require('node:test')('duration',()=>require('node:assert').equal(require('./duration'),45))\n");
+  git(origin, "add", ".");
+  git(origin, "commit", "-qm", "Duration");
+  const base = git(origin, "rev-parse", "HEAD");
+  const tools = join(root, ".bench-tools");
+  mkdirSync(join(tools, "skills", "writing"), {recursive:true});
+  writeFileSync(join(tools, "skills", "writing", "SKILL.md"), "Use plain language.");
+  writeFileSync(join(tools, "mcp.json"), JSON.stringify({mcpServers:{"anvil-rs":{
+    command:"anvil-rs", transport:"stdio", tools:["list_tasks","status"],
+  }}}));
+  const settings = ["skill:writing","mcp:anvil-rs.list_tasks","mcp:anvil-rs.status"];
+  const sourceTask = {...task, title:"Change duration", instruction:"Set duration.js to 45 minutes",
+    acceptance:"Existing duration test passes", kind:"repository", paths:["duration.js"], suite:"node"};
+  let attempts = 0;
+  const router: typeof fetch = async (_, init) => {
+    const [system, user] = JSON.parse(String(init?.body)).messages;
+    let answer;
+    if (system.content.startsWith("As coordinator")) answer = settings;
+    else if (system.content.startsWith("You are a project worker")) {
+      assert.match(user.content, /Use plain language/);
+      assert.match(user.content, /module.exports = 37/);
+      assert.match(user.content, /"tasks":/);
+      attempts++;
+      if (attempts === 3) assert.match(user.content, /Add a comment/);
+      answer = {summary:"Changed duration", edits:[{path:"duration.js",find:"37;",
+        replace:attempts === 1 ? "44;" : attempts === 2 ? "45;" : "45; \/\/ minutes"}]};
+    } else answer = {...plan, waves:[[sourceTask]]};
+    return Response.json({choices:[{message:{content:JSON.stringify(answer)}}],usage:{total_tokens:30}});
+  };
+  const plugin = createAnvilSwarmPlugin({
+    socketPath:join(root,"chat.sock"), dbPath:join(root,"chat.db"), startStallMonitor:false, chatFetch:router,
+  });
+  await plugin.start();
+  const options = {root, binary:binary!, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
+  let runtime = createProjects(options,plugin.store,router);
+  try {
+    const source = plugin.store.postMessage({boardId:"general", from:"coordinator", kind:"message",body:"New duration"}).seq;
+    const view = () => runtime.view("general").projects[0];
+    const change = (action:string, extra:object = {}) => runtime.change("general", {
+      action, source, revision:view()?.revision, digest:view()?.digest, ...extra,
+    });
+    const wait = async (status:string) => {
+      for(let i=0; i<400 && (!view() || view().status === "running"); i++)
+        await new Promise(resolve=>setTimeout(resolve, 25));
+      assert.equal(view()?.status, status, JSON.stringify([runtime.view("general").error, view()?.tasks[0].error, view()?.tasks[0].testResult]));
+    };
+    change("settings", {...runtime.view("general").limits, workTools:settings});
+    change("draft");
+    await wait("draft");
+    change("scoring", {autoScore:true,autoSplit:false,splitAbove:8});
+    change("approve");
+    const primary = join(projectDirectory(root,"general"),"repository");
+    change("start");
+    await wait("paused");
+    assert.equal(view().tasks[0].testResult?.passed,false);
+    change("start");
+    await wait("review");
+    const proposed = view().tasks[0];
+    assert.equal(proposed.testResult?.passed,true);
+    assert.match(proposed.diff!,/module.exports = 45/);
+    assert.equal(proposed.toolUsage?.length,3);
+    const decision = (decision:string, t = view().tasks[0]) => change("review-task", {
+      task:t.id, commit:t.commit, base:t.reviewBase, decision, feedback:"Add a comment for the unit",
+    });
+    decision("reject");
+    assert.equal(view().tasks[0].status,"rejected");
+    assert.throws(()=>decision("merge"),/current task commit/);
+    decision("changes");
+    await wait("review");
+    runtime.stop();
+    runtime = createProjects(options,plugin.store,router);
+    assert.equal(git(primary,"rev-parse","HEAD"),base);
+    assert.throws(()=>decision("merge",proposed),/current task commit/);
+    assert.match(view().tasks[0].diff!,/minutes/);
+    decision("merge");
+    await wait("complete");
+    assert.equal(readFileSync(join(primary,"duration.js"),"utf8"),"module.exports = 45; // minutes\n");
+    assert.equal(git(origin,"rev-parse","HEAD"),base);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+it("limits worker edits to unambiguous source changes and operator-installed references", async () => {
+  const { validScope, applyEdits, sourceExcerpt } = await import("./repository-worker.ts");
+  const { loadWorkTools, toolContext } = await import("./work-tools.ts");
+  const dir = mkdtempSync(join(tmpdir(), "bench-scope-"));
+  try {
+    initWorkspace(dir, "Example");
+    const scope = {paths:["feature.js"], suite:"node" as const};
+    for (const path of ["../feature.js", ".git/config", "credentials.ts", ".env", "bench-projects/draft.md"])
+      assert.equal(validScope([path], "node"), false);
+    assert.throws(() => sourceExcerpt(dir, scope, "feature", 8), /context/);
+    writeFileSync(join(dir, "feature.js"), "one one");
+    git(dir, "add", "feature.js");
+    const edit = { path: "feature.js", find: "one", replace: "two" };
+    assert.throws(() => applyEdits(dir, scope, [edit]), /unique/);
+    assert.throws(() => applyEdits(dir, scope, [{ ...edit, path: "other.js" }]), /scope/);
+    (await import("node:fs")).symlinkSync("feature.js", join(dir,"alias.js"));
+    assert.throws(() => applyEdits(dir, {...scope, paths:["alias.js"]}, [{...edit,path:"alias.js"}]), /Links/);
+    assert.equal(readFileSync(join(dir, "feature.js"), "utf8"), "one one");
+    mkdirSync(join(dir, ".bench-tools"));
+    writeFileSync(join(dir, ".bench-tools", "mcp.json"), JSON.stringify({
+      mcpServers: { "anvil-rs": { command:"anvil-rs", transport:"stdio", tools:["submit"] } },
+    }));
+    assert.throws(() => loadWorkTools(dir), /Unsupported MCP/);
+    const refs = toolContext([{ id:"skill:sample", text:"é".repeat(2000) }], ["skill:sample"], 4096, "", "");
+    assert.equal(refs.usage[0].bytes, Buffer.byteLength(refs.text));
+    assert.ok(refs.usage[0].bytes <= 4096 / 5);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 });

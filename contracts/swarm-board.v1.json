@@ -16,7 +16,8 @@
       "required": ["allowedProviders", "maxTokens", "onLimit"],
       "properties": {
         "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
-        "contextTokens": { "type": "integer", "minimum": 1024, "maximum": 131072, "default": 8192 },
+        "contextTokens": { "type": "integer", "minimum": 1024, "maximum": 1048576, "default": 131072 },
+        "workTools": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$" }, "description": "Catalog IDs selected by the owner. Empty disables all." },
         "memoryMessages": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
         "lifetimeMinutes": { "type": "integer", "minimum": 0, "maximum": 525600, "default": 0, "description": "Minutes from joining. Zero means no expiry." },
         "maxTokens": { "type": "integer", "minimum": 0 },

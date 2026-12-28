@@ -16,6 +16,14 @@ export const citation = (range: SourceRange) => range.path + ":" + range.first +
 const sourceFile = /(?:\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|cs|cpp|cc|c|h|hpp|swift|kt|php|scala|dart|vue|svelte|html|css|scss|sql|sh|proto|md|mdx)|^(?:Dockerfile|Makefile|package\.json|go\.mod|Cargo\.toml|pyproject\.toml))$/i;
 const excluded = /(?:^|\/)(?:\.|bench-projects\/|node_modules\/|vendor\/|dist\/|build\/|target\/|coverage\/)|(?:credential|secret|password|private[_.-]?key|\.min\.|\.generated\.)/i;
 
+export function readableSource(path: string) {
+  return sourceFile.test(path) && !excluded.test(path);
+}
+export function sensitiveContent(content: string) {
+  return /[\0\uFFFD]|-----BEGIN [^\n]*PRIVATE KEY-----/.test(content) ||
+    /\b(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i.test(content);
+}
+
 export function requestsReview(text: string) {
   const words = text.match(/\w+(?:\.\w+)*/g) ?? [];
   return words.some(word => /^(?:repo(?:sitory)?|code(?:base)?|implementation|source|prd|tests?)$/i.test(word) ||
@@ -51,7 +59,7 @@ async function inventory(repo: string, review: Review, query: string, signal: Ab
       if (!entry || Number(entry[2]) > 256 * 1024 || Number(entry[2]) === 0) continue;
       const path = entry[3];
       if (pinned.size && !pinned.has(path)) continue;
-      if (sourceFile.test(path) && !excluded.test(path)) files.push({ path, blob: entry[1] });
+      if (readableSource(path)) files.push({ path, blob: entry[1] });
     }
     if (files.length > 2000) files = ranked(files, query).slice(0, 200);
   }
@@ -121,8 +129,7 @@ export async function inspectRepository(
     const { stdout: content } = await gitObject("git", ["--no-replace-objects", "cat-file", "blob", file.blob], {
       cwd: repo, env: objectEnv, timeout: 5000, signal,
     });
-    if (/[\0\uFFFD]|-----BEGIN [^\n]*PRIVATE KEY-----/.test(content)) continue;
-    if (/\b(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i.test(content)) continue;
+    if (sensitiveContent(content)) continue;
     const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
     const saved = review.ranges.find(r => r.path === item.path);
     let first = saved ? saved.first - 1 : 0;
@@ -136,7 +143,7 @@ export async function inspectRepository(
     let left = Math.floor((budget - Buffer.byteLength(text)) / (count - index)) - heading.length;
     let excerpt = "";
     let last = first;
-    for (; last < Math.min(lines.length, choose ? first + 100 : saved!.last); last++) {
+    for (; last < Math.min(lines.length, choose ? first + 400 : saved!.last); last++) {
       const line = (last + 1) + " " + lines[last] + "\n";
       if ((left -= Buffer.byteLength(line)) < 0) break;
       excerpt += line;

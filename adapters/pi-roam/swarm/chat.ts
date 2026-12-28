@@ -2,7 +2,7 @@
 import { citation, ownerMessage, reviewInstructions, type Review } from "./repository-review.ts";
 import { ProjectError, type createProjects } from "./projects.ts";
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
-import type { BoardPost, SwarmMember } from "./contract.ts";
+import { DEFAULT_CONTEXT, type BoardPost, type SwarmMember } from "./contract.ts";
 import { createDefaultRoleBudget, memberTokenLimit, evaluateModelAccess } from "./policy.ts";
 import type { SwarmStore } from "./server.ts";
 import { extractMentions } from "./mentions.ts";
@@ -149,7 +149,7 @@ export function createChannelChat(
       review ? reviewInstructions + " You can only reply in this shared channel. " +
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
-        "You can only reply in this shared channel. No tools are attached. Never claim unobserved actions.",
+        "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
       "Be concise. Mention agents only to request work. A mention wakes the agent.",
       ...(broadcast ? ["Reply to the room directly. Do not assign work or conduct an interview."] : interview
         ? [
@@ -202,12 +202,16 @@ export function createChannelChat(
       }
       current.content += refs.text;
     }
+    if (projects && member.budget.workTools?.length) {
+      try { current.content += projects.referencesFor(boardId, memberName, post.body).text; }
+      catch { report("Couldn’t load work tools. Check the agent’s settings."); return; }
+    }
     if (review && projects) {
       activity(boardId, memberName, true);
       try {
-        const context = member.budget.contextTokens ?? 8192;
+        const context = member.budget.contextTokens ?? DEFAULT_CONTEXT;
         const free = context - Buffer.byteLength(system + current.content) - (refs?.images.length ?? 0) * 1024 - 96;
-        const budget = Math.min(16000, Math.floor(context * 0.4), free - Math.min(2048, Math.floor(context / 4)));
+        const budget = Math.min(131072, Math.floor(context * 0.4), free - Math.min(8192, Math.floor(context / 4)));
         const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal);
         review = evidence.review;
         current.content += evidence.text;
@@ -225,7 +229,7 @@ export function createChannelChat(
     }
     const cap = memberTokenLimit(member, policy);
     const remaining = cap && !member.fallbackActive ? cap - member.tokensUsed : Infinity;
-    const context = Math.min(member.budget.contextTokens ?? 8192, remaining);
+    const context = Math.min(member.budget.contextTokens ?? DEFAULT_CONTEXT, remaining);
     // Conservative UTF-8 byte bound, with space for the chat template and completion.
     const available =
       context -
@@ -233,7 +237,7 @@ export function createChannelChat(
       96 -
       Buffer.byteLength(system) -
       Buffer.byteLength(current.content);
-    const output = Math.min(2048, Math.floor(context / 4), available);
+    const output = Math.min(8192, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");

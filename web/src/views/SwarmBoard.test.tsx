@@ -2440,6 +2440,7 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   const { api, mockFetch } = createApiAndFetchFixture({
     swarmsResponse: () => Response.json({ viewerId: "bench", agentChat: true,
       policy: { ownerTokenBudgetsEnabled: true },
+      workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
       swarms: [{ id: "design", members: [lead, visitor], posts: [] }] }),
     onMemberMutation: body => {
       if (body.action === "join") return Response.json({ member: lead });
@@ -2466,9 +2467,16 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   fireEvent.click(screen.getByRole("button", { name: "Agent settings for @prd-lead" }));
   const dialog = within(screen.getByTestId("budget-dialog"));
   expect(dialog.queryByLabelText("Max tokens")).toBeNull();
-  fireEvent.change(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
+  fireEvent.input(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
+  for (const title of ["Plugins", "Skills", "MCP · anvil-rs"]) fireEvent.click(dialog.getByText(title));
+  for (const label of ["Plugin · docs", "Skill · writing", "MCP · anvil-rs.status"])
+    fireEvent.click(dialog.getByLabelText(label));
+  const meter = dialog.getByRole("img", { name: /Tool limit · 20.0%/ });
+  expect(meter.children).toHaveLength(3);
   fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
-  await waitFor(() => expect(savedLimits).toMatchObject({ contextTokens: 4096 }));
+  await waitFor(() => expect(savedLimits).toMatchObject({
+    contextTokens: 4096, workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
+  }));
   expect(savedLimits).not.toHaveProperty("maxTokens");
   expect(savedLimits).not.toHaveProperty("onLimit");
   fireEvent.click(toggle);

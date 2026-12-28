@@ -2,6 +2,43 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { expect, it, vi } from "vitest";
 import { AnvilApiClient } from "../api";
 import { ChannelProject } from "./ChannelProject";
+import { ToolPicker } from "./WorkTools";
+
+it("selects a whole MCP server, keeps hidden choices and shows partial selection", () => {
+  const methods = ["mcp:anvil-rs.status", "mcp:anvil-rs.list_tasks"];
+  const catalog = [...methods, ...Array.from({ length: 7 }, (_, i) => "skill:guide" + i)];
+  const view = render(<form><ToolPicker catalog={catalog} workers selected={["skill:guide1"]} /></form>);
+  try {
+    const values = () => new FormData(view.container.querySelector("form")!).getAll("workTools");
+    const all = screen.getByRole("checkbox", { name: "All methods on anvil-rs" }) as HTMLInputElement;
+    fireEvent.click(all);
+    expect(values()).toEqual(["skill:guide1", ...methods]);
+    fireEvent.change(screen.getByLabelText("Find tools"), {target:{value:"list_tasks"}});
+    fireEvent.click(screen.getByRole("checkbox", { name: "MCP · anvil-rs.list_tasks" }));
+    expect(all.indeterminate).toBe(true);
+    expect(values()).toEqual(["skill:guide1", methods[0]]);
+    fireEvent.click(all);
+    expect(all.checked).toBe(true);
+    fireEvent.click(all);
+    expect(values()).toEqual(["skill:guide1"]);
+  } finally { cleanup(); }
+});
+
+it("can save an empty selection when the last installed tool goes away", () => {
+  const form = (catalog: string[]) => <form>
+    <ToolPicker selected={["skill:removed", "plugin:docs"]} catalog={catalog} />
+  </form>;
+  const view = render(form(["plugin:docs"]));
+  try {
+    expect(screen.getByRole("img").children).toHaveLength(1);
+    expect(screen.getByRole("status").textContent).toContain("Skill · removed");
+    view.rerender(form([]));
+    expect(screen.queryByRole("img")).toBeNull();
+    const fields = new FormData(view.container.querySelector("form")!);
+    expect(fields.has("toolCatalog")).toBe(true);
+    expect(fields.getAll("workTools")).toEqual([]);
+  } finally { cleanup(); }
+});
 
 it("shows the draft to participants and keeps approval separate from Start", async () => {
   const api = new AnvilApiClient();
@@ -272,4 +309,42 @@ it("adds folders, clones a selected repo and keeps the displayed PRD in its orig
     mock.mockRestore();
     cleanup();
   }
+});
+
+it.each([false, true])("pins the owner's merge to the displayed diff and target (retry %s)", async retry => {
+  let blocked = retry;
+  const api = new AnvilApiClient();
+  const revision = { source: 3, revision: 2, digest: "a".repeat(64) };
+  const commit = "b".repeat(40), base = "c".repeat(40);
+  const actions: object[] = [];
+  vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => {
+    if (body) actions.push(body);
+    return { limits: { contextTokens: 8192 },
+      projects: [{ ...revision, title: "Timing", status: "review", tasks: [{
+        id: "T001", title: "Change duration", wave: 1, status: "review", dependencies: [],
+        testResult: { command: "node --test", passed: true, durationMs: 80, log: "ok" },
+        commit, approvedCommit: retry ? commit : undefined, reviewBase: blocked ? undefined : base, diff: "-37\n+45", toolUsage: [{id:"skill:writing", bytes: 512}],
+        workerContext: 2048,
+      }] }] };
+  });
+  try {
+    const view = render(<ChannelProject ref={null} api={api} channel="general" visible owner onShare={vi.fn()} />);
+    const dialog = view.container.querySelector("dialog")!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    fireEvent.click(await screen.findByText("Review changes · T001"));
+    if (blocked) {
+      expect(screen.queryByText("Request changes")).toBeNull();
+      expect(screen.queryByText("+45")).toBeNull();
+      blocked = false;
+      fireEvent.click(screen.getByText("Refresh diff"));
+    }
+    expect(await screen.findByText("+45")).toBeTruthy();
+    expect(screen.getByText(/Passed · node --test/)).toBeTruthy();
+    expect(screen.getByRole("img", { name: /Tool context · 25.0%/ })).toBeTruthy();
+    expect(actions).toHaveLength(0);
+    fireEvent.click(screen.getByText(retry ? "Retry local merge" : "Approve & merge"));
+    await waitFor(() => expect(actions).toEqual([{...revision, action: "review-task", task: "T001",
+      decision: "merge", commit, base}]));
+  } finally { cleanup(); }
 });

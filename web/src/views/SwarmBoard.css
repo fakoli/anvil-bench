@@ -1030,7 +1030,7 @@ details[open] > .wave-head::after, details[open] > .bot-card-top > svg { transfo
 
 @media (min-width: 961px) {
   .swarm-grid:not([data-panel="none"]) { grid-template-columns: minmax(0, 1fr) 332px; }
-  .swarm-grid:not([data-panel="state"]) #channel-state,
+  .swarm-grid:not([data-panel="state"]) #channel-state:not(:has(dialog[open])),
   .swarm-grid:not([data-panel="roster"]) #channel-roster { display: none; }
   #channel-state, #channel-roster { grid-column: 2; grid-row: 1; border: 0; }
 }
@@ -1048,7 +1048,8 @@ details[open] > .wave-head::after, details[open] > .bot-card-top > svg { transfo
     border-right: 0;
   }
 
-  .swarm-pane.pane-hidden-mobile {
+  /* Resizing across the breakpoint must not hide a modal and leave the page inert. */
+  .swarm-pane.pane-hidden-mobile:not(:has(dialog[open])) {
     display: none;
   }
 }

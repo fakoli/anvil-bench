@@ -2613,13 +2613,13 @@ func TestSSEKeepaliveAndStalledWriterDeadlineZeroLeak(t *testing.T) {
 }
 
 func TestMemberChatLimits(t *testing.T) {
-	for _, raw := range []string{`{"contextTokens":1023}`, `{"memoryMessages":201}`, `{"lifetimeMinutes":-1}`, `{"memoryMessages":1.5}`} {
+	for _, raw := range []string{`{"contextTokens":1023}`, `{"contextTokens":1048577}`, `{"memoryMessages":201}`, `{"lifetimeMinutes":-1}`, `{"memoryMessages":1.5}`, `{"workTools":[42]}`, `{"workTools":null}`, `{"workTools":["bad"]}`, `{"workTools":["skill:a","skill:a"]}`} {
 		if _, err := validateMemberBudgetPatch([]byte(raw)); err == nil {
 			t.Fatalf("accepted invalid limits %s", raw)
 		}
 	}
-	patch, err := validateMemberBudgetPatch([]byte(`{"contextTokens":4096,"memoryMessages":0,"lifetimeMinutes":60}`))
-	if err != nil || len(patch) != 3 || patch["memoryMessages"] != int64(0) {
+	patch, err := validateMemberBudgetPatch([]byte(`{"contextTokens":1048576,"memoryMessages":0,"lifetimeMinutes":60,"workTools":["skill:writing"]}`))
+	if err != nil || len(patch) != 4 || patch["workTools"].([]string)[0] != "skill:writing" || patch["memoryMessages"] != int64(0) {
 		t.Fatalf("chat limits not preserved: %v, %v", patch, err)
 	}
 }

@@ -100,13 +100,15 @@ export const CONTRACT_LIMITS = Object.freeze({
   boardGoalMaxLen: 4000,
 } as const);
 
+export const DEFAULT_CONTEXT = 131072;
 export const CHAT_LIMITS = Object.freeze({
-  contextTokens: [1024, 131072],
+  contextTokens: [1024, 1048576],
   memoryMessages: [0, 200],
   lifetimeMinutes: [0, 525600],
 } as const);
 
 export interface RoleBudget {
+  workTools?: string[];
   contextTokens?: number;
   memoryMessages?: number;
   lifetimeMinutes?: number;
@@ -397,7 +399,12 @@ const ROLE_BUDGET_REQUIRED = [
   "maxTokens",
   "onLimit",
 ] as const;
-const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, ...Object.keys(CHAT_LIMITS)]);
+const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "workTools", ...Object.keys(CHAT_LIMITS)]);
+
+export function validWorkTools(ids: unknown): ids is string[] {
+  return Array.isArray(ids) && ids.length <= 16 && new Set(ids).size === ids.length &&
+    ids.every(id => typeof id === "string" && /^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$/.test(id));
+}
 
 function collectRoleBudgetIssues(
   value: unknown,
@@ -408,14 +415,10 @@ function collectRoleBudgetIssues(
     return;
   }
   if (value.allowedProviders !== undefined) {
-    checkStringArray(
-      value.allowedProviders,
-      `${path}.allowedProviders`,
-      CONTRACT_LIMITS.providerMinLen,
-      CONTRACT_LIMITS.providerMaxLen,
-      issues,
-    );
+    checkStringArray(value.allowedProviders, `${path}.allowedProviders`, CONTRACT_LIMITS.providerMinLen, CONTRACT_LIMITS.providerMaxLen, issues);
   }
+  if (value.workTools !== undefined && !validWorkTools(value.workTools))
+    issues.push({ path: `${path}.workTools`, message: "expected up to 16 distinct work tool IDs" });
   for (const [key, [min, max]] of Object.entries(CHAT_LIMITS)) {
     if (value[key] !== undefined) checkInteger(value[key], `${path}.${key}`, min, max, issues);
   }

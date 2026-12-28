@@ -2,9 +2,17 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactN
 import { AnvilApiClient, ApiError } from "../api";
 import { DirectoryPicker } from "../components/DirectoryPicker";
 import { Icon } from "../components/Icon";
+import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
 import "./ChannelProject.css";
 
 type Task = {
+  scope?: { paths: string[]; suite: string };
+  testResult?: { command: string; log: string; durationMs: number; passed: boolean };
+  reviewBase?: string;
+  approvedCommit?: string;
+  feedback?: string;
+  toolUsage?: ToolUsage[];
+  workerContext?: number;
   fileIds?: string[];
   branch?: string;
   diff?: string;
@@ -36,6 +44,7 @@ type Task = {
   expiresAt?: number;
 };
 type Plan = {
+  autoMerge?: boolean;
   workspaceFolder?: string;
   evidence?: { commit: string; ranges: { path: string; first: number; last: number }[] };
   draftPath?: string;
@@ -61,6 +70,8 @@ type Plan = {
   requirements: string[];
 };
 export type ProjectState = {
+  catalog?: string[];
+  toolUsage?: Record<string, { context: number; segments: ToolUsage[] }>;
   folders?: { name: string; github?: string }[];
   activeFolder?: string;
   cloning?: string;
@@ -81,6 +92,7 @@ export type ProjectState = {
     contextTokens: number;
     lifetimeMinutes: number;
     idleMinutes: number;
+    workTools?: string[];
   };
   drafting?: number;
   error?: string;
@@ -147,6 +159,7 @@ export function ChannelProject({
       .length ?? 0;
   const unresolved = !!project?.questions?.length;
   const revisedDraft = project?.status === "draft" && project.revision > 1;
+  const pending = project?.tasks.find(t => t.status === "review") ?? project?.tasks.find(t => t.status === "rejected");
   const running = data?.projects.some(
     (p) => p.status === "running" || p.tasks.some((t) => t.status === "working"),
   );
@@ -160,6 +173,7 @@ export function ChannelProject({
       setError("");
       if (!result.cloning && (body || (data?.cloning && !result.folderError))) setAdding(undefined);
       if (body && document !== "files") dialog.current?.close();
+      return result;
     } catch (err) {
       if (seq === request.current)
         setError(err instanceof ApiError ? err.userMessage : "Couldn’t load this project.");
@@ -417,14 +431,19 @@ export function ChannelProject({
                     Scoring
                   </button>
                 )}
-                {owner && project.status === "running" && (
+                {pending && !running && (
+                <button className="btn btn-sm btn-primary" onClick={() => setDocument(pending)}>
+                  {pending.status === "review" ? "Review changes" : "Review rejection"} · {pending.id}
+                </button>
+              )}
+              {owner && project.status === "running" && (
                   <button className="btn btn-sm" disabled={busy} onClick={() => change("pause")}>
                     <Icon name="pause" />
                     Pause
                   </button>
                 )}
                 {owner &&
-                  ["approved", "paused"].includes(project.status) &&
+                  !pending && ["approved", "paused"].includes(project.status) &&
                   !project.preparing &&
                   (needScore ? (
                     <button
@@ -501,7 +520,7 @@ export function ChannelProject({
                   <details
                     key={project.source + "-" + wave}
                     className="wave-group"
-                    open={wave === 1 || tasks.some((t) => ["failed", "working"].includes(t.status))}
+                    open={wave === 1 || tasks.some((t) => ["failed", "working", "review", "rejected"].includes(t.status))}
                   >
                     <summary className="wave-head">
                       <span>Wave {wave}</span>
@@ -571,11 +590,22 @@ export function ChannelProject({
                         }
                       >
                         <option value="isolated">Isolated branches</option>
-                        <option value="shared">Shared branch · one at a time</option>
+                        <option value="shared" disabled={project.tasks.some(t => t.scope)}>Shared branch · one at a time</option>
                       </select>
                     </label>
                   </>
                 )}
+                <label>Local merge
+                  <select className="input" value={project.autoMerge ? "auto" : "manual"}
+                    disabled={!owner || busy || project.preparing || !["draft", "approved"].includes(project.status)}
+                    onChange={event => void refresh({
+                      action: "merge-policy", source: project.source, digest: project.digest,
+                      revision: project.revision, autoMerge: event.target.value === "auto",
+                    })}>
+                    <option value="manual">Owner review before merge</option>
+                    <option value="auto">Auto-merge after checks</option>
+                  </select>
+                </label>
                 <p>
                   {project.mode === "shared"
                     ? "Workers take turns on the project branch."
@@ -829,6 +859,7 @@ export function ChannelProject({
                 contextTokens: Number(fields.get("context")),
                 lifetimeMinutes: Number(fields.get("minutes")),
                 idleMinutes: Number(fields.get("idle")),
+                ...(fields.has("toolCatalog") && { workTools: fields.getAll("workTools").map(String) }),
               });
             }}
           >
@@ -865,7 +896,7 @@ export function ChannelProject({
                   name="context"
                   required
                   min={2048}
-                  max={65536}
+                  max={MAX_CONTEXT}
                   defaultValue={limits.contextTokens}
                 />
               </label>
@@ -897,6 +928,7 @@ export function ChannelProject({
                 Workers can take another task in this project. A new assignment or chat reply resets the idle
                 timer. Maximum lifetime still applies.
               </span>
+              <ToolPicker workers catalog={data.catalog} selected={limits.workTools} context={limits.contextTokens} />
               {running && <span>Pause and let current tasks finish to edit settings.</span>}
               {error && <span role="alert">{error}</span>}
             </div>
@@ -926,11 +958,55 @@ export function ChannelProject({
                       {task.id} · {task.role} · Wave {task.wave}
                     </strong>
                     {task.branch && <code>{task.branch}</code>}
-                    {!!task.diff && (
-                      <details>
-                        <summary>Review changes</summary>
-                        <pre>{task.diff}</pre>
+                    {task.commit && <code>Commit {task.commit.slice(0,12)}{task.reviewBase && " → " + task.reviewBase.slice(0,12)}</code>}
+                    {task.scope && <span>Editable · {task.scope.paths.join(", ")} · {task.scope.suite}</span>}
+                    {task.testResult && (
+                      <details open={!task.testResult.passed}>
+                        <summary>{task.testResult.passed ? "Passed" : "Failed"} · {task.testResult.command} · {task.testResult.durationMs} ms</summary>
+                        <pre>{task.testResult.log}</pre>
                       </details>
+                    )}
+                    <ToolMeter usage={task.toolUsage} context={task.workerContext ?? limits?.contextTokens ?? DEFAULT_CONTEXT} />
+                    {task.feedback && <p>{task.feedback}</p>}
+                    {!!task.diff && (task.status !== "review" || task.reviewBase) && (
+                      <details open={task.status === "review"}>
+                        <summary>Review changes</summary>
+                        <pre className="review-diff">{task.diff.split("\n").map((line, i) =>
+                          <span key={i} className={line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : ""}>{line}{"\n"}</span>)}</pre>
+                      </details>
+                    )}
+                    {task.status === "review" && !task.reviewBase && (
+                      <button type="button" className="btn" disabled={busy} onClick={async () => {
+                        const latest = await refresh();
+                        const updated = latest?.projects.find(p => p.source === project.source)?.tasks.find(t => t.id === task.id);
+                        if (updated) setDocument(current => current === document ? updated : current);
+                      }}>Refresh diff</button>
+                    )}
+                    {owner && typeof document === "object" && !running && ["review", "rejected"].includes(task.status) && (
+                      task.commit !== document.commit || task.reviewBase !== document.reviewBase ?
+                      <span role="alert">This change was updated. Reopen the task to review it.</span> :
+                      <form className="revision-changes" key={task.commit} noValidate onSubmit={event => {
+                        event.preventDefault();
+                        const decision = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
+                        if (!decision || (decision === "changes" && !event.currentTarget.reportValidity())) return;
+                        void refresh({
+                          action: "review-task", source: project.source, task: task.id,
+                          digest: project.digest, revision: project.revision, commit: document.commit,
+                          base: document.reviewBase, decision, ...(decision === "changes" && { feedback: new FormData(event.currentTarget).get("feedback") }),
+                        });
+                      }}>
+                        {!task.approvedCommit && <label>Revision notes
+                          <textarea className="input" name="feedback" rows={2} maxLength={1200} required
+                            placeholder="What should the worker change?" />
+                        </label>}
+                        <div className="review-actions">
+                          {task.status === "review" && <>
+                            <button className="btn btn-primary" value="merge" disabled={busy || !task.reviewBase || !task.diff}>{task.approvedCommit ? "Retry local merge" : "Approve & merge"}</button>
+                            {!task.approvedCommit && <button className="btn" value="reject" disabled={busy}>Reject</button>}
+                          </>}
+                          {!task.approvedCommit && <button className="btn" value="changes" disabled={busy}>Request changes</button>}
+                        </div>
+                      </form>
                     )}
                     {task.fileIds?.map((id) => (
                       <span className="hint" key={id}>
@@ -942,6 +1018,10 @@ export function ChannelProject({
                         event.preventDefault();
                         const fields = new FormData(event.currentTarget);
                         void refresh({
+                          ...(fields.has("paths") && (task.scope || String(fields.get("paths")).trim()) && {
+                            paths: String(fields.get("paths")).split(/\r?\n/).map(p => p.trim()).filter(Boolean),
+                            suite: fields.get("suite"),
+                          }),
                           action: "edit-task", source: project.source, task: task.id,
                           digest: project.digest, revision: project.revision,
                           instruction: fields.get("instruction"), acceptance: fields.get("acceptance"),
@@ -955,6 +1035,24 @@ export function ChannelProject({
                           <textarea className="input" name="acceptance" required rows={3} maxLength={420}
                             defaultValue={task.acceptance} />
                         </label>
+                        {project.branch && project.mode !== "shared" && (
+                          <details open={!!task.scope}>
+                            <summary>Repository edits</summary>
+                            <label>Editable files · up to 7, one relative path per line
+                              <textarea className="input" name="paths" rows={3} placeholder="src/example.js"
+                                defaultValue={task.scope?.paths.join("\n")} />
+                            </label>
+                            <label>Offline test suite
+                              <select className="input" name="suite" defaultValue={task.scope?.suite ?? "node"}>
+                                <option value="node">node --test</option>
+                                <option value="npm">npm test</option>
+                                <option value="python">python3 -m unittest discover</option>
+                                <option value="go">go test ./...</option>
+                              </select>
+                            </label>
+                            {task.scope && <small>Clear the paths to switch to a written deliverable.</small>}
+                          </details>
+                        )}
                         <button type="submit" className="btn btn-primary" disabled={busy}>Save new revision</button>
                       </form>
                     ) : (

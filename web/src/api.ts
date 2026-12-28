@@ -202,6 +202,7 @@ export interface CreateBoardPostRequest {
 export interface SwarmMemberBudgetPatch {
   contextTokens?: number;
   memoryMessages?: number;
+  workTools?: string[];
   lifetimeMinutes?: number;
   allowedProviders?: string[];
   allowed_providers?: string[];

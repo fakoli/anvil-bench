@@ -37,6 +37,7 @@ import { dirname } from "node:path";
 
 import {
   CHAT_LIMITS,
+  validWorkTools,
   CONTRACT_LIMITS,
   ContractValidationError,
   codePointLength,
@@ -936,6 +937,7 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
   }
   const allowedKeys = new Set([
     ...Object.keys(CHAT_LIMITS),
+    "workTools",
     "allowedProviders",
     "allowed_providers",
     "maxTokens",
@@ -953,6 +955,11 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
     }
   }
   const patch: Partial<RoleBudget> = {};
+  if (raw.workTools !== undefined) {
+    if (!validWorkTools(raw.workTools))
+      throw new HttpRequestError(400, "invalid_request", "Expected a tool selection");
+    patch.workTools = raw.workTools;
+  }
   for (const key of Object.keys(CHAT_LIMITS) as (keyof typeof CHAT_LIMITS)[]) {
     const value = raw[key];
     if (value === undefined) continue;
@@ -1617,7 +1624,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       const swarms = this.#store
         .listBoards()
         .map(({ boardId, board }) => serializeSwarmSummary(boardId, board, policy));
-      writeJson(res, 200, { swarms, policy, agentChat: this.#agentChat, channelProjects: !!this.#projects, viewerId: caller.viewerId }, isHead);
+      writeJson(res, 200, { swarms, policy, agentChat: this.#agentChat, channelProjects: !!this.#projects, workTools: this.#projects?.catalog, viewerId: caller.viewerId }, isHead);
       return;
     }
 
@@ -1716,7 +1723,7 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       writeJson(
         res,
         200,
-        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects},
+        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects, workTools:this.#projects?.catalog},
         isHead,
       );
       return;
@@ -2220,6 +2227,14 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       }
       if (target.roleId === "coordinator" && action === "archive") {
         throw new HttpRequestError(400, "invalid_request", "Pause a coordinator instead of removing it");
+      }
+    }
+    if (isPlainObject(body.budget)) {
+      const ids = body.budget.workTools ?? target?.budget.workTools;
+      if (ids !== undefined && !(Array.isArray(ids) && ids.length === 0)) {
+        if (!this.#projects) throw new HttpRequestError(400, "invalid_request", "Work tools unavailable");
+        const context = typeof body.budget.contextTokens === "number" ? body.budget.contextTokens : target?.budget.contextTokens;
+        this.#projects.validateTools(ids, context);
       }
     }
     const meteredAlias = pickAlias<unknown>(body, "meteredOptIn", "metered_opt_in");

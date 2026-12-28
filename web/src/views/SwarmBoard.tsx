@@ -26,6 +26,7 @@ import {
   type RuntimeBridgeMessage,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
+import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolPicker } from "./WorkTools";
 import { AgentProfile, agentLabel } from "./AgentProfile";
 import { channelTimeline, type ChannelPost } from "./channelThreads";
 import { ChannelProject } from "./ChannelProject";
@@ -43,6 +44,7 @@ export interface RoleBudget {
   onLimit: BudgetLimitAction;
   contextTokens?: number;
   memoryMessages?: number;
+  workTools?: string[];
   lifetimeMinutes?: number;
 }
 
@@ -317,8 +319,8 @@ function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolea
       {!enabled && <p className="hint">This board doesn’t run agents. These settings require agent chat.</p>}
       <div className="form-grid-2">
         <label>Context window (tokens)
-          <input className="input" name="contextTokens" type="number" required min={1024} max={131072}
-            defaultValue={budget?.contextTokens ?? 8192} />
+          <input className="input" name="contextTokens" type="number" required min={1024} max={MAX_CONTEXT}
+            defaultValue={budget?.contextTokens ?? DEFAULT_CONTEXT} />
         </label>
         <label>Memory (prior messages)
           <input className="input" name="memoryMessages" type="number" required min={0} max={200}
@@ -367,6 +369,7 @@ function readAgentLimits(form: HTMLFormElement) {
   return {
     contextTokens: Number(data.get("contextTokens")),
     memoryMessages: Number(data.get("memoryMessages")),
+    ...(data.has("toolCatalog") && { workTools: data.getAll("workTools").map(String) }),
     lifetimeMinutes: Number(data.get("lifetimeMinutes")),
   };
 }
@@ -397,6 +400,7 @@ function normalizeBudget(
     maxTokens,
     onLimit,
     contextTokens: typeof rec?.contextTokens === "number" ? rec.contextTokens : fallback?.contextTokens,
+    workTools: Array.isArray(rec?.workTools) ? rec.workTools.filter((id): id is string => typeof id === "string") : fallback?.workTools,
     memoryMessages: typeof rec?.memoryMessages === "number" ? rec.memoryMessages : fallback?.memoryMessages,
     lifetimeMinutes: typeof rec?.lifetimeMinutes === "number" ? rec.lifetimeMinutes : fallback?.lifetimeMinutes,
   };
@@ -961,6 +965,7 @@ export function SwarmBoard({
   // Core swarm state
   const navigation = useContext(ChannelNavigation);
   const projectPanel = useRef<{ draft: (source:number)=>void }>(null);
+  const [catalog, setCatalog] = useState<string[]>([]);
   const [channelProjects, setChannelProjects] = useState(false);
   const [projectUpdate, setProjectUpdate] = useState(0);
   const [agentChat, setAgentChat] = useState(false);
@@ -1145,6 +1150,7 @@ export function SwarmBoard({
         setOwnerBudgets(typeof enabled === "boolean" ? enabled : undefined);
         setAgentChat(info?.agentChat === true);
         setChannelProjects(info?.channelProjects === true);
+        setCatalog(Array.isArray(info?.workTools) ? info.workTools.filter((id): id is string => typeof id === "string") : []);
         setViewerId(typeof info?.viewerId === "string" ? info.viewerId : "");
         setSwarms(list);
         setSwarmsApiClient(apiClient);
@@ -3967,6 +3973,7 @@ export function SwarmBoard({
                 </label>
               )}
               <AgentLimits enabled={agentChat} budget={budgetTarget.budget} />
+              <ToolPicker catalog={catalog} selected={budgetTarget.budget.workTools} context={budgetTarget.budget.contextTokens} />
               <TokenBudgetFields prefix="budget" disabled={budgetOff(budgetTarget)}
                 maxTokens={budgetMaxTokens} setMaxTokens={setBudgetMaxTokens}
                 onLimit={budgetOnLimit} setOnLimit={setBudgetOnLimit} />
@@ -4107,7 +4114,7 @@ export function SwarmBoard({
                     @{member.name} · {member.roleTitle} · #{channel}
                   </option>)}
                 </select>
-                {profile && <span className="hint">Copies settings only. Runs here with this channel’s history.</span>}
+                {profile && <span className="hint">Copies settings and starts with this channel’s history. Select tools from this bench separately.</span>}
               </label>}
               <div className="form-grid-2">
                 <div>
@@ -4207,6 +4214,7 @@ export function SwarmBoard({
               </div>
 
               <AgentLimits key={profileIndex} enabled={agentChat} budget={profile?.budget} />
+              <ToolPicker key={"tools-"+profileIndex} catalog={catalog} context={profile?.budget.contextTokens} />
               <TokenBudgetFields prefix="hire" disabled={unlimited(viewerId, hireModel)}
                 maxTokens={hireMaxTokens} setMaxTokens={setHireMaxTokens}
                 onLimit={hireOnLimit} setOnLimit={setHireOnLimit} />

@@ -60,16 +60,35 @@ Open **Projects → Files**. Upload a small UTF-8 text or Markdown file (4 KiB m
 
 1. Choose **PRD** on a coordinator or PRD Lead answer. Alternatively, send `/prd #5` for message 5. Selecting the same source opens its project. Use another answer to start a separate project. **Projects → All projects** lets you switch.
 2. Open **Review PRD**. Answer every open question and **Save answers**. Check the new revision, including each task’s instructions and acceptance criteria. Edit an incomplete task while it is in draft. Answering or editing creates a revision that needs review.
+   For a code task, expand **Repository edits**. Check the file list or enter up to seven relative paths, one per line, including any new source or test files. Choose the repository’s test suite and save the revision. Clearing the paths on a repository task switches it to a written deliverable.
 3. Check **Scoring**. With the defaults, approval scores each task on six dimensions. Complexity maps to 2, 3, 5, 8 or 13 points. Five passes. Eight and thirteen trigger splitting. Turning automation off makes scoring or splitting manual.
 4. Approve only a revision you accept. A split proposes separately claimable tasks and shows the replacements. Review and approve the revised PRD before starting. A plan can contain at most 16 tasks. Divide larger efforts into smaller projects.
-5. Choose isolated worktrees for parallel tasks or shared mode for serial work. Open **Dynamic agent settings** to select the worker model, parallel limit, context ceiling, lifetime and idle timeout. The coordinator model is independent. Reserve agent slots for workers.
+5. Use isolated branches for repository edits. Shared mode runs other tasks one at a time. Open **Dynamic agent settings** to select the worker model, parallel limit, context ceiling, lifetime and idle timeout. The coordinator model is independent. Reserve agent slots for workers.
 6. Choose **Start**. Approval alone runs no tasks. One project can run in a channel at a time. Tasks in the next wave wait for the previous wave to finish. **Pause** stops new claims while in-flight tasks settle. Correct the cause of a failure before choosing **Resume**.
+
+### Choose tools and check context
+
+Choose **Work tools** when adding an agent or editing its settings in **Members**. In **Projects → Dynamic agent settings**, select the tools the coordinator may assign. It can choose fewer or none for each task. Clear every box and save to turn them off. Expand **Skills**, **Plugins** or an MCP server to pick individual tools. **All** beside a server selects or clears every method on that server, even during a search. A dash means some methods are selected. Search appears for catalogs with more than eight entries. Saving clears unavailable tools. Choose up to 16 tools. When bringing an agent from another bench, select its tools again here.
+
+Bench checks that every selected tool has room for its label and at least 64 bytes of content. Increase the context window or select fewer tools if saving fails. Regular bots default to 131,072 tokens. New channels give workers a 65,536-token ceiling. Both controls go up to 1,048,576. Choose a value your model route supports. Existing saved limits and cumulative token budgets still apply.
+
+The bar in settings previews the maximum space shared by your selection. After a turn, open the agent profile or a task for the recorded breakdown. Each segment includes its label and reference text. Bench budgets one token per UTF-8 byte, so the percentages show a conservative share of the configured window. The model may use fewer tokens. The gray remainder includes all other prompt content and output space.
 
 ### Check what changed
 
+Open **Projects → Review changes**. Check the test output, branch, commit and incoming diff. The first merge can include the project’s PRD. A failed test pauses the task before publication. Fix the cause and choose **Resume**.
+
+- **Approve & merge** applies the reviewed change locally. The next wave waits for all its prerequisites.
+- **Request changes** sends your notes to a worker for a fresh attempt. Review the new commit.
+- **Reject** holds the task until you request changes. The channel’s main branch stays unchanged.
+
+If Anvil has accepted the work but publication was interrupted, reopen the task and choose **Retry local merge**. This finishes the accepted change without generating a replacement. If Git cannot prepare a diff, have the operator restore a clean, compatible channel branch, then choose **Refresh diff** and review it again.
+
+**Shared workspace → Local merge** defaults to owner review. You can opt into automatic local merges before Start. Tests run on the worker snapshot, without network access, installation steps or host caches. Choose Node’s test runner, npm test, Python unittest or Go. Provide dependencies in the repository when necessary. A successful npm command relies on the repository’s test script. Inspect the test coverage yourself.
+
 Open a task for its assignment, acceptance criteria, score and saved output. Select the worker, or open **Members → Archived agents**. **Tasks** groups assignments, **Chat** shows recorded messages and **Files** opens individual patches. Review the actual test imports and implementation. Passing generated tests alone cannot establish that another task used the intended module.
 
-A worker can take another matching assignment in the same project. New assignments receive a fresh brief. The default idle period is five minutes and the maximum lifetime is one hour. Project context includes the PRD when explicitly selected and within budget. Local branches and commits stay in the channel repository. Integrating or publishing the result is a separate decision.
+A worker can take another matching assignment in the same project. New assignments receive a fresh brief. The default idle period is five minutes and the maximum lifetime is one hour. Project context includes the PRD when explicitly selected and within budget. Local branches and commits stay in the channel repository. Publishing to a remote remains a separate decision.
 
 ## When a control is unavailable
 

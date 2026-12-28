@@ -289,6 +289,7 @@ function createNullRecord<T>(): Record<string, T> {
 function cloneBudget(budget: RoleBudget): RoleBudget {
   return {
     ...budget,
+    ...(budget.workTools && { workTools: [...budget.workTools] }),
     allowedProviders: [...budget.allowedProviders],
   };
 }
@@ -451,6 +452,7 @@ function buildHirePayloadKey(input: HireMemberInput): string {
                   contextTokens: input.roleSpec.budget.contextTokens,
                   memoryMessages: input.roleSpec.budget.memoryMessages,
                   lifetimeMinutes: input.roleSpec.budget.lifetimeMinutes,
+                  workTools: input.roleSpec.budget.workTools,
                 }
               : input.roleSpec.budget,
           wakeOn: Array.isArray(input.roleSpec.wakeOn)
@@ -474,6 +476,7 @@ function buildHirePayloadKey(input: HireMemberInput): string {
           contextTokens: input.budget.contextTokens,
           memoryMessages: input.budget.memoryMessages,
           lifetimeMinutes: input.budget.lifetimeMinutes,
+          workTools: input.budget.workTools,
         }
       : null;
 
