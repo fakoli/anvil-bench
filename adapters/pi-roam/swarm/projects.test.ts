@@ -644,6 +644,10 @@ it(
     let fileId = "";
     const router = async (_url: unknown, init?: RequestInit) => {
       const input = JSON.parse(String(init?.body)).messages.at(-1).content;
+      if (input.startsWith('{"questions":')) {
+        const content = JSON.stringify([{number:1, multiple:false, choices:["Beginners", "Experts"]}]);
+        return Response.json({ choices: [{ message: { content } }] });
+      }
       assert.match(input, /24 frames/);
       const draft = {
         ...plan,
@@ -698,6 +702,11 @@ it(
         return { source, digest: draft.digest, revision: draft.revision };
       };
       const first = await startDraft();
+      const options = { ...first, action: "question-options" };
+      assert.deepEqual(await runtime.questionOptions(boardId, options), [
+        {question:"Who is the audience?", multiple:false, choices:["Beginners", "Experts"]},
+      ]);
+      assert.throws(() => runtime.chatAnswers(boardId, { action:"reply-questions", source:first.source, answers:["Experts"] }), /current draft/);
       assert.throws(() => runtime.change(boardId, { ...first, action: "approve" }), /open questions/);
       assert.throws(
         () => runtime.change(boardId, { ...first, action: "answer", answers: [" "] }),
@@ -709,6 +718,7 @@ it(
       assert.equal(revised.revision, 2);
       assert.match(revised.markdown, /Beginners/);
       assert.deepEqual(revised.questions, []);
+      await assert.rejects(runtime.questionOptions(boardId, options), /current draft/);
       assert.throws(
         () => runtime.change(boardId, { ...first, action: "mode", mode: "shared" }),
         /current PRD/,

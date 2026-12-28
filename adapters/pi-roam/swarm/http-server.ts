@@ -1546,6 +1546,13 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         if (caller.viewerId !== "bench") return writeError(res, 403, "forbidden", "Channel owner required");
         const body = await readJsonBody(req, Math.min(this.#maxBodyBytes,512*1024), { required: true });
         try {
+          if (body?.action === "question-options")
+            return writeJson(res, 200, await this.#projects.questionOptions(swarmId, body));
+          if (body?.action === "reply-questions") {
+            const answer = this.#projects.chatAnswers(swarmId, body);
+            const post = this.#postAsCaller(req, swarmId, caller, "message", answer, "chat:" + body.source + ":owner:answers");
+            return writeJson(res, 200, post);
+          }
           const next = this.#projects.change(swarmId, body!);
           this.#broadcastStoreEvent({ type: "project.changed", boardId: swarmId });
           return writeJson(res, 200, next);
@@ -1796,6 +1803,16 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
     );
   }
 
+  #postAsCaller(req: IncomingMessage, swarmId: string, caller: VerifiedCaller, kind: BoardPostKind, body: string, requestId: string) {
+    this.#reconcileParticipants(req, swarmId);
+    return ownerMessage.run(caller.viewerId === "bench", () => this.#store.postMessage({
+      boardId: swarmId,
+      from: this.#agentChat && this.#store.getMember(swarmId, caller.postFrom)
+        ? "human:" + caller.postFrom : caller.postFrom,
+      kind, body, requestId,
+    }));
+  }
+
   async #handleBoardPosts(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1884,16 +1901,8 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         kind = body.kind as BoardPostKind;
       }
 
-      this.#reconcileParticipants(req, swarmId);
       const prevLastSeq = this.#store.getBoardSummary(swarmId)?.lastSeq ?? 0;
-      const post = ownerMessage.run(caller.viewerId === "bench", () => this.#store.postMessage({
-        boardId: swarmId,
-        from: this.#agentChat && this.#store.getMember(swarmId, caller.postFrom)
-          ? "human:" + caller.postFrom : caller.postFrom,
-        kind,
-        body: body.body,
-        requestId,
-      }));
+      const post = this.#postAsCaller(req, swarmId, caller, kind, body.body, requestId);
       const isReplay = post.seq <= prevLastSeq;
       writeJson(res, isReplay ? 200 : 201, post);
       return;
