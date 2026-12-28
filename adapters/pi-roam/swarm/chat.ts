@@ -98,7 +98,7 @@ export function createChannelChat(
     depth: number;
     allowance: { remaining: number };
     assignment?: Assignment;
-    retrySummary?: boolean;
+    retryAfterLimit?: boolean;
     final?: boolean;
   };
   let publishing: Chain | undefined;
@@ -162,7 +162,7 @@ export function createChannelChat(
       report(chain.reviewError);
       return;
     }
-    const canRead = review && !chain.retrySummary && reads < 2 && review.ranges.length < 12;
+    const canRead = review && !chain.retryAfterLimit && reads < 2 && review.ranges.length < 12;
     const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
       ...(canRead ? [
         'If evidence is missing, request up to three more committed excerpts BEFORE answering. Return ONLY READ [{"path":"src/main.rs","find":"fn list("},{"path":"src/main.rs","line":810}]. Use exact paths and a literal symbol or line number per item. Check definitions, not just call sites.',
@@ -184,7 +184,7 @@ export function createChannelChat(
         : summarize
           ? [
               "All requested reports are in. Deliver the final answer to the original request now.",
-              ...(chain.retrySummary ? [
+              ...(chain.retryAfterLimit ? [
                 "Your previous answer was cut off. Give a fresh, concise answer from the completed reports and available evidence only. No more reads. Preserve every requested task ID, wave and dependency on one line per task. Keep citations and unresolved questions short.",
               ] : []),
               "Speak for the team in one concise answer. Preserve unresolved questions and ask the user directly. Do not repeat the assignment, quote the reports, delegate or use @mentions.",
@@ -197,6 +197,9 @@ export function createChannelChat(
             : member.roleId === "coordinator"
               ? [
                   review ? "For code review delegate only to an owner PRD Lead." : "You coordinate this room. Match work to active specialties, regardless of who brought the specialist.",
+                  ...(chain.retryAfterLimit ? [
+                    "Your first reply was cut off. Use the available evidence without further reads. If the owner requested delegation, send only a short assignment preserving their constraints and consultation request. Otherwise answer concisely.",
+                  ] : []),
                   "When delegating, give each specialist a specific, self-contained task with their exact @handle in one message. Stop there until their reports arrive.",
                   "Every @handle assigns separate work. If the Lead should consult specialists, address only the Lead. Refer to helpers by role or roster number without @ so they are not called twice.",
                 ]
@@ -285,7 +288,7 @@ export function createChannelChat(
       96 -
       Buffer.byteLength(system) -
       Buffer.byteLength(current.content);
-    const output = Math.min(chain.retrySummary ? 16384 : 8192, Math.floor(context / 4), available);
+    const output = Math.min(chain.retryAfterLimit ? 16384 : 8192, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -360,12 +363,16 @@ export function createChannelChat(
       return;
     const choice = result?.choices?.[0];
     if (choice?.finish_reason === "length") {
-      // Re-enter only the final turn so policy, remaining budget and pinned sources are checked again.
-      if (summarize && !chain.retrySummary && !usageResult.limitReached)
-        return respond(event, { ...chain, retrySummary: true });
-      report(chain.retrySummary
-        ? "The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary."
-        : "The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
+      // Retry this turn before publishing anything. New assignments start with their own retry allowance.
+      const initialReview = chain.depth === 0 && chain.owner && review && memberName === "coordinator";
+      if ((initialReview || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
+        return respond(event, { ...chain, retryAfterLimit: true });
+      if (!chain.retryAfterLimit)
+        report("The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
+      else if (summarize)
+        report("The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary.");
+      else
+        report("The repository request hit its token limit twice. No assignment was sent. Try a shorter request.");
       return;
     }
     let text = choice?.message?.content;

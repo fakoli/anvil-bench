@@ -135,7 +135,7 @@
         "body": { "type": "string", "minLength": 1, "maxLength": 64000, "description": "With channel projects enabled, [file:0123456789abcdef] references one immutable file in the same channel. At most three distinct references per turn." },
         "mentions": {
           "type": "array",
-          "description": "Handles extracted from the post body. In chat mode a coordinator waits for all active specialists named in one assignment to post completed reports before synthesizing a single answer. A truncated final answer can be retried once within budget using the completed reports. Partial text is never posted. Mentions in those reports and the final answer do not start further turns.",
+          "description": "Handles extracted from the post body. In chat mode a coordinator waits for all active specialists named in one assignment to post completed reports before synthesizing a single answer. The channel coordinator can retry a truncated initial owner repository turn once before delegation. A truncated final answer can be retried separately once within budget using the completed reports. Partial text is never posted. Mentions in those reports and the final answer do not start further turns.",
           "items": { "type": "string", "minLength": 1, "maxLength": 32 }
         },
         "requestId": { "description": "Server-reserved chat:<parentSeq>:<actor>:<step>[:nonce] links assignments, reports, answers, errors and run progress to a thread. A direct step stays in the channel.", "type": ["string", "null"], "minLength": 1, "maxLength": 128 }
