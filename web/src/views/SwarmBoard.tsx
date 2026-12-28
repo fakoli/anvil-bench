@@ -26,7 +26,7 @@ import {
   type RuntimeBridgeMessage,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
-import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolPicker } from "./WorkTools";
+import { type PromptLayers, ThinkingLevel, DEFAULT_CONTEXT, MAX_CONTEXT, ToolPicker } from "./WorkTools";
 import { AgentProfile, agentLabel } from "./AgentProfile";
 import { channelTimeline, type ChannelPost } from "./channelThreads";
 import { ChannelProject } from "./ChannelProject";
@@ -45,6 +45,9 @@ export interface RoleBudget {
   contextTokens?: number;
   memoryMessages?: number;
   workTools?: string[];
+  thinking?: string;
+  instructions?: string;
+  trigger?: string;
   lifetimeMinutes?: number;
 }
 
@@ -326,11 +329,11 @@ function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolea
           <input className="input" name="memoryMessages" type="number" required min={0} max={200}
             defaultValue={budget?.memoryMessages ?? 24} />
         </label>
-        <label>Lifetime (minutes)
+        <label>Lifetime (minutes, 0 for unlimited)
           <input className="input" name="lifetimeMinutes" type="number" required min={0} max={525600}
             defaultValue={budget?.lifetimeMinutes ?? 0} />
         </label>
-        <span className="hint">Counted from when the agent joined. Set 0 to keep it indefinitely.</span>
+        <ThinkingLevel value={budget?.thinking} />
       </div>
     </fieldset>
   );
@@ -364,9 +367,19 @@ function TokenBudgetFields({ prefix, disabled, maxTokens, setMaxTokens, onLimit,
   );
 }
 
+function readPreferences(form: HTMLFormElement) {
+  const data = new FormData(form);
+  return {
+    thinking: String(data.get("thinking") ?? "auto"),
+    instructions: String(data.get("instructions") ?? ""),
+    trigger: String(data.get("trigger") ?? ""),
+  };
+}
+
 function readAgentLimits(form: HTMLFormElement) {
   const data = new FormData(form);
   return {
+    ...readPreferences(form),
     contextTokens: Number(data.get("contextTokens")),
     memoryMessages: Number(data.get("memoryMessages")),
     ...(data.has("toolCatalog") && { workTools: data.getAll("workTools").map(String) }),
@@ -400,6 +413,9 @@ function normalizeBudget(
     maxTokens,
     onLimit,
     contextTokens: typeof rec?.contextTokens === "number" ? rec.contextTokens : fallback?.contextTokens,
+    instructions: typeof rec?.instructions === "string" ? rec.instructions : fallback?.instructions,
+    trigger: typeof rec?.trigger === "string" ? rec.trigger : fallback?.trigger,
+    thinking: typeof rec?.thinking === "string" ? rec.thinking : fallback?.thinking,
     workTools: Array.isArray(rec?.workTools) ? rec.workTools.filter((id): id is string => typeof id === "string") : fallback?.workTools,
     memoryMessages: typeof rec?.memoryMessages === "number" ? rec.memoryMessages : fallback?.memoryMessages,
     lifetimeMinutes: typeof rec?.lifetimeMinutes === "number" ? rec.lifetimeMinutes : fallback?.lifetimeMinutes,
@@ -1060,6 +1076,18 @@ export function SwarmBoard({
 
   // Edit budget modal state
   const [budgetTarget, setBudgetTarget] = useState<SwarmMember | null>(null);
+  const [layers, setLayers] = useState<PromptLayers | null>();
+  useEffect(() => {
+    setLayers(undefined);
+    if (!agentChat || !budgetTarget || !selectedSwarmId) return;
+    const controller = new AbortController();
+    void apiClient.getSwarmBoard<{toolSizes?: Record<string, number>; promptLayers?: Record<string, PromptLayers>}>(selectedSwarmId, controller.signal)
+      .then(result => {
+        const preview = result.promptLayers?.[budgetTarget.name];
+        if (!controller.signal.aborted) setLayers(preview ? { ...preview, toolSizes: result.toolSizes } : null);
+      }).catch(() => { if (!controller.signal.aborted) setLayers(null); });
+    return () => controller.abort();
+  }, [budgetTarget, agentChat, selectedSwarmId, apiClient]);
   const [budgetMaxTokens, setBudgetMaxTokens] = useState("200000");
   const [budgetOnLimit, setBudgetOnLimit] = useState<BudgetLimitAction>("pause");
   const [budgetForceResume, setBudgetForceResume] = useState(false);
@@ -2285,8 +2313,10 @@ export function SwarmBoard({
     const targetSwarmId = selectedSwarmId;
     if (!targetSwarmId || !budgetTarget || budgetSubmitting) return;
 
-    const limits = agentChat ? readAgentLimits(event.currentTarget) : {};
-    const keepBudget = budgetOff(budgetTarget);
+    const dynamic = budgetTarget.conversation?.startsWith("project:");
+    const limits = dynamic ? readPreferences(event.currentTarget)
+      : agentChat ? readAgentLimits(event.currentTarget) : {};
+    const keepBudget = dynamic || budgetOff(budgetTarget);
     const parsedMaxTokens = keepBudget ? budgetTarget.budget.maxTokens : Number.parseInt(budgetMaxTokens.trim(), 10);
     const onLimit = keepBudget ? budgetTarget.budget.onLimit : budgetOnLimit;
     if (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 0) {
@@ -2308,7 +2338,7 @@ export function SwarmBoard({
         action: "update_budget",
         name: target.name,
         budget: {
-          allowedProviders: target.budget.allowedProviders,
+          ...(!dynamic && { allowedProviders: target.budget.allowedProviders }),
           ...(!keepBudget && { maxTokens: parsedMaxTokens, onLimit }),
           ...limits,
         },
@@ -3566,7 +3596,8 @@ export function SwarmBoard({
                             className={`bot-card ${roleColorClass(member.roleId)}`}
                             data-testid={`bot-card-${member.name}`}
                           >
-                            {editable && <button type="button" className="btn btn-sm btn-icon agent-settings"
+                            {(editable || (viewerId === "bench" && member.conversation?.startsWith("project:"))) &&
+                              <button type="button" className="btn btn-sm btn-icon agent-settings"
                               title="Agent settings" disabled={isBotBusy}
                               aria-label={`Agent settings for @${member.name}`}
                               onClick={(e) => openBudgetModal(member, e.currentTarget)}>
@@ -3962,6 +3993,7 @@ export function SwarmBoard({
                 tokens.
               </p>
 
+              {budgetTarget.conversation?.startsWith("project:") ? <ThinkingLevel value={budgetTarget.budget.thinking} /> : <>
               {agentChat && (
                 <label className="label">Local model · changes immediately
                   <select className="input" disabled={pendingByBot.has(budgetTarget.name)}
@@ -3973,7 +4005,6 @@ export function SwarmBoard({
                 </label>
               )}
               <AgentLimits enabled={agentChat} budget={budgetTarget.budget} />
-              <ToolPicker catalog={catalog} selected={budgetTarget.budget.workTools} context={budgetTarget.budget.contextTokens} />
               <TokenBudgetFields prefix="budget" disabled={budgetOff(budgetTarget)}
                 maxTokens={budgetMaxTokens} setMaxTokens={setBudgetMaxTokens}
                 onLimit={budgetOnLimit} setOnLimit={setBudgetOnLimit} />
@@ -3988,6 +4019,11 @@ export function SwarmBoard({
                   Resume agent after saving
                 </span>
               </label>
+              </>}
+              {layers === null && <small role="status">Protected prompt preview unavailable.</small>}
+              <ToolPicker key={budgetTarget.name} catalog={catalog} selected={budgetTarget.budget.workTools}
+                context={budgetTarget.budget.contextTokens} locked={budgetTarget.conversation?.startsWith("project:")}
+                preferences={agentChat ? budgetTarget.budget : undefined} layers={layers ?? undefined} />
             </div>
 
             <div className="dialog-foot">
@@ -4214,7 +4250,7 @@ export function SwarmBoard({
               </div>
 
               <AgentLimits key={profileIndex} enabled={agentChat} budget={profile?.budget} />
-              <ToolPicker key={"tools-"+profileIndex} catalog={catalog} context={profile?.budget.contextTokens} />
+              <ToolPicker key={"tools-"+profileIndex} preferences={agentChat ? profile?.budget ?? {} : undefined} catalog={catalog} context={profile?.budget.contextTokens} />
               <TokenBudgetFields prefix="hire" disabled={unlimited(viewerId, hireModel)}
                 maxTokens={hireMaxTokens} setMaxTokens={setHireMaxTokens}
                 onLimit={hireOnLimit} setOnLimit={setHireOnLimit} />

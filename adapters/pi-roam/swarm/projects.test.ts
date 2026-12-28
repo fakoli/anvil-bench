@@ -513,7 +513,7 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       assert.throws(() => change("start", current), /Approve first/);
       assert.throws(() => change("approve", { ...current, revision: 1 }), /Review this draft/);
       change("approve", current);
-      assert.equal(existsSync(join(dir, "planned")), false);
+      assert.equal(existsSync(join(dir, "planned")), true);
       assert.ok(runtime.view("general").projects[0].tasks.every((t) => t.score?.points === 5));
       assert.throws(() => change("start", { ...current, revision: 1 }), /current revision/);
       if (layout === "dirty") {
@@ -743,6 +743,35 @@ it(
   },
 );
 
+it("reports one failed clarification and stays quiet on task cancellation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-guidance-"));
+  const task = new AbortController();
+  const router = async () => {
+    task.abort();
+    throw new Error("Interrupted");
+  };
+  const plugin = createAnvilSwarmPlugin({
+    socketPath:join(root,"chat.sock"), dbPath:join(root,"chat.db"), startStallMonitor:false, chatFetch:router,
+  });
+  await plugin.start();
+  const runtime = createProjects({root,binary:"/unused",models:["anvil/llm.primary"]},plugin.store,router);
+  try {
+    plugin.store.hireMember({boardId:"general",name:"writer",roleId:"implementer"});
+    const errors = () => plugin.store.getPosts("general").filter(p => p.from === "system");
+    await assert.rejects(runtime.clarify("general","writer","How many?",1,false,task.signal), /Interrupted/);
+    assert.equal(errors().length,0);
+    const posts = plugin.store.getPosts("general").length;
+    await assert.rejects(runtime.clarify("general","writer","How many?",1,false,task.signal), {name:"AbortError"});
+    assert.equal(plugin.store.getPosts("general").length,posts);
+    await runtime.clarify("general","writer","How many?",2,true);
+    assert.equal(errors().length,1);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 it("allows longer reasoning while respecting the agent context and rejecting truncated plans", async () => {
   const budgets: number[] = [];
   const router: typeof fetch = async (_url, options) => {
@@ -753,6 +782,8 @@ it("allows longer reasoning while respecting the agent context and rejecting tru
     const result = await generateText(router, "anvil/llm.primary", context, "Plan", "Launch", new AbortController().signal);
     assert.equal(result.text, "");
   }
+  await assert.rejects(generateText(router, "anvil/llm.primary", 1024, "x".repeat(2048), "Launch", new AbortController().signal), /context limit/);
+  assert.equal(budgets.length, 2);
   assert.equal(budgets[0], 8192);
   assert.ok(budgets[1] > 0 && budgets[1] < 4096);
 });
@@ -819,11 +850,22 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   const sourceTask = {...task, title:"Change duration", instruction:"Set duration.js to 45 minutes",
     acceptance:"Existing duration test passes", kind:"repository", paths:["duration.js"], suite:"node"};
   let attempts = 0;
+  let asked = false;
   const router: typeof fetch = async (_, init) => {
     const [system, user] = JSON.parse(String(init?.body)).messages;
     let answer;
     if (system.content.startsWith("As coordinator")) answer = settings;
-    else if (system.content.startsWith("You are a project worker")) {
+    else if (system.content.startsWith("Answer one blocker")) {
+      assert.match(user.content, /Which unit/);
+      return Response.json({choices:[{message:{content:"Use minutes."}}],usage:{total_tokens:12}});
+    } else if (system.content.startsWith("You are a project worker")) {
+      assert.equal(JSON.parse(String(init?.body)).reasoning_effort, "low");
+      assert.match(system.content, /Use plain names/);
+      if (!asked) {
+        asked = true;
+        return Response.json({choices:[{message:{content:"\nREQUEST @coordinator | Which unit?  "}}],usage:{total_tokens:12}});
+      }
+      if (attempts === 0) assert.match(user.content, /Coordinator guidance: .*Use minutes/);
       assert.match(user.content, /Use plain language/);
       assert.match(user.content, /module.exports = 37/);
       assert.match(user.content, /"tasks":/);
@@ -838,7 +880,17 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     socketPath:join(root,"chat.sock"), dbPath:join(root,"chat.db"), startStallMonitor:false, chatFetch:router,
   });
   await plugin.start();
-  const options = {root, binary:binary!, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
+  const home = mkdtempSync(join(tmpdir(), "bench-catalog-"));
+  const options = {root, binary:binary!, workbench:{home, origin:"https://bench.example.test"}, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
+  assert.throws(() => createProjects({...options,guestProxy:true},plugin.store,router),/Guest channels/);
+  // A lost parent directory on another channel must not disable registration or cleanup.
+  plugin.store.createBoard({boardId:"missing"});
+  const missing = projectDirectory(root,"missing");
+  mkdirSync(missing,{recursive:true});
+  writeFileSync(join(missing,"channel.json"),JSON.stringify({
+    parentDirectory:"/missing", limits:{}, projects:[], folders:[{name:"lost",github:"example/lost"}],
+  }));
+  writeFileSync(join(root, ".bench-workbench.json"), "incomplete");
   let runtime = createProjects(options,plugin.store,router);
   try {
     const source = plugin.store.postMessage({boardId:"general", from:"coordinator", kind:"message",body:"New duration"}).seq;
@@ -851,12 +903,24 @@ it("tests real repository edits and holds the exact commit until an owner decisi
         await new Promise(resolve=>setTimeout(resolve, 25));
       assert.equal(view()?.status, status, JSON.stringify([runtime.view("general").error, view()?.tasks[0].error, view()?.tasks[0].testResult]));
     };
-    change("settings", {...runtime.view("general").limits, workTools:settings});
+    change("settings", {...runtime.view("general").limits, thinking:"low", instructions:"Use plain names.", workTools:settings});
     change("draft");
     await wait("draft");
+    const primary = join(projectDirectory(root,"general"),"repository");
+    const inspect = (...args: string[]) => JSON.parse(execFileSync(binary!, ["--json","--cwd",primary,...args],{
+      encoding:"utf8",env:{PATH:"/usr/bin:/bin",HOME:home,ANVIL_RS_HOME:home},
+    })).data;
+    for (let i = 0; i < 100 && !view().workbench?.label; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    const [registered] = inspect("web","list").repositories;
+    assert.equal(registered?.repo_root, primary);
+    assert.equal(registered.native_writer, false);
+    assert.equal(view().workbench?.label, registered.label);
+    assert.equal(inspect("status").prd_count, 1);
+    assert.equal(inspect("status").task_count, 0);
     change("scoring", {autoScore:true,autoSplit:false,splitAbove:8});
     change("approve");
-    const primary = join(projectDirectory(root,"general"),"repository");
+    assert.equal(inspect("status").task_counts_by_status.ready, 1, view().scoringError);
+    assert.equal(inspect("status").active_claim_count, 0);
     change("start");
     await wait("paused");
     assert.equal(view().tasks[0].testResult?.passed,false);
@@ -883,7 +947,40 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     await wait("complete");
     assert.equal(readFileSync(join(primary,"duration.js"),"utf8"),"module.exports = 45; // minutes\n");
     assert.equal(git(origin,"rev-parse","HEAD"),base);
+    assert.equal(inspect("status").task_counts_by_status.done, 1);
+    assert.equal(inspect("web","list").count, 1);
+    plugin.store.deleteBoard("general");
+    for (let i = 0; i < 100 && inspect("web","list").count; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(inspect("web","list").count, 0);
+    assert.equal(inspect("status").task_counts_by_status.done, 1);
+    runtime.stop();
+    const { createWorkbench } = await import("./workbench.ts");
+    const catalog = createWorkbench(binary!,root,options.workbench);
+    const signal = new AbortController().signal;
+    const receipt = join(root,".bench-workbench.json");
+    rmSync(receipt);
+    mkdirSync(receipt);
+    await catalog.reconcile([{directory:primary,label:registered.label}],signal);
+    assert.equal(inspect("web","list").count, 0, "must save intent before enrollment");
+    rmSync(receipt,{recursive:true});
+    await catalog.reconcile([{directory:primary,label:"Bench · " + "x".repeat(300)}],signal);
+    assert.equal(inspect("web","list").count,0);
+    assert.deepEqual(JSON.parse(readFileSync(receipt,"utf8")),{}, "failed enrollment releases ownership");
+    const wrapper = join(home, "lose-reply");
+    writeFileSync(wrapper, '#!/bin/sh\nif [ "$3" = enroll ]; then "' + binary + '" "$@" >/dev/null && exit 1; fi\nexec "' + binary + '" "$@"\n', {mode:0o700});
+    const interrupted = createWorkbench(wrapper,root,options.workbench);
+    await interrupted.reconcile([{directory:primary,label:"Bench · recovered"}],signal);
+    const [recovered] = inspect("web","list").repositories;
+    assert.equal(JSON.parse(readFileSync(receipt,"utf8"))[primary].openedAt,recovered.opened_at);
+    await catalog.reconcile([],signal);
+    assert.equal(inspect("web","list").count,0);
+    // A partial intent cannot adopt an unrelated manual registration at the same path.
+    writeFileSync(receipt,JSON.stringify({[primary]:{label:registered.label}}));
+    inspect("web","enroll",primary,"--read-only","--label",registered.label);
+    await catalog.reconcile([],signal);
+    assert.equal(inspect("web","list").count, 1, "do not remove manual entries even with the same label");
   } finally {
+    rmSync(home,{recursive:true,force:true});
     runtime.stop();
     await plugin.stop();
     rmSync(root,{recursive:true,force:true});

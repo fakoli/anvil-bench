@@ -1755,7 +1755,7 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
 it("persists channel limits and routes coordinator handoffs through local models and SSE", async () => {
   const dir = makeTempDir();
   const socketPath = join(dir, "chat.sock");
-  const calls: Array<{ model: string; messages: Array<{ content: string }> }> = [];
+  const calls: Array<{ model: string; reasoning_effort?: string; messages: Array<{ content: string }> }> = [];
   const folder = join(dir, ".bench-tools", "skills", "writing");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "SKILL.md"), "Explain with concrete examples.".repeat(500));
@@ -1783,8 +1783,11 @@ it("persists channel limits and routes coordinator handoffs through local models
     });
   try {
     await plugin.start();
-    const budget = { contextTokens: 131072, maxTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
+    const budget = { instructions:"Prefer bullets.", trigger:"Plan new releases", thinking: "high", contextTokens: 131072, maxTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
     const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
+    assert.equal((await post("members", {...hire, conversation:"project:consult:lead"})).status, 400);
+    for (const invalid of [{thinking:"invalid"}, {instructions:"絵".repeat(700)}, {trigger:"ping @all"}, {routing:"changed"}])
+      assert.equal((await post("members", { ...hire, budget: invalid })).status, 400);
     assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);
     assert.equal((await post("members", { ...hire, budget: { workTools: ["skill:absent"] } })).status, 409);
     assert.equal((await post("members", { ...hire, budget: {
@@ -1798,6 +1801,10 @@ it("persists channel limits and routes coordinator handoffs through local models
       await stream.waitFor((s) => s.includes("Draft first."));
       assert.equal((await post("board/posts", message)).status, 200);
       assert.deepEqual(calls.map((c) => c.model), ["llm.primary", "llm.secondary", "llm.primary"]);
+      assert.match(calls[0].messages[0].content, /#2 @lead .*Plan new releases/);
+      assert.doesNotMatch(calls[0].messages[0].content, /Prefer bullets/);
+      assert.match(calls[1].messages[0].content, /Prefer bullets/);
+      assert.deepEqual(calls.map(c => c.reasoning_effort), [undefined, "high", undefined]);
       assert.equal(calls[1].messages.length, 2);
       const user = calls[1].messages[1].content;
       assert.match(user, /Explain with concrete examples/);
@@ -1818,8 +1825,11 @@ it("persists channel limits and routes coordinator handoffs through local models
     assert.equal((await post("members", {action:"update_budget", name:"lead", budget:{contextTokens:1048576}})).status,200);
     assert.equal(plugin.store.getMember("general", "lead")!.budget.contextTokens,1048576);
     assert.equal(plugin.store.getPosts("general").length, 4);
+    plugin.store.pauseMember({boardId:"general",memberName:"lead"});
     await post("board/posts", { body: "@coordinator remind me", request_id: "second" });
     assert.ok(calls[3].messages.some((m) => m.content.includes("Plan our release")));
+    assert.doesNotMatch(calls[3].messages[0].content, /@lead/);
+    plugin.store.resumeMember({boardId:"general",memberName:"lead"});
     plugin.store.hireMember({ boardId: "general", name: "expired", roleId: "monitor", joinedAt: 1, budget: { lifetimeMinutes: 1 } });
     await post("board/posts", { body: "@expired test", request_id: "third" });
     assert.equal(calls.length, 4);
@@ -1918,6 +1928,12 @@ it("persists a bench owner's opt-out without uncapping guests or resetting usage
   try {
     await plugin.start();
     for (const caller of [owner, guest]) assert.equal((await post(caller, { action: "join" })).status, 200);
+    const coordinator = plugin.store.getRole("coordinator")!;
+    for (const caller of [owner, guest])
+      assert.equal((await post(caller, {...coordinator, instructions:"Replace routing"}, "roles")).status, 403);
+    assert.deepEqual(plugin.store.getRole("coordinator"), coordinator);
+    plugin.store.putRole({...coordinator,roleId:"oversized", instructions:"é".repeat(1025)});
+    assert.equal((await post(owner, { action:"hire", name:"extra", roleId:"oversized" })).status, 400);
     assert.equal((await post(guest, toggle)).status, 403);
     assert.equal((await sendUnixHttp(socketPath, "PATCH", "/api/v1/swarms/general/policy", {
       headers: guest, body: JSON.stringify({ ownerTokenBudgetsEnabled: false }),
@@ -2135,3 +2151,97 @@ it("keeps health probes available but rejects a same-UID peer in managed chat", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarified", "concurrent"]) {
+  const direct = scenario !== "delegated";
+  it("handles named and temporary PRD Lead consultations (" + scenario + ")", async () => {
+    const root = makeTempDir();
+    const socketPath = join(root, "consult.sock");
+    const delayed = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const plugin = createAnvilSwarmPlugin({
+      dbPath: join(root, "chat.db"), socketPath, startStallMonitor:false,
+      projects: {root, binary:"/unused", models:["anvil/llm.primary"]},
+      chatFetch: async (_, init) => {
+        const {messages} = JSON.parse(String(init?.body));
+        const system = messages[0].content;
+        const name = system.match(/You are @([a-z-]+)/)[1];
+        const input = messages.at(-1).content;
+        calls.push(name);
+        const reply = (content:string) => Response.json({choices:[{message:{content}}],usage:{total_tokens:20}});
+        assert.match(system, /#3 @motion \(3D animation\)/);
+        if (name === "coordinator") {
+          if (system.startsWith("Answer one blocker")) return reply("Use the role name.");
+          if (calls.length === 1) return reply("@lead prepare requirements");
+          assert.match(input, /The lead combined both/);
+          return reply("Final plan");
+        }
+        if (name === "lead") {
+          if (scenario === "clarified" && !input.includes("Coordinator guidance:"))
+            return reply("REQUEST @coordinator | What is the temporary handle?");
+          if (scenario === "concurrent") {
+            // A second turn hired this agent while the first model was thinking.
+            plugin.store.hireMember({
+              boardId:"general",name:"sound-designer",roleId:"specialist",specialty:"Dynamic · Sound Designer",
+              conversation:"project:consult:sound-designer",model:"anvil/llm.primary",
+              budget:{lifetimeMinutes:60,memoryMessages:0,contextTokens:32768},
+            });
+          }
+          if (scenario === "invalid" || scenario === "concurrent") return reply("REQUEST +Sound Designer | Suggest ambience\nREQUEST @missing | Suggest visuals");
+          if (!input.includes("Consultation reports:")) {
+            assert.match(system, /one per specialist/);
+            return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | Suggest ambience");
+          }
+          assert.match(input, /Wind/);
+          assert.match(input, /Storyboard/);
+          return reply("The lead combined both. Ready?");
+        }
+        if (name === "motion") return reply("Storyboard");
+        assert.equal(name, "sound-designer");
+        assert.match(system, /#4 @sound-designer/);
+        await delayed.promise;
+        return reply("Wind");
+      },
+    });
+    try {
+      await plugin.start();
+      const {store} = plugin;
+      store.hireMember({boardId:"general",name:"lead",roleId:"prd-lead"});
+      store.hireMember({boardId:"general",name:"motion",roleId:"specialist",specialty:"3D animation"});
+      const result = await sendUnixHttp(socketPath,"POST","/api/v1/swarms/general/board/posts",{
+        headers:{...defaultCallerHeaders({"X-Anvil-Bench-Owner":"true"}),"Content-Type":"application/json"},
+        body: JSON.stringify({body:direct ? "@lead prepare requirements" : "Make a plan", request_id:"help"}),
+      });
+      assert.equal(result.status,201);
+      const flush = () => new Promise<void>(resolve=>setImmediate(resolve));
+      await flush();
+      if (scenario === "invalid" || scenario === "concurrent") {
+        assert.deepEqual(calls, ["lead"]);
+        const expected = ["coordinator","lead","motion"];
+        if (scenario === "concurrent") expected.push("sound-designer");
+        assert.deepEqual(store.listMembers("general",{includeArchived:false}).map(m => m.name), expected);
+        assert.match(store.getPosts("general").at(-1)!.body, /No available specialist/);
+        return;
+      }
+      const first = [...(direct ? [] : ["coordinator"]), "lead", ...(scenario === "clarified" ? ["coordinator","lead"] : []), "motion", "sound-designer"];
+      assert.deepEqual(calls, first);
+      const helper = store.getMember("general","sound-designer")!;
+      assert.equal(helper.budget.memoryMessages,0);
+      assert.deepEqual(helper.budget.workTools,[]);
+      if (scenario === "interrupted") store.pauseMember({boardId:"general",memberName:"sound-designer"});
+      delayed.resolve();
+      await flush();
+      if (scenario === "interrupted") {
+        assert.deepEqual(calls,first);
+        assert.match(store.getPosts("general").at(-1)!.body, /Consultation stopped/);
+        return;
+      }
+      assert.deepEqual(calls, [...first,"lead",...(direct ? [] : ["coordinator"])]);
+      assert.equal(store.getPosts("general").at(-1)?.body, direct ? "The lead combined both. Ready?" : "Final plan");
+    } finally {
+      delayed.resolve();
+      await plugin.stop();
+      rmSync(root,{recursive:true,force:true});
+    }
+  });
+}

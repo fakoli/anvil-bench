@@ -125,6 +125,8 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/swarm/project-workspace.ts \
     adapters/pi-roam/swarm/repository-review.ts \
     adapters/pi-roam/swarm/repository-worker.ts \
+    adapters/pi-roam/swarm/agent-prompt.ts \
+    adapters/pi-roam/swarm/workbench.ts \
     adapters/pi-roam/swarm/work-tools.ts \
     adapters/pi-roam/swarm/project-score.py \
     adapters/pi-roam/swarm/contract.ts \
@@ -162,6 +164,8 @@ RUN chown -R root:root /etc/pi \
         /etc/pi/plugins/anvil.swarm/project-workspace.ts \
         /etc/pi/plugins/anvil.swarm/repository-review.ts \
         /etc/pi/plugins/anvil.swarm/repository-worker.ts \
+        /etc/pi/plugins/anvil.swarm/agent-prompt.ts \
+        /etc/pi/plugins/anvil.swarm/workbench.ts \
         /etc/pi/plugins/anvil.swarm/work-tools.ts \
         /etc/pi/plugins/anvil.swarm/project-score.py \
         /etc/pi/plugins/anvil.swarm/contract.ts \

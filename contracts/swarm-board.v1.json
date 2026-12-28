@@ -16,6 +16,9 @@
       "required": ["allowedProviders", "maxTokens", "onLimit"],
       "properties": {
         "allowedProviders": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+        "instructions": { "type": "string", "maxLength": 2048, "pattern": "^[^\\u0000]*$", "x-maxUtf8Bytes": 2048, "description": "Channel-visible preferences, up to 2048 UTF-8 bytes. Cannot change routing, tools or permissions." },
+        "thinking": { "type": "string", "enum": ["auto", "low", "medium", "high", "xhigh"], "default": "auto" },
+        "trigger": { "type": "string", "maxLength": 80, "pattern": "^[\\p{L}\\p{N} .,+&()_-]{0,80}$", "description": "Briefly describe when to use this agent." },
         "contextTokens": { "type": "integer", "minimum": 1024, "maximum": 1048576, "default": 131072 },
         "workTools": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$" }, "description": "Catalog IDs selected by the owner. Empty disables all." },
         "memoryMessages": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
@@ -43,7 +46,7 @@
         "roleId": { "type": "string", "minLength": 1, "maxLength": 48 },
         "title": { "type": "string", "minLength": 1, "maxLength": 120 },
         "source": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "instructions": { "type": "string", "maxLength": 64000 },
+        "instructions": { "type": "string", "maxLength": 64000, "description": "General swarm roles. Agent chat protects installed roles and accepts up to 2048 UTF-8 bytes of role instructions on hire." },
         "tools": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 120 } },
         "workspaceMode": { "$ref": "#/$defs/WorkspaceMode" },
         "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },

@@ -57,6 +57,7 @@ it("shows the draft to participants and keeps approval separate from Start", asy
           ...revision,
           status,
           title: "Storyboard",
+          workbench: {origin:"https://bench.example.test",label:"Bench · general / demo"},
           summary: "Six shots",
           goals: [],
           requirements: [],
@@ -80,7 +81,9 @@ it("shows the draft to participants and keeps approval separate from Start", asy
     await screen.findByText("Storyboard");
     expect(screen.queryByText("Review PRD")).toBeNull();
     expect(screen.queryByLabelText("Dynamic agent settings")).toBeNull();
+    expect(screen.queryByText(/Open in Anvil/)).toBeNull();
     view.rerender(<ChannelProject {...props} owner />);
+    expect(screen.getByRole("link",{name:/Open in Anvil/}).getAttribute("href")).toBe("https://bench.example.test");
     const dialog = view.container.querySelector("dialog")!;
     dialog.showModal = () => {
       dialog.open = true;

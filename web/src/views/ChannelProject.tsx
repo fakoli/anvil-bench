@@ -2,7 +2,7 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactN
 import { AnvilApiClient, ApiError } from "../api";
 import { DirectoryPicker } from "../components/DirectoryPicker";
 import { Icon } from "../components/Icon";
-import { DEFAULT_CONTEXT, MAX_CONTEXT, ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
+import { ThinkingLevel, DEFAULT_CONTEXT, MAX_CONTEXT, ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
 import "./ChannelProject.css";
 
 type Task = {
@@ -43,7 +43,18 @@ type Task = {
   commit?: string;
   expiresAt?: number;
 };
+type Workbench = { origin: string; label: string } | { pending: true } | { error: string };
+function WorkbenchLink({ link }: { link?: Workbench }) {
+  if (!link) return null;
+  if ("pending" in link) return <span role="status" className="plan-meta">Connecting to Anvil Web…</span>;
+  if ("error" in link) return <span role="alert" className="plan-meta">{link.error}</span>;
+  return <div className="plan-meta">
+    <a className="agent-link" href={link.origin} target="_blank" rel="noopener noreferrer">Open in Anvil ↗</a>
+    {" · "}{link.label}
+  </div>;
+}
 type Plan = {
+  workbench?: Workbench;
   autoMerge?: boolean;
   workspaceFolder?: string;
   evidence?: { commit: string; ranges: { path: string; first: number; last: number }[] };
@@ -70,6 +81,7 @@ type Plan = {
   requirements: string[];
 };
 export type ProjectState = {
+  workbench?: Workbench;
   catalog?: string[];
   toolUsage?: Record<string, { context: number; segments: ToolUsage[] }>;
   folders?: { name: string; github?: string }[];
@@ -89,6 +101,8 @@ export type ProjectState = {
   limits: {
     parallelism: number;
     workerModel: string;
+    thinking?: string;
+    instructions?: string;
     contextTokens: number;
     lifetimeMinutes: number;
     idleMinutes: number;
@@ -190,10 +204,14 @@ export function ChannelProject({
     };
   }, [api, channel]);
   useEffect(() => {
-    if (busy || !(data?.cloning || data?.drafting || running || data?.projects.some((p) => p.preparing))) return;
-    const timer = setTimeout(() => void refresh(), 1300);
+    if (busy || !data) return;
+    const links = owner && visible ? [data.workbench, project?.workbench] : [];
+    const updating = data.cloning || data.drafting || running || data.projects.some(p => p.preparing)
+      || links.some(link => link && "pending" in link);
+    if (!updating && !links.some(link => link && "error" in link)) return;
+    const timer = setTimeout(() => void refresh(), updating ? 1300 : 15000);
     return () => clearTimeout(timer);
-  }, [data, busy, running]);
+  }, [data, busy, running, project, owner, visible]);
   useEffect(() => {
     // A review opened on one draft cannot approve a replacement during polling.
     if (dialog.current?.open) dialog.current.close();
@@ -298,6 +316,7 @@ export function ChannelProject({
           {data && <details className="workspace-info channel-folders">
             <summary>Working directory · {data.activeFolder || data.folder || "Channel default"}</summary>
             <code>{data.directory}/{data.activeFolder ? "folders/" + data.activeFolder : "repository"}</code>
+            {owner && <WorkbenchLink link={data.workbench} />}
             {owner && !adding && !data.projects.length && !data.files?.length && !data.folders?.length &&
               <DirectoryPicker api={api} value={data.parentDirectory}
                 onSelect={parentDirectory => void refresh({ action: "directory", parentDirectory })} disabled={folderBusy} />}
@@ -400,6 +419,7 @@ export function ChannelProject({
                 {project.revision}
               </div>
               <h3 className="plan-title">{project.title}</h3>
+              {owner && <WorkbenchLink link={project.workbench} />}
               {project.evidence && <details className="workspace-info">
                 <summary>Reviewed {project.evidence.ranges.length} {project.evidence.ranges.length === 1 ? "file" : "files"} · {project.evidence.commit.slice(0, 8)}</summary>
                 {project.evidence.ranges.map(range =>
@@ -855,6 +875,8 @@ export function ChannelProject({
               void refresh({
                 action: "settings",
                 workerModel: fields.get("model"),
+                thinking: fields.get("thinking"),
+                instructions: fields.get("instructions"),
                 parallelism: Number(fields.get("parallelism")),
                 contextTokens: Number(fields.get("context")),
                 lifetimeMinutes: Number(fields.get("minutes")),
@@ -876,6 +898,7 @@ export function ChannelProject({
                   ))}
                 </select>
               </label>
+              <ThinkingLevel value={limits.thinking} />
               <label>
                 Parallel tasks
                 <input
@@ -928,7 +951,7 @@ export function ChannelProject({
                 Workers can take another task in this project. A new assignment or chat reply resets the idle
                 timer. Maximum lifetime still applies.
               </span>
-              <ToolPicker workers catalog={data.catalog} selected={limits.workTools} context={limits.contextTokens} />
+              <ToolPicker workers preferences={limits} catalog={data.catalog} selected={limits.workTools} context={limits.contextTokens} />
               {running && <span>Pause and let current tasks finish to edit settings.</span>}
               {error && <span role="alert">{error}</span>}
             </div>

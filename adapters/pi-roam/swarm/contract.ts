@@ -107,7 +107,26 @@ export const CHAT_LIMITS = Object.freeze({
   lifetimeMinutes: [0, 525600],
 } as const);
 
+export const thinkingLevels = ["auto", "low", "medium", "high", "xhigh"] as const;
+export type Thinking = typeof thinkingLevels[number];
+export function validThinking(value: unknown): value is Thinking {
+  return thinkingLevels.some(level => level === value);
+}
+export function reasoningEffort(thinking?: Thinking) {
+  return thinking && thinking !== "auto" ? { reasoning_effort: thinking } : {};
+}
+
+export function validInstructions(value: unknown): value is string {
+  return typeof value === "string" && !value.includes("\0") && new TextEncoder().encode(value).length <= 2048;
+}
+export function validTrigger(value: unknown): value is string {
+  return typeof value === "string" && /^[\p{L}\p{N} .,+&()_-]{0,80}$/u.test(value);
+}
+
 export interface RoleBudget {
+  instructions?: string;
+  trigger?: string;
+  thinking?: Thinking;
   workTools?: string[];
   contextTokens?: number;
   memoryMessages?: number;
@@ -399,7 +418,7 @@ const ROLE_BUDGET_REQUIRED = [
   "maxTokens",
   "onLimit",
 ] as const;
-const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "workTools", ...Object.keys(CHAT_LIMITS)]);
+const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "instructions", "trigger", "thinking", "workTools", ...Object.keys(CHAT_LIMITS)]);
 
 export function validWorkTools(ids: unknown): ids is string[] {
   return Array.isArray(ids) && ids.length <= 16 && new Set(ids).size === ids.length &&
@@ -417,6 +436,12 @@ function collectRoleBudgetIssues(
   if (value.allowedProviders !== undefined) {
     checkStringArray(value.allowedProviders, `${path}.allowedProviders`, CONTRACT_LIMITS.providerMinLen, CONTRACT_LIMITS.providerMaxLen, issues);
   }
+  if (value.instructions !== undefined && !validInstructions(value.instructions))
+    issues.push({ path: path + ".instructions", message: "expected at most 2048 UTF-8 bytes" });
+  if (value.trigger !== undefined && !validTrigger(value.trigger))
+    issues.push({ path: path + ".trigger", message: "invalid trigger description" });
+  if (value.thinking !== undefined && !validThinking(value.thinking))
+    issues.push({ path: path + ".thinking", message: "invalid thinking level" });
   if (value.workTools !== undefined && !validWorkTools(value.workTools))
     issues.push({ path: `${path}.workTools`, message: "expected up to 16 distinct work tool IDs" });
   for (const [key, [min, max]] of Object.entries(CHAT_LIMITS)) {
