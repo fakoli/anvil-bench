@@ -17,8 +17,11 @@ function requestedReview(body: string) {
   if (!instructions.some(line => /\bPRD[ -]lead\b/i.test(line))) return;
   if (!instructions.some(line => /\b(?:dynamic|temporary)\b.{0,60}\b(?:specialist|agent|bot|worker|reviewer|architect|expert)\b/i.test(line))) return "lead";
   // "PRD Lead" alone triggers planning, never a grant to inspect source.
-  return instructions.some(line => /\b(?:repo(?:sitory)?|code(?:base)?|source|implementation)\b/i.test(line)) &&
-    !/\bbrief[ -]only\b/i.test(body) ? "dynamic-source" : "dynamic";
+  // Check denials across the whole message, including outside the delegation
+  // sentence. A prohibition on editing alone still allows read-only review.
+  const restricted = /\bbrief[ -]only\b|\b(?:without|never|not|no|don['’]t|mustn['’]t|can['’]t|cannot)\b[^.!?;\n]*\b(?:access|read(?:ing)?|inspect(?:ing)?|see|share|send|expose|show|browse|view|open|give|grant|provide|disclose|allow)\b/i;
+  return !restricted.test(body) && instructions.some(line =>
+    /\b(?:repo(?:sitory)?|code(?:base)?|source|implementation)\b/i.test(line)) ? "dynamic-source" : "dynamic";
 }
 
 // Each line is a bounded request to the channel coordinator, never free-form routing.

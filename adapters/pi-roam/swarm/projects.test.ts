@@ -1022,9 +1022,9 @@ it("repairs same-wave writers against the chat graph and withholds unresolved pr
     const reply = (value: object) => Response.json({choices:[{message:{content:JSON.stringify(value)}}],usage:{total_tokens:10}});
     if (messages[0].content.startsWith("Separate conflicting edits")) {
       assert.match(messages[1].content, /Wave 2 · T002 and T003 both edit lib.rs/);
-      return reply({
-        T001:code, T002:code, T003:{...code,paths:++fixes === 1 ? ["test.rs"] : ["lib.rs"]},
-      });
+      fixes++;
+      const update = { ...code, paths:fixes === 2 ? ["lib.rs","test.rs"] : ["test.rs"] };
+      return reply({T002:code, T003:fixes === 3 ? {paths:update.paths} : update});
     }
     return reply({...plan, waves:[[{...code,id:"T001"}],[{...code,id:"T002"}],
       [{...code,id:"T003",paths:["lib.rs","test.rs"]}]]});
@@ -1045,7 +1045,10 @@ it("repairs same-wave writers against the chat graph and withholds unresolved pr
     const second = await draft();
     assert.equal(second.draftPreview, undefined);
     assert.match(second.error!, /Wave 2 · T002 and T003 both edit lib.rs/);
-    assert.equal(fixes, 2);
+    const missingInstruction = await draft();
+    assert.equal(missingInstruction.draftPreview, undefined);
+    assert.match(missingInstruction.error!, /Missing or oversized plan field/);
+    assert.equal(fixes, 3);
   } finally {
     runtime.stop();
     await plugin.stop();
@@ -1086,6 +1089,10 @@ it("keeps one task per ID when an outline is followed by labeled task details", 
   const outline = "T001 (Wave 1) — Collect\nT002 (Wave 2) [depends: T001] — Publish";
   const details = "\n**T001 — conflict_files:** `src/lib.rs`. **conflict_group:** core\n### T002 — Acceptance criteria: CLI works";
   assert.deepEqual(taskOutline(outline + details), taskOutline(outline));
+  const headings = "\n### T001 (Wave 1)\n- Edit: src/index.js\n### T002 (Wave 2) [depends: T001]";
+  assert.deepEqual(taskOutline(outline + headings), taskOutline(outline));
+  for (const bad of ["T002 (Wave 1)", "T002 (Wave 2) [depends: none]", "T003 (Wave 2)", "T002 (Wave 2) — New title"])
+    assert.throws(() => taskOutline(outline + "\n### " + bad), /one line per task/);
   const section = "\nWave 2 tasks run in parallel.\n## Task detail\n\n**T001 — Snapshot collection**\n- Sources: src/lib.rs\n### T002 — Publication";
   assert.deepEqual(taskOutline(outline + section), taskOutline(outline));
   assert.deepEqual(taskOutline(outline + section.replace("## Task detail", "## Task details\nWave 2 tasks run in parallel.")), taskOutline(outline));

@@ -1728,7 +1728,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
   git(source, "add", ".");
   git(source, "commit", "-qm", "Fixture");
   const request = "@coordinator Delegate a fresh review of this repo to the PRD Lead. Have the Lead request a dynamic API specialist. " +
-    "Read index.js first." + "\nAdditional requirements.".repeat(60);
+    "Read index.js first. Do not edit the source files." + "\nAdditional requirements.".repeat(60);
   const summaries: string[] = [];
   const delayed = Promise.withResolvers<void>();
   let round = 1;
@@ -1779,7 +1779,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         return reply("REQUEST +API Expert | Check the interface");
       }
       if (system.startsWith("You are @coordinator")) {
-        assert.equal(max_tokens, 16384);
+        assert.equal(max_tokens, round === 2 ? 8192 : 16384);
         summaries.push(input);
         return reply("Combined plan " + round);
       }
@@ -1795,7 +1795,7 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         if (++specialistTurns === 1) return reply('READ [{"path":"other.js","line":1}]');
         assert.match(input, /unavailable/);
       } else {
-        // The identical role is reused after the owner turns off source access.
+        // The identical role is reused for a request with an explicit restriction.
         assert.doesNotMatch(input, /Git evidence|answer = 42|outsideScope/);
         await delayed.promise;
       }
@@ -1804,8 +1804,8 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
   });
   const headers = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true", "Content-Type":"application/json" });
   const path = "/api/v1/swarms/general/board/";
-  const send = () => sendUnixHttp(socketPath, "POST", path + "posts", {
-    headers, body: JSON.stringify({ body: request, request_id: "review-" + round }),
+  const send = (suffix = "") => sendUnixHttp(socketPath, "POST", path + "posts", {
+    headers, body: JSON.stringify({ body: request + suffix, request_id: "review-" + round }),
   });
   const setAccess = async (specialistAccess: string) => {
     const settings = await sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/project", {
@@ -1824,9 +1824,8 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       assert.match(summaries[0], /Fresh lead 1/);
       assert.match(summaries[0], /Partial source review [a-f0-9]{8} · index.js:1-1/);
       assert.equal(specialistTurns, 2);
-      await setAccess("brief");
       round++;
-      await send();
+      await send("\nDo not give the specialist repository access.");
       await stream.waitFor(s => s.split(":coordinator:help").length >= 3);
       assert.equal(summaries.length, 1);
       delayed.resolve();
