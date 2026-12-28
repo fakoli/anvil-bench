@@ -2271,7 +2271,7 @@ func TestOperatorChannelInvitationDoesNotShareOperatorBench(t *testing.T) {
 	if _, err := env.prov.EnsureNow(ctx, testPrincipalOperator); err != nil {
 		t.Fatal(err)
 	}
-	svc, err := NewBenchService(BenchServiceConfig{Client: env.rpcClient, PublicOrigin: "https://bench.example.test"})
+	svc, err := NewBenchService(BenchServiceConfig{ChannelInvitesOnly: true, Client: env.rpcClient, PublicOrigin: "https://bench.example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}

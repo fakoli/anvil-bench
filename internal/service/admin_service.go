@@ -779,7 +779,8 @@ func NewAdminService(cfg AdminServiceConfig) (*AdminService, error) {
 	if path := cfg.MemberEnrollmentSocket; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || cfg.ProtectedOperatorPrincipal == "" || cfg.IdentitySync != nil || cfg.Mailer != nil) {
 		return nil, fmt.Errorf("%w: member enrollment requires a dedicated absolute socket and protected administrator", api.ErrInvalidConfig)
 	}
-	return &AdminService{memberEnrollmentSocket: cfg.MemberEnrollmentSocket,
+	return &AdminService{
+		memberEnrollmentSocket:     cfg.MemberEnrollmentSocket,
 		client:                     client,
 		protectedOperatorPrincipal: cfg.ProtectedOperatorPrincipal,
 		identitySync:               cfg.IdentitySync,
@@ -883,6 +884,9 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 	}
 
 	if s.memberEnrollmentSocket != "" {
+		if req.Username[0] < 'a' || req.Username[0] > 'z' {
+			return api.AdminUser{}, api.ErrInvalidInput
+		}
 		if !s.isProtectedPrincipal(caller.Principal) || req.Role != "member" || len(grants) != 1 || grants[0] != "bench" || !req.SendPasswordSetupEmail {
 			return api.AdminUser{}, api.ErrForbidden
 		}

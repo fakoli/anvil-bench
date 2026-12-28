@@ -738,6 +738,7 @@
             "deep_link_conversation": { "type": "boolean" },
             "native_swarm_board": { "type": "boolean" },
             "guest_invites": { "type": "boolean" },
+            "state_unavailable": { "type": "boolean", "description": "No Anvil project state socket is installed for this deployment." },
             "theme_sync": { "type": "boolean" }
           }
         }

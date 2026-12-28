@@ -211,7 +211,8 @@ func NewBenchService(cfg BenchServiceConfig) (*BenchService, error) {
 		volInodes = db.DefaultVolumeInodeLimit
 	}
 
-	return &BenchService{channelInvitesOnly: cfg.ChannelInvitesOnly,
+	return &BenchService{
+		channelInvitesOnly:    cfg.ChannelInvitesOnly,
 		client:                client,
 		publicOrigin:          publicOrigin,
 		embedURL:              embedURL,
@@ -600,7 +601,7 @@ func (s *BenchService) ListMyBenches(ctx context.Context, caller api.Caller) (ap
 
 // CreateInvite creates an expiring single-origin invite link for the caller's owned Track B bench.
 func (s *BenchService) CreateInvite(ctx context.Context, caller api.Caller, req api.CreateInviteRequest) (api.InviteRecord, error) {
-	if s != nil && s.channelInvitesOnly {
+	if s != nil && s.channelInvitesOnly && (req.ChannelID == "" || req.Recipient == "") {
 		return api.InviteRecord{}, api.ErrForbidden
 	}
 	if s == nil || s.client == nil {
@@ -1103,6 +1104,7 @@ func (s *BenchService) buildRuntimeInfo(imageCurrent, guestInvites bool) api.Run
 				DeepLinkConversation: true,
 				NativeSwarmBoard:     true,
 				GuestInvites:         guestInvites && !s.channelInvitesOnly,
+				StateUnavailable:     s.channelInvitesOnly,
 				ThemeSync:            true,
 			},
 		},
