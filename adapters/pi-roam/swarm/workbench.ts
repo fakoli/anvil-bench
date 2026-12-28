@@ -1,0 +1,78 @@
+// Only the embedding single-owner host can opt in. Guest daemons never see this catalog.
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, realpathSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { isAbsolute, join, resolve, sep } from "node:path";
+
+export type WorkbenchOptions = { home: string; origin: string };
+type Entry = { id: string; repo_root: string; state_dir: string; native_writer: boolean; label: string; source: string };
+type Target = { directory: string; label: string };
+
+export function createWorkbench(binary: string, root: string, config: WorkbenchOptions) {
+  const url = new URL(config.origin);
+  const base = resolve(root) + sep;
+  if (url.origin !== config.origin || !(url.protocol === "https:" ||
+      (url.protocol === "http:" && url.hostname === "127.0.0.1")) ||
+      !isAbsolute(config.home) || (resolve(config.home) + sep).startsWith(base))
+    throw new Error("Configure a separate Anvil home and a trusted Workbench origin.");
+
+  function web(...args: string[]) {
+    const result = JSON.parse(execFileSync(binary, ["--json", "web", ...args], {
+      cwd: root, timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: root, ANVIL_RS_HOME: config.home,
+        GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    }));
+    if (!result.ok) throw new Error("Anvil Web catalog unavailable.");
+    return result.data;
+  }
+
+  const linked = new Map<string, string>();
+  // The CLI also manages unrelated manually enrolled repositories. A label or
+  // a parent path is never authority to remove one.
+  const receipts = join(root, ".bench-workbench.json");
+  // Keep one entry per main checkout. PRD and worker worktrees share its state.
+  function reconcile(targets: Target[]) {
+    linked.clear();
+    const existing: Entry[] = web("list").repositories;
+    const owned: Record<string,string> = existsSync(receipts) ? JSON.parse(readFileSync(receipts, "utf8")) : {};
+    let changed = false;
+    const wanted = new Set(targets.map(t => t.directory));
+    for (const entry of existing) {
+      const dir = entry.repo_root;
+      if (owned[entry.id] === dir && dir.startsWith(base) && entry.label.startsWith("Bench · ") && entry.source === "config" &&
+          !entry.native_writer && entry.state_dir === join(dir, ".anvil-rs") &&
+          (!wanted.has(dir) || !lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile())) {
+        web("unenroll", entry.id);
+        delete owned[entry.id];
+        changed = true;
+      }
+    }
+    for (const { directory, label } of targets) {
+      try {
+        const state = join(directory, ".anvil-rs");
+        if (!directory.startsWith(base) || realpathSync(state) !== state ||
+            !lstatSync(join(state, "state.db")).isFile() || !lstatSync(join(directory, ".git")).isDirectory()) continue;
+        const previous = existing.find(e => e.repo_root === directory);
+        const entry: Entry = previous ?? web("enroll", directory, "--read-only", "--label", label).repository;
+        if (!previous) {
+          owned[entry.id] = directory;
+          changed = true;
+        }
+        if (entry.repo_root === directory && entry.state_dir === state && !entry.native_writer)
+          linked.set(directory, entry.label);
+      } catch {
+        // A missing repository or full catalog should not disable chat or other projects.
+      }
+    }
+    if (changed) {
+      const temp = receipts + "." + randomUUID();
+      writeFileSync(temp, JSON.stringify(owned), {mode:0o600, flag:"wx", flush:true});
+      renameSync(temp, receipts);
+    }
+  }
+  function link(directory: string) {
+    const label = linked.get(directory);
+    return label ? { origin: url.origin, label } : { error: "Anvil Web unavailable. Retrying automatically." };
+  }
+  return { reconcile, link };
+}

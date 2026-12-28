@@ -513,7 +513,7 @@ for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
       assert.throws(() => change("start", current), /Approve first/);
       assert.throws(() => change("approve", { ...current, revision: 1 }), /Review this draft/);
       change("approve", current);
-      assert.equal(existsSync(join(dir, "planned")), false);
+      assert.equal(existsSync(join(dir, "planned")), true);
       assert.ok(runtime.view("general").projects[0].tasks.every((t) => t.score?.points === 5));
       assert.throws(() => change("start", { ...current, revision: 1 }), /current revision/);
       if (layout === "dirty") {
@@ -819,11 +819,22 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   const sourceTask = {...task, title:"Change duration", instruction:"Set duration.js to 45 minutes",
     acceptance:"Existing duration test passes", kind:"repository", paths:["duration.js"], suite:"node"};
   let attempts = 0;
+  let asked = false;
   const router: typeof fetch = async (_, init) => {
     const [system, user] = JSON.parse(String(init?.body)).messages;
     let answer;
     if (system.content.startsWith("As coordinator")) answer = settings;
-    else if (system.content.startsWith("You are a project worker")) {
+    else if (system.content.startsWith("Answer one blocker")) {
+      assert.match(user.content, /Which unit/);
+      return Response.json({choices:[{message:{content:"Use minutes."}}],usage:{total_tokens:12}});
+    } else if (system.content.startsWith("You are a project worker")) {
+      assert.equal(JSON.parse(String(init?.body)).reasoning_effort, "low");
+      assert.match(system.content, /Use plain names/);
+      if (!asked) {
+        asked = true;
+        return Response.json({choices:[{message:{content:"REQUEST @coordinator | Which unit?"}}],usage:{total_tokens:12}});
+      }
+      if (attempts === 0) assert.match(user.content, /Coordinator guidance: .*Use minutes/);
       assert.match(user.content, /Use plain language/);
       assert.match(user.content, /module.exports = 37/);
       assert.match(user.content, /"tasks":/);
@@ -838,7 +849,8 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     socketPath:join(root,"chat.sock"), dbPath:join(root,"chat.db"), startStallMonitor:false, chatFetch:router,
   });
   await plugin.start();
-  const options = {root, binary:binary!, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
+  const home = mkdtempSync(join(tmpdir(), "bench-catalog-"));
+  const options = {root, binary:binary!, workbench:{home, origin:"https://bench.example.test"}, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
   let runtime = createProjects(options,plugin.store,router);
   try {
     const source = plugin.store.postMessage({boardId:"general", from:"coordinator", kind:"message",body:"New duration"}).seq;
@@ -851,12 +863,23 @@ it("tests real repository edits and holds the exact commit until an owner decisi
         await new Promise(resolve=>setTimeout(resolve, 25));
       assert.equal(view()?.status, status, JSON.stringify([runtime.view("general").error, view()?.tasks[0].error, view()?.tasks[0].testResult]));
     };
-    change("settings", {...runtime.view("general").limits, workTools:settings});
+    change("settings", {...runtime.view("general").limits, thinking:"low", instructions:"Use plain names.", workTools:settings});
     change("draft");
     await wait("draft");
+    const primary = join(projectDirectory(root,"general"),"repository");
+    const inspect = (...args: string[]) => JSON.parse(execFileSync(binary!, ["--json","--cwd",primary,...args],{
+      encoding:"utf8",env:{PATH:"/usr/bin:/bin",HOME:home,ANVIL_RS_HOME:home},
+    })).data;
+    const [registered] = inspect("web","list").repositories;
+    assert.equal(registered?.repo_root, primary);
+    assert.equal(registered.native_writer, false);
+    assert.equal(view().workbench?.label, registered.label);
+    assert.equal(inspect("status").prd_count, 1);
+    assert.equal(inspect("status").task_count, 0);
     change("scoring", {autoScore:true,autoSplit:false,splitAbove:8});
     change("approve");
-    const primary = join(projectDirectory(root,"general"),"repository");
+    assert.equal(inspect("status").task_counts_by_status.ready, 1, view().scoringError);
+    assert.equal(inspect("status").active_claim_count, 0);
     change("start");
     await wait("paused");
     assert.equal(view().tasks[0].testResult?.passed,false);
@@ -883,7 +906,13 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     await wait("complete");
     assert.equal(readFileSync(join(primary,"duration.js"),"utf8"),"module.exports = 45; // minutes\n");
     assert.equal(git(origin,"rev-parse","HEAD"),base);
+    assert.equal(inspect("status").task_counts_by_status.done, 1);
+    assert.equal(inspect("web","list").count, 1);
+    plugin.store.deleteBoard("general");
+    assert.equal(inspect("web","list").count, 0);
+    assert.equal(inspect("status").task_counts_by_status.done, 1);
   } finally {
+    rmSync(home,{recursive:true,force:true});
     runtime.stop();
     await plugin.stop();
     rmSync(root,{recursive:true,force:true});
