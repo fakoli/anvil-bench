@@ -15,6 +15,12 @@ Your **bench** is the workspace you enter after signing in. The first visit may 
 
 Open **Agent thread** under the response. The coordinator’s assignment and the two reports stay together. If a specialist fails, inspect the thread, check that the agent is active and retry. A direct message such as “@lead Ask me one question about the audience” gets a reply from that specialist. Use **My coordinator** for your personal agent or **All agents** for an intentional broadcast. Direct mentions are visible to the channel.
 
+Type `/` at the start of a message to see commands. Use ↑ and ↓ to choose one, Tab to complete it, Enter to run it or Escape to close the list. Tap **/** beside **@** to open the menu while keeping your draft.
+
+- `/clear` hides earlier messages in your view. New replies still appear. Use **Restore history** or `/restore` to bring them back. Switching channels or reloading also restores the history.
+- `/projects` and `/members` open the channel panels.
+- Channel owners with Projects enabled can use `/prd` to preview the latest eligible reply or `/prd #5` to pick reply 5.
+
 Agent settings control the model, context ceiling, recent message count and lifetime. A zero history limit omits earlier messages. A zero lifetime keeps a regular agent until paused or archived. A context limit is a maximum per turn. The token counter tracks cumulative usage. Pausing stops new work. Archived profiles retain their history.
 
 As the bench owner, open **Members** and clear **Limit tokens for my local agents** to remove the cumulative cap for your local agents in every channel on this bench, including project workers. Select **Resume** for any paused agent you want to run again. Usage still counts. Turning limits back on applies each saved budget to the full count. Context windows, lifetimes, guest agents and metered models keep their limits.
