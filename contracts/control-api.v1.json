@@ -356,7 +356,7 @@
         "idleMinutes": { "type": "integer", "minimum": 1, "maximum": 60, "default": 5 },
         "workTools": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$" }, "description": "Catalog IDs selected by the owner. Empty disables all." },
         "paths": { "type": "array", "maxItems": 7, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 180 }, "description": "Explicit editable source files. Clear an existing selection to request text instead." },
-        "suite": { "enum": ["node","npm","python","go"] },
+        "suite": { "enum": ["node","npm","python","go","cargo"], "description": "Cargo is for planning only. Start is unavailable for a project with Cargo tasks." },
         "autoMerge": { "type": "boolean", "default": false },
         "decision": { "enum": ["merge","reject","changes"] },
         "feedback": { "type": "string", "maxLength": 1200 },

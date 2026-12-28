@@ -171,6 +171,7 @@ export function ChannelProject({
   const needSplit =
     project?.tasks.filter((t) => t.status !== "done" && (t.score?.points ?? 0) > (scoring?.splitAbove ?? 5))
       .length ?? 0;
+  const needsCargo = project?.tasks.some(t => t.scope?.suite === "cargo");
   const unresolved = !!project?.questions?.length;
   const revisedDraft = project?.status === "draft" && project.revision > 1;
   const pending = project?.tasks.find(t => t.status === "review") ?? project?.tasks.find(t => t.status === "rejected");
@@ -484,7 +485,7 @@ export function ChannelProject({
                   ) : (
                     <button
                       className="btn btn-sm btn-primary"
-                      disabled={busy || running || data?.availableWorkers === 0}
+                      disabled={busy || running || needsCargo || data?.availableWorkers === 0}
                       onClick={() => change("start")}
                     >
                       <Icon name="play" />
@@ -492,6 +493,11 @@ export function ChannelProject({
                     </button>
                   ))}
               </div>
+              {needsCargo && (
+                <div className="plan-meta" role="status">
+                  Cargo checks are for planning only. Bench can save this PRD but cannot run it.
+                </div>
+              )}
               {owner && !running && project.status !== "complete" && data?.availableWorkers === 0 && (
                 <div className="plan-meta" role="status">
                   All agent slots are in use. Archive an unused agent in Members to free a worker slot.
@@ -1071,6 +1077,7 @@ export function ChannelProject({
                                 <option value="npm">npm test</option>
                                 <option value="python">python3 -m unittest discover</option>
                                 <option value="go">go test ./...</option>
+                                <option value="cargo">cargo test · planning only</option>
                               </select>
                             </label>
                             {task.scope && <small>Clear the paths to switch to a written deliverable.</small>}

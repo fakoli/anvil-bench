@@ -987,6 +987,43 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   }
 });
 
+it("keeps Cargo checks visible in plans and outside the executable suites", async () => {
+  const { testRepository, validScope } = await import("./repository-worker.ts");
+  const paths = ["board/src/lib.rs", "board/Cargo.toml"];
+  const rust = {...task, kind:"repository", paths, suite:"cargo"};
+  const draft = parsePlan(JSON.stringify({...plan, waves:[[rust]]}));
+  assert.match(renderPlan(draft), /cargo test .*planning only/i);
+  assert.deepEqual(parsePlan(JSON.stringify({...plan, waves:[{tasks:[rust]}]})), draft);
+  assert.throws(() => parsePlan(JSON.stringify({...plan, waves:[{tasks:[rust], dependsOn:["T099"]}]})));
+  assert.equal(validScope(["vendor/Cargo.toml"], "cargo"), false);
+  assert.equal(validScope(["dist/ignored.rs"], "cargo"), false);
+  assert.throws(() => parsePlan(JSON.stringify({...plan, waves:[[{...rust, kind:"text"}]]})), /repository task/);
+  assert.equal(validScope(["board/src/lib.rs"], "node"), false);
+  assert.equal(validScope(["../Cargo.toml"], "cargo"), false);
+  await assert.rejects(testRepository("/unused", "cargo", new AbortController().signal), /planning only/);
+
+  // No CLI or model should be reached even if planning approval has been recorded.
+  const root = mkdtempSync(join(tmpdir(), "bench-cargo-"));
+  const dir = projectDirectory(root, "general");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "channel.json"), JSON.stringify({
+    limits:{idleMinutes:5}, projects:[{...draft, source:1, digest:"test", status:"approved"}],
+  }));
+  const plugin = createAnvilSwarmPlugin({
+    socketPath:join(root,"chat.sock"), dbPath:join(root,"board.db"), startStallMonitor:false,
+    chatFetch:async () => {throw Error("Unexpected model call");},
+  });
+  await plugin.start();
+  const runtime = createProjects({root, binary:"/unused", models:["anvil/llm.primary"]}, plugin.store, fetch);
+  try {
+    assert.throws(() => runtime.change("general", {action:"start", source:1, digest:"test"}), /planning only/);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root, {recursive:true,force:true});
+  }
+});
+
 it("limits worker edits to unambiguous source changes and operator-installed references", async () => {
   const { validScope, applyEdits, sourceExcerpt } = await import("./repository-worker.ts");
   const { loadWorkTools, toolContext } = await import("./work-tools.ts");

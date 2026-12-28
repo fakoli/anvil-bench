@@ -145,6 +145,7 @@ type Channel = {
 };
 
 export class ProjectError extends Error {}
+class IncompleteReply extends ProjectError {}
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new ProjectError(message);
 }
@@ -179,12 +180,16 @@ export function parsePlan(raw: string): Plan {
   );
   check(Array.isArray(data?.waves) && data.waves.length && data.waves.length <= 12, "Expected 1–12 waves.");
   const tasks: Task[] = [];
-  for (const [index, wave] of data.waves.entries()) {
+  for (const [index, group] of data.waves.entries()) {
+    // Some planners wrap each wave in {"tasks":[...]}. Never discard extra fields.
+    const wave = Array.isArray(group) ? group :
+      group && Object.keys(group).length === 1 ? group.tasks : undefined;
     check(Array.isArray(wave) && wave.length && tasks.length + wave.length <= 16, "Expected 1–16 tasks.");
     const parents = tasks.filter((t) => t.wave === index);
     for (const task of wave) {
       check(["text", "python", "javascript", "repository"].includes(task?.kind), "Invalid task kind.");
       if (task.kind === "repository") check(validScope(task.paths, task.suite), "Specify up to seven safe source paths and a test suite.");
+      else check(!task.paths?.length && !task.suite, "Source edits require a repository task.");
       check(task.context === "task" || task.context === "project", "Invalid context selection.");
       tasks.push({
         id: "T" + String(tasks.length + 1).padStart(3, "0"),
@@ -309,7 +314,7 @@ export function renderPlan(plan: Plan) {
         `### ${t.id}: ${t.title}`,
         `**Feature:** F001\n**Priority:** high\n**Likely files:** ${files(t).join(", ")}\n**Dependencies:** ${t.dependencies.join(", ") || "None"}`,
         `${t.instruction}\n\nRole: ${t.role}. Output: ${t.kind}. Wave: ${t.wave}. Context: ${t.context}.`,
-        ...(t.scope ? ["Editable paths: " + t.scope.paths.join(", ") + ". Test suite: " + t.scope.suite + "."] : []),
+        ...(t.scope ? ["Editable paths: " + t.scope.paths.join(", ") + ". Test suite: " + (t.scope.suite === "cargo" ? "cargo test (planning only)" : t.scope.suite) + "."] : []),
         ...(t.fileIds?.length
           ? ["Channel inputs: " + t.fileIds.map((id) => "[file:" + id + "]").join(" ")]
           : []),
@@ -915,7 +920,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     );
     shutdown.signal.throwIfAborted();
     store.recordUsage({ boardId: id, memberName: member.name, deltaTokens: result.tokens });
-    check(result.text, "The planner returned an empty or truncated response. Request a shorter plan or increase the agent context limit.");
+    if (!result.text) throw new IncompleteReply("The planner returned an empty or truncated response. Ask for a shorter plan or reduce thinking and retry.");
     return result.text;
   }
   async function clarify(id: string, agent: string, question: string, parent: number, direct = false, signal?: AbortSignal) {
@@ -1033,8 +1038,9 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     if (post.requestId?.endsWith(":repo")) check(reviewed, "Repository evidence is missing. Request a new review.");
     if (reviewed) check(user && (!user.owner || user.owner.id === "bench"), "Use an owner planner for repository drafts.");
     const instructions = reviewed ? reviewInstructions + `
-Return only compact PRD JSON with title (string ≤100 characters), summary (string ≤800), goals and requirements (arrays of short strings), questions (up to 6 unresolved product questions, [] if settled), waves (arrays of independent task objects, each wave depends on the previous one). Respect owner answers. Use 2–4 waves when appropriate, under 600 words total.
-Each task needs strings for title (≤120), role (≤48), instruction (self-contained, cite real source paths), acceptance (one measurable criterion ≤420), kind ("text" for written work, "repository" for ALL code and test changes), context ("task" unless research requires "project"). Repository tasks MUST add paths (array of 1–7 exact relative source paths to edit, no globs) and suite ("node" for node --test, "npm" for npm test, "python" for unittest or "go" for go test ./...). Include related implementation and tests in a task. Use separate waves for overlapping paths.` :
+Convert the selected reply to a draft. Plan the proposed implementation, without executing it. Retain open questions. Never substitute writing tasks for source edits.
+Return only compact PRD JSON with title (string ≤100 characters), summary (one sentence ≤300 characters), goals and requirements (arrays of short strings), questions (up to 6 unresolved product questions, [] if settled), waves (array of arrays of task objects, e.g. [[task],[task,task]], each wave depends on the previous one). Respect owner answers. Use 2–4 waves when appropriate, under 600 words total.
+Each task needs strings for title (≤120), role (≤48), instruction (self-contained, cite real source paths), acceptance (one measurable criterion ≤420), kind ("text" for written work, "repository" for ALL code and test changes), context ("task" unless research requires "project"). Repository tasks MUST add paths (array of 1–7 exact relative source paths to edit, no globs) and suite ("node" for node --test, "npm" for npm test, "python" for unittest, "go" for go test ./... or "cargo" for Rust cargo test). Use "cargo" for all Rust changes, including tests. Cargo is supported for planning only. Include related implementation and tests in a task. Use separate waves for overlapping paths.` :
       planner.replace("channel coordinator", lead ? "PRD Lead" : "channel coordinator") +
       " Include questions, a JSON array of up to 6 concise unresolved product questions. Use [] if everything is decided. Do not invent decisions or ask about permission to draft.";
     const history = reviewed ? interview(id, reviewed, user?.budget.memoryMessages ?? 24) : lead
@@ -1063,16 +1069,20 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       [history, reply, evidence?.text].filter(Boolean).join("\n"),
       author,
       refs,
+      // Reasoning and visible JSON share the output allowance.
+      evidence ? 16384 : undefined,
     );
-    const raw = await requestPlan();
+    let raw: string | undefined;
     let plan: Plan;
     try {
+      raw = await requestPlan();
       plan = parsePlan(raw);
     } catch (error) {
-      if (!evidence || !(error instanceof ProjectError || error instanceof SyntaxError)) throw error;
+      const invalid = raw !== undefined && (error instanceof ProjectError || error instanceof SyntaxError);
+      if (!evidence || !(invalid || error instanceof IncompleteReply)) throw error;
       checkedReview(id, evidence.review);
       plan = parsePlan(await requestPlan(
-        " Your last draft failed format validation. Return a shorter JSON object with all required fields. " +
+        " The last draft was incomplete or invalid. Return a shorter JSON object with all required fields. " +
         "Use one string per task field and arrays of task arrays for waves, e.g. [[task],[task]].",
       ));
     }
@@ -1419,6 +1429,8 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
           persist(id);
           check(!recovered, "Revision recovered. Refresh to review the new PRD.");
         }
+        if (input.action === "start" || input.action === "review-task")
+          check(!project.tasks.some(t => t.scope?.suite === "cargo"), "Cargo checks are for planning only. Bench cannot start this project.");
         if (input.action === "review-task") {
           check(!executing.has(id) && !running && project.revision === input.revision &&
             ["review", "paused"].includes(project.status), "Wait for the wave to finish and review this revision.");

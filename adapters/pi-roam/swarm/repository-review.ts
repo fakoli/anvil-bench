@@ -13,7 +13,7 @@ export type Review = { folder?: string; commit: string; ranges: SourceRange[]; t
 type Candidate = { path: string; blob: string };
 export const citation = (range: SourceRange) => range.path + ":" + range.first + "-" + range.last;
 
-const sourceFile = /(?:\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|cs|cpp|cc|c|h|hpp|swift|kt|php|scala|dart|vue|svelte|html|css|scss|sql|sh|proto|md|mdx)|^(?:Dockerfile|Makefile|package\.json|go\.mod|Cargo\.toml|pyproject\.toml))$/i;
+const sourceFile = /(?:\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|cs|cpp|cc|c|h|hpp|swift|kt|php|scala|dart|vue|svelte|html|css|scss|sql|sh|proto|md|mdx)|^(?:Dockerfile|Makefile|package\.json|go\.mod|pyproject\.toml)|(?:^|\/)Cargo\.toml)$/i;
 const excluded = /(?:^|\/)(?:\.|bench-projects\/|node_modules\/|vendor\/|dist\/|build\/|target\/|coverage\/)|(?:credential|secret|password|private[_.-]?key|\.min\.|\.generated\.)/i;
 
 export function readableSource(path: string) {

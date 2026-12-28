@@ -8,12 +8,13 @@ import { readableSource, sensitiveContent } from "./repository-review.ts";
 
 export const suites = ["node", "python", "go", "npm"] as const;
 export type Suite = typeof suites[number];
-export type Scope = { paths: string[]; suite: Suite };
+export type Scope = { paths: string[]; suite: Suite | "cargo" };
 export function validScope(paths: unknown, suite: unknown): paths is string[] {
   return Array.isArray(paths) && paths.length > 0 && paths.length <= 7 &&
-    new Set(paths).size === paths.length && suites.some(s => s === suite) &&
+    new Set(paths).size === paths.length && (suite === "cargo" || suites.some(s => s === suite)) &&
     paths.every(p => typeof p === "string" && p.length <= 180 &&
-      /^[A-Za-z0-9_][A-Za-z0-9_.+-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.+-]*)*$/.test(p) && readableSource(p));
+      /^[A-Za-z0-9_][A-Za-z0-9_.+-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.+-]*)*$/.test(p) &&
+      readableSource(p) && (suite === "cargo" || !/\.rs$|(?:^|\/)Cargo\.toml$/i.test(p)));
 }
 
 export const editInstructions = 'Return ONLY JSON {"summary":"what changed","edits":[{"path":"approved relative path","find":"exact unique source text","replace":"replacement text"}]}. ' +
@@ -88,7 +89,8 @@ const commands: Record<Suite, string> = {
   node: "node --test", npm: "npm test", go: "go test ./...", python: "python3 -m unittest discover",
 };
 export type TestResult = { command: string; passed: boolean; log: string; durationMs: number };
-export async function testRepository(dir: string, suite: Suite, signal: AbortSignal): Promise<TestResult> {
+export async function testRepository(dir: string, suite: Scope["suite"], signal: AbortSignal): Promise<TestResult> {
+  if (suite === "cargo") throw Error("Cargo checks are for planning only.");
   if (!suites.includes(suite)) throw Error("Unknown test suite");
   const start = Date.now();
   const command = commands[suite];
