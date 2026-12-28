@@ -1824,6 +1824,9 @@ func New(cfg Config) (*Provisioner, error) {
 	if cfg.Volumes == nil {
 		return nil, fmt.Errorf("%w: VolumeEnsurer is required", ErrInvalidConfig)
 	}
+	if cfg.DataRoot == "" {
+		cfg.DataRoot = "/data/anvil-bench"
+	}
 	if cfg.GuestUnits {
 		if cfg.AutoEnrollMemory {
 			return nil, fmt.Errorf("%w: guest units use only the mounted local relay", ErrInvalidConfig)
@@ -1856,9 +1859,6 @@ func New(cfg Config) (*Provisioner, error) {
 
 	if cfg.ReconcileInterval <= 0 {
 		cfg.ReconcileInterval = DefaultReconcileInterval
-	}
-	if cfg.DataRoot == "" {
-		cfg.DataRoot = "/data/anvil-bench"
 	}
 	if cfg.VolumeSizeBytes <= 0 {
 		cfg.VolumeSizeBytes = db.DefaultVolumeSizeBytes
@@ -3001,15 +3001,12 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		imageDigest = ensureRes.Status.ImageDigest
 	}
 
-	if !p.cfg.GuestUnits {
-		// Start loopback forward unit under dropped UID/GID 1000.
-		if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, sandboxID, workspaceName, port, p.cred); err != nil {
-			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
-			return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
-		}
-		forwardStarted = true
-
+	if err := p.ensureForwardUnit(ctx, sandboxID, workspaceName, port); err != nil {
+		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
+		return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
 	}
+	forwardStarted = !p.cfg.GuestUnits
+
 	// Record provider digest tracking (SHA-256 digests only, never raw secrets).
 	if err := p.writeProviderDigestState(sandboxID, providerDigests); err != nil {
 		p.logger.Warn("failed to write provider digest state", "sandbox_id", sandboxID, "error", err)
@@ -3104,7 +3101,7 @@ func (p *Provisioner) failGuestProvision(
 		}
 	}
 	if forwardStarted && p.cfg.ForwardUnits != nil {
-		if err := p.cfg.ForwardUnits.StopForwardUnit(cleanupCtx, sandboxID, p.cred); err != nil {
+		if err := p.stopForwardUnit(cleanupCtx, sandboxID); err != nil {
 			p.logger.Warn("best-effort forward unit stop on PhaseError failed", "sandbox_id", sandboxID, "error", err)
 		}
 	}

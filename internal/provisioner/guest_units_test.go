@@ -24,3 +24,35 @@ func TestGuestUnitIdentityIsImmutable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGuestUnitLifecycleWithoutForwarder(t *testing.T) {
+	h := newTestHarness(t, func(c *Config) {
+		c.DataRoot = ""
+		c.GuestUnits = true
+		c.AutoEnrollMemory = false
+		c.RouterKeys = nil
+		c.ForwardUnits = nil
+	})
+	if units := h.prov.cfg.IdentityLayers.(GuestUnits); units.DataRoot != "/data/anvil-bench" {
+		t.Fatalf("incorrect guest root %q", units.DataRoot)
+	}
+	// Keep the real lifecycle and admin handlers, replacing only host I/O.
+	h.prov.cfg.Sandbox = h.backend
+	h.prov.cfg.IdentityLayers = h.identity
+	h.roster.SetGrants(Grant{PrincipalID: principalAlice, Username: "alice", Role: "member"})
+	ctx := context.Background()
+	if _, err := h.prov.EnsureNow(ctx, principalAlice); err != nil {
+		t.Fatal(err)
+	}
+	admin := AdminSocketServer{provisioner: h.prov}
+	req := AdminRequest{SandboxID: "alice"}
+	if res := admin.handleRestartBench(ctx, req); !res.OK {
+		t.Fatal(res.Message)
+	}
+	if res := admin.handleUpgradeBench(ctx, req); res.Error != "forbidden" {
+		t.Fatal("unit upgrade accepted")
+	}
+	if res := admin.handleStopBench(ctx, req); !res.OK {
+		t.Fatal(res.Message)
+	}
+}
