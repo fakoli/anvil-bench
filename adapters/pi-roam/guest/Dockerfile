@@ -123,6 +123,7 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/swarm/channel-files.ts \
     adapters/pi-roam/swarm/projects.ts \
     adapters/pi-roam/swarm/project-workspace.ts \
+    adapters/pi-roam/swarm/repository-review.ts \
     adapters/pi-roam/swarm/project-score.py \
     adapters/pi-roam/swarm/contract.ts \
     adapters/pi-roam/swarm/mentions.ts \
@@ -157,6 +158,7 @@ RUN chown -R root:root /etc/pi \
         /etc/pi/plugins/anvil.swarm/channel-files.ts \
         /etc/pi/plugins/anvil.swarm/projects.ts \
         /etc/pi/plugins/anvil.swarm/project-workspace.ts \
+        /etc/pi/plugins/anvil.swarm/repository-review.ts \
         /etc/pi/plugins/anvil.swarm/project-score.py \
         /etc/pi/plugins/anvil.swarm/contract.ts \
         /etc/pi/plugins/anvil.swarm/mentions.ts \

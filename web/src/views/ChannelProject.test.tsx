@@ -230,17 +230,18 @@ it("saves PRD answers as a new revision before showing approval", async () => {
 it("adds folders, clones a selected repo and keeps the displayed PRD in its original folder", async () => {
   const api = new AnvilApiClient();
   const actions: object[] = [];
-  const folders = [{name:"Existing"}];
+  const folders: {name:string;github?:string}[] = [{name:"Existing"}];
   let activeFolder = "Existing";
   const mock = vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => {
     if (body) {
       actions.push(body);
       const change = body as { action: string; name?: string };
       activeFolder = change.name ?? "site";
-      if (change.action !== "select-folder") folders.push({name: activeFolder});
+      if (change.action !== "select-folder") folders.push({name: activeFolder, github: change.action === "clone-github" ? "example/site" : undefined});
     }
     return { directory: "workspaces/team", privateGithub: true, activeFolder, folders: [...folders],
-      projects: [{ source: 1, status: "draft", workspaceFolder: "Existing", tasks: [], title: "Pinned" }] };
+      projects: [{ source: 1, status: "draft", workspaceFolder: "Existing", tasks: [], title: "Pinned",
+        evidence: {commit:"abcde0123456", ranges:[{path:"src/site.js",first:4,last:12}]} }] };
   });
   const props = {api, channel:"team", ref:null, onShare:vi.fn(), visible:true};
   try {
@@ -255,7 +256,11 @@ it("adds folders, clones a selected repo and keeps the displayed PRD in its orig
     fireEvent.click(screen.getByLabelText(/Private repo/));
     fireEvent.click(screen.getByRole("button", {name:"Clone and use"}));
     await screen.findByText(/Working directory · site/);
+    fireEvent.click(screen.getByRole("button", {name:"Plan from repo"}));
+    expect(props.onShare).toHaveBeenCalledWith(expect.stringMatching(/^@coordinator Review the active repo.*ask me.*tasks and waves/));
     expect(screen.getByText("Project folder · Existing")).toBeTruthy();
+    fireEvent.click(screen.getByText("Reviewed 1 file · abcde012"));
+    expect(screen.getByText("src/site.js:4–12")).toBeTruthy();
     fireEvent.change(screen.getByRole("combobox", {name:/Folder for new PRDs/}), {target:{value:""}});
     await screen.findByText(/Working directory · Channel default/);
     expect(actions).toEqual([{action:"add-folder", name:"Assets"},
