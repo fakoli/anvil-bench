@@ -1009,8 +1009,7 @@ export function SwarmBoard({
     roster: null,
   });
 
-  const composer = useChatDraft(context?.session?.principal, scopedBenchId,
-    swarmsApiClient === apiClient ? selectedSwarmId : null);
+  const composer = useChatDraft(context?.session?.principal, scopedBenchId, selectedSwarmId);
   // Refresh can interrupt the POST after the server has already accepted it.
   useEffect(() => {
     if (composer.requestId && posts.some(post => post.requestId === composer.requestId)) {
@@ -3168,7 +3167,7 @@ export function SwarmBoard({
                 )}
               </div>
             </div>
-          ) : loadingSwarms && !selectedSwarmId ? (
+          ) : swarmsApiClient !== apiClient || (loadingSwarms && !selectedSwarmId) ? (
             <div className="pane-scroll">
               <div className="inline-alert" role="status" aria-live="polite">
                 Loading persistent bot swarms…
