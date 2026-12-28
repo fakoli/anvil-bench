@@ -158,7 +158,7 @@ func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbrid
 	// Enforce authorization BEFORE inspecting bench phase to avoid cross-tenant state oracles.
 	limited := !isAuthorizedForBench(caller, b.OwnerPrincipal, b.Collaborators, isOperator)
 	if limited {
-		if isOperator || benchID == "" || caller.ChannelID == "" || len(resp.ChannelInvites) != 1 {
+		if caller.Principal == b.OwnerPrincipal || benchID == "" || caller.ChannelID == "" || len(resp.ChannelInvites) != 1 {
 			return swarmbridge.BenchRoute{}, swarmbridge.ErrForbidden
 		}
 		grant := resp.ChannelInvites[0]

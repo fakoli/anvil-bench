@@ -949,13 +949,13 @@ func (s *AdminSocketServer) handleGetBench(ctx context.Context, req AdminRequest
 		return mapProvisionerError("get_bench", err)
 	}
 	resp := AdminResponse{OK: true, Action: "get_bench", Bench: &rec}
-	if req.ChannelID != "" && rec.Track != TrackOperator {
+	if req.ChannelID != "" {
 		resp.ChannelParticipants, err = s.channelParticipants(ctx, rec.SandboxID, req.ChannelID)
 		if err != nil {
 			return AdminResponse{Action: req.Action, Error: "internal_error"}
 		}
 	}
-	if req.ChannelID != "" && req.Actor != "" && req.Actor != rec.OwnerPrincipal && rec.Track != TrackOperator {
+	if req.ChannelID != "" && req.Actor != "" && req.Actor != rec.OwnerPrincipal {
 		grants, err := s.channelInvites(ctx, req.Actor)
 		if err != nil {
 			return AdminResponse{Action: req.Action, Error: "internal_error"}
@@ -1001,8 +1001,8 @@ func (s *AdminSocketServer) handleCreateInvite(ctx context.Context, req AdminReq
 	if err != nil {
 		return mapProvisionerError("create_invite", err)
 	}
-	if bench.Track == TrackOperator {
-		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "invites are disabled on Track A admin_only benches"}
+	if bench.Track == TrackOperator && (req.ChannelID == "" || req.Username == "" || req.Actor != bench.OwnerPrincipal) {
+		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "operator benches only allow named channel invitations"}
 	}
 	if req.Actor != "" && req.Actor != bench.OwnerPrincipal {
 		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "only the bench owner may create invites"}

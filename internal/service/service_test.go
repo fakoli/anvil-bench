@@ -2262,3 +2262,58 @@ func TestAcceptFullBenchInvitation(t *testing.T) {
 		t.Fatal("removed collaborator regained access with a spent link")
 	}
 }
+
+func TestOperatorChannelInvitationDoesNotShareOperatorBench(t *testing.T) {
+	env := newServiceTestEnv(t)
+	ctx := context.Background()
+	seedPrincipalGrant(t, env.store, testPrincipalOperator, "operator", "operator@example.test", "admin", []string{"bench"}, false, true)
+	seedPrincipalGrant(t, env.store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"bench"}, false, false)
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalOperator); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewBenchService(BenchServiceConfig{Client: env.rpcClient, PublicOrigin: "https://bench.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := api.Caller{Principal: testPrincipalOperator, Username: "operator", Role: "admin"}
+	guest := api.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	request := api.CreateInviteRequest{ChannelID: "general", Recipient: "bob", TTLSeconds: 3600}
+	downgraded := operator
+	downgraded.Role = "member"
+	if _, err := svc.CreateInvite(ctx, downgraded, request); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("non-admin grant: %v", err)
+	}
+	inv, err := svc.CreateInvite(ctx, operator, request)
+	if err != nil || inv.JoinPath != "" {
+		t.Fatalf("channel grant: %+v %v", inv, err)
+	}
+	list, err := svc.ListMyBenches(ctx, guest)
+	if err != nil || len(list.ChannelInvites) != 1 || len(list.Invited) != 0 {
+		t.Fatalf("shared channel: %+v %v", list, err)
+	}
+	if _, err := svc.GetBenchByID(ctx, guest, "operator"); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("desktop: %v", err)
+	}
+	resolver, err := NewRouteResolver(RouteResolverConfig{Client: env.rpcClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := swarmbridge.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	for _, id := range []string{"", "private", "general"} {
+		caller.ChannelID = id
+		route, err := resolver.Resolve(ctx, caller, "operator")
+		if id == "general" {
+			if err != nil || route.ChannelOnly != id || route.StateUpstream != "" || !strings.HasSuffix(route.SwarmUpstream, "/operator/swarm.sock") {
+				t.Fatalf("channel: %+v %v", route, err)
+			}
+		} else if !errors.Is(err, swarmbridge.ErrForbidden) {
+			t.Fatalf("unexpected route %q: %v", id, err)
+		}
+	}
+	if err := svc.RevokeInvite(ctx, operator, inv.InviteID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Resolve(ctx, caller, "operator"); !errors.Is(err, swarmbridge.ErrForbidden) {
+		t.Fatalf("revoked route: %v", err)
+	}
+}

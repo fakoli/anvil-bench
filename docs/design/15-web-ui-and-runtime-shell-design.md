@@ -132,3 +132,13 @@ twice its safety floor.
 The Account tab opens the configured HTTPS identity origin for account
 management. An operator without a volume receipt or measured filesystem
 limits has no reported storage quota. Guest defaults apply only to guests.
+
+### Channel access on an operator bench
+
+The signed operator owner can invite an active Bench member by username
+from the channel. A named grant is separate from a bench invite. It allows
+the scoped chat and member routes only. It never selects another desktop,
+creates a collaborator, or unlocks the State service. The bridge rechecks
+the channel on each request and every three seconds for a live stream.
+A member can bring an agent from their own bench. The copy uses the
+receiving channel's history and tools, with its owner attached.

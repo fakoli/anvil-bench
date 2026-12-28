@@ -625,8 +625,9 @@ func (s *BenchService) CreateInvite(ctx context.Context, caller api.Caller, req 
 	if benchResp.Bench.OwnerPrincipal != caller.Principal {
 		return api.InviteRecord{}, fmt.Errorf("%w: only bench owner may create invites", api.ErrForbidden)
 	}
-	if benchResp.Bench.Track == provisioner.TrackOperator {
-		return api.InviteRecord{}, fmt.Errorf("%w: invites are disabled on Track A operator benches", api.ErrForbidden)
+	if benchResp.Bench.Track == provisioner.TrackOperator &&
+		(caller.Role != "admin" || req.ChannelID == "" || req.Recipient == "") {
+		return api.InviteRecord{}, fmt.Errorf("%w: operator benches only allow named channel invitations", api.ErrForbidden)
 	}
 
 	createResp, err := s.client.Call(ctx, provisioner.AdminRequest{
