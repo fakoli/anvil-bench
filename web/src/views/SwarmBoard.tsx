@@ -36,6 +36,7 @@ import "./SwarmBoard.css";
 import { extractMentions, scanMentionSpans } from "../../../adapters/pi-roam/swarm/mentions";
 export { extractMentions };
 import { ChatMarkdown } from "./ChatMarkdown";
+import { useChatDraft } from "./chatDrafts";
 import { ComposerFormatting } from "./ComposerFormatting";
 
 export type WorkspaceMode = "inherit" | "branch" | "share";
@@ -1008,17 +1009,17 @@ export function SwarmBoard({
     roster: null,
   });
 
-  // Composer state + deterministic idempotency key bound to (swarmId, body, kind)
-  const [draft, setDraft] = useState("");
-  const [postKind, setPostKind] = useState<BoardPostKind>("message");
+  const composer = useChatDraft(context?.session?.principal, scopedBenchId,
+    swarmsApiClient === apiClient ? selectedSwarmId : null);
+  // Refresh can interrupt the POST after the server has already accepted it.
+  useEffect(() => {
+    if (composer.requestId && posts.some(post => post.requestId === composer.requestId)) {
+      composer.confirmed(composer.requestId);
+    }
+  }, [composer, posts]);
+  const { text: draft, kind: postKind, edit: setDraft } = composer;
   const [submittingPost, setSubmittingPost] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const draftRequestMetaRef = useRef<{
-    swarmId: string;
-    body: string;
-    kind: BoardPostKind;
-    requestId: string;
-  } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Commands and mentions share a keyboard-accessible suggestion list.
@@ -1204,12 +1205,9 @@ export function SwarmBoard({
     setProjectState(undefined);
     setClearedThrough(0);
     setCommandsOpen(false);
-    setDraft("");
     setResponders([]);
-    setPostKind("message");
     setSubmittingPost(false);
     setComposerError(null);
-    draftRequestMetaRef.current = null;
     setMentionQuery(null);
     setMentionStartIndex(-1);
     setSuggestionIndex(0);
@@ -2133,22 +2131,8 @@ export function SwarmBoard({
       postOpSeqRef.current === opSeq &&
       activeSwarmIdRef.current === targetSwarmId;
 
-    const existingMeta = draftRequestMetaRef.current;
-    const requestId =
-      existingMeta &&
-      existingMeta.swarmId === targetSwarmId &&
-      existingMeta.body === trimmed &&
-      existingMeta.kind === postKind
-        ? existingMeta.requestId
-        : generateRequestId("post");
-
-    draftRequestMetaRef.current = {
-      swarmId: targetSwarmId,
-      body: trimmed,
-      kind: postKind,
-      requestId,
-    };
-
+    const requestId = composer.requestId ?? generateRequestId("post");
+    composer.sending(requestId);
     setSubmittingPost(true);
     setComposerError(null);
 
@@ -2159,6 +2143,7 @@ export function SwarmBoard({
         request_id: requestId,
       });
 
+      composer.confirmed(requestId);
       if (!isCurrentOp()) return;
 
       followReplies.current = true;
@@ -2170,14 +2155,10 @@ export function SwarmBoard({
       }
 
       if (filterKind !== "all" && filterKind !== postKind) setFilterKind("all");
-      // Clear draft & rotate request_id only after confirmed success for this exact op.
-      setDraft("");
-      draftRequestMetaRef.current = null;
       setMentionQuery(null);
       setMentionStartIndex(-1);
     } catch (err) {
       if (!isCurrentOp()) return;
-      // Keep draftRequestMetaRef intact for identical retries; edits mint a fresh ID.
       const msg =
         err instanceof ApiError
           ? err.userMessage
@@ -3148,7 +3129,7 @@ export function SwarmBoard({
             channel={selectedSwarmId!} owner={viewerId==="bench"} latest={latestPlan} visible={sidePanel==="state" || mobilePane==="state"}
             onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
             plans={timeline.filter(canDraft)} lead={lead?.name}
-            onShare={body=>{setDraft(value=>[value,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
+            onShare={body=>{setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
             {bench && !invited && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
           </ChannelProject> : invited ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
@@ -3531,9 +3512,6 @@ export function SwarmBoard({
                       const nextVal = event.target.value;
                       setDraft(nextVal);
                       setComposerError(null);
-                      if (!nextVal.trim()) {
-                        draftRequestMetaRef.current = null;
-                      }
                       updateAutocomplete(
                         nextVal,
                         event.target.selectionStart ?? nextVal.length
@@ -3579,7 +3557,7 @@ export function SwarmBoard({
                       value={postKind}
                       disabled={submittingPost}
                       onChange={(e) =>
-                        setPostKind(e.target.value as BoardPostKind)
+                        setDraft(draft, e.target.value as BoardPostKind)
                       }
                     >
                       {COMPOSER_KINDS.map((item) => (
