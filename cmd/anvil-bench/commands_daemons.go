@@ -186,6 +186,7 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 		HRTCodec:            hrtCodec,
 		RoutesPath:          strings.TrimSpace(opts.routesPath),
 		OperatorSocket:      opts.operatorSocket,
+		GuestSocketRoot:     opts.guestSocketRoot,
 		OperatorPrincipal:   manifest.Identity.AdminHostPrincipal,
 		ProvisionSocketPath: strings.TrimSpace(opts.provisionSocket),
 		RevocationStore:     revStore,
@@ -429,7 +430,8 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		RuntimeAdapter:        manifest.Runtime.Adapter,
 		AccountURL:            manifest.Identity.AuthOrigin,
 		DefaultModels:         defaultModels,
-		InternetEgressEnabled: true,
+		InternetEgressEnabled: !opts.guestUnits,
+		GuestUnits:            opts.guestUnits,
 		AutoProvisionOnGet:    true,
 		VolumeSizeBytes:       manifest.Storage.VolumeSizeBytes,
 		VolumeInodeLimit:      manifest.Storage.VolumeInodeLimit,
@@ -443,6 +445,7 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 	}
 
 	adminSvc, err := service.NewAdminService(service.AdminServiceConfig{
+		MemberEnrollmentSocket:     opts.memberEnrollmentSocket,
 		Client:                     adminClient,
 		ProtectedOperatorPrincipal: manifest.Identity.AdminHostPrincipal,
 		AuthOrigin:                 manifest.Identity.AuthOrigin,
@@ -660,7 +663,13 @@ func runProvisioner(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stder
 		return exitFailure
 	}
 
+	// Unit guests run in PID 1's mount namespace, outside the provisioner's.
+	var mountUnits string
+	if opts.guestUnits {
+		mountUnits = "/etc/systemd/system"
+	}
 	volEnsurer, err := service.NewStorageVolumeEnsurer(service.StorageVolumeEnsurerConfig{
+		UnitsDir:         mountUnits,
 		Manager:          volMgr,
 		DataRoot:         manifest.Storage.DataRoot,
 		OwnersPath:       ownersPath,
@@ -761,6 +770,7 @@ func runProvisioner(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stder
 	}
 
 	provCfg := provisioner.ConfigFromManifest(manifest)
+	provCfg.GuestUnits = opts.guestUnits
 	provCfg.Store = store
 	provCfg.OwnersPath = ownersPath
 	provCfg.ProviderStateDir = filepath.Join(manifest.Storage.DataRoot, "provisioner", "provider-state")

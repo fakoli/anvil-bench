@@ -99,27 +99,30 @@ type cmdOptions struct {
 	strict              bool
 
 	// daemon flags
-	listenAddr      string
-	proxyHealthAddr string
-	socketPath      string
-	adminSocket     string
-	controlSocket   string
-	provisionSocket string
-	routesPath      string
-	operatorSocket  string
-	stateDir        string
-	keyDir          string
-	identityKeyFile string
-	socketRoot      string
-	socketGroup     string
-	runtimeOrigin   string
-	acaiKID         string
-	dbPath          string
-	ownersPath      string
-	publicKeyPath   string
-	egressSocket    string
-	sandboxesDir    string
-	upgradeExisting bool
+	listenAddr             string
+	proxyHealthAddr        string
+	socketPath             string
+	adminSocket            string
+	controlSocket          string
+	provisionSocket        string
+	routesPath             string
+	operatorSocket         string
+	memberEnrollmentSocket string
+	guestSocketRoot        string
+	guestUnits             bool
+	stateDir               string
+	keyDir                 string
+	identityKeyFile        string
+	socketRoot             string
+	socketGroup            string
+	runtimeOrigin          string
+	acaiKID                string
+	dbPath                 string
+	ownersPath             string
+	publicKeyPath          string
+	egressSocket           string
+	sandboxesDir           string
+	upgradeExisting        bool
 
 	// backup / restore flags
 	outputPath   string
@@ -251,7 +254,8 @@ func allSubcommands() []subcommand {
 				fs.StringVar(&opts.listenAddr, "listen", proxy.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18470)")
 				fs.StringVar(&opts.controlSocket, "control-socket", proxy.DefaultControlSocketPath, "Private 0600 Unix control socket path")
 				fs.StringVar(&opts.provisionSocket, "provision-socket", provisioner.DefaultProvisionSocketPath, "Provisioner Unix socket path for on-demand bench creation")
-				fs.StringVar(&opts.operatorSocket, "operator-socket", "", "Only serve the protected operator desktop over this absolute Unix socket (no TCP or guest fallback)")
+				fs.StringVar(&opts.operatorSocket, "operator-socket", "", "Serve the protected operator desktop over this absolute Unix socket (no TCP fallback)")
+				fs.StringVar(&opts.guestSocketRoot, "guest-socket-root", "", "Also serve members on their own unit sockets beneath this directory")
 				fs.StringVar(&opts.routesPath, "routes", defaultProxyRoutesPath, "Path to routes.json written by bench-provisioner")
 				fs.StringVar(&opts.stateDir, "state-dir", defaultProxyStateDir, "Private 0700 state directory for standalone revocations.db")
 				fs.StringVar(&opts.keyDir, "key-dir", defaultProxyKeyDir, "Directory containing connect-identity.key, ed25519.key, and cookie.key")
@@ -284,6 +288,8 @@ func allSubcommands() []subcommand {
 				fs.StringVar(&opts.proxyHealthAddr, "proxy-health-addr", proxy.DefaultListenAddr, "Loopback address of bench-proxy for /healthz probes")
 				fs.StringVar(&opts.adminSocket, "admin-socket", provisioner.DefaultAdminSocketPath, "Scoped Unix admin.sock path served by bench-provisioner")
 				fs.StringVar(&opts.identityKeyFile, "identity-key-file", "", "Optional 0600 per-resource acai1 HMAC key file (defaults to env or /etc/anvil-bench/api/bench-api-identity.env)")
+				fs.BoolVar(&opts.guestUnits, "guest-units", false, "Use private unit desktops with channel-only collaboration")
+				fs.StringVar(&opts.memberEnrollmentSocket, "member-enrollment-socket", "", "Host-side Connect enrollment socket for creating Bench members")
 				fs.StringVar(&opts.socketRoot, "socket-root", service.DefaultSocketRoot, "Host runtime root directory for per-sandbox state.sock/swarm.sock UDS endpoints")
 				fs.StringVar(&opts.runtimeOrigin, "runtime-origin", "", "Override runtime viewport origin for CSP frame-src (defaults to manifest public_origin)")
 				fs.StringVar(&opts.acaiKID, "acai-kid", "", `Expected acai1 key identifier (defaults to ANVIL_ACAI_KID env or "k1")`)
@@ -307,6 +313,7 @@ func allSubcommands() []subcommand {
 				fs.StringVar(&opts.keyDir, "key-dir", "", "Directory for root-owned per-sandbox router/memory key files")
 				fs.StringVar(&opts.publicKeyPath, "public-key", "", "Optional Ed25519 SPKI public key PEM path for offline identity layers")
 				fs.StringVar(&opts.egressSocket, "egress-socket", "", "Override host egress UDS bind source")
+				fs.BoolVar(&opts.guestUnits, "guest-units", false, "Use isolated anvil-bench-guest@ units with socket-only ingress and inference")
 				fs.StringVar(&opts.sandboxesDir, "sandboxes-dir", "", "Override parent directory for per-sandbox UDS run dirs")
 				fs.BoolVar(&opts.upgradeExisting, "upgrade-existing", false, "Upgrade existing managed runtimes during reconciliation")
 			},

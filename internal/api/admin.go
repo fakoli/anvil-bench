@@ -39,7 +39,8 @@ type AdminUser struct {
 
 // AdminUsersResponse is returned by GET /api/v1/admin/users.
 type AdminUsersResponse struct {
-	Users []AdminUser `json:"users"`
+	ConnectEnrollment bool        `json:"connect_enrollment,omitempty"`
+	Users             []AdminUser `json:"users"`
 }
 
 // CreateUserRequest matches $defs.CreateUserRequest in contracts/control-api.v1.json.

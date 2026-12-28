@@ -755,6 +755,7 @@ type Config struct {
 	Now               func() time.Time
 	UpstreamTransport *http.Transport
 	OperatorSocket    string
+	GuestSocketRoot   string
 	OperatorPrincipal string
 	DialTimeout       time.Duration
 	WSIdleTimeout     time.Duration
@@ -796,6 +797,7 @@ type Proxy struct {
 	now               func() time.Time
 	transport         *http.Transport
 	operatorPrincipal string
+	guestSocketRoot   string
 	dialTimeout       time.Duration
 	wsIdleTimeout     time.Duration
 	logger            *slog.Logger
@@ -893,8 +895,11 @@ func New(cfg Config) (*Proxy, error) {
 		}
 	}
 
-	// A socket deployment has one pinned desktop. Keep every transport off
+	// Socket deployments pin the operator and optionally isolate member desktops. Keep every transport off
 	// the host loopback, even during route refresh or a container restart.
+	if root := cfg.GuestSocketRoot; root != "" && (cfg.OperatorSocket == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/") {
+		return nil, fmt.Errorf("%w: guest sockets require the operator socket and a dedicated absolute root", ErrInvalidConfig)
+	}
 	operatorPrincipal := ""
 	if cfg.OperatorSocket != "" {
 		if !filepath.IsAbs(cfg.OperatorSocket) || filepath.Clean(cfg.OperatorSocket) != cfg.OperatorSocket || !crypto.IsHumanPrincipal(cfg.OperatorPrincipal) || cfg.UpstreamTransport != nil {
@@ -941,10 +946,10 @@ func New(cfg Config) (*Proxy, error) {
 		httpStreams:       NewConnRegistry(),
 		now:               nowFn,
 		transport:         transport,
-		operatorPrincipal: operatorPrincipal,
-		dialTimeout:       dialTimeout,
-		wsIdleTimeout:     wsIdleTimeout,
-		logger:            logger,
+		operatorPrincipal: operatorPrincipal, guestSocketRoot: cfg.GuestSocketRoot,
+		dialTimeout:   dialTimeout,
+		wsIdleTimeout: wsIdleTimeout,
+		logger:        logger,
 	}
 
 	if p.routes == nil && strings.TrimSpace(p.routesPath) != "" {
@@ -1180,9 +1185,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if p.operatorPrincipal != "" && (claims.Sub != p.operatorPrincipal || claims.Role != "admin" || r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/")) {
-		writeProxyError(errW, http.StatusForbidden, "forbidden", "operator desktop only")
-		return
+	if p.operatorPrincipal != "" {
+		owner := claims.Sub == p.operatorPrincipal && claims.Role == "admin"
+		guest := p.guestSocketRoot != "" && claims.Sub != p.operatorPrincipal && claims.Role == "member"
+		if (!owner && !guest) || r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/") {
+			writeProxyError(errW, http.StatusForbidden, "forbidden", "private desktop only")
+			return
+		}
+		// Ignore target cookies before resolving the owner's route.
+		r.Header.Del("Cookie")
 	}
 	// 5. Block direct unrelayed invite and legacy prefixes unconditionally
 	// (both directly and if nested beneath /_runtime).
@@ -1244,11 +1255,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if p.operatorPrincipal != "" {
-		if !targetRoute.AdminOnly || targetRoute.OwnerPrincipal != p.operatorPrincipal {
+		if targetRoute.OwnerPrincipal != claims.Sub || targetRoute.AdminOnly != (claims.Sub == p.operatorPrincipal) {
 			writeProxyError(errW, http.StatusForbidden, "forbidden", "operator desktop only")
 			return
 		}
-		r.Header.Del("Cookie")
 	}
 	// 10. Mint 30s Ed25519 ari1 assertion bound to target sandbox_id.
 	username := p.resolveUsername(r.Context(), claims.Sub, table, targetRoute)
@@ -1329,6 +1339,21 @@ func (p *Proxy) resolveUsername(ctx context.Context, sub string, table *RouteTab
 	return fallbackUsernameFromSub(sub)
 }
 
+// Never pool connections between tenants, even if a reserved port is reused.
+func (p *Proxy) desktopTransport(route *Route) *http.Transport {
+	if p.guestSocketRoot == "" || route.AdminOnly {
+		return p.transport
+	}
+	socket := filepath.Join(p.guestSocketRoot, route.SandboxID, "io", "roam.sock")
+	transport := p.transport.Clone()
+	transport.DisableKeepAlives = true
+	dialer := net.Dialer{Timeout: p.dialTimeout}
+	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", socket)
+	}
+	return transport
+}
+
 func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims *crypto.ACAI1Claims, targetRoute *Route, ariToken string) {
 	reqCtx, cancel := context.WithCancel(r.Context())
 	untrack := p.httpStreams.TrackConn(claims.Sub, targetRoute.SandboxID, cancelCloser{cancel: cancel})
@@ -1345,7 +1370,7 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims *crypto
 
 	targetURL := targetRoute.upstreamURL
 	rp := &httputil.ReverseProxy{
-		Transport: p.transport,
+		Transport: p.desktopTransport(targetRoute),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
 			if strippedPath, strippedRawPath, stripped := stripRuntimePrefix(pr.In.URL); stripped {
@@ -1363,6 +1388,9 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims *crypto
 			// Strip upstream Set-Cookie and Service-Worker-Allowed headers so guest benches
 			// cannot poison __Host-roam-target or register root-scoped Service Workers.
 			resp.Header.Del("Set-Cookie")
+			if p.operatorPrincipal != "" {
+				resp.Header.Set("Cache-Control", "private, no-store")
+			}
 			resp.Header.Del("Service-Worker-Allowed")
 			enforceFrameAncestorsSelf(resp.Header)
 			return nil
@@ -1385,7 +1413,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 	}
 	dial := dialer.DialContext
 	if p.operatorPrincipal != "" {
-		dial = p.transport.DialContext
+		dial = p.desktopTransport(targetRoute).DialContext
 	}
 	upstreamConn, err := dial(r.Context(), "tcp", targetRoute.upstreamURL.Host)
 	if err != nil {

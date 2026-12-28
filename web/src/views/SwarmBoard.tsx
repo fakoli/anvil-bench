@@ -1880,11 +1880,13 @@ export function SwarmBoard({
   }, [agentChat, viewerId, selectedSwarmId, swarmsApiClient, apiClient, accessVersion]);
 
   const homeBenchId = context?.benches?.owned[0]?.sandbox_id;
-  const canInvite = agentChat && viewerId === "bench" && !!selectedSwarmId && !!context?.benches?.owned.some(b=>b.sandbox_id===scopedBenchId && b.track==="guest");
+  const canInvite = agentChat && viewerId === "bench" && !!selectedSwarmId && !!context?.benches?.owned.some(
+    b => b.sandbox_id === scopedBenchId && (b.track === "guest" || (b.track === "operator" && context.session?.role === "admin"))
+  );
   const outgoing=invitations.filter(item=>item.outgoing && item.sandbox_id===scopedBenchId && item.channel_id===selectedSwarmId);
-  const updateInvite=async(request:Promise<unknown>)=>{
+  const updateInvite=async(request:Promise<unknown>, form?: HTMLFormElement)=>{
     setInviting(true);setInviteError("");
-    try {await request; await context?.refreshBench(); }
+    try {await request; form?.reset(); await context?.refreshBench(); }
     catch(err){setInviteError(err instanceof ApiError?err.userMessage:"Couldn’t update this invitation.");}
     finally{setInviting(false);}
   };
@@ -2063,6 +2065,7 @@ export function SwarmBoard({
     });
   };
 
+  const stateUnavailable = bench?.runtime?.ui?.capabilities?.state_unavailable;
   const hasProjects = channelProjects && swarmsApiClient === apiClient && !!selectedSwarmId;
   const lead = activeMembers.find(m=>m.roleId==="prd-lead" && !m.paused && (m.owner?.id ?? "bench") === "bench");
   const canDraft = (post: ChannelPost) => post.kind === "message" && post.thread?.[0].seq !== post.seq &&
@@ -3150,8 +3153,8 @@ export function SwarmBoard({
             onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
             plans={timeline.filter(canDraft)} lead={lead?.name}
             onShare={body=>{setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
-            {bench && !invited && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
-          </ChannelProject> : invited ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
+            {bench && !invited && !stateUnavailable && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
+          </ChannelProject> : invited || stateUnavailable ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
             benchId={scopedBenchId}
             onFocusWorktree={handleFocusWorktree}
@@ -4134,14 +4137,13 @@ export function SwarmBoard({
           if(!canInvite || !selectedSwarmId || inviting)return;
           const form=event.currentTarget;
           const values=new FormData(form);
-          void updateInvite(baseApiClient.createInvite({channel_id:selectedSwarmId,recipient:String(values.get("recipient")).trim(),ttl_seconds:Number(values.get("duration"))}));
-          form.reset();
+          void updateInvite(baseApiClient.createInvite({channel_id:selectedSwarmId,recipient:String(values.get("recipient")).trim().replace(/^@/, ""),ttl_seconds:Number(values.get("duration"))}), form);
         }}>
           <div className="dialog-head"><h2>Invite to #{selectedSwarmId}</h2></div>
           <div className="dialog-body project-form">
             <label>Registered username<input className="input" name="recipient" required maxLength={64} placeholder="bob" /></label>
             <label>Access duration<select name="duration" className="input" defaultValue="86400"><option value="3600">One hour</option><option value="86400">One day</option><option value="604800">One week</option></select></label>
-            <p className="hint">Includes chat history, files, projects and bringing agents. Existing bench access stays unchanged.</p>
+            <p className="hint">Members can see this channel’s history, post and bring agents. This invitation gives no desktop or other channel access.</p>
             {outgoing.map(inv=><div key={inv.invite_id} className="channel-file"><span>@{inv.recipient} · until {new Date(inv.expires_at).toLocaleString()}</span>
               <button type="button" className="btn btn-sm" disabled={inviting} onClick={()=>void updateInvite(baseApiClient.revokeInvite(inv.invite_id))}>Revoke</button></div>)}
             {inviteError && <p role="alert">{inviteError}</p>}

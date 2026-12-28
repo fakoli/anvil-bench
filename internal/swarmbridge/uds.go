@@ -263,7 +263,7 @@ func VerifyUnixSocketPath(sockPath string, allowedRoots []string) error {
 }
 
 // openPinnedUnixSocket validates sockPath against allowedRoots, traverses every
-// ancestor component from "/" using openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
+// ancestor component from "/" using openat(O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
 // opens the leaf relative to dirFD using openat(O_PATH|O_NOFOLLOW|O_CLOEXEC),
 // verifies S_IFSOCK strictly via fstat(leafFD) (zero pathname Lstat fallback),
 // and returns the pinned leafFD for race-free dialing via /proc/self/fd/<leafFD>.
@@ -274,7 +274,8 @@ func openPinnedUnixSocket(sockPath string, allowedRoots []string) (int, error) {
 	}
 
 	segs := splitPathSegments(sockPath)
-	dirFlags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	// The sandbox parent permits traversal (0711), never directory listing.
+	dirFlags := linuxOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	dirFD, err := openNoEINTR("/", dirFlags, 0)
 	if err != nil {
 		return -1, fmt.Errorf("%w: open root directory: %v", ErrForbiddenSocketPath, err)

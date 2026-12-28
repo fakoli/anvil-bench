@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/mail"
 	"net/netip"
 	"net/smtp"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -672,6 +674,7 @@ type EdgeStatusFunc func(ctx context.Context) api.FleetEdgeStatus
 
 // AdminServiceConfig configures the concrete admin.sock-backed api.AdminService.
 type AdminServiceConfig struct {
+	MemberEnrollmentSocket string
 	// Client communicates with bench-provisioner over admin.sock.
 	// If nil, SocketPath is used to construct a provisioner.UnixAdminClient.
 	Client AdminRPCClient
@@ -711,6 +714,7 @@ type AdminServiceConfig struct {
 // AdminService implements api.AdminService backed strictly by bench-provisioner's
 // admin.sock RPC, Authelia/Anvil Connect user/grant sync, and CRLF-safe email dispatch.
 type AdminService struct {
+	memberEnrollmentSocket     string
 	client                     AdminRPCClient
 	protectedOperatorPrincipal string
 	identitySync               IdentitySyncer
@@ -772,7 +776,11 @@ func NewAdminService(cfg AdminServiceConfig) (*AdminService, error) {
 		genPrincipal = generateOpaquePrincipalID
 	}
 
+	if path := cfg.MemberEnrollmentSocket; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || cfg.ProtectedOperatorPrincipal == "" || cfg.IdentitySync != nil || cfg.Mailer != nil) {
+		return nil, fmt.Errorf("%w: member enrollment requires a dedicated absolute socket and protected administrator", api.ErrInvalidConfig)
+	}
 	return &AdminService{
+		memberEnrollmentSocket:     cfg.MemberEnrollmentSocket,
 		client:                     client,
 		protectedOperatorPrincipal: cfg.ProtectedOperatorPrincipal,
 		identitySync:               cfg.IdentitySync,
@@ -823,7 +831,7 @@ func (s *AdminService) ListUsers(ctx context.Context, caller api.Caller) (api.Ad
 	for _, u := range resp.Users {
 		users = append(users, s.toAPIAdminUser(u))
 	}
-	return api.AdminUsersResponse{Users: users}, nil
+	return api.AdminUsersResponse{Users: users, ConnectEnrollment: s.memberEnrollmentSocket != ""}, nil
 }
 
 // GetUser returns a single user record by immutable principal ID.
@@ -875,6 +883,15 @@ func (s *AdminService) CreateUser(ctx context.Context, caller api.Caller, req ap
 		return api.AdminUser{}, err
 	}
 
+	if s.memberEnrollmentSocket != "" {
+		if req.Username[0] < 'a' || req.Username[0] > 'z' {
+			return api.AdminUser{}, api.ErrInvalidInput
+		}
+		if !s.isProtectedPrincipal(caller.Principal) || req.Role != "member" || len(grants) != 1 || grants[0] != "bench" || !req.SendPasswordSetupEmail {
+			return api.AdminUser{}, api.ErrForbidden
+		}
+		return s.enrollMember(ctx, caller, req)
+	}
 	var setupMsg PasswordSetupEmail
 	if req.SendPasswordSetupEmail {
 		// Leave From empty when AdminServiceConfig.MailFrom is unset so
@@ -962,6 +979,9 @@ func (s *AdminService) UpdateUser(ctx context.Context, caller api.Caller, princi
 		return api.AdminUser{}, fmt.Errorf("%w: invalid principal", api.ErrInvalidInput)
 	}
 
+	if s.memberEnrollmentSocket != "" && (!s.isProtectedPrincipal(caller.Principal) || req.Role != nil || req.HasGrant || req.Grants != nil || s.isProtectedPrincipal(principal)) {
+		return api.AdminUser{}, api.ErrForbidden
+	}
 	disablingOrDemoting := (req.Disabled != nil && *req.Disabled) || (req.Role != nil && *req.Role != "admin")
 	if principal == caller.Principal && disablingOrDemoting {
 		return api.AdminUser{}, fmt.Errorf("%w: administrators cannot disable or demote their own account", api.ErrForbidden)
@@ -1028,6 +1048,9 @@ func (s *AdminService) UpdateUser(ctx context.Context, caller api.Caller, princi
 func (s *AdminService) DeleteUser(ctx context.Context, caller api.Caller, principal string, confirmUsername string) error {
 	if err := s.requireAdmin(caller); err != nil {
 		return err
+	}
+	if s.memberEnrollmentSocket != "" {
+		return api.ErrForbidden
 	}
 	if !db.IsValidPrincipalID(principal) {
 		return fmt.Errorf("%w: invalid principal", api.ErrInvalidInput)
@@ -1399,4 +1422,40 @@ func generateOpaquePrincipalID() (string, error) {
 		return "", err
 	}
 	return "human:" + hex.EncodeToString(raw[:]), nil
+}
+
+// The enrollment service creates and binds the verified principal even if
+// the browser closes mid-request. Never fall back to a random local account.
+func (s *AdminService) enrollMember(ctx context.Context, caller api.Caller, req api.CreateUserRequest) (api.AdminUser, error) {
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", s.memberEnrollmentSocket)
+	unavailable := fmt.Errorf("%w: verify enrollment status in Connect before retrying", api.ErrBackendUnavailable)
+	if err != nil {
+		return api.AdminUser{}, unavailable
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(90 * time.Second)); err != nil {
+		return api.AdminUser{}, unavailable
+	}
+	if err := json.NewEncoder(conn).Encode(map[string]string{"username": req.Username, "email": req.Email}); err != nil {
+		return api.AdminUser{}, unavailable
+	}
+	var reply struct {
+		Principal string `json:"principal"`
+		Conflict  bool   `json:"conflict"`
+	}
+	if err := json.NewDecoder(io.LimitReader(conn, 1024)).Decode(&reply); err != nil {
+		return api.AdminUser{}, unavailable
+	}
+	if reply.Conflict {
+		return api.AdminUser{}, api.ErrConflict
+	}
+	if !db.IsValidPrincipalID(reply.Principal) || s.isProtectedPrincipal(reply.Principal) {
+		return api.AdminUser{}, unavailable
+	}
+	user, err := s.GetUser(ctx, caller, reply.Principal)
+	if err != nil || user.Principal != reply.Principal || user.Username != req.Username || user.Email != req.Email || user.Role != "member" || user.Protected || user.Disabled || len(user.Grants) != 1 || user.Grants[0] != "bench" || !user.PasswordSetupRequested {
+		return api.AdminUser{}, unavailable
+	}
+	return user, nil
 }

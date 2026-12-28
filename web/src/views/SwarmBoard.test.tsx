@@ -2933,3 +2933,20 @@ it.each([false, true])("reviews inline decisions before a single explicit submis
   await waitFor(() => expect(reply.queryByText("Review answers")).toBeNull());
   expect(actions.mock.calls.filter(([,body]) => body)).toHaveLength(saved ? 4 : 3);
 });
+
+it("keeps channel projects usable without offering an unavailable Bench state socket", async () => {
+  const coordinator = makeSampleMembers()[0];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, channelProjects: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator], posts: [] }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+  });
+  const state = vi.spyOn(api, "listStatePrds");
+  const projects = vi.spyOn(api, "channelProject").mockResolvedValue({ projects: [] });
+  const bench = {runtime: {ui: {capabilities: {state_unavailable: true}}}} as WorkspaceSlotContext["bench"];
+  render(<SwarmBoard api={api} bench={bench} fetchImpl={mockFetch} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Projects" }));
+  await waitFor(() => expect(projects).toHaveBeenCalled());
+  expect(screen.queryByRole("button", { name: "Bench" })).toBeNull();
+  expect(state).not.toHaveBeenCalled();
+});

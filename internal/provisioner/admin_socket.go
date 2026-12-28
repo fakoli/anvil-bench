@@ -949,13 +949,13 @@ func (s *AdminSocketServer) handleGetBench(ctx context.Context, req AdminRequest
 		return mapProvisionerError("get_bench", err)
 	}
 	resp := AdminResponse{OK: true, Action: "get_bench", Bench: &rec}
-	if req.ChannelID != "" && rec.Track != TrackOperator {
+	if req.ChannelID != "" {
 		resp.ChannelParticipants, err = s.channelParticipants(ctx, rec.SandboxID, req.ChannelID)
 		if err != nil {
 			return AdminResponse{Action: req.Action, Error: "internal_error"}
 		}
 	}
-	if req.ChannelID != "" && req.Actor != "" && req.Actor != rec.OwnerPrincipal && rec.Track != TrackOperator {
+	if req.ChannelID != "" && req.Actor != "" && req.Actor != rec.OwnerPrincipal {
 		grants, err := s.channelInvites(ctx, req.Actor)
 		if err != nil {
 			return AdminResponse{Action: req.Action, Error: "internal_error"}
@@ -1001,8 +1001,8 @@ func (s *AdminSocketServer) handleCreateInvite(ctx context.Context, req AdminReq
 	if err != nil {
 		return mapProvisionerError("create_invite", err)
 	}
-	if bench.Track == TrackOperator {
-		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "invites are disabled on Track A admin_only benches"}
+	if bench.Track == TrackOperator && (req.ChannelID == "" || req.Username == "" || req.Actor != bench.OwnerPrincipal) {
+		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "operator benches only allow named channel invitations"}
 	}
 	if req.Actor != "" && req.Actor != bench.OwnerPrincipal {
 		return AdminResponse{OK: false, Action: "create_invite", Error: "forbidden", Message: "only the bench owner may create invites"}
@@ -1309,6 +1309,9 @@ func (s *AdminSocketServer) handleSetGrant(ctx context.Context, req AdminRequest
 }
 
 func (s *AdminSocketServer) handleUpgradeBench(ctx context.Context, req AdminRequest) AdminResponse {
+	if s.provisioner.cfg.GuestUnits {
+		return AdminResponse{Action: "upgrade_bench", Error: "forbidden", Message: "unit images are maintained by the host"}
+	}
 	if !db.IsValidSandboxID(req.SandboxID) {
 		return AdminResponse{OK: false, Action: "upgrade_bench", Error: "invalid_request", Message: "valid sandbox_id is required"}
 	}
@@ -1344,10 +1347,13 @@ func (s *AdminSocketServer) handleRestartBench(ctx context.Context, req AdminReq
 	unlock := s.provisioner.lockPrincipal(bench.OwnerPrincipal)
 	defer unlock()
 
+	if _, err := s.provisioner.lookupActiveGrant(ctx, bench.OwnerPrincipal); err != nil {
+		return mapProvisionerError("restart_bench", err)
+	}
 	if err := ValidateRuntimeCredential(s.provisioner.cred); err != nil {
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
-	if err := s.provisioner.cfg.ForwardUnits.StopForwardUnit(ctx, bench.SandboxID, s.provisioner.cred); err != nil {
+	if err := s.provisioner.stopForwardUnit(ctx, bench.SandboxID); err != nil {
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
 	if err := s.provisioner.cfg.Sandbox.Stop(ctx, bench.SandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
@@ -1358,7 +1364,7 @@ func (s *AdminSocketServer) handleRestartBench(ctx context.Context, req AdminReq
 		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
-	if err := s.provisioner.cfg.ForwardUnits.EnsureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port, s.provisioner.cred); err != nil {
+	if err := s.provisioner.ensureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port); err != nil {
 		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "restart_bench", Error: "internal_error", Message: err.Error()}
 	}
@@ -1411,7 +1417,7 @@ func (s *AdminSocketServer) handleStopBench(ctx context.Context, req AdminReques
 	if err := s.provisioner.sendControlRevoke(ctx, "", bench.SandboxID, reason); err != nil {
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}
-	if err := s.provisioner.cfg.ForwardUnits.StopForwardUnit(ctx, bench.SandboxID, s.provisioner.cred); err != nil {
+	if err := s.provisioner.stopForwardUnit(ctx, bench.SandboxID); err != nil {
 		s.provisioner.markBenchPhaseBestEffort(ctx, bench.SandboxID, PhaseError)
 		return AdminResponse{OK: false, Action: "stop_bench", Error: "internal_error", Message: err.Error()}
 	}

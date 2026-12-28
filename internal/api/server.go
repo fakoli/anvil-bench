@@ -116,6 +116,8 @@ type RuntimeCapabilityFlags struct {
 	DeepLinkConversation bool `json:"deep_link_conversation"`
 	NativeSwarmBoard     bool `json:"native_swarm_board"`
 	GuestInvites         bool `json:"guest_invites"`
+	HostManagedGuests    bool `json:"host_managed_guests,omitempty"`
+	StateUnavailable     bool `json:"state_unavailable,omitempty"`
 	ThemeSync            bool `json:"theme_sync"`
 }
 

@@ -38,6 +38,8 @@ export interface RuntimeCapabilityFlags {
   deep_link_conversation: boolean;
   native_swarm_board: boolean;
   guest_invites: boolean;
+  host_managed_guests?: boolean;
+  state_unavailable?: boolean;
   theme_sync: boolean;
 }
 
@@ -263,6 +265,7 @@ export interface AdminUser {
 }
 
 export interface AdminUsersResponse {
+  connect_enrollment?: boolean;
   users: AdminUser[];
 }
 

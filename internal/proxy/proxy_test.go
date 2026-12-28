@@ -1989,6 +1989,33 @@ func TestIsolatedOperatorDesktop(t *testing.T) {
 	request(operatorSub, "member", "/_runtime/", 403)
 	request(aliceSub, "admin", "/_runtime/", 403)
 	request(operatorSub, "admin", "/_anvil/mine", 403)
+	root := t.TempDir()
+	dir := filepath.Join(root, "alice", "io")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	guest, err := net.Listen("unix", filepath.Join(dir, "roam.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(crypto.ARI1HeaderName) == "" || r.Header.Get("Cookie") != "" {
+			t.Error("wrong guest identity")
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	guestServer.Listener.Close()
+	guestServer.Listener = guest
+	guestServer.Start()
+	defer guestServer.Close()
+	proxy = f.newProxy(t, []Route{route, {SandboxID: "alice", OwnerPrincipal: aliceSub, OwnerUsername: "alice", Upstream: tcp.URL}}, func(c *Config) { cfg(c); c.GuestSocketRoot = root })
+	request(operatorSub, "admin", "/_runtime/", 418)
+	request(aliceSub, "member", "/_runtime/", 409)
+	request(aliceSub, "member", "/chord", 409)
+	request(aliceSub, "admin", "/_runtime/", 403)
+	request(aliceSub, "member", "/_anvil/mine", 403)
+	guestServer.Close()
+	request(aliceSub, "member", "/_runtime/", 502)
 	upstream.Close()
 	request(operatorSub, "admin", "/_runtime/", 502)
 	request(operatorSub, "admin", "/chord", 502)

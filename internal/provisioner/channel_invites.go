@@ -19,7 +19,8 @@ func (s *AdminSocketServer) inviteChannel(ctx context.Context, req AdminRequest,
 	}
 	store := s.provisioner.cfg.Store.DB()
 	var recipient string
-	err := store.QueryRowContext(ctx, `SELECT CASE WHEN count(*)=1 THEN min(principal_id) ELSE '' END FROM principals WHERE username=? AND disabled=0`, req.Username).Scan(&recipient)
+	err := store.QueryRowContext(ctx, `SELECT CASE WHEN count(*)=1 THEN min(principal_id) ELSE '' END FROM principals WHERE username=? AND disabled=0 AND EXISTS (
+ SELECT 1 FROM grants WHERE principal_id=principals.principal_id AND service='bench')`, req.Username).Scan(&recipient)
 	if err != nil {
 		return reject("internal_error")
 	}
@@ -49,7 +50,9 @@ func (s *AdminSocketServer) channelInvites(ctx context.Context, principal string
 	rows, err := s.provisioner.cfg.Store.DB().QueryContext(ctx, `SELECT i.invite_id,i.sandbox_id,i.channel_id,u.username,o.username,i.created_at,i.expires_at,b.owner_principal=?
     FROM channel_invites i JOIN benches b ON b.sandbox_id=i.sandbox_id JOIN principals u ON u.principal_id=i.principal_id
     JOIN principals o ON o.principal_id=b.owner_principal
-    WHERE (i.principal_id=? OR b.owner_principal=?) AND i.expires_at>? AND u.disabled=0 AND o.disabled=0 AND b.track<>? AND b.phase<>? ORDER BY i.created_at DESC`, principal, principal, principal, s.provisioner.now().Unix(), TrackOperator, PhaseRevoked)
+    WHERE (i.principal_id=? OR b.owner_principal=?) AND i.expires_at>? AND u.disabled=0 AND o.disabled=0 AND b.phase<>?
+    AND EXISTS (SELECT 1 FROM grants WHERE principal_id=u.principal_id AND service='bench')
+    ORDER BY i.created_at DESC`, principal, principal, principal, s.provisioner.now().Unix(), PhaseRevoked)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +89,8 @@ func (s *AdminSocketServer) revokeChannelInvite(ctx context.Context, req AdminRe
 // channelParticipants is for roster cleanup only. A channel grant never confers bench access.
 func (s *AdminSocketServer) channelParticipants(ctx context.Context, sandboxID, channelID string) ([]string, error) {
 	rows, err := s.provisioner.cfg.Store.DB().QueryContext(ctx, `SELECT principal_id FROM principals
-	WHERE disabled=0 AND principal_id IN (
+	WHERE disabled=0 AND EXISTS (SELECT 1 FROM grants WHERE principal_id=principals.principal_id AND service='bench')
+    AND principal_id IN (
 	SELECT principal_id FROM bench_collaborators WHERE sandbox_id=?
 	UNION SELECT principal_id FROM channel_invites WHERE sandbox_id=? AND channel_id=? AND expires_at>?)`,
 		sandboxID, sandboxID, channelID, s.provisioner.now().Unix())

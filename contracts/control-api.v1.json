@@ -13,7 +13,7 @@
     { "method": "DELETE", "path": "/me/benches/collaborators/{principal}", "scope": "member", "csrf": true, "description": "Remove full access to the caller’s own guest bench. Separate channel grants stay in effect." },
     { "method": "POST", "path": "/me/benches/join", "scope": "member", "csrf": true, "description": "Accept a full bench invitation by posting its join_path after confirmation. Returns sandbox_id. Expiry and revocation govern new redemptions." },
     { "method": "GET", "path": "/me/benches", "scope": "member", "description": "Owned and invited benches, an optional collaborators map from principal to username for the owner, plus separate channel_invites for the chat switcher. Channel access requires explicit bench_id and the exact channel. Clients validate restored selections against current grants. A channel invitation cannot restore a full bench session." },
-    { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create a bench invite link, or grant one channel to an existing username using channel_id and recipient. The latter returns a ChannelInvite with no join link." },
+    { "method": "POST", "path": "/me/invites", "scope": "member", "csrf": true, "description": "Create a bench invite link, or grant one channel to an existing username using channel_id and recipient. The latter returns a ChannelInvite with no join link. Operator owners can grant named channel access only, never a desktop or bench link." },
     { "method": "DELETE", "path": "/me/invites/{invite_id}", "scope": "member", "csrf": true, "description": "Revoke a bench link or named channel grant. Channel streams recheck access every three seconds." },
     { "method": "GET", "path": "/me/capabilities", "scope": "member", "description": "Personal memory enrollment, scoped router keys, and device-login status." },
     { "method": "POST", "path": "/me/capabilities/router-keys", "scope": "member", "csrf": true, "description": "Create a new scoped router API key and return its one-time plaintext value." },
@@ -511,6 +511,7 @@
       "additionalProperties": false,
       "required": ["users"],
       "properties": {
+        "connect_enrollment": { "type": "boolean", "description": "Only the protected administrator can invite a new Connect member with just the bench grant and setup email." },
         "users": { "type": "array", "items": { "$ref": "#/$defs/AdminUser" } }
       }
     },
@@ -737,6 +738,8 @@
             "deep_link_conversation": { "type": "boolean" },
             "native_swarm_board": { "type": "boolean" },
             "guest_invites": { "type": "boolean" },
+            "host_managed_guests": { "type": "boolean", "description": "Guest images are maintained on the host, disabling individual upgrades." },
+            "state_unavailable": { "type": "boolean", "description": "No Anvil project state socket is installed for this deployment." },
             "theme_sync": { "type": "boolean" }
           }
         }

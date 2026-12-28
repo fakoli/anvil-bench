@@ -2262,3 +2262,105 @@ func TestAcceptFullBenchInvitation(t *testing.T) {
 		t.Fatal("removed collaborator regained access with a spent link")
 	}
 }
+
+func TestOperatorChannelInvitationDoesNotShareOperatorBench(t *testing.T) {
+	env := newServiceTestEnv(t)
+	ctx := context.Background()
+	seedPrincipalGrant(t, env.store, testPrincipalOperator, "operator", "operator@example.test", "admin", []string{"bench"}, false, true)
+	seedPrincipalGrant(t, env.store, testPrincipalBob, "bob", "bob@example.test", "member", []string{"bench"}, false, false)
+	if _, err := env.prov.EnsureNow(ctx, testPrincipalOperator); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewBenchService(BenchServiceConfig{GuestUnits: true, Client: env.rpcClient, PublicOrigin: "https://bench.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := api.Caller{Principal: testPrincipalOperator, Username: "operator", Role: "admin"}
+	guest := api.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	request := api.CreateInviteRequest{ChannelID: "general", Recipient: "bob", TTLSeconds: 3600}
+	downgraded := operator
+	downgraded.Role = "member"
+	if _, err := svc.CreateInvite(ctx, downgraded, request); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("non-admin grant: %v", err)
+	}
+	inv, err := svc.CreateInvite(ctx, operator, request)
+	if err != nil || inv.JoinPath != "" {
+		t.Fatalf("channel grant: %+v %v", inv, err)
+	}
+	list, err := svc.ListMyBenches(ctx, guest)
+	if err != nil || len(list.ChannelInvites) != 1 || len(list.Invited) != 0 {
+		t.Fatalf("shared channel: %+v %v", list, err)
+	}
+	if _, err := svc.GetBenchByID(ctx, guest, "operator"); !errors.Is(err, api.ErrForbidden) {
+		t.Fatalf("desktop: %v", err)
+	}
+	resolver, err := NewRouteResolver(RouteResolverConfig{Client: env.rpcClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := swarmbridge.Caller{Principal: testPrincipalBob, Username: "bob", Role: "member"}
+	for _, id := range []string{"", "private", "general"} {
+		caller.ChannelID = id
+		route, err := resolver.Resolve(ctx, caller, "operator")
+		if id == "general" {
+			if err != nil || route.ChannelOnly != id || route.StateUpstream != "" || !strings.HasSuffix(route.SwarmUpstream, "/operator/swarm.sock") {
+				t.Fatalf("channel: %+v %v", route, err)
+			}
+		} else if !errors.Is(err, swarmbridge.ErrForbidden) {
+			t.Fatalf("unexpected route %q: %v", id, err)
+		}
+	}
+	if err := svc.RevokeInvite(ctx, operator, inv.InviteID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Resolve(ctx, caller, "operator"); !errors.Is(err, swarmbridge.ErrForbidden) {
+		t.Fatalf("revoked route: %v", err)
+	}
+}
+
+func TestConnectMemberEnrollment(t *testing.T) {
+	env := newServiceTestEnv(t)
+	path := filepath.Join(t.TempDir(), "member.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	svc, err := NewAdminService(AdminServiceConfig{SocketPath: env.adminSock, ProtectedOperatorPrincipal: testPrincipalOperator, MemberEnrollmentSocket: path, PublicOrigin: "https://bench.example.test", AuthOrigin: "https://auth.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := api.CreateUserRequest{Username: "alice", Email: "alice@example.test", Role: "member", Grants: []string{"bench"}, SendPasswordSetupEmail: true}
+	admin := api.Caller{Principal: testPrincipalOperator, Role: "admin"}
+	ctx := context.Background()
+	for _, wrong := range []api.Caller{{Principal: testPrincipalAlice, Role: "member"}, {Principal: testPrincipalAlice, Role: "admin"}} {
+		if _, err := svc.CreateUser(ctx, wrong, req); !errors.Is(err, api.ErrForbidden) {
+			t.Fatal(err)
+		}
+	}
+	req.Role = "admin"
+	if _, err := svc.CreateUser(ctx, admin, req); !errors.Is(err, api.ErrForbidden) {
+		t.Fatal(err)
+	}
+	req.Role = "member"
+	go func() {
+		conn, e := listener.Accept()
+		if e != nil {
+			return
+		}
+		defer conn.Close()
+		var msg map[string]string
+		if json.NewDecoder(conn).Decode(&msg) != nil || len(msg) != 2 || msg["username"] != req.Username || msg["email"] != req.Email {
+			return
+		}
+		setup := true
+		result, e := svc.client.Call(ctx, provisioner.AdminRequest{Action: "upsert_user", PrincipalID: testPrincipalAlice, Username: req.Username, Email: req.Email, Role: "member", Grants: req.Grants, HasGrants: true, PasswordSetupRequested: &setup})
+		if e == nil && result.OK {
+			_ = json.NewEncoder(conn).Encode(map[string]string{"principal": testPrincipalAlice})
+		}
+	}()
+	user, err := svc.CreateUser(ctx, admin, req)
+	if err != nil || user.Principal != testPrincipalAlice {
+		t.Fatalf("enroll: %v", err)
+	}
+}

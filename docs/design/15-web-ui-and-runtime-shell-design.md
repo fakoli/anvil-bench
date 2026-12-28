@@ -132,3 +132,40 @@ twice its safety floor.
 The Account tab opens the configured HTTPS identity origin for account
 management. An operator without a volume receipt or measured filesystem
 limits has no reported storage quota. Guest defaults apply only to guests.
+
+### Channel access on an operator bench
+
+The signed operator owner can invite an active Bench member by username
+from the channel. A named grant is separate from a bench invite. It allows
+the scoped chat and member routes only. It never selects another desktop,
+creates a collaborator, or unlocks the State service. The bridge rechecks
+the channel on each request and every three seconds for a live stream.
+A member can bring an agent from their own bench. The copy uses the
+receiving channel's history and tools, with its owner attached.
+
+### Managed member invitations
+
+With `api --member-enrollment-socket`, Users & access offers **Invite member**.
+Only the protected administrator can submit a member, a single `bench` grant
+and a required setup email. The host helper accepts one newline-delimited
+JSON object with `username` and `email` over a restricted Unix socket. It
+creates a new Connect account, verifies the member grant, binds the returned
+principal through the admin socket and queues provisioning. It returns the
+verified `principal`, or `conflict: true` for duplicates. The API checks the
+bound record before confirming. A timeout requires checking Connect and
+Bench before retrying. Setup requests do not guarantee delivery. Disabling
+access is local to Bench. Role changes and account deletion stay in Connect.
+
+For an isolated unit deployment, set `--guest-units` on the API and provisioner,
+and supply both `--operator-socket` and `--guest-socket-root` to the proxy.
+The host installs a fixed `anvil-bench-guest@.service` with an offline runtime,
+a separate chat database, scoped relay and the reserved member's mounted
+volume. It reads the immutable identity from `provisioner/guests/ID.json` under
+the data root. Its start must wait for both the board and desktop sockets.
+Only the signed owner reaches `ID/io/roam.sock` below the guest socket root.
+No desktop sharing, per-user provider injection or automatic upgrades are
+available in this mode. The default OpenShell lifecycle is unchanged.
+
+Hosts advertising `host_managed_guests` manage their own image versions. The
+fleet UI omits individual image upgrades. With `state_unavailable`, channel
+projects remain usable without a separate Bench state panel.
