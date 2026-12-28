@@ -13,8 +13,8 @@ type Answer = { selected: string[]; custom: string };
 
 // Match the daemon's pre-draft intake rules. Saved PRDs already have canonical questions.
 export function chatQuestions(body: string) {
-  const questions = body.replace(/```[\s\S]*?(?:```|$)/g, "").split("\n")
-    .filter(line => /[?？]/.test(line))
+  const questions = body.replace(/```[\s\S]*?(?:```|$)/g, block => block.replace(/[^\n]/g, "")).split("\n")
+    .filter(line => /[?？](?=\s|$|[!*_）)”"’'\]])/.test(line.replace(/`[^`]*`/g, "")))
     .map(line => line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replaceAll("**", ""));
   return questions.length <= 6 && questions.every(q => q.length <= 480) ? questions : [];
 }

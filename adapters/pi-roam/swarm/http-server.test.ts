@@ -1791,7 +1791,13 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         return reply("REQUEST +API Expert | Check the interface");
       }
       if (system.startsWith("You are @coordinator")) {
-        assert.equal(max_tokens, round === 2 ? 8192 : 16384);
+        if (round === 1 && !system.includes("Your previous answer was cut off")) {
+          assert.equal(max_tokens, 16384);
+          assert.match(input, /Fresh lead 1/);
+          assert.match(input, /Fresh specialist 1/);
+          return Response.json({ choices: [{ finish_reason: "length" }], usage: { total_tokens: 10 } });
+        }
+        assert.equal(max_tokens, round === 2 ? 8192 : 24576);
         summaries.push(input);
         return reply("Combined plan " + round);
       }
@@ -1888,12 +1894,22 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const limits: number[] = [];
   const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
     "partial @lead", "@lead check the deadline", 'READ [{"path":"holds.js","find":"const verified"}]',
-    "The default is 37.", "partial", "Which duration?", "Use the new duration. Any exceptions?"];
+    "The default is 37.", "partial", "1. Is the deadline verified?\n2. Which duration?\n3. Where is the rollout record?", "Use the new duration. Any exceptions?"];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
     chatFetch: async (_, init) => {
       const { messages, max_tokens } = JSON.parse(String(init?.body));
+      if (messages[0].content.startsWith("Verify proposed owner questions")) {
+        const { sources, questions } = JSON.parse(messages[1].content);
+        assert.deepEqual(questions, ["Is the deadline verified?", "Which duration?", "Where is the rollout record?"]);
+        const source = sources.findIndex((s: string) => s.includes("verified = true"));
+        assert.ok(source >= 0);
+        assert.doesNotMatch(messages[1].content, /omitted|not committed|untracked/);
+        const content = JSON.stringify([{number:1, kind:"verified", source:source+1, note:"Verification is enabled."},
+          {number:2, kind:"decision"}, {number:3, kind:"unknown", note:"Rollout record unavailable."}]);
+        return Response.json({choices:[{message:{content}}],usage:{total_tokens:20}});
+      }
       prompts.push(messages.at(-1).content);
       limits.push(max_tokens);
       if (messages[0].content.includes("compact PRD JSON")) draftLimits.push(max_tokens);
@@ -1918,6 +1934,11 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       assert.doesNotMatch(prompts[0], /holds\.js/);
       await post("board/posts", { ...request, request_id:"owner" });
       await stream.waitFor(s => s.includes("Which duration?"));
+      const checked = plugin.store.getPosts("general").at(-1)!.body;
+      assert.doesNotMatch(checked, /Is the deadline verified|Where is the rollout/);
+      assert.match(checked, /Verification is enabled.*holds.js/);
+      assert.match(checked, /Unverified.*Rollout record unavailable/);
+      assert.match(checked, /1\. Which duration\?/);
       const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
       assert.equal((await post("board/posts", { body:"@alice I agree?", request_id:"constructor" }, guest)).status, 201);
       await post("board/posts", { body:"@lead 45 minutes", request_id:"answer" });

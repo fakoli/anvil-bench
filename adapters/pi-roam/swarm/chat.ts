@@ -240,7 +240,9 @@ export function createChannelChat(
               ...(chain.retryAfterLimit ? [
                 "Your previous answer was cut off. Give a fresh, concise answer from the completed reports and available evidence only. No more reads. Preserve every requested task ID, wave and dependency on one line per task. Keep citations and unresolved questions short.",
               ] : []),
-              "Speak for the team in one concise answer. Preserve unresolved questions and ask the user directly. Do not repeat the assignment, quote the reports, delegate or use @mentions.",
+              "Speak for the team in one concise answer. Do not repeat the assignment, quote the reports, delegate or use @mentions.",
+              review ? "Use the final Git excerpts to resolve gaps in the reports. At the end, list only outstanding product choices and remaining factual checks for verification, up to six short numbered questions in total. One question per line. Never mix a fact and a choice on one line. Do not ask about settled requirements, permission to proceed or implementation details." :
+                "Preserve unresolved questions and ask the user directly.",
             ]
           : delegate
             ? [
@@ -323,7 +325,8 @@ export function createChannelChat(
         const context = member.budget.contextTokens ?? DEFAULT_CONTEXT;
         const free = context - Buffer.byteLength(system + current.content) - (refs?.images.length ?? 0) * 1024 - 96;
         const budget = Math.min(131072, Math.floor(context * 0.4), free - Math.min(8192, Math.floor(context / 4)));
-        const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal, sourceReads);
+        const verify = summarize && chain.owner && !reads && !chain.retryAfterLimit ? assignment.request.body : undefined;
+        const evidence = await projects.reviewCode(boardId, memberName, review, current.content, budget, shutdown.signal, sourceReads, verify);
         review = evidence.review;
         chain = { ...chain, review };
         current.content += evidence.text;
@@ -351,7 +354,10 @@ export function createChannelChat(
       Buffer.byteLength(current.content);
     // A full repo plan with two reports regularly exhausted the first 8K turn.
     const fullPlan = summarize && assignment.reviewRequest === "dynamic-source";
-    const output = Math.min(chain.retryAfterLimit || fullPlan ? 16384 : 8192, Math.floor(context / 4), available);
+    // Reasoning and visible output share the allowance. Give a truncated full plan
+    // the same single retry, with room to finish after reasoning over both reports.
+    const ceiling = fullPlan && chain.retryAfterLimit ? 24576 : chain.retryAfterLimit || fullPlan ? 16384 : 8192;
+    const output = Math.min(ceiling, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -387,7 +393,7 @@ export function createChannelChat(
       ...history,
       { ...current, content: messageContent(current.content + goal, refs?.images ?? []) },
     ];
-    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(120_000)]);
+    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(output > 16384 ? 180_000 : 120_000)]);
     let result;
     activity(boardId, memberName, true);
     try {
@@ -543,25 +549,40 @@ export function createChannelChat(
     for (const id of ids) if (!text.includes("[file:" + id + "]")) text += "\n[file:" + id + "]";
     const mentions = extractMentions(text);
     const handoff = delegate && !mentions.includes(post.from);
+    const specialists = !delegate && member.roleId === "coordinator" && !summarize && !broadcast
+      ? active.filter(m => m.roleId !== "coordinator" && mentions.includes(m.name) && (!review || planner(m))) : [];
+    // Finish asynchronous verification before setting the synchronous wake context.
+    if (review && projects && memberName === "coordinator" && !delegate && !specialists.length) {
+      activity(boardId, memberName, true);
+      try {
+        const verified = await projects.verifyQuestions(boardId, review, assignment?.request.body ?? post.body, text);
+        review = verified.review;
+        text = verified.body;
+      } catch (error) {
+        if (!shutdown.signal.aborted) report(error instanceof ProjectError ? error.message : "Couldn’t verify repository questions. Retry the review.");
+        return;
+      } finally {
+        activity(boardId, memberName, false);
+      }
+      const current = store.getMember(boardId, memberName);
+      if (!current || current.archived || current.paused || expired(current) || current.joinedAt !== member.joinedAt ||
+          current.model !== member.model || shutdown.signal.aborted || store.getBoardSummary(boardId)?.status !== "active") return;
+    }
     // A direct answer (including @all) is terminal, even if its prose mentions another bot.
     publishing = { owner: chain.owner, review: review ?? chain.review, depth: chain.depth + 1, allowance: chain.allowance, final: summarize || broadcast || (!delegate && member.roleId !== "coordinator") };
     if (delegate) {
       publishing.assignment = assignment;
-    } else if (member.roleId === "coordinator" && !summarize && !broadcast) {
-      const specialists = active.filter((m) => m.roleId !== "coordinator" && mentions.includes(m.name) && (!review || planner(m)));
-      if (specialists.length) {
-        publishing.assignment = {
-          coordinator: memberName,
-          request: post,
-          outstanding: new Set(specialists.map((m) => m.name)),
-          reports: [],
-        };
-      }
+    } else if (specialists.length) {
+      publishing.assignment = {
+        coordinator: memberName,
+        request: post,
+        outstanding: new Set(specialists.map((m) => m.name)),
+        reports: [],
+      };
     }
     const step = summarize || ((chain.consultation || chain.decision) && !delegate) ? "answer" : delegate ? "report" : publishing.assignment ? "assignment" : "direct";
     if (step === "direct") publishing.final = true;
-    const firstReview = review?.turns.length === 1 && (step === "direct" || step === "answer");
-    if ((interview || firstReview) && !/[?？]/.test(text))
+    if (interview && !/[?？]/.test(text))
       text = text.trim() + "\n\nAre you ready to review the remaining PRD questions?";
     try {
       const requestId = `chat:${parentSeq}:${memberName}:${step}` + (review && !review.allowedPaths ? ":repo" : "");
