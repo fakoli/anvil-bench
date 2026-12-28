@@ -123,16 +123,22 @@ export function isValidEmailAddress(email: string): boolean {
   return true;
 }
 
+function usernameHint(connectEnrollment: boolean): string {
+  return connectEnrollment
+    ? "Start with a lowercase letter. Use 2–32 lowercase letters, digits, or hyphens."
+    : "Use 2–32 lowercase letters, digits, or hyphens, starting with a letter or digit.";
+}
+
 export function validateCreateUserForm(
-  form: Pick<CreateFormState, "username" | "email" | "role" | "grants">
+  form: Pick<CreateFormState, "username" | "email" | "role" | "grants">,
+  connectEnrollment = false
 ): CreateFormErrors {
   const errors: CreateFormErrors = {};
 
   if (!form.username) {
     errors.username = "Username is required.";
-  } else if (!USERNAME_PATTERN.test(form.username)) {
-    errors.username =
-      "Use 2–32 lowercase letters, digits, or hyphens, starting with a letter or digit.";
+  } else if (!USERNAME_PATTERN.test(form.username) || (connectEnrollment && !/^[a-z]/.test(form.username))) {
+    errors.username = usernameHint(connectEnrollment);
   }
 
   if (!form.email) {
@@ -834,10 +840,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
     if (!hasLoadedDirectory) return;
     setCreateSubmitError(null);
 
-    const validationErrors = validateCreateUserForm(createForm);
-    if (connectEnrollment && !/^[a-z]/.test(createForm.username)) {
-      validationErrors.username = "Start the Connect username with a lowercase letter.";
-    }
+    const validationErrors = validateCreateUserForm(createForm, connectEnrollment);
     if (Object.keys(validationErrors).length > 0) {
       setCreateErrors(validationErrors);
       return;
@@ -1561,6 +1564,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                   disabled={creating}
                   placeholder="bob"
                   autoComplete="off"
+                  aria-describedby="create-user-username-hint"
                   aria-invalid={Boolean(createErrors.username)}
                   onChange={(event) => {
                     setCreateForm((prev) => ({
@@ -1573,14 +1577,14 @@ export function AdminUsers({ context }: AdminUsersProps) {
                     }));
                   }}
                 />
-                <span className="hint">
-                  2–32 lowercase letters, digits, or hyphens (pattern:{" "}
-                  <code>^[a-z0-9][a-z0-9-]&#123;1,31&#125;$</code>).
-                </span>
-                {createErrors.username && (
-                  <p className="admin-field-error" role="alert">
+                {createErrors.username ? (
+                  <p id="create-user-username-hint" className="admin-field-error" role="alert">
                     {createErrors.username}
                   </p>
+                ) : (
+                  <span className="hint" id="create-user-username-hint">
+                    {usernameHint(connectEnrollment)}
+                  </span>
                 )}
               </div>
 
