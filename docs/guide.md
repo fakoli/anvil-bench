@@ -13,6 +13,8 @@ Your **bench** is the workspace you enter after signing in. The first visit may 
 
 > @coordinator Ask @lead for a five-word headline for our neighborhood bike club and @motion for a single camera move. Wait for both reports. Give me one short launch concept.
 
+Unsent messages stay in this browser tab for each account, bench and channel. Refresh or switch back to pick up where you left off. A failed send keeps the draft. To discard it, select all the text in the message box and delete it. Signing out clears this tab’s drafts.
+
 Use **Aa** in the message box to show formatting. Select a line and choose **Style** for a heading or paragraph. Select text to add emphasis, a list, a quote or code. **Preview** shows the formatted draft before sending. You can also type Markdown directly. Start a line with `## ` for a heading. Use single backticks around literal text or triple backticks on separate lines around a code block. Handles inside code do not call agents.
 
 Long coordinator replies show up to eight source lines or 420 characters, whichever comes first. Choose **Show more** to read the rest or **Show less** to collapse it. The PRD action and questions remain available either way.
