@@ -588,6 +588,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
       binary: process.env.ANVIL_RS_BIN ?? "/opt/anvil-rs/bin/anvil-rs",
       scorePython: process.env.ANVIL_SCORE_PYTHON,
       repositories: configuredRepositories(process.env.ANVIL_CHANNEL_REPOSITORIES),
+      guestProxy: true,
       models: ["anvil/llm.primary", "anvil/llm.secondary"],
     } : undefined,
     dbPath: args.dbPath,

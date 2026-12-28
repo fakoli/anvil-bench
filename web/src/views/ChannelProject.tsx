@@ -36,6 +36,7 @@ type Task = {
   expiresAt?: number;
 };
 type Plan = {
+  workspaceFolder?: string;
   draftPath?: string;
   branch?: string;
   mode?: "isolated" | "shared";
@@ -59,6 +60,11 @@ type Plan = {
   requirements: string[];
 };
 export type ProjectState = {
+  folders?: { name: string; github?: string }[];
+  activeFolder?: string;
+  cloning?: string;
+  folderError?: string;
+  privateGithub?: boolean;
   files?: { id: string; name: string; size: number; type: string }[];
   models: string[];
   directory: string;
@@ -119,6 +125,7 @@ export function ChannelProject({
   const [selected, select] = useState<number>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState<"add-folder" | "clone-github">();
   const [bench, setBench] = useState(false);
   const [document, setDocument] = useState<Task | "prd" | "new" | "files" | "scoring" | "settings" | null>(
     null,
@@ -150,6 +157,7 @@ export function ChannelProject({
       if (seq !== request.current) return;
       setData(result);
       setError("");
+      if (!result.cloning && (body || (data?.cloning && !result.folderError))) setAdding(undefined);
       if (body && document !== "files") dialog.current?.close();
     } catch (err) {
       if (seq === request.current)
@@ -167,7 +175,7 @@ export function ChannelProject({
     };
   }, [api, channel]);
   useEffect(() => {
-    if (busy || !(data?.drafting || running || data?.projects.some((p) => p.preparing))) return;
+    if (busy || !(data?.cloning || data?.drafting || running || data?.projects.some((p) => p.preparing))) return;
     const timer = setTimeout(() => void refresh(), 1300);
     return () => clearTimeout(timer);
   }, [data, busy, running]);
@@ -202,6 +210,8 @@ export function ChannelProject({
   const task =
     document && typeof document === "object" ? project?.tasks.find((t) => t.id === document.id) : null;
   const path = data && project ? data.directory + "/plan-" + project.source : "";
+  const folderBusy = busy || !!data?.cloning || !!data?.drafting;
+  const currentFolder = data?.folders?.find(f => f.name === data.activeFolder);
   return (
     <section className="state-panel channel-project" aria-label="Channel project">
       <div className="pane-head">
@@ -225,7 +235,7 @@ export function ChannelProject({
               className="btn btn-sm btn-icon"
               title="New project"
               aria-label="New project"
-              disabled={busy || !!data?.drafting}
+              disabled={folderBusy}
               onClick={() => setDocument("new")}
             >
               +
@@ -267,12 +277,65 @@ export function ChannelProject({
               {error || data?.error}
             </div>
           )}
-          {data && !data.projects.length && !data.drafting && <details className="workspace-info">
-            <summary>Working directory · {data.folder || data.directory}</summary>
-            <code>{data.directory}/</code>
-            {owner && !data.files?.length && <DirectoryPicker api={api} value={data.parentDirectory}
-              onSelect={parentDirectory => void refresh({ action: "directory", parentDirectory })} disabled={busy} />}
+          {data && <details className="workspace-info channel-folders">
+            <summary>Working directory · {data.activeFolder || data.folder || "Channel default"}</summary>
+            <code>{data.directory}/{data.activeFolder ? "folders/" + data.activeFolder : "repository"}</code>
+            {owner && !adding && !data.projects.length && !data.files?.length && !data.folders?.length &&
+              <DirectoryPicker api={api} value={data.parentDirectory}
+                onSelect={parentDirectory => void refresh({ action: "directory", parentDirectory })} disabled={folderBusy} />}
+            {!!data.folders?.length && (
+              <label>Folder for new PRDs
+                <select className="input" disabled={!owner || folderBusy || !!adding} value={data.activeFolder ?? ""}
+                  onChange={event => void refresh({ action: "select-folder", name: event.target.value })}>
+                  <option value="">Channel default</option>
+                  {data.folders.map(folder => <option key={folder.name} value={folder.name}>
+                    {folder.name}{folder.github && " · " + folder.github}
+                  </option>)}
+                </select>
+              </label>
+            )}
+            {currentFolder?.github && <a href={"https://github.com/" + currentFolder.github} target="_blank"
+              rel="noreferrer">{currentFolder.github} ↗</a>}
+            {owner && !adding && <div className="project-actions">
+              <button className="btn btn-sm" disabled={folderBusy} onClick={() => setAdding("add-folder")}>
+                <Icon name="folder" />New folder
+              </button>
+              <button className="btn btn-sm" disabled={folderBusy} onClick={() => setAdding("clone-github")}>
+                Clone GitHub repo
+              </button>
+            </div>}
+            {owner && adding && <form key={adding} onSubmit={event => {
+              event.preventDefault();
+              const fields = new FormData(event.currentTarget);
+              const name = String(fields.get("name") ?? "").trim();
+              if (!folderBusy) void refresh({
+                action: adding, name: name || undefined,
+                ...(adding === "clone-github" && { repository: fields.get("repository"), private: fields.has("private") }),
+              });
+            }}>
+              {adding === "clone-github" && <>
+                <label>GitHub repository
+                  <input className="input" name="repository" required disabled={folderBusy} autoFocus autoComplete="off" maxLength={180}
+                    placeholder="owner/repo or https://github.com/owner/repo" />
+                </label>
+                {data.privateGithub ? <label className="checkbox-row">
+                  <input type="checkbox" name="private" disabled={folderBusy} />Private repo · use my GitHub sign-in
+                </label> : <span>Public repositories only on this bench.</span>}
+              </>}
+              <label>Folder name{adding === "clone-github" && " (optional)"}
+                <input className="input" name="name" disabled={folderBusy} required={adding === "add-folder"} autoFocus={adding === "add-folder"}
+                  maxLength={64} placeholder={adding === "clone-github" ? "Use repository name" : "Folder name"} />
+              </label>
+              <div className="project-actions">
+                <button className="btn btn-sm btn-primary" disabled={folderBusy}>
+                  {adding === "clone-github" ? "Clone and use" : "Create and use"}
+                </button>
+                <button type="button" className="btn btn-sm" disabled={folderBusy} onClick={() => setAdding(undefined)}>Cancel</button>
+              </div>
+            </form>}
           </details>}
+          {data?.cloning && <div role="status" className="inline-alert">Cloning {data.cloning}…</div>}
+          {data?.folderError && <div role="alert" className="inline-alert">{data.folderError}</div>}
           {data?.drafting ? (
             <div role="status" className="inline-alert">
               Drafting a PRD from #{data.drafting}…
@@ -287,6 +350,7 @@ export function ChannelProject({
                     <span className="stamp stamp-cobalt">{p.status}</span> From #{p.source} · Rev {p.revision}
                   </span>
                   <strong>{p.title}</strong>
+                  {!!data.folders?.length && <span className="plan-meta">{p.workspaceFolder ?? "Channel default"}</span>}
                   <span className="plan-meta">
                     {p.tasks.filter((t) => t.status === "done").length} / {p.tasks.length} done ·{" "}
                     {waveCount(p.tasks)}
@@ -299,7 +363,7 @@ export function ChannelProject({
               <h3>No channel PRD yet</h3>
               <p>Choose a coordinator or PRD Lead reply to draft a project.</p>
               {owner && latest && (
-                <button className="btn btn-primary" disabled={busy} onClick={() => draft(latest)}>
+                <button className="btn btn-primary" disabled={folderBusy} onClick={() => draft(latest)}>
                   Draft from #{latest}
                 </button>
               )}
@@ -314,6 +378,7 @@ export function ChannelProject({
                 {project.revision}
               </div>
               <h3 className="plan-title">{project.title}</h3>
+              {!!data.folders?.length && <div className="plan-meta">Project folder · {project.workspaceFolder ?? "Channel default"}</div>}
               {unresolved && (
                 <button className="agent-link" onClick={() => setDocument("prd")}>
                   {project.questions!.length} open{" "}
@@ -628,7 +693,7 @@ export function ChannelProject({
                 <>
                   <strong>Draft from a reply</strong>
                   {pendingPlans.map((p) => (
-                    <button className="project-task" key={p.seq} disabled={busy} onClick={() => draft(p.seq)}>
+                    <button className="project-task" key={p.seq} disabled={folderBusy} onClick={() => draft(p.seq)}>
                       #{p.seq} {p.from && "@" + p.from} · {p.body.replaceAll("**", "").slice(0, 140)}
                     </button>
                   ))}

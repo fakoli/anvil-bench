@@ -2,7 +2,7 @@
 
 ## Summary
 
-A channel has a working directory. When Git is used, several PRDs can share the same repository. The owner can choose isolated branches or a serialized shared workspace.
+A channel has a working directory with a default repository and named folders. Multiple PRDs can share a folder. The owner can choose isolated branches or a serialized shared workspace.
 
 ## Goals
 
@@ -15,19 +15,23 @@ A channel has a working directory. When Git is used, several PRDs can share the 
 
 ## Requirements
 
-- R001: Bind a channel to one managed repository or an explicitly configured local repository. Preserve the source checkout and earlier plans.
+- R001: Let the owner add folders and clone selected public or private GitHub repositories. Preserve the default local repository, configured sources and earlier plans.
 - R002: Isolated workers use separate branches and claims. Shared mode serializes writes. Both modes expose reviewable changes.
+
+## Decisions
+
+- D001: One folder is active for new PRDs. Each existing PRD keeps its repository, worktree and branch when the owner changes the selection.
+- D002: Private clones on the single-owner trial use the owner's existing GitHub CLI sign-in. Shared deployments require the separate [GitHub App](bench-github-app.md).
 
 ## Open Questions
 
-- OQ001: Should one channel support several repositories at once?
 - OQ002: Which review or branch protection conditions should a coordinator require before a requested remote push?
 
 ## Features
 
 ### F001: Repository ownership
 
-Bind a channel to one managed repository or an explicitly configured local repository. Preserve the source checkout and earlier plans.
+Add named folders alongside the channel default. Pin each PRD to the folder selected at draft time.
 
 **Requirements:** R001
 
@@ -98,3 +102,34 @@ Describe workspace identity, branch naming, review and optional publishing.
 
 **Verification:**
 - `python3 -m json.tool contracts/control-api.v1.json` (covers 1)
+
+### T205: Pin new drafts to a named checkout
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** adapters/pi-roam/swarm/project-workspace.ts, adapters/pi-roam/swarm/projects.ts, adapters/pi-roam/swarm/plugin.ts, adapters/pi-roam/swarm/projects.test.ts, adapters/pi-roam/swarm/http-server.test.ts
+**Dependencies:** T201
+
+Create blank folders or import a selected GitHub repository under the channel root. Use the host CLI only for explicit private requests on an enabled personal bench.
+
+**Acceptance criteria:**
+- Members cannot import. Failed imports leave the prior selection intact. No credential reaches a checkout, worker or response.
+- A PRD created before a folder switch still publishes locally to its original repository after restart.
+
+**Verification:**
+- `node --test adapters/pi-roam/swarm/projects.test.ts adapters/pi-roam/swarm/http-server.test.ts` (covers 1, 2)
+
+### T206: Select the folder for future PRDs
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** web/src/views/ChannelProject.tsx, web/src/views/ChannelProject.css, web/src/views/ChannelProject.test.tsx
+**Dependencies:** T205
+
+Keep the selected folder and each PRD's original folder visible in Projects.
+
+**Acceptance criteria:**
+- An owner can add, clone and switch folders with existing plans present. Members see the selected folder without mutation controls.
+
+**Verification:**
+- `npm --prefix web test` (covers 1)

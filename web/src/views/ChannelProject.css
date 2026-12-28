@@ -115,6 +115,16 @@
   margin: 8px 0;
   overflow-wrap: anywhere;
 }
+.channel-folders {
+  border-bottom: 1px solid var(--hair);
+  padding-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+.channel-folders summary { color: var(--ink); padding: 6px 0; }
+.channel-folders label:not(.checkbox-row) { display: grid; gap: 4px; margin: 8px 0; }
+.channel-folders a { color: var(--teal); }
+.channel-folders .input { min-width: 0; width: 100%; }
+.channel-folders .project-actions .btn { flex: 1 1 auto; }
 .workspace-info button {
   margin-top: 6px;
   white-space: normal;

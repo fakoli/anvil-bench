@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
 import { uploadFile } from "./channel-files.ts";
 import { configuredRepositories, createAnvilSwarmPlugin } from "./plugin.ts";
-import { git, initWorkspace, projectWorktree, sandboxTest } from "./project-workspace.ts";
+import { git, githubRepository, initWorkspace, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import {
   workerName,
   generateText,
@@ -246,7 +247,90 @@ it("uses the installed Anvil rules for all six dimensions", { skip: !process.env
   assert.equal(tasks[1].score?.explanation.split("\n").length, 6);
 });
 
-for (const layout of ["legacy", "channel", "shared"])
+it("accepts repository names and canonical GitHub HTTPS URLs only", () => {
+  for (const input of ["example/site", "https://github.com/example/site.git", "https://github.com/example/site/"])
+    assert.equal(githubRepository(input), "example/site");
+  for (const invalid of [null, "file:///tmp", "ssh://github.com/example/site", "https://other.example.test/user/site",
+    "https://@github.com/example/site", "example/site?query", "example/..", "example/site/tree/main", "-p/name"])
+    assert.equal(githubRepository(invalid), undefined);
+});
+
+it("uses the owner helper only on explicit clones and publishes only a checked folder", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-clone-"));
+  const fixture = join(root, "source");
+  initWorkspace(fixture, "Local test repository");
+  const plugin = createAnvilSwarmPlugin({
+    socketPath: join(root, "test.sock"), dbPath: join(root, "board.db"), startStallMonitor: false,
+    chatFetch: async () => { throw new Error("No inference during clone"); },
+  });
+  await plugin.start();
+  const open = () => createProjects({
+    root, binary: "unused", models: ["anvil/llm.primary"], ownerGithubCli: true,
+  }, plugin.store, fetch);
+  let runtime = open();
+  const original = childProcess.execFile;
+  const helpers: boolean[] = [];
+  // Substitute a local transport only. Run real Git checkout and reserved-path checks.
+  childProcess.execFile = ((file, args, options, callback) => {
+    if (args.includes("clone")) {
+      assert.equal(args.at(-2), "https://github.com/example/site.git");
+      assert.equal(options.env.GIT_ALLOW_PROTOCOL, "https");
+      helpers.push(args.some(arg => arg.includes("gh auth git-credential")));
+      args = ["clone", "--no-checkout", "--quiet", "--", fixture, "."];
+      options = { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: "file" } };
+    } else assert.equal(options.env.GH_CONFIG_DIR, undefined);
+    return original(file, args, options, callback);
+  }) as typeof original;
+  syncBuiltinESMExports();
+  const clone = async (name: string, usePrivate: boolean) => {
+    const state = runtime.change("general", {
+      action: "clone-github", name, repository: "example/site", private: usePrivate,
+    });
+    assert.equal(state.cloning, name);
+    assert.throws(() => runtime.change("general", { action: "select-folder", name: "" }), /Wait/);
+    while (runtime.view("general").cloning) await new Promise(resolve => setTimeout(resolve, 10));
+    return runtime.view("general");
+  };
+  try {
+    const first = await clone("Site", true);
+    assert.equal(first.activeFolder, "Site");
+    const folders = join(root, first.directory, "folders");
+    assert.equal(git(join(folders, "Site"), "status", "--porcelain"), "");
+    assert.doesNotMatch(readFileSync(join(folders, "Site", ".git/config"), "utf8"), /credential|helper/);
+    // Block the atomic metadata rename after Git starts but before registration.
+    const metadata = join(root, first.directory, "channel.json");
+    const interrupted = clone("Retry", false);
+    renameSync(metadata, metadata + ".saved");
+    mkdirSync(metadata);
+    const rejected = await interrupted;
+    assert.ok(rejected.folderError);
+    assert.equal(rejected.activeFolder, "Site");
+    assert.deepEqual(readdirSync(folders), ["Site"]);
+    assert.deepEqual(readdirSync(join(root, first.directory)).sort(), ["channel.json", "channel.json.saved", "folders"]);
+    rmSync(metadata, { recursive: true });
+    renameSync(metadata + ".saved", metadata);
+    assert.equal((await clone("Retry", false)).activeFolder, "Retry");
+    runtime.change("general", { action: "select-folder", name: "Site" });
+    writeFileSync(join(fixture, ".state-home"), "reserved");
+    git(fixture, "add", "-f", ".state-home");
+    git(fixture, "commit", "-qm", "Reserved path");
+    const failed = await clone("Broken", false);
+    assert.match(failed.folderError!, /reserved/);
+    assert.equal(existsSync(join(folders, "Broken")), false);
+    assert.deepEqual(helpers, [true, false, false, false]);
+    runtime.stop();
+    runtime = open();
+    assert.equal(runtime.view("general").activeFolder, "Site");
+  } finally {
+    childProcess.execFile = original;
+    syncBuiltinESMExports();
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
   it(layout + ": gates splits, integrates worktrees and reuses one worker until idle", async (context) => {
     const root = mkdtempSync(join(tmpdir(), "bench-worker-"));
     const dir = projectDirectory(root, "general");
@@ -269,14 +353,21 @@ for (const layout of ["legacy", "channel", "shared"])
       idleMinutes: 5,
       lifetimeMinutes: 30,
     };
+    const named = layout === "named" || layout === "dirty";
+    const primary = named ? join(dir, "folders", "Site") : join(dir, "repository");
+    if (named) {
+      Object.assign(project, { workspaceFolder: "Site" });
+      initWorkspace(join(dir, "folders", "Other"), "Unchanged");
+    }
     if (layout === "legacy") initWorkspace(join(dir, "plan-3"), renderPlan(project));
     else {
-      const { branch, draftPath } = projectWorktree(dir, 3, renderPlan(project));
+      const { branch, draftPath } = projectWorktree(dir, 3, renderPlan(project), undefined, primary);
       Object.assign(project, { branch, draftPath, mode: layout === "shared" ? "shared" : "isolated" });
     }
     writeFileSync(
       join(dir, "channel.json"),
-      JSON.stringify({ limits, projects: [{ ...project, markdown: renderPlan(project) }] }),
+      JSON.stringify({ limits, projects: [{ ...project, markdown: renderPlan(project) }],
+        ...(named && { folders: [{ name: "Site" }, { name: "Other" }], activeFolder: "Other" }) }),
     );
     // The fixture emulates approval and claims without calling Anvil.
     const scoring = join(root, "score.mjs");
@@ -318,7 +409,7 @@ for (const layout of ["legacy", "channel", "shared"])
     } else if (args.includes("show")) data = {status:existsSync("../submitted-"+args.at(-1))?"done":"ready"};
     else if (args.includes("claim")) {
       let worktree_path = process.cwd();
-      if (!existsSync("../repository")){
+      if (!existsSync("../repository") && !existsSync("../folders")){
         worktree_path += "-"+args[args.indexOf("claim")+1].split(":")[1];
         execFileSync("git",["worktree","add","--detach",worktree_path]);
       }
@@ -396,6 +487,18 @@ for (const layout of ["legacy", "channel", "shared"])
       assert.equal(existsSync(join(dir, "planned")), false);
       assert.ok(runtime.view("general").projects[0].tasks.every((t) => t.score?.points === 5));
       assert.throws(() => change("start", { ...current, revision: 1 }), /current revision/);
+      if (layout === "dirty") {
+        const before = git(primary, "rev-parse", "project/plan-3");
+        writeFileSync(join(primary, "unrelated.txt"), "keep");
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        const failed = runtime.view("general").projects[0];
+        assert.equal(failed.status, "paused");
+        assert.match(failed.tasks[0].error!, /before publishing/);
+        assert.equal(git(primary, "rev-parse", "project/plan-3"), before);
+        assert.equal(readFileSync(join(primary, "unrelated.txt"), "utf8"), "keep");
+        return;
+      }
       if (layout === "shared") {
         const fail = join(dir, "fail-submit");
         writeFileSync(fail, "");
@@ -442,12 +545,16 @@ for (const layout of ["legacy", "channel", "shared"])
       assert.match(calls[2], /Finished 2/);
       assert.match(calls[3], /Finished 3/);
       assert.equal(new Set(result.tasks.map((t) => t.worktree)).size, 3);
-      if (layout === "channel") {
+      if (named) {
+        assert.equal(runtime.view("general").activeFolder, "Other");
+        assert.equal(git(join(dir, "folders", "Other"), "rev-list", "--count", "HEAD"), "1");
+      }
+      if (layout === "channel" || named) {
         for (const task of result.tasks) {
           assert.match(task.branch!, /^worker[/]plan-3[/]/);
           assert.match(task.diff!, /diff --git/);
           for (const branch of ["project/plan-3", "main"])
-            git(join(dir, "repository"), "merge-base", "--is-ancestor", task.commit!, branch);
+            git(primary, "merge-base", "--is-ancestor", task.commit!, branch);
         }
       }
       assert.deepEqual(integration.changedFiles, ["deliverables/T004.md"]);

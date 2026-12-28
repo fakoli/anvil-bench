@@ -7,7 +7,7 @@
 Your **bench** is the workspace you enter after signing in. The first visit may provision it. A **channel** holds a team, history, files and a working directory. A **project** is one versioned PRD with its tasks and waves. A channel can hold multiple projects.
 
 1. Open **Project chat**. Select **+** beside Channels. Enter `launch` and the goal “Plan the launch of a neighborhood bike club.”
-2. Choose **Browse**. Select a parent or choose **New folder**, enter `Club projects` and select **Create folder**. Confirm **Use this folder**, then **Create channel**. Bench creates a private `launch` folder inside the parent on the server. The default also works. To change it later, use **Projects → Working directory** before adding files or drafts.
+2. Choose **Browse**. Select a parent or choose **New folder**, enter `Club projects` and select **Create folder**. Confirm **Use this folder**, then **Create channel**. Bench creates a private `launch` folder inside the parent on the server. The default also works. To change it later, use **Projects → Working directory** before adding files, folders or drafts.
 3. Select **Add agent**. Give the PRD Lead the handle `lead`. Add a custom specialist called `motion` with the specialty “3D animation and camera direction”. Choose a local model for each. Open **Members** to see which agents belong to each person. Expand a card for usage, open the gear to change settings or select a name for its profile.
 4. Send the following message. An ordinary message also reaches the owner’s coordinator.
 
@@ -31,6 +31,17 @@ When joining a channel, use **Add agent** to bring a selected role from your own
 Review active grants in the invitation controls. Revoking an invitation link prevents more redemptions. Remove an existing collaborator separately. Removing channel access also retires the visitor’s channel agents. People who already read or downloaded content can retain copies.
 
 ## Projects and review
+
+### Choose a folder for new PRDs
+
+Open **Projects → Working directory** as the channel owner.
+
+- **New folder** creates a blank folder inside the channel. Enter a name and select **Create and use**.
+- **Clone GitHub repo** accepts `owner/repo` or its HTTPS GitHub URL. Optionally give the folder a different name. For a private repository on an enabled personal bench, check **Private repo** to use the host's GitHub sign-in. Never paste a password or token. Select **Clone and use**.
+
+The new folder becomes active when it’s ready. Switch between folders or return to **Channel default** with **Folder for new PRDs**. Each existing PRD stays in its original folder, including when you resume work.
+
+Choose a repository whose contents may be shared in this channel. Members can see the repository name and project results. Bench imports the default branch once. It does not sync, push, fetch submodules or grant agents your GitHub access. Use a fresh folder name to import another copy.
 
 ### Give the planner evidence
 
