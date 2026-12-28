@@ -121,3 +121,10 @@ Any future persistent-agent runtime (such as Hermes) plugs straight into the unc
 - **Strict CSP & Zero External Assets:** Self-hosted system fonts/SVG icons only, zero external CDNs, nonce/hash CSP, `Cache-Control: no-store` on `/api/v1/*`, CSRF header on all mutating calls.
 - **Accessibility (WCAG 2.2 AA):** `>= 4.5:1` contrast across all default/hover/active states, `12px` minimum font size, `tabular-nums` on telemetry, `44px` minimum interactive height on primary controls (and all compact controls on mobile), `3px solid #f5ad35` focus rings, scoped `aria-label`s naming `@bot` / `@user` on repeated row buttons, semantic landmarks, `aria-live="polite"` regions, and `prefers-reduced-motion: reduce`.
 - **Responsive Viewports:** Verified `0px` horizontal overflow (`scrollWidth <= clientWidth`) across all five workspaces at desktop (`1280×800`) and mobile (`390×844`).
+
+Fleet lists guest runtimes only. The operator desktop has no guest lifecycle
+controls. When the edge provider is absent, the API sets
+`edge.telemetry_unavailable`. Only the provisioner status is measured in this
+case. System health indicates partial coverage if expected probes are missing.
+The storage gauge compares free space on the guest volume filesystem against
+twice its safety floor.

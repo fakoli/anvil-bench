@@ -791,7 +791,7 @@ func TestAdminServiceRoundTripsAndSecurityGuards(t *testing.T) {
 
 	// GetFleet
 	fleet, err := adminSvc.GetFleet(ctx, adminCaller)
-	if err != nil || !fleet.Edge.ProvisionerHealthy || !fleet.Edge.TunnelHealthy || fleet.Capacity.ActiveGuests != 1 || len(fleet.Sandboxes) != 2 {
+	if err != nil || !fleet.Edge.ProvisionerHealthy || !fleet.Edge.TunnelHealthy || fleet.Capacity.ActiveGuests != 1 || fleet.Edge.TelemetryUnavailable || len(fleet.Sandboxes) != 1 || fleet.Sandboxes[0].SandboxID != "alice" {
 		t.Fatalf("GetFleet = %+v err=%v", fleet, err)
 	}
 
