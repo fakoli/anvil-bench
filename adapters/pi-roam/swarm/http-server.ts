@@ -32,12 +32,16 @@ import { createConnection } from "node:net";
 import type { AddressInfo } from "node:net";
 import { ChannelFileError } from "./channel-files.ts";
 import { ownerMessage } from "./repository-review.ts";
+import { promptLayers } from "./agent-prompt.ts";
 import { ProjectError, validChannelFolder, type createProjects } from "./projects.ts";
 import { dirname } from "node:path";
 
 import {
   CHAT_LIMITS,
   validWorkTools,
+  validThinking,
+  validInstructions,
+  validTrigger,
   CONTRACT_LIMITS,
   ContractValidationError,
   codePointLength,
@@ -938,6 +942,9 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
   const allowedKeys = new Set([
     ...Object.keys(CHAT_LIMITS),
     "workTools",
+    "thinking",
+    "trigger",
+    "instructions",
     "allowedProviders",
     "allowed_providers",
     "maxTokens",
@@ -955,6 +962,18 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
     }
   }
   const patch: Partial<RoleBudget> = {};
+  if (raw.instructions !== undefined) {
+    if (!validInstructions(raw.instructions)) throw new HttpRequestError(400, "invalid_request", "Use at most 2048 UTF-8 bytes for instructions");
+    patch.instructions = raw.instructions;
+  }
+  if (raw.trigger !== undefined) {
+    if (!validTrigger(raw.trigger)) throw new HttpRequestError(400, "invalid_request", "Enter a short description of when to use this agent");
+    patch.trigger = raw.trigger;
+  }
+  if (raw.thinking !== undefined) {
+    if (!validThinking(raw.thinking)) throw new HttpRequestError(400, "invalid_request", "Invalid thinking level");
+    patch.thinking = raw.thinking;
+  }
   if (raw.workTools !== undefined) {
     if (!validWorkTools(raw.workTools))
       throw new HttpRequestError(400, "invalid_request", "Expected a tool selection");
@@ -1723,7 +1742,11 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       writeJson(
         res,
         200,
-        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects, workTools:this.#projects?.catalog},
+        {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),
+          promptLayers: this.#agentChat ? Object.fromEntries(board.members.filter(m => !m.archived &&
+            (m.owner?.id ?? "bench") === caller.viewerId && this.#store.getRole(m.roleId))
+            .map(m => [m.name, promptLayers(this.#store, swarmId, m)])) : undefined,
+          viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects, workTools:this.#projects?.catalog},
         isHead,
       );
       return;
@@ -2222,7 +2245,9 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       if ((target.owner?.id ?? "bench") !== caller.viewerId) {
         throw new HttpRequestError(403, "forbidden", "Only the agent owner can change its settings");
       }
-      if (target.conversation?.startsWith("project:")) {
+      const preferencesOnly = action === "update_budget" && !body.force && isPlainObject(body.budget) &&
+        Object.keys(body.budget).every(key => ["thinking", "instructions", "trigger"].includes(key));
+      if (target.conversation?.startsWith("project:") && !preferencesOnly) {
         throw new HttpRequestError(403, "forbidden", "Manage dynamic agents in Project");
       }
       if (target.roleId === "coordinator" && action === "archive") {
