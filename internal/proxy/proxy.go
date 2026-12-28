@@ -754,6 +754,8 @@ type Config struct {
 
 	Now               func() time.Time
 	UpstreamTransport *http.Transport
+	OperatorSocket    string
+	OperatorPrincipal string
 	DialTimeout       time.Duration
 	WSIdleTimeout     time.Duration
 	Logger            *slog.Logger
@@ -791,11 +793,12 @@ type Proxy struct {
 	conns       *ConnRegistry
 	httpStreams *ConnRegistry
 
-	now           func() time.Time
-	transport     *http.Transport
-	dialTimeout   time.Duration
-	wsIdleTimeout time.Duration
-	logger        *slog.Logger
+	now               func() time.Time
+	transport         *http.Transport
+	operatorPrincipal string
+	dialTimeout       time.Duration
+	wsIdleTimeout     time.Duration
+	logger            *slog.Logger
 }
 
 // New constructs a validated Proxy handler. Missing cryptographic primitives or
@@ -890,8 +893,23 @@ func New(cfg Config) (*Proxy, error) {
 		}
 	}
 
+	// A socket deployment has one pinned desktop. Keep every transport off
+	// the host loopback, even during route refresh or a container restart.
+	operatorPrincipal := ""
+	if cfg.OperatorSocket != "" {
+		if !filepath.IsAbs(cfg.OperatorSocket) || filepath.Clean(cfg.OperatorSocket) != cfg.OperatorSocket || !crypto.IsHumanPrincipal(cfg.OperatorPrincipal) || cfg.UpstreamTransport != nil {
+			return nil, fmt.Errorf("%w: operator socket requires a clean absolute path, a pinned owner and the built-in transport", ErrInvalidConfig)
+		}
+		operatorPrincipal = cfg.OperatorPrincipal
+		dialer := &net.Dialer{Timeout: dialTimeout}
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", cfg.OperatorSocket)
+		}
+	}
 	provisioner := cfg.Provisioner
-	if provisioner == nil && strings.TrimSpace(cfg.ProvisionSocketPath) != "" {
+	if operatorPrincipal != "" {
+		provisioner = nil
+	} else if provisioner == nil && strings.TrimSpace(cfg.ProvisionSocketPath) != "" {
 		provisioner = NewUnixProvisionerClient(cfg.ProvisionSocketPath, cfg.ProvisionTimeout)
 	}
 
@@ -923,6 +941,7 @@ func New(cfg Config) (*Proxy, error) {
 		httpStreams:       NewConnRegistry(),
 		now:               nowFn,
 		transport:         transport,
+		operatorPrincipal: operatorPrincipal,
 		dialTimeout:       dialTimeout,
 		wsIdleTimeout:     wsIdleTimeout,
 		logger:            logger,
@@ -1161,6 +1180,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.operatorPrincipal != "" && (claims.Sub != p.operatorPrincipal || claims.Role != "admin" || r.URL.Path == "/_anvil" || strings.HasPrefix(r.URL.Path, "/_anvil/")) {
+		writeProxyError(errW, http.StatusForbidden, "forbidden", "operator desktop only")
+		return
+	}
 	// 5. Block direct unrelayed invite and legacy prefixes unconditionally
 	// (both directly and if nested beneath /_runtime).
 	strippedPath, _, isRuntimeStripped := stripRuntimePrefix(r.URL)
@@ -1220,6 +1243,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.operatorPrincipal != "" {
+		if !targetRoute.AdminOnly || targetRoute.OwnerPrincipal != p.operatorPrincipal {
+			writeProxyError(errW, http.StatusForbidden, "forbidden", "operator desktop only")
+			return
+		}
+		r.Header.Del("Cookie")
+	}
 	// 10. Mint 30s Ed25519 ari1 assertion bound to target sandbox_id.
 	username := p.resolveUsername(r.Context(), claims.Sub, table, targetRoute)
 	ariToken, err := p.ariSigner.Sign(crypto.ARI1Claims{
@@ -1353,7 +1383,11 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims *c
 		Timeout:   p.dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
-	upstreamConn, err := dialer.DialContext(r.Context(), "tcp", targetRoute.upstreamURL.Host)
+	dial := dialer.DialContext
+	if p.operatorPrincipal != "" {
+		dial = p.transport.DialContext
+	}
+	upstreamConn, err := dial(r.Context(), "tcp", targetRoute.upstreamURL.Host)
 	if err != nil {
 		writeProxyError(w, http.StatusBadGateway, "upstream_error", "bench upstream unavailable")
 		return

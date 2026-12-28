@@ -1237,7 +1237,8 @@ export function App({
       onReturnOwnBench={isGuestSession ? handleReturnOwnBench : undefined}
       benches={switcherBenches}
       onSelectBench={selectBench}
-      onShareBench={chatOnly ? undefined : () => navigate("benches")}
+      onShareBench={chatOnly || !bench || bench.track === "operator" || bench.runtime?.ui?.capabilities?.guest_invites === false
+        ? undefined : () => navigate("benches")}
       storageSummary={formatStorageSummary(bench?.storage)}
       swarmBadgeCount={
         activeSwarmsCount > 0 ? activeSwarmsCount : stateConflictCount

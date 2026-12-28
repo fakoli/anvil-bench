@@ -474,6 +474,7 @@ export function AdminHealth({ context }: AdminHealthProps) {
     if (found) matchedNames.add(found.name.toLowerCase());
     return { spec, probe: found };
   });
+  const partialCoverage = overallLevel === "healthy" && [...edgeCards, ...daemonCards].some(card => !card.probe);
   const extraProbes = probes.filter(
     (p) => !matchedNames.has((p.name ?? "").toLowerCase())
   );
@@ -543,8 +544,8 @@ export function AdminHealth({ context }: AdminHealthProps) {
         <h1>Edge &amp; Cert Health</h1>
         <div className="ws-actions">
           {health && (
-            <span className={getLevelStampClass(overallLevel)}>
-              Overall: {getLevelLabel(overallLevel)}
+            <span className={partialCoverage ? "stamp stamp-amber" : getLevelStampClass(overallLevel)}>
+              Overall: {partialCoverage ? "Partial coverage" : getLevelLabel(overallLevel)}
             </span>
           )}
           <RefreshButton loading={loading} onRefresh={loadHealth} />

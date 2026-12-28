@@ -196,7 +196,18 @@ afterEach(() => {
 });
 
 describe("AdminFleet", () => {
-  it("renders max_sandboxes & /data gauges, staleness stamp, and <dialog>-confirmed upgrade sending { action: 'upgrade', confirm: true }", async () => {
+  it("does not mistake missing edge telemetry for an expired certificate", async () => {
+    const api = new AnvilApiClient();
+    const fleet = makeFleetResponse();
+    fleet.edge.telemetry_unavailable = true;
+    fleet.edge.caddy_leaf_expires_in_seconds = 0;
+    vi.spyOn(api, "getAdminFleet").mockResolvedValue(fleet);
+    render(<AdminFleet context={makeContext(api)} />);
+    expect(await screen.findByText("Edge telemetry unavailable")).toBeTruthy();
+    expect(screen.queryByText("Expired")).toBeNull();
+  });
+
+  it("renders max_sandboxes & guest storage gauges, staleness stamp, and <dialog>-confirmed upgrade sending { action: 'upgrade', confirm: true }", async () => {
     const api = new AnvilApiClient();
     const fleet = makeFleetResponse();
     vi.spyOn(api, "getAdminFleet").mockResolvedValue(fleet);
@@ -226,7 +237,7 @@ describe("AdminFleet", () => {
     expect(screen.getByText("80% used")).toBeTruthy();
 
     const dataGauge = screen.getByRole("progressbar", {
-      name: /\/data storage headroom/i,
+      name: /Guest storage headroom/i,
     });
     expect(dataGauge.className).toContain("warn");
     expect(screen.getByText("28.0 GiB free")).toBeTruthy();

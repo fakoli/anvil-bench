@@ -316,6 +316,7 @@ export interface FleetCapacity {
 }
 
 export interface FleetEdgeStatus {
+  telemetry_unavailable?: boolean;
   tunnel_healthy: boolean;
   active_connectors: number;
   caddy_leaf_expires_in_seconds: number;

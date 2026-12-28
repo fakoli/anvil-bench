@@ -1161,7 +1161,8 @@ func (s *AdminService) GetFleet(ctx context.Context, caller api.Caller) (api.Fle
 	}
 
 	edge := api.FleetEdgeStatus{
-		ProvisionerHealthy: stResp.Status.Healthy,
+		TelemetryUnavailable: s.edgeStatus == nil,
+		ProvisionerHealthy:   stResp.Status.Healthy,
 	}
 	if s.edgeStatus != nil {
 		edge = s.edgeStatus(ctx)
@@ -1171,6 +1172,9 @@ func (s *AdminService) GetFleet(ctx context.Context, caller api.Caller) (api.Fle
 	sandboxes := make([]api.FleetSandbox, 0, len(benchesResp.Benches))
 	for i := range benchesResp.Benches {
 		b := &benchesResp.Benches[i]
+		if b.Track == provisioner.TrackOperator {
+			continue
+		}
 		metrics := computeStorageMetrics(b, 0, 0, s.diskStat)
 		sandboxes = append(sandboxes, api.FleetSandbox{
 			SandboxID:      effectiveSandboxID(b),

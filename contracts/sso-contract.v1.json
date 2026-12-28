@@ -66,6 +66,12 @@
       "exp"
     ]
   },
+  "operator_socket": {
+    "flag": "--operator-socket",
+    "transport": "unix",
+    "requires": ["admin_only", "admin_host_principal", "admin"],
+    "tcp_fallback": false
+  },
   "proxy_routes": {
     "mine": "/_anvil/mine",
     "switch_prefix": "/_anvil/switch/",

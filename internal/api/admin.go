@@ -101,6 +101,7 @@ type FleetCapacity struct {
 
 // FleetEdgeStatus summarizes edge ingress, certificates, and daemon readiness.
 type FleetEdgeStatus struct {
+	TelemetryUnavailable             bool  `json:"telemetry_unavailable,omitempty"`
 	TunnelHealthy                    bool  `json:"tunnel_healthy"`
 	ActiveConnectors                 int   `json:"active_connectors"`
 	CaddyLeafExpiresInSeconds        int64 `json:"caddy_leaf_expires_in_seconds"`

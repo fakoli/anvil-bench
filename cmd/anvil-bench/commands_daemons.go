@@ -185,6 +185,8 @@ func runProxy(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.W
 		ARISigner:           ariSigner,
 		HRTCodec:            hrtCodec,
 		RoutesPath:          strings.TrimSpace(opts.routesPath),
+		OperatorSocket:      opts.operatorSocket,
+		OperatorPrincipal:   manifest.Identity.AdminHostPrincipal,
 		ProvisionSocketPath: strings.TrimSpace(opts.provisionSocket),
 		RevocationStore:     revStore,
 		Logger:              logger,
