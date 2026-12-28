@@ -1,9 +1,11 @@
 // Only the embedding single-owner host can opt in. Guest daemons never see this catalog.
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, lstatSync, realpathSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
+const run = promisify(execFile);
 export type WorkbenchOptions = { home: string; origin: string };
 type Entry = { id: string; repo_root: string; state_dir: string; native_writer: boolean; label: string; source: string };
 type Target = { directory: string; label: string };
@@ -16,25 +18,35 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
       !isAbsolute(config.home) || (resolve(config.home) + sep).startsWith(base))
     throw new Error("Configure a separate Anvil home and a trusted Workbench origin.");
 
-  function web(...args: string[]) {
-    const result = JSON.parse(execFileSync(binary, ["--json", "web", ...args], {
-      cwd: root, timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  async function web(signal: AbortSignal, ...args: string[]) {
+    const { stdout } = await run(binary, ["--json", "web", ...args], {
+      cwd: root, timeout: 5000, encoding: "utf8", signal,
       env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: root, ANVIL_RS_HOME: config.home,
         GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-    }));
+    });
+    const result = JSON.parse(stdout);
     if (!result.ok) throw new Error("Anvil Web catalog unavailable.");
     return result.data;
   }
 
-  const linked = new Map<string, string>();
+  let linked = new Map<string, string>();
   // The CLI also manages unrelated manually enrolled repositories. A label or
   // a parent path is never authority to remove one.
   const receipts = join(root, ".bench-workbench.json");
   // Keep one entry per main checkout. PRD and worker worktrees share its state.
-  function reconcile(targets: Target[]) {
-    linked.clear();
-    const existing: Entry[] = web("list").repositories;
-    const owned: Record<string,string> = existsSync(receipts) ? JSON.parse(readFileSync(receipts, "utf8")) : {};
+  function readReceipts(): Record<string, string> {
+    if (!existsSync(receipts)) return {};
+    try {
+      const saved = JSON.parse(readFileSync(receipts, "utf8"));
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) return saved;
+    } catch { /* Never infer ownership from a broken receipt. */ }
+    console.warn("Unreadable Anvil Web receipts. Skipping cleanup of existing entries.");
+    return {};
+  }
+  async function reconcile(targets: Target[], signal: AbortSignal) {
+    const next = new Map<string,string>();
+    const existing: Entry[] = (await web(signal, "list")).repositories;
+    const owned = readReceipts();
     let changed = false;
     const wanted = new Set(targets.map(t => t.directory));
     for (const entry of existing) {
@@ -42,7 +54,7 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
       if (owned[entry.id] === dir && dir.startsWith(base) && entry.label.startsWith("Bench · ") && entry.source === "config" &&
           !entry.native_writer && entry.state_dir === join(dir, ".anvil-rs") &&
           (!wanted.has(dir) || !lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile())) {
-        web("unenroll", entry.id);
+        await web(signal, "unenroll", entry.id);
         delete owned[entry.id];
         changed = true;
       }
@@ -53,26 +65,28 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
         if (!directory.startsWith(base) || realpathSync(state) !== state ||
             !lstatSync(join(state, "state.db")).isFile() || !lstatSync(join(directory, ".git")).isDirectory()) continue;
         const previous = existing.find(e => e.repo_root === directory);
-        const entry: Entry = previous ?? web("enroll", directory, "--read-only", "--label", label).repository;
+        const entry: Entry = previous ?? (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository;
         if (!previous) {
           owned[entry.id] = directory;
           changed = true;
         }
         if (entry.repo_root === directory && entry.state_dir === state && !entry.native_writer)
-          linked.set(directory, entry.label);
+          next.set(directory, entry.label);
       } catch {
         // A missing repository or full catalog should not disable chat or other projects.
       }
     }
+    linked = next;
     if (changed) {
       const temp = receipts + "." + randomUUID();
       writeFileSync(temp, JSON.stringify(owned), {mode:0o600, flag:"wx", flush:true});
       renameSync(temp, receipts);
     }
   }
-  function link(directory: string) {
+  function link(directory: string, indexing: boolean) {
     const label = linked.get(directory);
-    return label ? { origin: url.origin, label } : { error: "Anvil Web unavailable. Retrying automatically." };
+    if (label) return { origin: url.origin, label };
+    return indexing ? { pending: true } : { error: "Anvil Web unavailable. Retrying automatically." };
   }
-  return { reconcile, link };
+  return { reconcile, link, unavailable: () => linked.clear() };
 }

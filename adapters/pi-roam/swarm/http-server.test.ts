@@ -2145,8 +2145,9 @@ it("keeps health probes available but rejects a same-UID peer in managed chat", 
   }
 });
 
-for (const direct of [true, false]) {
-  it("waits for both named and temporary help for a " + (direct ? "direct" : "delegated") + " PRD Lead", async () => {
+for (const scenario of ["direct", "delegated", "interrupted"]) {
+  const direct = scenario !== "delegated";
+  it("waits for both named and temporary help for a " + scenario + " PRD Lead", async () => {
     const root = makeTempDir();
     const socketPath = join(root, "consult.sock");
     const delayed = Promise.withResolvers<void>();
@@ -2168,8 +2169,10 @@ for (const direct of [true, false]) {
           return reply("Final plan");
         }
         if (name === "lead") {
-          if (!input.includes("Consultation reports:"))
+          if (!input.includes("Consultation reports:")) {
+            assert.match(system, /one per specialist/);
             return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | Suggest ambience");
+          }
           assert.match(input, /Wind/);
           assert.match(input, /Storyboard/);
           return reply("The lead combined both. Ready?");
@@ -2198,8 +2201,14 @@ for (const direct of [true, false]) {
       const helper = store.getMember("general","sound-designer")!;
       assert.equal(helper.budget.memoryMessages,0);
       assert.deepEqual(helper.budget.workTools,[]);
+      if (scenario === "interrupted") store.pauseMember({boardId:"general",memberName:"sound-designer"});
       delayed.resolve();
       await flush();
+      if (scenario === "interrupted") {
+        assert.deepEqual(calls,first);
+        assert.match(store.getPosts("general").at(-1)!.body, /Consultation stopped/);
+        return;
+      }
       assert.deepEqual(calls, [...first,"lead",...(direct ? [] : ["coordinator"])]);
       assert.equal(store.getPosts("general").at(-1)?.body, direct ? "The lead combined both. Ready?" : "Final plan");
     } finally {

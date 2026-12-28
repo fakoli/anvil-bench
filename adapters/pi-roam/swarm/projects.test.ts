@@ -753,6 +753,8 @@ it("allows longer reasoning while respecting the agent context and rejecting tru
     const result = await generateText(router, "anvil/llm.primary", context, "Plan", "Launch", new AbortController().signal);
     assert.equal(result.text, "");
   }
+  await assert.rejects(generateText(router, "anvil/llm.primary", 1024, "x".repeat(2048), "Launch", new AbortController().signal), /context limit/);
+  assert.equal(budgets.length, 2);
   assert.equal(budgets[0], 8192);
   assert.ok(budgets[1] > 0 && budgets[1] < 4096);
 });
@@ -832,7 +834,7 @@ it("tests real repository edits and holds the exact commit until an owner decisi
       assert.match(system.content, /Use plain names/);
       if (!asked) {
         asked = true;
-        return Response.json({choices:[{message:{content:"REQUEST @coordinator | Which unit?"}}],usage:{total_tokens:12}});
+        return Response.json({choices:[{message:{content:"\nREQUEST @coordinator | Which unit?  "}}],usage:{total_tokens:12}});
       }
       if (attempts === 0) assert.match(user.content, /Coordinator guidance: .*Use minutes/);
       assert.match(user.content, /Use plain language/);
@@ -851,6 +853,8 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   await plugin.start();
   const home = mkdtempSync(join(tmpdir(), "bench-catalog-"));
   const options = {root, binary:binary!, workbench:{home, origin:"https://bench.example.test"}, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
+  assert.throws(() => createProjects({...options,guestProxy:true},plugin.store,router),/Guest channels/);
+  writeFileSync(join(root, ".bench-workbench.json"), "incomplete");
   let runtime = createProjects(options,plugin.store,router);
   try {
     const source = plugin.store.postMessage({boardId:"general", from:"coordinator", kind:"message",body:"New duration"}).seq;
@@ -870,6 +874,7 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     const inspect = (...args: string[]) => JSON.parse(execFileSync(binary!, ["--json","--cwd",primary,...args],{
       encoding:"utf8",env:{PATH:"/usr/bin:/bin",HOME:home,ANVIL_RS_HOME:home},
     })).data;
+    for (let i = 0; i < 100 && !view().workbench?.label; i++) await new Promise(resolve => setTimeout(resolve, 25));
     const [registered] = inspect("web","list").repositories;
     assert.equal(registered?.repo_root, primary);
     assert.equal(registered.native_writer, false);
@@ -909,6 +914,7 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     assert.equal(inspect("status").task_counts_by_status.done, 1);
     assert.equal(inspect("web","list").count, 1);
     plugin.store.deleteBoard("general");
+    for (let i = 0; i < 100 && inspect("web","list").count; i++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.equal(inspect("web","list").count, 0);
     assert.equal(inspect("status").task_counts_by_status.done, 1);
   } finally {
