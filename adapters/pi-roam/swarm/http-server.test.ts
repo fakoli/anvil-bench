@@ -1948,6 +1948,17 @@ it("restricts project changes to the owner and keeps worker routes and limits ch
   try {
     await plugin.start();
     const settings = { action: "settings", workerModel: "anvil/llm.primary", parallelism: 1, contextTokens: 4096, lifetimeMinutes: 20 };
+    const clone = { action: "clone-github", repository: "example/site", private: true };
+    const folder = { action: "add-folder", name: "Design" };
+    for (const body of [clone, folder, { action: "select-folder", name: "" }])
+      assert.equal((await post(body, defaultCallerHeaders())).status, 403);
+    assert.equal((await post(clone)).status, 409);
+    assert.equal((await post({ ...clone, private: false, repository: "file:///tmp" })).status, 409);
+    assert.equal((await post({ ...folder, name: "../outside" })).status, 409);
+    assert.equal(JSON.parse((await post(folder)).body).activeFolder, "Design");
+    assert.equal((await post(folder)).status, 409);
+    assert.equal((await post({ action: "select-folder", name: "unknown" })).status, 409);
+    assert.equal((await post({ action: "select-folder", name: "" })).status, 200);
     assert.equal((await post(settings, defaultCallerHeaders())).status, 403);
     assert.equal((await post({ ...settings, parallelism: 0 })).status, 409);
     assert.equal((await post({ ...settings, workerModel: "anvil/llm.unknown" })).status, 409);

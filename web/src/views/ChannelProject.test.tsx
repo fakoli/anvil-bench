@@ -226,3 +226,45 @@ it("saves PRD answers as a new revision before showing approval", async () => {
     cleanup();
   }
 });
+
+it("adds folders, clones a selected repo and keeps the displayed PRD in its original folder", async () => {
+  const api = new AnvilApiClient();
+  const actions: object[] = [];
+  const folders = [{name:"Existing"}];
+  let activeFolder = "Existing";
+  const mock = vi.spyOn(api, "channelProject").mockImplementation(async (_, body) => {
+    if (body) {
+      actions.push(body);
+      const change = body as { action: string; name?: string };
+      activeFolder = change.name ?? "site";
+      if (change.action !== "select-folder") folders.push({name: activeFolder});
+    }
+    return { directory: "workspaces/team", privateGithub: true, activeFolder, folders: [...folders],
+      projects: [{ source: 1, status: "draft", workspaceFolder: "Existing", tasks: [], title: "Pinned" }] };
+  });
+  const props = {api, channel:"team", ref:null, onShare:vi.fn(), visible:true};
+  try {
+    const view = render(<ChannelProject {...props} owner />);
+    fireEvent.click(await screen.findByText(/Working directory/));
+    fireEvent.click(screen.getByRole("button", {name:"New folder"}));
+    fireEvent.change(screen.getByLabelText("Folder name"), {target:{value:"Assets"}});
+    fireEvent.click(screen.getByRole("button", {name:"Create and use"}));
+    await screen.findByText(/Working directory · Assets/);
+    fireEvent.click(screen.getByRole("button", {name:"Clone GitHub repo"}));
+    fireEvent.change(screen.getByLabelText("GitHub repository"), {target:{value:"example/site"}});
+    fireEvent.click(screen.getByLabelText(/Private repo/));
+    fireEvent.click(screen.getByRole("button", {name:"Clone and use"}));
+    await screen.findByText(/Working directory · site/);
+    expect(screen.getByText("Project folder · Existing")).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", {name:/Folder for new PRDs/}), {target:{value:""}});
+    await screen.findByText(/Working directory · Channel default/);
+    expect(actions).toEqual([{action:"add-folder", name:"Assets"},
+      {action:"clone-github", repository:"example/site", private:true},
+      {action:"select-folder", name:""}]);
+    view.rerender(<ChannelProject {...props} owner={false} />);
+    expect(screen.queryByRole("button",{name:"Clone GitHub repo"})).toBeNull();
+  } finally {
+    mock.mockRestore();
+    cleanup();
+  }
+});

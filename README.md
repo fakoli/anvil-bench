@@ -84,7 +84,8 @@ flowchart LR
 | [`bench-state-swarm-live`](prds/bench-state-swarm-live.md) | Phase 7 | `1` | `ready-for-plan` | 0 | Persistent `node:sqlite` WAL `anvil.swarm` HTTP/SSE daemon on `swarm.sock`, `anvil-rs web 0.1.0` v2 projection & UDS dialing in `swarmbridge`, wake-storm fixes, model sync/turn lock, symlink-safe replay export. |
 | [`bench-web-integration-e2e`](prds/bench-web-integration-e2e.md) | Phase 8 | `1` | `ready-for-plan` | 0 | `Capabilities` mutations, `/me/session` & `/me/signout`, compiled `anvil.bench-shell` plugin, single-origin `/_runtime/` + `?bench_id=` wiring, WCAG `4.5:1`/ARIA fixes, `web/embed_test.go`, real Go-backed Chrome E2E suite. |
 | [PRD intake](prds/bench-prd-intake.md) | Channels | 1 | Draft | 1 | Lead interviews, owner decisions and revision review. |
-| [Channel workspaces](prds/bench-channel-workspaces.md) | Channels | 1 | Draft | 2 | Local integration, project branches and task diffs. |
+| [Channel workspaces](prds/bench-channel-workspaces.md) | Channels | 2 | Draft | 1 | Folder selection, GitHub clones and pinned project branches. |
+| [GitHub App](prds/bench-github-app.md) | Channels | 1 | Draft | 1 | Read-only private imports for shared deployments. |
 | [Channel files](prds/bench-channel-files.md) | Channels | 1 | Draft | 1 | Selective file access for agents. |
 | [Channel invitations](prds/bench-channel-invitations.md) | Channels | 1 | Draft | 2 | Expiring grants for one channel and switching back home. |
 | [Real SSO](prds/bench-production-sso.md) | Production 1A | 6 | Approved | 0 | Enroll members through bundled and shared Connect with Authelia. |

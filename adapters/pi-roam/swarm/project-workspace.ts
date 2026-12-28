@@ -3,8 +3,12 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+
+const gitEnv = { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+const excludes = "/.anvil-rs/\n/.state-home/\n";
 
 export function git(cwd: string, ...args: string[]) {
   return execFileSync(
@@ -25,9 +29,43 @@ export function git(cwd: string, ...args: string[]) {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       timeout: 10000,
-      env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      env: gitEnv,
     },
   ).trim();
+}
+
+export function githubRepository(input: unknown) {
+  if (typeof input !== "string" || input.length > 180) return;
+  const match = /^(?:https:\/\/github\.com\/)?([a-z0-9][a-z0-9-]{0,38})\/([a-z0-9._-]{1,104})\/?$/i.exec(input.trim());
+  const repo = match?.[2].replace(/\.git$/i, "");
+  if (match && repo && repo.length <= 100 && !/^\.+$/.test(repo) && !/\.git$/i.test(repo)) return match[1] + "/" + repo;
+}
+
+// Only a trusted, single-owner host may opt in to the local GitHub CLI.
+// No helper, credential or host configuration is stored in the checkout.
+export async function cloneGithub(
+  dir: string, repository: string, signal: AbortSignal, useOwnerCli: boolean, guestProxy: boolean,
+) {
+  if (repository !== githubRepository(repository)) throw new Error("Invalid GitHub repository.");
+  const env: NodeJS.ProcessEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "https", HOME: "/nonexistent" };
+  const args = ["-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false"];
+  if (guestProxy) env.https_proxy = "http://127.0.0.1:18469";
+  if (useOwnerCli) {
+    if (guestProxy) throw new Error("Owner sign-in is unavailable in guests.");
+    env.PATH += ":" + join(homedir(), ".local/bin");
+    env.GH_CONFIG_DIR = join(homedir(), ".config/gh");
+    env.GH_PROMPT_DISABLED = "1";
+    env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR;
+    args.push("-c", "credential.https://github.com.helper=!gh auth git-credential");
+  }
+  await promisify(execFile)("git", [...args, "clone", "--quiet", "--no-checkout", "--single-branch",
+    "--no-tags", "--no-recurse-submodules", "--", "https://github.com/" + repository + ".git", "."],
+    { cwd: dir, env, signal, timeout: 120000, maxBuffer: 65536 });
+  if (git(dir, "ls-tree", "--name-only", "HEAD", "--", "bench-projects", ".state-home", ".anvil-rs"))
+    throw new Error("Reserved paths in source repository.");
+  await promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", "checkout", "-q", "-B", "main", "HEAD"],
+    { cwd: dir, env: gitEnv, signal, timeout: 60000 });
+  writeFileSync(join(dir, ".git", "info", "exclude"), excludes);
 }
 
 export function initWorkspace(dir: string, markdown: string) {
@@ -39,10 +77,8 @@ export function initWorkspace(dir: string, markdown: string) {
   git(dir, "commit", "-qm", "Channel project draft");
 }
 
-// Only the operator can select a source checkout. Import its committed HEAD
-// once into a private channel repository. Never modify or push to the source.
-export function projectWorktree(root: string, source: number, markdown: string, origin?: string) {
-  const repo = join(root, "repository");
+// A named checkout and the default channel repository share the same worktree layout.
+export function projectWorktree(root: string, source: number, markdown: string, origin?: string, repo = join(root, "repository")) {
   const branch = "project/plan-" + source;
   const dir = join(root, "plan-" + source);
   if (!existsSync(join(repo, ".git"))) {
@@ -64,7 +100,7 @@ export function projectWorktree(root: string, source: number, markdown: string, 
         throw new Error("Reserved paths in source repository.");
       git(repo, "checkout", "-q", "-B", "main", "FETCH_HEAD");
     } else git(repo, "commit", "--allow-empty", "-qm", "Channel workspace");
-    writeFileSync(join(repo, ".git", "info", "exclude"), "/.anvil-rs/\n/.state-home/\n");
+    writeFileSync(join(repo, ".git", "info", "exclude"), excludes);
   }
   if (!existsSync(join(dir, ".git"))) git(repo, "worktree", "add", "-q", "-b", branch, dir, "main");
   if (

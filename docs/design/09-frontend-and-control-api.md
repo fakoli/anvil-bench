@@ -204,6 +204,12 @@ Supported `action` values: `start`, `stop`, `revoke`, `upgrade` (preserving `/sa
 
 ### Channel directory picker
 
-The owner opens **Browse** in New channel or Projects. GET `/me/swarms?directory=/` lists the virtual workspace. POST `/me/swarms` with `{"action":"mkdir","directory":"/","name":"Club projects"}` creates and enters a parent. Creating a channel with `{"id":"launch","parentDirectory":"/Club projects"}` places its files in `workspaces/Club projects/launch` under the project root. The same parent selection works through the project directory action until the first draft or upload. Creating a parent is immediate even if the channel form is canceled.
+The owner opens **Browse** in New channel or Projects. GET `/me/swarms?directory=/` lists the virtual workspace. POST `/me/swarms` with `{"action":"mkdir","directory":"/","name":"Club projects"}` creates and enters a parent. Creating a channel with `{"id":"launch","parentDirectory":"/Club projects"}` places its files in `workspaces/Club projects/launch` under the project root. The same parent selection works through the project directory action until the first folder, draft or upload. Creating a parent is immediate even if the channel form is canceled.
 
 The picker never accepts an arbitrary host or browser path. It excludes links and marked channel roots. Each component starts with an ASCII letter or digit, uses up to 64 letters, digits, spaces, dots, underscores or hyphens, and has no trailing spaces. The full parent path is limited to 1,024 characters. Leave the parent unset to retain the per-channel default.
+
+### Project folders
+
+Use the owner-only project POST even after the channel root is fixed. `add-folder` takes a single component in `name`. `clone-github` takes `repository`, optional `name` and an explicit `private: true` to use the host helper when `privateGithub` is enabled. Public is the default. Both select the folder on success. `select-folder` takes the exact registered name or an empty string for the default. Drafting and importing serialize folder changes.
+
+The panel polls the project GET while `cloning` contains the destination name. A failed clone sets `folderError` and leaves the selection unchanged. The response lists `folders` with names and optional GitHub slugs, `activeFolder` for new drafts and `workspaceFolder` per PRD. A missing selection means the default. Members can see these names and project results.

@@ -9,7 +9,7 @@ import {
   type ChannelFile,
   type FileInput,
 } from "./channel-files.ts";
-import { git, projectWorktree, sandboxTest } from "./project-workspace.ts";
+import { cloneGithub, githubRepository, git, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -23,6 +23,8 @@ export type ProjectOptions = {
   binary: string;
   models: string[];
   repositories?: Record<string, string>;
+  ownerGithubCli?: boolean;
+  guestProxy?: boolean;
   scorePython?: string;
 };
 type Scoring = { autoScore: boolean; autoSplit: boolean; splitAbove: number; scale?: "fibonacci" };
@@ -88,6 +90,7 @@ type Plan = {
 type Replacement = { id: string; title: string; points: number; children: string[] };
 type Revision = { tasks: Task[]; replacements?: Replacement[]; questions?: string[]; decisions?: string[] };
 type Project = Plan & {
+  workspaceFolder?: string;
   replacements?: Replacement[];
   pendingRevision?: Revision;
   branch?: string;
@@ -106,6 +109,10 @@ type Project = Plan & {
   status: "draft" | "approved" | "running" | "paused" | "complete";
 };
 type Channel = {
+  folders?: { name: string; github?: string }[];
+  activeFolder?: string;
+  cloning?: string;
+  folderError?: string;
   parentDirectory?: string;
   folder?: string;
   files?: ChannelFile[];
@@ -469,7 +476,8 @@ function anvil(binary: string, cwd: string, ...args: string[]) {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 10000,
       maxBuffer: 4 * 1024 * 1024,
-      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: cwd, ANVIL_RS_HOME: join(cwd, ".state-home") },
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: cwd, ANVIL_RS_HOME: join(cwd, ".state-home"),
+        GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
     });
     const envelope = JSON.parse(response);
     if (envelope.ok) return envelope.data;
@@ -601,6 +609,24 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     return join(metadataRoot(id), "work", state.folder);
   };
   const repo = (id: string, source: number) => join(root(id), "plan-" + source);
+  const privateGithub = options.ownerGithubCli === true && !options.guestProxy;
+  function folderPath(id: string, name: unknown) {
+    check(isFolderName(name), "Use a folder name of up to 64 letters, numbers, spaces, dots, hyphens or underscores.");
+    const parent = join(root(id), "folders");
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    check(lstatSync(parent).isDirectory(), "Channel folders are unavailable.");
+    return join(parent, name);
+  }
+  function primaryRepo(id: string, state: Channel, name?: string) {
+    if (!name) return join(root(id), "repository");
+    const entry = state.folders?.find(folder => folder.name === name);
+    const path = folderPath(id, name);
+    check(entry && lstatSync(path, { throwIfNoEntry: false })?.isDirectory(), "Channel folder unavailable.");
+    const metadata = lstatSync(join(path, ".git"), { throwIfNoEntry: false });
+    check(metadata ? metadata.isDirectory() : !entry.github && !readdirSync(path).length,
+      "Check the folder before starting a project. Its checkout is missing or invalid.");
+    return path;
+  }
   const file = (id: string) => join(metadataRoot(id), "channel.json");
   const persist = (id: string) => save(file(id), channels.get(id)!);
   const routes = options.models.filter((model) => {
@@ -625,6 +651,10 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
             projects: [],
           };
       channels.set(id, state);
+      if (state.cloning) {
+        delete state.cloning;
+        state.folderError = "Clone interrupted. Retry the import.";
+      }
       state.limits.idleMinutes ??= 5;
       if (state.drafting) {
         delete state.drafting;
@@ -823,9 +853,12 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     const dir = repo(id, source);
     for (const t of plan.tasks) t.outputDir = "bench-projects/plan-" + source + "/deliverables";
     const markdown = renderPlan(plan);
-    const origin =
-      options.repositories && Object.hasOwn(options.repositories, id) ? options.repositories[id] : undefined;
-    const { repo: primary, branch, base, draftPath } = projectWorktree(root(id), source, markdown, origin);
+    const workspaceFolder = state.activeFolder;
+    const origin = !workspaceFolder && options.repositories && Object.hasOwn(options.repositories, id)
+      ? options.repositories[id] : undefined;
+    const { repo: primary, branch, base, draftPath } = projectWorktree(
+      root(id), source, markdown, origin, primaryRepo(id, state, workspaceFolder),
+    );
     if (!existsSync(join(primary, ".anvil-rs")))
       anvil(options.binary, primary, "init", "--layout", "local", "--name", "Channel workspace");
     const parsed = anvil(
@@ -842,6 +875,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     check(parsed.task_count === plan.tasks.length, "The generated tasks did not pass PRD validation.");
     const project: Project = {
       ...plan,
+      workspaceFolder,
       author,
       branch,
       base,
@@ -880,6 +914,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     const state = channel(id);
     return {
       ...state,
+      privateGithub,
       directory: state.parentDirectory !== undefined ? join("workspaces", state.parentDirectory, id)
         : state.folder ? join(basename(metadataRoot(id)), "work", state.folder) : basename(root(id)),
       models: routes,
@@ -963,12 +998,70 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
         persist(id);
       });
   }
+  function changeFolder(id: string, state: Channel, input: Record<string, unknown>) {
+    check(!state.drafting && !state.cloning, "Wait for the current draft or clone to finish.");
+    if (input.action === "select-folder") {
+      check(typeof input.name === "string", "Select a channel folder.");
+      primaryRepo(id, state, input.name);
+      state.activeFolder = input.name || undefined;
+      delete state.folderError;
+      return;
+    }
+    const github = input.action === "clone-github" ? githubRepository(input.repository) : undefined;
+    if (input.action === "clone-github") {
+      check(github, "Enter owner/repository or an HTTPS GitHub repository URL.");
+      check(input.private === undefined || typeof input.private === "boolean", "Invalid GitHub access option.");
+      check(!input.private || privateGithub, "Private GitHub access is unavailable on this bench.");
+    }
+    const name = input.name === undefined ? github?.split("/")[1] : input.name;
+    check(isFolderName(name), "Enter a folder name starting with a letter or digit, up to 64 characters.");
+    const target = folderPath(id, name);
+    check(!state.folders?.some(f => f.name === name) && !lstatSync(target, { throwIfNoEntry: false }),
+      "That folder already exists. Choose a different name.");
+    const select = () => {
+      (state.folders ??= []).push({ name, github });
+      state.activeFolder = name;
+      delete state.folderError;
+    };
+    if (!github) {
+      mkdirSync(target, { mode: 0o700 });
+      select();
+      return;
+    }
+    // Fetch outside the request so an import cannot block chat or outlive the bridge timeout.
+    const temp = mkdtempSync(join(dirname(target), ".clone-"));
+    state.cloning = name;
+    delete state.folderError;
+    void cloneGithub(temp, github, shutdown.signal, input.private === true, !!options.guestProxy)
+      .then(() => {
+        check(!shutdown.signal.aborted && !lstatSync(target, { throwIfNoEntry: false }),
+          "The folder is no longer available.");
+        renameSync(temp, target);
+        select();
+      })
+      .catch(error => {
+        state.folderError = error.message === "Reserved paths in source repository."
+          ? "The repo uses a reserved path (.anvil-rs, .state-home or bench-projects)."
+          : "Couldn’t clone " + github + ". Check the repository, GitHub access and network, then retry.";
+      })
+      .finally(() => {
+        delete state.cloning;
+        if (!shutdown.signal.aborted) persist(id);
+        rmSync(temp, { recursive: true, force: true });
+      })
+      .catch(() => {
+        state.folderError = "Check workspace storage before retrying. The folder change could not be saved or cleaned up.";
+      });
+  }
   function change(id: string, input: Record<string, unknown>) {
     const state = channel(id);
     const running = state.projects.find((p) => p.status === "running");
     check(store.getBoardSummary(id)?.status === "active", "Resume the channel first.");
-    if (input.action==="directory") {
-      check(!state.drafting && !state.projects.length && !state.files?.length,"Choose a directory before drafting or uploading.");
+    if (input.action === "add-folder" || input.action === "select-folder" || input.action === "clone-github") {
+      changeFolder(id, state, input);
+    } else if (input.action==="directory") {
+      check(!state.drafting && !state.cloning && !state.folders?.length && !state.projects.length && !state.files?.length,
+        "Choose a directory before drafting, adding folders or uploading.");
       if (input.parentDirectory !== undefined) {
         check(typeof input.parentDirectory === "string" && input.folder === undefined, "Choose one parent folder.");
         channelWorkspace(id, input.parentDirectory, true);
@@ -1003,6 +1096,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       const project = state.projects.find((p) => p.source === source);
       if (input.action === "draft") {
         if (project || state.drafting === source) return view(id);
+        check(!state.cloning, "Wait for the GitHub clone to finish before drafting.");
         check(!state.drafting, "Another PRD is being drafted.");
         state.drafting = source;
         delete state.error;
@@ -1271,7 +1365,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       const current = anvil(options.binary, dir, "--prd", prd, "show", taskId);
       if (current.status === "done" && task.commit) {
         delete task.claim;
-        publish(dir, project, task);
+        publish(id, dir, project, task);
         return;
       }
       check(current.status === "ready", "Anvil has not released this task for execution.");
@@ -1469,7 +1563,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
         "Anvil review required before publishing.",
       );
       delete task.claim;
-      publish(dir, project, task);
+      publish(id, dir, project, task);
     } catch (error) {
       if (shutdown.signal.aborted) return; // Reconcile the claim when the channel reopens.
       task.status = "failed";
@@ -1489,15 +1583,17 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     }
   }
 
-  function publish(dir: string, project: Project, task: Task) {
+  function publish(id: string, dir: string, project: Project, task: Task) {
     check(task.commit && /^[0-9a-f]{40,64}$/.test(task.commit), "Missing task commit.");
-    // This is a private channel repository created here, with no remote.
+    // Integrate locally using the project's original checkout, never the current selection.
     if (project.mode !== "shared") git(dir, "merge", "--no-edit", "--no-ff", task.commit);
     if (project.branch) {
       // Anvil releases multi-parent dependencies only after their checked
       // commits land on the channel's local integration branch.
-      const primary = join(dirname(dir), "repository");
+      const primary = primaryRepo(id, channel(id), project.workspaceFolder);
       check(
+        git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir") ===
+          git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir") &&
         git(primary, "branch", "--show-current") === "main" && !git(primary, "status", "--porcelain"),
         "Check the channel repository before publishing.",
       );
