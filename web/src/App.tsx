@@ -35,6 +35,7 @@ import { AdminUsers } from "./views/AdminUsers";
 import { Benches } from "./views/Benches";
 import { Capabilities } from "./views/Capabilities";
 import { StatePanel } from "./views/StatePanel";
+import { clearLocations, lastLocation, rememberBench } from "./views/chatLocation";
 import { clearChatDrafts } from "./views/chatDrafts";
 import { SwarmBoard } from "./views/SwarmBoard";
 
@@ -139,6 +140,14 @@ export function resolveAllowedRuntimeOrigins(
 
 export function isSafeSameOriginSwitchPath(path: string): boolean {
   return SAFE_SWITCH_PATH_RE.test(path);
+}
+
+async function switchRuntime(api: AnvilApiClient, benchId: string, path: string) {
+  const bench = await api.getMyBench({ benchId });
+  if (bench.sandbox_id !== benchId) throw new Error("The selected bench is unavailable.");
+  await api.primeSwitchTarget(path);
+  try { window.localStorage.removeItem("pi.sign-in"); } catch { /* Optional storage. */ }
+  return bench;
 }
 
 export function isSafeSameOriginPath(path: string): boolean {
@@ -462,6 +471,7 @@ export function App({
   // Retain the live chat tree across workspace switches only in its original scope.
   const scope = JSON.stringify([session?.principal, session?.sid, session?.epoch,
     session?.role, activeBenchId]);
+  const [benchVisit, setBenchVisit] = useState(0);
   const [chatScope, setChatScope] = useState<string>();
   useEffect(() => {
     if (workspace === "swarm" && session) setChatScope(scope);
@@ -495,6 +505,7 @@ export function App({
   const clearSessionState = useCallback(() => {
     apiClient.clearCsrfToken();
     clearChatDrafts();
+    clearLocations();
     setSession(null);
     setWorkspace(null);
     setChatScope(undefined);
@@ -566,24 +577,34 @@ export function App({
   }, []);
 
   const refreshBench = useCallback(
-    async (benchIdOverride?: string | null) => {
+    async (benchIdOverride?: string | null, restoreFor?: string) => {
       const targetBenchId =
         benchIdOverride !== undefined ? benchIdOverride : activeBenchId;
       try {
-        const [benchRes, benchesRes] = await Promise.all([
+        const [serverBench, benchesRes] = await Promise.all([
           apiClient.getMyBench(
             targetBenchId ? { benchId: targetBenchId } : undefined
           ),
           apiClient.listMyBenches(),
         ]);
+        let benchRes = serverBench;
+        const saved = lastLocation(restoreFor).bench;
+        // Only a full grant can restore a runtime. Channel invitations stay inside chat.
+        if (saved && saved !== serverBench.sandbox_id) {
+          const own = benchesRes.owned.find(item => item.sandbox_id === saved);
+          const grant = own ?? benchesRes.invited.find(item => item.sandbox_id === saved);
+          const path = own ? "/_anvil/mine" : grant?.switch_path;
+          if (grant && path && isSafeSameOriginSwitchPath(path)) {
+            try {
+              benchRes = await switchRuntime(apiClient, grant.sandbox_id, path);
+            } catch (err) {
+              if (!(err instanceof ApiError && [403, 404].includes(err.status))) throw err;
+            }
+          }
+        }
         setBench(benchRes);
         setBenches(benchesRes);
-        setActiveBenchId(
-          targetBenchId ??
-            benchesRes.active_sandbox_id ??
-            benchRes.sandbox_id ??
-            null
-        );
+        setActiveBenchId(benchRes.sandbox_id);
         setBootstrapError(null);
         setLoadState("ready");
       } catch (err) {
@@ -617,7 +638,7 @@ export function App({
         setSignedOutError(null);
         setBootstrapError(null);
         if (chatOnly) setLoadState("ready");
-        else await refreshBench(null);
+        else await refreshBench(null, sess.principal);
       } catch (err) {
         if (cancelled || isAbortError(err)) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -842,6 +863,12 @@ export function App({
         return false;
       }
 
+      const enterBench = () => {
+        rememberBench(session?.principal, sandboxId);
+        setActiveBenchId(sandboxId);
+        // Selecting the current bench also exits a channel-only shortcut.
+        setBenchVisit(previous => previous + 1);
+      };
       if (onSwitchBench) {
         try {
           await Promise.resolve(onSwitchBench(targetPath, sandboxId));
@@ -850,7 +877,7 @@ export function App({
           setLinkedPrd(undefined);
           setActiveSwarmsCount(0);
           setStateConflictCount(0);
-          setActiveBenchId(sandboxId);
+          enterBench();
           setBenches((prev) =>
             prev ? { ...prev, active_sandbox_id: sandboxId } : prev
           );
@@ -866,22 +893,14 @@ export function App({
       // Single-origin in-shell bench switching over /_runtime/ + ?bench_id=
       // Never navigates the top-level shell frame to a foreign origin.
       try {
-        const nextBench = await apiClient.getMyBench({ benchId: sandboxId });
-        await apiClient.primeSwitchTarget(targetPath);
-        try {
-          if (typeof window !== "undefined" && window.localStorage) {
-            window.localStorage.removeItem("pi.sign-in");
-          }
-        } catch {
-          // Ignore storage restrictions.
-        }
+        const nextBench = await switchRuntime(apiClient, sandboxId, targetPath);
         setPendingConversationKey(undefined);
         setPendingWorktree(undefined);
         setLinkedPrd(undefined);
         setActiveSwarmsCount(0);
         setStateConflictCount(0);
         setBench(nextBench);
-        setActiveBenchId(sandboxId);
+        enterBench();
         setBenches((prev) =>
           prev ? { ...prev, active_sandbox_id: sandboxId } : prev
         );
@@ -908,6 +927,7 @@ export function App({
       notify,
       onSwitchBench,
       switcherBenches,
+      session?.principal,
       workspace,
     ]
   );
@@ -1085,9 +1105,9 @@ export function App({
   };
 
   const chat = !signedOut && (workspace === "swarm" || (session && chatScope === scope)) &&
-    (session || skipBootstrap) && renderSlot(
+    (skipBootstrap || (session && (chatOnly || (bench && benches)))) && renderSlot(
       slots.swarm ?? ((ctx) => (
-        <SwarmBoard context={ctx} visible={workspace === "swarm"} onBridgeMessage={handleSwarmBridgeMessage} />
+        <SwarmBoard key={benchVisit} context={ctx} visible={workspace === "swarm"} onBridgeMessage={handleSwarmBridgeMessage} />
       )),
       slotContext, "Project chat", "Channels, agents and projects.", loadState, bootstrapError
     );

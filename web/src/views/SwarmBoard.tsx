@@ -36,6 +36,7 @@ import "./SwarmBoard.css";
 import { extractMentions, scanMentionSpans } from "../../../adapters/pi-roam/swarm/mentions";
 export { extractMentions };
 import { ChatMarkdown } from "./ChatMarkdown";
+import { channelKeyFor, invitationKey, lastLocation, rememberBench } from "./chatLocation";
 import { useChatDraft } from "./chatDrafts";
 import { ComposerFormatting } from "./ComposerFormatting";
 
@@ -924,21 +925,30 @@ export function SwarmBoard({
   batchWindowMs = 16,
 }: SwarmBoardProps) {
   const baseApiClient = apiProp ?? context?.api ?? defaultApi;
-  const [invitationId,setInvitationId]=useState("");
+  const principal = context?.session?.principal;
+  const parentBench = context?.activeBenchId ?? null;
   const invitations=context?.benches?.channel_invites??[];
-  const incoming=invitations.filter(item=>!item.outgoing);
+  const incoming=invitations.filter(item=>!item.outgoing && Date.parse(item.expires_at) > Date.now());
+  const [invitationId, setInvitationId] = useState(() => {
+    const saved = lastLocation(principal);
+    if (saved.bench !== parentBench) return "";
+    return incoming.find(item => invitationKey(item) === saved.invitation)?.invite_id ?? "";
+  });
   const invited=incoming.find(item=>item.invite_id===invitationId);
-  const scopedBenchId = invited?.sandbox_id ?? context?.activeBenchId ?? null;
+  const scopedBenchId = invited?.sandbox_id ?? parentBench;
   const invitedChannel=invited?.channel_id;
-  const channelKey = invitedChannel ? null : "bench.channel." + (scopedBenchId ?? "home");
+  const channelKey = !invited && principal ? channelKeyFor(principal, parentBench) : null;
   const inviteDialog=useRef<HTMLDialogElement>(null);
   const [inviteError,setInviteError]=useState("");
   const [inviting,setInviting]=useState(false);
-  useEffect(()=>setInvitationId(""),[context?.activeBenchId]);
-  const apiClient = useMemo(
-    () => (scopedBenchId ? baseApiClient.forBench(scopedBenchId) : baseApiClient),
-    [baseApiClient, scopedBenchId, invitedChannel]
-  );
+  useEffect(() => {
+    if (invitationId && !invited) setInvitationId("");
+  }, [invitationId, invited]);
+  const boardScope = useMemo(() => ({
+    api: scopedBenchId ? baseApiClient.forBench(scopedBenchId) : baseApiClient,
+    invitedChannel,
+  }), [baseApiClient, scopedBenchId, invitedChannel]);
+  const apiClient = boardScope.api;
   const bench = benchProp ?? context?.bench ?? null;
   const notify = notifyProp ?? context?.notify;
   const resolvedRuntimeOrigin = parseOrigin(
@@ -970,7 +980,8 @@ export function SwarmBoard({
   const [localModels, setLocalModels] = useState<string[]>([]);
   const [sidePanel, setSidePanel] = useState<"state" | "roster" | null>(null);
   const [swarms, setSwarms] = useState<SwarmSummary[]>([]);
-  const [swarmsApiClient, setSwarmsApiClient] = useState<AnvilApiClient | null>(null);
+  const [loadedScope, setLoadedScope] = useState<typeof boardScope | null>(null);
+  const swarmsApiClient = loadedScope === boardScope ? apiClient : null;
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(null);
   const [loadingSwarms, setLoadingSwarms] = useState(true);
   const [swarmError, setSwarmError] = useState<{ status: number; message: string } | null>(null);
@@ -1122,7 +1133,7 @@ export function SwarmBoard({
     setChannelError("");
     syncDialogOpen(channelDialog.current, false);
     setLocalModels([]);
-    setSwarmsApiClient(null);
+    setLoadedScope(null);
     setSelectedSwarmId(null);
     setPosts([]);
     setMembers([]);
@@ -1132,7 +1143,7 @@ export function SwarmBoard({
     lastPostSeqRef.current = 0;
     lastEventIdRef.current = null;
     return () => budgetRequest.current?.abort();
-  }, [apiClient]);
+  }, [boardScope]);
 
   // Load swarm list
   useEffect(() => {
@@ -1145,6 +1156,10 @@ export function SwarmBoard({
       .then((raw) => {
         if (controller.signal.aborted) return;
         const list = normalizeSwarms(raw).filter(board=>!invitedChannel || board.id===invitedChannel);
+        if (invitedChannel && !list.length) {
+          setInvitationId("");
+          return;
+        }
         const info = asRecord(raw);
         const enabled = asRecord(info?.policy)?.ownerTokenBudgetsEnabled;
         setOwnerBudgets(typeof enabled === "boolean" ? enabled : undefined);
@@ -1153,7 +1168,7 @@ export function SwarmBoard({
         setCatalog(Array.isArray(info?.workTools) ? info.workTools.filter((id): id is string => typeof id === "string") : []);
         setViewerId(typeof info?.viewerId === "string" ? info.viewerId : "");
         setSwarms(list);
-        setSwarmsApiClient(apiClient);
+        setLoadedScope(boardScope);
         let saved: string | null = null;
         if (channelKey && info?.agentChat === true) {
           try { saved = window.sessionStorage.getItem(channelKey); } catch { /* Storage may be disabled. */ }
@@ -1165,6 +1180,10 @@ export function SwarmBoard({
       })
       .catch((err) => {
         if (isAbortError(err) || controller.signal.aborted) return;
+        if (invitedChannel && err instanceof ApiError && [403, 404].includes(err.status)) {
+          setInvitationId("");
+          return;
+        }
         if (err instanceof ApiError) {
           setSwarmError({ status: err.status, message: err.userMessage });
         } else {
@@ -1182,7 +1201,7 @@ export function SwarmBoard({
       });
 
     return () => controller.abort();
-  }, [apiClient, channelKey, invitedChannel, reloadTick]);
+  }, [apiClient, boardScope, channelKey, invitedChannel, reloadTick]);
 
   const activeSwarm = useMemo(
     () =>
@@ -1193,10 +1212,12 @@ export function SwarmBoard({
   );
 
   useEffect(() => {
-    if (channelKey && agentChat && activeSwarm) {
+    if (!agentChat || !activeSwarm) return;
+    rememberBench(principal, parentBench, invited);
+    if (channelKey) {
       try { window.sessionStorage.setItem(channelKey, activeSwarm.id); } catch { /* Optional preference. */ }
     }
-  }, [activeSwarm, agentChat, channelKey]);
+  }, [activeSwarm, agentChat, channelKey, principal, parentBench, invited]);
 
   // Reset swarm-scoped transient UI state whenever apiClient (bench) or selectedSwarmId changes
   useEffect(() => {
