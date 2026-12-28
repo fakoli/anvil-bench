@@ -43,9 +43,10 @@ type Task = {
   commit?: string;
   expiresAt?: number;
 };
-type Workbench = { origin: string; label: string } | { error: string };
+type Workbench = { origin: string; label: string } | { pending: true } | { error: string };
 function WorkbenchLink({ link }: { link?: Workbench }) {
   if (!link) return null;
+  if ("pending" in link) return <span role="status" className="plan-meta">Connecting to Anvil Web…</span>;
   if ("error" in link) return <span role="alert" className="plan-meta">{link.error}</span>;
   return <div className="plan-meta">
     <a className="agent-link" href={link.origin} target="_blank" rel="noopener noreferrer">Open in Anvil ↗</a>
@@ -203,10 +204,14 @@ export function ChannelProject({
     };
   }, [api, channel]);
   useEffect(() => {
-    if (busy || !(data?.cloning || data?.drafting || running || data?.projects.some((p) => p.preparing))) return;
-    const timer = setTimeout(() => void refresh(), 1300);
+    if (busy || !data) return;
+    const links = owner && visible ? [data.workbench, project?.workbench] : [];
+    const updating = data.cloning || data.drafting || running || data.projects.some(p => p.preparing)
+      || links.some(link => link && "pending" in link);
+    if (!updating && !links.some(link => link && "error" in link)) return;
+    const timer = setTimeout(() => void refresh(), updating ? 1300 : 15000);
     return () => clearTimeout(timer);
-  }, [data, busy, running]);
+  }, [data, busy, running, project, owner, visible]);
   useEffect(() => {
     // A review opened on one draft cannot approve a replacement during polling.
     if (dialog.current?.open) dialog.current.close();
