@@ -8,7 +8,7 @@ import { isAbsolute, join, resolve, sep } from "node:path";
 const run = promisify(execFile);
 export type WorkbenchOptions = { home: string; origin: string };
 type Entry = { id: string; repo_root: string; state_dir: string; native_writer: boolean; label: string; source: string; opened_at: string };
-type Receipts = Record<string, { label: string; openedAt?: string }>;
+type Receipts = Record<string, { label: string; registration: string; openedAt?: string }>;
 type Target = { directory: string; label: string };
 
 export function createWorkbench(binary: string, root: string, config: WorkbenchOptions) {
@@ -53,6 +53,13 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
       rmSync(temp, {force:true});
     }
   }
+  // The catalog reuses IDs for the same path. A one-time
+  // registration code in the CLI label can identify an interrupted enrollment.
+  function matches(receipt: Receipts[string] | undefined, entry: Entry) {
+    return !!receipt && /^[a-f0-9]{12}$/.test(receipt.registration) &&
+      entry.label === receipt.label + " · " + receipt.registration && !!entry.opened_at &&
+      (!receipt.openedAt || receipt.openedAt === entry.opened_at);
+  }
   async function reconcile(targets: Target[], signal: AbortSignal) {
     const next = new Map<string,string>();
     const existing: Entry[] = (await web(signal, "list")).repositories;
@@ -61,10 +68,14 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
     for (const entry of existing) {
       const dir = entry.repo_root;
       const receipt = owned[dir];
-      if (receipt?.label !== entry.label || (receipt.openedAt && receipt.openedAt !== entry.opened_at) ||
+      if (!matches(receipt, entry) ||
           !dir.startsWith(base) || !entry.label.startsWith("Bench · ") || entry.source !== "config" ||
           entry.native_writer || entry.state_dir !== join(dir, ".anvil-rs")) continue;
       try {
+        if (!receipt.openedAt) {
+          receipt.openedAt = entry.opened_at;
+          saveReceipts(owned);
+        }
         if (wanted.has(dir) && lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile()) continue;
         await web(signal, "unenroll", entry.id);
         delete owned[dir];
@@ -80,21 +91,24 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
             !lstatSync(join(state, "state.db")).isFile() || !lstatSync(join(directory, ".git")).isDirectory()) continue;
         let entry = existing.find(e => e.repo_root === directory);
         if (!entry) {
-          // Persist intent before invoking the CLI. Never claim a later manual
-          // enrollment after a failed command or a replacement at the same path.
-          owned[directory] = { label };
+          const registration = randomUUID().slice(-12);
+          const receipt = owned[directory] = { label, registration };
+          saveReceipts(owned);
           try {
-            saveReceipts(owned);
-            entry = (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository as Entry;
+            entry = (await web(signal, "enroll", directory, "--read-only", "--label", label + " · " + registration)).repository as Entry;
           } catch {
+            // A lost reply does not prove that the CLI failed. Recover by
+            // listing again, or leave the intent for startup on shutdown.
+            if (signal.aborted) return;
+            const after: Entry[] = (await web(signal, "list")).repositories;
+            entry = after.find(e => e.repo_root === directory && matches(receipt, e));
+          }
+          if (!entry || !matches(receipt, entry)) {
             delete owned[directory];
             saveReceipts(owned);
             continue;
           }
-        }
-        const receipt = owned[directory];
-        if (receipt?.label === entry.label && !receipt.openedAt && entry.opened_at) {
-          receipt.openedAt = entry.opened_at;
+          owned[directory].openedAt = entry.opened_at;
           saveReceipts(owned);
         }
         if (entry.repo_root === directory && entry.state_dir === state && !entry.native_writer)

@@ -966,6 +966,16 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     await catalog.reconcile([{directory:primary,label:"Bench · " + "x".repeat(300)}],signal);
     assert.equal(inspect("web","list").count,0);
     assert.deepEqual(JSON.parse(readFileSync(receipt,"utf8")),{}, "failed enrollment releases ownership");
+    const wrapper = join(home, "lose-reply");
+    writeFileSync(wrapper, '#!/bin/sh\nif [ "$3" = enroll ]; then "' + binary + '" "$@" >/dev/null && exit 1; fi\nexec "' + binary + '" "$@"\n', {mode:0o700});
+    const interrupted = createWorkbench(wrapper,root,options.workbench);
+    await interrupted.reconcile([{directory:primary,label:"Bench · recovered"}],signal);
+    const [recovered] = inspect("web","list").repositories;
+    assert.equal(JSON.parse(readFileSync(receipt,"utf8"))[primary].openedAt,recovered.opened_at);
+    await catalog.reconcile([],signal);
+    assert.equal(inspect("web","list").count,0);
+    // A partial intent cannot adopt an unrelated manual registration at the same path.
+    writeFileSync(receipt,JSON.stringify({[primary]:{label:registered.label}}));
     inspect("web","enroll",primary,"--read-only","--label",registered.label);
     await catalog.reconcile([],signal);
     assert.equal(inspect("web","list").count, 1, "do not remove manual entries even with the same label");

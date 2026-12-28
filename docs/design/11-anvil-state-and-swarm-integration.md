@@ -103,7 +103,7 @@ A trusted single-owner host can pass `projects.workbench = { home, origin }` to 
 
 Bench registers the local main checkout after a GitHub clone or the first draft in a plain folder. Existing clones are checked at startup. Worktrees share the same local Anvil state. The adapter isolates the CLI home for normal PRD and task commands and only uses the operator catalog with the web CLI. One entry covers every PRD in that checkout. **Open in Anvil** opens Workbench. Select the displayed label and the PRD in the two pickers. An unapproved draft contains proposed tasks in its text. Task records appear after planning. During owner review Bench releases the claim, so Workbench shows ready until the tested change is accepted. Bench remains the place to review diffs and merge.
 
-Reconciliation runs on startup, clone, draft, board deletion and every minute. Before enrolling a missing checkout, Bench records its canonical directory and exact label under the private root. Cleanup unregisters only matching read-only entries. It never deletes repositories or PRDs. A missing catalog or a conflicting writable entry leaves the project usable and shows a retry notice.
+Reconciliation runs on startup, clone, draft, board deletion and every minute. Before enrolling a missing checkout, Bench records its canonical directory and a one-time code under the private root. The code appears at the end of the picker label so an interrupted registration can be recovered. The catalog opening timestamp distinguishes later replacements. Cleanup unregisters only matching read-only entries. It never deletes repositories or PRDs. A missing catalog or a conflicting writable entry leaves the project usable and shows a retry notice.
 
 ### Agent instructions and coordination
 
