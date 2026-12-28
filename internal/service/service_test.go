@@ -510,6 +510,10 @@ func TestBenchServiceRoundTripsOverAdminSocket(t *testing.T) {
 		t.Fatalf("unexpected operator bench: %+v", gotOp)
 	}
 
+	if gotOp.Storage.LimitBytes != 0 || gotOp.Storage.LimitInodes != 0 {
+		t.Fatalf("operator inherited a guest quota: %+v", gotOp.Storage)
+	}
+
 	// GetMyBench for unprovisioned Rogue -> ErrNotFound (or ErrForbidden when AutoProvisionOnGet=true)
 	if _, err := benchSvc.GetMyBench(ctx, rogueCaller); !errors.Is(err, api.ErrNotFound) {
 		t.Fatalf("GetMyBench(rogue) err = %v, want api.ErrNotFound", err)

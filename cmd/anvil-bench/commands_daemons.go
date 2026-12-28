@@ -427,6 +427,7 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		PublicOrigin:          manifest.PublicOrigin,
 		EmbedURL:              strings.TrimRight(runtimeOrigin, "/") + "/_runtime/",
 		RuntimeAdapter:        manifest.Runtime.Adapter,
+		AccountURL:            manifest.Identity.AuthOrigin,
 		DefaultModels:         defaultModels,
 		InternetEgressEnabled: true,
 		AutoProvisionOnGet:    true,

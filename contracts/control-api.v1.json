@@ -73,7 +73,7 @@
       "required": ["used_bytes", "limit_bytes", "used_inodes", "limit_inodes"],
       "properties": {
         "used_bytes": { "type": "integer", "minimum": 0 },
-        "limit_bytes": { "type": "integer", "minimum": 0 },
+        "limit_bytes": { "type": "integer", "minimum": 0, "description": "Zero means there is no reported limit. Hide quota gauges in that case." },
         "used_inodes": { "type": "integer", "minimum": 0 },
         "limit_inodes": { "type": "integer", "minimum": 0 }
       }
@@ -228,7 +228,7 @@
         "available_models": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 160 } },
         "router_keys": { "type": "array", "items": { "$ref": "#/$defs/RouterKeySummary" } },
         "device_login_url": { "type": "string", "format": "uri" },
-        "account_url": { "type": "string", "format": "uri" },
+        "account_url": { "type": "string", "format": "uri", "description": "The configured HTTPS sign-in portal for account management." },
         "cli_download_url": { "type": "string", "format": "uri" }
       }
     },

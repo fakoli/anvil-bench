@@ -128,3 +128,7 @@ controls. When the edge provider is absent, the API sets
 case. System health indicates partial coverage if expected probes are missing.
 The storage gauge compares free space on the guest volume filesystem against
 twice its safety floor.
+
+The Account tab opens the configured HTTPS identity origin for account
+management. An operator without a volume receipt or measured filesystem
+limits has no reported storage quota. Guest defaults apply only to guests.
