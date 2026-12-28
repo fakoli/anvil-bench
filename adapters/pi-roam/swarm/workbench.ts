@@ -7,7 +7,8 @@ import { isAbsolute, join, resolve, sep } from "node:path";
 
 const run = promisify(execFile);
 export type WorkbenchOptions = { home: string; origin: string };
-type Entry = { id: string; repo_root: string; state_dir: string; native_writer: boolean; label: string; source: string };
+type Entry = { id: string; repo_root: string; state_dir: string; native_writer: boolean; label: string; source: string; opened_at: string };
+type Receipts = Record<string, { label: string; openedAt?: string }>;
 type Target = { directory: string; label: string };
 
 export function createWorkbench(binary: string, root: string, config: WorkbenchOptions) {
@@ -34,7 +35,7 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
   // a parent path is never authority to remove one.
   const receipts = join(root, ".bench-workbench.json");
   // Keep one entry per main checkout. PRD and worker worktrees share its state.
-  function readReceipts(): Record<string, string> {
+  function readReceipts(): Receipts {
     if (!existsSync(receipts)) return {};
     try {
       const saved = JSON.parse(readFileSync(receipts, "utf8"));
@@ -43,7 +44,7 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
     console.warn("Unreadable Anvil Web receipts. Skipping cleanup of existing entries.");
     return {};
   }
-  function saveReceipts(owned: Record<string,string>) {
+  function saveReceipts(owned: Receipts) {
     const temp = receipts + "." + randomUUID();
     try {
       writeFileSync(temp, JSON.stringify(owned), {mode:0o600, flag:"wx", flush:true});
@@ -59,12 +60,17 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
     const wanted = new Set(targets.map(t => t.directory));
     for (const entry of existing) {
       const dir = entry.repo_root;
-      if (owned[dir] === entry.label && dir.startsWith(base) && entry.label.startsWith("Bench · ") && entry.source === "config" &&
-          !entry.native_writer && entry.state_dir === join(dir, ".anvil-rs") &&
-          (!wanted.has(dir) || !lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile())) {
+      const receipt = owned[dir];
+      if (receipt?.label !== entry.label || (receipt.openedAt && receipt.openedAt !== entry.opened_at) ||
+          !dir.startsWith(base) || !entry.label.startsWith("Bench · ") || entry.source !== "config" ||
+          entry.native_writer || entry.state_dir !== join(dir, ".anvil-rs")) continue;
+      try {
+        if (wanted.has(dir) && lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile()) continue;
         await web(signal, "unenroll", entry.id);
         delete owned[dir];
         saveReceipts(owned);
+      } catch {
+        if (!signal.aborted) console.warn("Could not clean up an Anvil Web entry. Retrying automatically.");
       }
     }
     for (const { directory, label } of targets) {
@@ -72,14 +78,25 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
         const state = join(directory, ".anvil-rs");
         if (!directory.startsWith(base) || realpathSync(state) !== state ||
             !lstatSync(join(state, "state.db")).isFile() || !lstatSync(join(directory, ".git")).isDirectory()) continue;
-        const previous = existing.find(e => e.repo_root === directory);
-        if (!previous) {
-          // Log intent before changing the external catalog. On an interrupted
-          // enrollment the next pass can recognize the exact checkout and label.
-          owned[directory] = label;
+        let entry = existing.find(e => e.repo_root === directory);
+        if (!entry) {
+          // Persist intent before invoking the CLI. Never claim a later manual
+          // enrollment after a failed command or a replacement at the same path.
+          owned[directory] = { label };
+          try {
+            saveReceipts(owned);
+            entry = (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository as Entry;
+          } catch {
+            delete owned[directory];
+            saveReceipts(owned);
+            continue;
+          }
+        }
+        const receipt = owned[directory];
+        if (receipt?.label === entry.label && !receipt.openedAt && entry.opened_at) {
+          receipt.openedAt = entry.opened_at;
           saveReceipts(owned);
         }
-        const entry: Entry = previous ?? (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository;
         if (entry.repo_root === directory && entry.state_dir === state && !entry.native_writer)
           next.set(directory, entry.label);
       } catch {

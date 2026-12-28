@@ -2152,7 +2152,7 @@ it("keeps health probes available but rejects a same-UID peer in managed chat", 
   }
 });
 
-for (const scenario of ["direct", "delegated", "interrupted", "invalid"]) {
+for (const scenario of ["direct", "delegated", "interrupted", "invalid", "clarified", "concurrent"]) {
   const direct = scenario !== "delegated";
   it("handles named and temporary PRD Lead consultations (" + scenario + ")", async () => {
     const root = makeTempDir();
@@ -2165,18 +2165,29 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid"]) {
       chatFetch: async (_, init) => {
         const {messages} = JSON.parse(String(init?.body));
         const system = messages[0].content;
-        const name = system.match(/^You are @([a-z-]+)/)[1];
+        const name = system.match(/You are @([a-z-]+)/)[1];
         const input = messages.at(-1).content;
         calls.push(name);
         const reply = (content:string) => Response.json({choices:[{message:{content}}],usage:{total_tokens:20}});
         assert.match(system, /#3 @motion \(3D animation\)/);
         if (name === "coordinator") {
+          if (system.startsWith("Answer one blocker")) return reply("Use the role name.");
           if (calls.length === 1) return reply("@lead prepare requirements");
           assert.match(input, /The lead combined both/);
           return reply("Final plan");
         }
         if (name === "lead") {
-          if (scenario === "invalid") return reply("REQUEST +Sound Designer | Suggest ambience\nREQUEST @missing | Suggest visuals");
+          if (scenario === "clarified" && !input.includes("Coordinator guidance:"))
+            return reply("REQUEST @coordinator | What is the temporary handle?");
+          if (scenario === "concurrent") {
+            // A second turn hired this agent while the first model was thinking.
+            plugin.store.hireMember({
+              boardId:"general",name:"sound-designer",roleId:"specialist",specialty:"Dynamic · Sound Designer",
+              conversation:"project:consult:sound-designer",model:"anvil/llm.primary",
+              budget:{lifetimeMinutes:60,memoryMessages:0,contextTokens:32768},
+            });
+          }
+          if (scenario === "invalid" || scenario === "concurrent") return reply("REQUEST +Sound Designer | Suggest ambience\nREQUEST @missing | Suggest visuals");
           if (!input.includes("Consultation reports:")) {
             assert.match(system, /one per specialist/);
             return reply("REQUEST @motion | Suggest visuals\nREQUEST +Sound Designer | Suggest ambience");
@@ -2204,13 +2215,15 @@ for (const scenario of ["direct", "delegated", "interrupted", "invalid"]) {
       assert.equal(result.status,201);
       const flush = () => new Promise<void>(resolve=>setImmediate(resolve));
       await flush();
-      if (scenario === "invalid") {
+      if (scenario === "invalid" || scenario === "concurrent") {
         assert.deepEqual(calls, ["lead"]);
-        assert.deepEqual(store.listMembers("general",{includeArchived:false}).map(m => m.name), ["coordinator","lead","motion"]);
+        const expected = ["coordinator","lead","motion"];
+        if (scenario === "concurrent") expected.push("sound-designer");
+        assert.deepEqual(store.listMembers("general",{includeArchived:false}).map(m => m.name), expected);
         assert.match(store.getPosts("general").at(-1)!.body, /No available specialist/);
         return;
       }
-      const first = [...(direct ? [] : ["coordinator"]), "lead", "motion", "sound-designer"];
+      const first = [...(direct ? [] : ["coordinator"]), "lead", ...(scenario === "clarified" ? ["coordinator","lead"] : []), "motion", "sound-designer"];
       assert.deepEqual(calls, first);
       const helper = store.getMember("general","sound-designer")!;
       assert.equal(helper.budget.memoryMessages,0);

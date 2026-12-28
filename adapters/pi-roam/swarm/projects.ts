@@ -923,6 +923,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       const coordinator = store.getMember(id, "coordinator");
       check(coordinator?.roleId === "coordinator" && !coordinator.paused && !coordinator.archived && !expired(coordinator), "Coordinator unavailable.");
     }
+    signal?.throwIfAborted();
     requireCoordinator();
     const request = store.postMessage({
       boardId: id, from: agent, kind: "system", body: "@coordinator " + question,
@@ -2121,17 +2122,18 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       (m.budget.contextTokens ?? DEFAULT_CONTEXT) <= limits.contextTokens &&
       !chatting.has(JSON.stringify([id, m.name])) &&
       Date.now() + 30_000 < m.joinedAt + (m.budget.lifetimeMinutes ?? 0) * 60_000);
-    if (available) return available;
+    if (available) return { member: available, hired: false };
     check(members.filter(m => !m.archived && m.conversation?.startsWith("project:consult:")).length < limits.parallelism,
       "Consultation limit reached.");
     check(workerSlots(id, state).free > 0, "No free agent slot for the PRD Lead.");
     const name = workerName(specialty, new Set(members.map(m => m.name)));
-    return store.hireMember({
+    const member = store.hireMember({
       boardId: id, name, roleId: "specialist", specialty: "Dynamic · " + specialty,
       conversation: "project:consult:" + name, model: limits.workerModel,
       budget: { memoryMessages: 0, contextTokens: Math.min(limits.contextTokens, 32768),
         lifetimeMinutes: limits.lifetimeMinutes, instructions: limits.instructions, thinking: limits.thinking ?? "auto", workTools: [] },
     });
+    return { member, hired: true };
   }
   function expire() {
     for (const [id, state] of channels) {
@@ -2184,6 +2186,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       try {
         const dir = primaryRepo(boardId, state, folder.name);
         if (realpathSync(dir) === dir && !lstatSync(join(dir, ".anvil-rs"), {throwIfNoEntry:false}) &&
+            !lstatSync(join(dir, ".state-home"), {throwIfNoEntry:false}) &&
             !git(dir, "ls-tree", "--name-only", "HEAD", "--", ".anvil-rs", ".state-home"))
           anvil(options.binary, dir, "init", "--layout", "local", "--name", "Channel workspace");
       } catch {

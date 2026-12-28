@@ -760,6 +760,9 @@ it("reports one failed clarification and stays quiet on task cancellation", asyn
     const errors = () => plugin.store.getPosts("general").filter(p => p.from === "system");
     await assert.rejects(runtime.clarify("general","writer","How many?",1,false,task.signal), /Interrupted/);
     assert.equal(errors().length,0);
+    const posts = plugin.store.getPosts("general").length;
+    await assert.rejects(runtime.clarify("general","writer","How many?",1,false,task.signal), {name:"AbortError"});
+    assert.equal(plugin.store.getPosts("general").length,posts);
     await runtime.clarify("general","writer","How many?",2,true);
     assert.equal(errors().length,1);
   } finally {
@@ -960,6 +963,9 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     await catalog.reconcile([{directory:primary,label:registered.label}],signal);
     assert.equal(inspect("web","list").count, 0, "must save intent before enrollment");
     rmSync(receipt,{recursive:true});
+    await catalog.reconcile([{directory:primary,label:"Bench · " + "x".repeat(300)}],signal);
+    assert.equal(inspect("web","list").count,0);
+    assert.deepEqual(JSON.parse(readFileSync(receipt,"utf8")),{}, "failed enrollment releases ownership");
     inspect("web","enroll",primary,"--read-only","--label",registered.label);
     await catalog.reconcile([],signal);
     assert.equal(inspect("web","list").count, 1, "do not remove manual entries even with the same label");

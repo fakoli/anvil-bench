@@ -2567,10 +2567,10 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       return;
     }
     if (method === "POST" || method === "PUT") {
+      if (this.#agentChat) return writeError(res, 403, "forbidden", "Agent chat roles are protected. Edit agent preferences instead.");
       const body = (await readJsonBody(req, this.#maxBodyBytes, {
         required: true,
       }))!;
-      if (this.#agentChat) return writeError(res, 403, "forbidden", "Agent chat roles are protected. Edit agent preferences instead.");
       const saved = this.#store.putRole(body as unknown as RoleSpec);
       writeJson(res, 200, { role: saved });
       return;
