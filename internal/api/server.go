@@ -352,6 +352,7 @@ var meAPIRoutes = []apiRouteSpec{
 	{Method: http.MethodGet, Path: "/me/state/tasks", Scope: "member"},
 	{Method: http.MethodGet, Path: "/me/swarms", Scope: "member"},
 	{Method: http.MethodPost, Path: "/me/swarms", Scope: "member", CSRF: true},
+	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}", Scope: "member"},
 	{Method: http.MethodGet, Path: "/me/swarms/{swarm_id}/board/events", Scope: "member", Transport: "sse"},
 	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/board/posts", Scope: "member", CSRF: true},
 	{Method: http.MethodPost, Path: "/me/swarms/{swarm_id}/members", Scope: "member", CSRF: true},

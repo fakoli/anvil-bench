@@ -719,6 +719,9 @@ func newTestHarness(t *testing.T, replayCap int, extraCfg ...func(*Config)) *tes
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"id":"design","status":"active"}`)
+		case r.URL.Path == "/api/v1/swarms/sw-1" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"sw-1","status":"active","members":[],"promptLayers":{}}`)
 		case r.URL.Path == "/api/v1/swarms/sw-1/board/events" && r.Method == http.MethodGet:
 			fl, ok := w.(http.Flusher)
 			if !ok {
