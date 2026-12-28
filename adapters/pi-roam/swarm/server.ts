@@ -1353,7 +1353,7 @@ export class SwarmStore {
   setMemberModel(input: SetMemberModelInput): SwarmMember {
     const { entry, member } = this.#requireMember(input.boardId, input.memberName);
 
-    const limit = memberTokenLimit(member, this.#policy);
+    const limit = memberTokenLimit({ ...member, model: input.model }, this.#policy);
     const overFallbackLimit =
       limit > 0 &&
       member.tokensUsed >= limit &&

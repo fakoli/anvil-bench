@@ -2435,6 +2435,7 @@ it("starts in chat and keeps the composer available when panels switch or close"
 it("only removes the owner's local caps after saving the bench preference", async () => {
   const [lead] = makeSampleMembers();
   const visitor = { ...lead, name: "motion", owner: { id: "guest", username: "bob" } };
+  let savedLimits: unknown;
   let rejectSave = true;
   const { api, mockFetch } = createApiAndFetchFixture({
     swarmsResponse: () => Response.json({ viewerId: "bench", agentChat: true,
@@ -2442,6 +2443,10 @@ it("only removes the owner's local caps after saving the bench preference", asyn
       swarms: [{ id: "design", members: [lead, visitor], posts: [] }] }),
     onMemberMutation: body => {
       if (body.action === "join") return Response.json({ member: lead });
+      if (body.action === "update_budget") {
+        savedLimits = body.budget;
+        return Response.json({ ok: true });
+      }
       if (rejectSave) return Response.json({});
       expect(body.action).toBe("set_owner_budgets");
       return Response.json({ policy: { ownerTokenBudgetsEnabled: body.enabled } });
@@ -2461,8 +2466,11 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   fireEvent.click(screen.getByRole("button", { name: "Agent settings for @prd-lead" }));
   const dialog = within(screen.getByTestId("budget-dialog"));
   expect(dialog.queryByLabelText("Max tokens")).toBeNull();
-  expect(dialog.getByLabelText("Context window (tokens)")).toBeTruthy();
-  fireEvent.click(dialog.getByLabelText("Close budget dialog"));
+  fireEvent.change(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
+  await waitFor(() => expect(savedLimits).toMatchObject({ contextTokens: 4096 }));
+  expect(savedLimits).not.toHaveProperty("maxTokens");
+  expect(savedLimits).not.toHaveProperty("onLimit");
   fireEvent.click(toggle);
   await waitFor(() => expect(screen.getByTestId("bot-tokens-prd-lead").textContent).toContain("200,000"));
 });

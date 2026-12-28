@@ -716,6 +716,24 @@ describe("server.ts — SwarmStore CRUD, idempotency, lifecycle, budgets, and sn
     assert.equal(store.getPosts("b1", { sinceSeq: 1 }).length, 1);
   });
 
+  it("uses the destination model's budget when the owner changes providers", () => {
+    const store = new SwarmStore();
+    const allowedProviders = ["anvil", "external"];
+    store.updatePolicy({ allowedProviders, meteredProviders: ["external"], ownerTokenBudgetsEnabled: false });
+    store.putRole(makeRole({ budget: { allowedProviders, maxTokens: 10, onLimit: "fallback-local" } }));
+    const target = { boardId: "general", memberName: "impl" };
+    store.createBoard({ boardId: target.boardId });
+    store.hireMember({ boardId: target.boardId, name: target.memberName, roleId: "implementer" });
+    store.recordUsage({ ...target, deltaTokens: 12 });
+    assert.throws(
+      () => store.setMemberModel({ ...target, model: "external/model", meteredOptIn: true }),
+      (err: unknown) => err instanceof SwarmStoreError && err.code === "BUDGET_EXCEEDED",
+    );
+    const member = store.setMemberModel({ ...target, model: "anvil/llm.secondary" });
+    assert.equal(member.model, "anvil/llm.secondary");
+    assert.equal(member.tokensUsed, 12);
+  });
+
   it("enforces recordUsage pause & fallback-local budgets with idempotent @coordinator alerts", () => {
     let clock = 1700000000000;
     const store = new SwarmStore({
