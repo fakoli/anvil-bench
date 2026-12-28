@@ -710,11 +710,15 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       const targets = [];
       for (const [id, state] of channels) {
         if (!store.getBoardSummary(id)) continue;
-        const folders = new Set(state.projects.filter(p => p.branch).map(p => p.workspaceFolder));
-        for (const folder of state.folders ?? []) if (folder.github) folders.add(folder.name);
-        for (const name of folders) {
-          const directory = checkout(id, name);
-          targets.push({ directory, label: "Bench · " + id + " / " + (name ?? "Channel default") });
+        try {
+          const folders = new Set(state.projects.filter(p => p.branch).map(p => p.workspaceFolder));
+          for (const folder of state.folders ?? []) if (folder.github) folders.add(folder.name);
+          for (const name of folders) {
+            const directory = checkout(id, name);
+            targets.push({ directory, label: "Bench · " + id + " / " + (name ?? "Channel default") });
+          }
+        } catch {
+          console.warn("Skipping unavailable channel workspace in Anvil Web.", id);
         }
       }
       await workbench.reconcile(targets, shutdown.signal);
@@ -932,10 +936,11 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       signal?.throwIfAborted();
       requireCoordinator();
     } catch (error) {
-      if (!shutdown.signal.aborted && store.getBoardSummary(id)?.status === "active") store.postMessage({
+      if (!shutdown.signal.aborted && !signal?.aborted && store.getBoardSummary(id)?.status === "active") store.postMessage({
         boardId: id, from: "system", kind: "system", body: "No coordinator guidance received. Retry the request.",
         requestId: "chat:" + request.seq + ":coordinator:error",
       });
+      if (!signal) return; // Chat already has a threaded failure. A project must also fail its task.
       throw error;
     }
     return store.postMessage({
@@ -1880,6 +1885,7 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
       const blocker = /^REQUEST @coordinator\s*\|\s*([^@|\r\n]{1,500})$/.exec(finalText);
       if (blocker) {
         const answer = await clarify(id, agent, blocker[1], runSeq, false, signal);
+        check(answer, "Coordinator guidance unavailable.");
         finalText = await complete(task.brief + extra.text + "\nCoordinator guidance: " + answer.body +
           "\nComplete the original task now. No further requests.");
       }

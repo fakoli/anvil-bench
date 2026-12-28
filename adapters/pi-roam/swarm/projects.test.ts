@@ -743,6 +743,32 @@ it(
   },
 );
 
+it("reports one failed clarification and stays quiet on task cancellation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-guidance-"));
+  const task = new AbortController();
+  const router = async () => {
+    task.abort();
+    throw new Error("Interrupted");
+  };
+  const plugin = createAnvilSwarmPlugin({
+    socketPath:join(root,"chat.sock"), dbPath:join(root,"chat.db"), startStallMonitor:false, chatFetch:router,
+  });
+  await plugin.start();
+  const runtime = createProjects({root,binary:"/unused",models:["anvil/llm.primary"]},plugin.store,router);
+  try {
+    plugin.store.hireMember({boardId:"general",name:"writer",roleId:"implementer"});
+    const errors = () => plugin.store.getPosts("general").filter(p => p.from === "system");
+    await assert.rejects(runtime.clarify("general","writer","How many?",1,false,task.signal), /Interrupted/);
+    assert.equal(errors().length,0);
+    await runtime.clarify("general","writer","How many?",2,true);
+    assert.equal(errors().length,1);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 it("allows longer reasoning while respecting the agent context and rejecting truncated plans", async () => {
   const budgets: number[] = [];
   const router: typeof fetch = async (_url, options) => {
@@ -854,6 +880,13 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   const home = mkdtempSync(join(tmpdir(), "bench-catalog-"));
   const options = {root, binary:binary!, workbench:{home, origin:"https://bench.example.test"}, repositories:{general:origin}, models:["anvil/llm.primary"],scorePython:process.env.ANVIL_SCORE_PYTHON};
   assert.throws(() => createProjects({...options,guestProxy:true},plugin.store,router),/Guest channels/);
+  // A lost parent directory on another channel must not disable registration or cleanup.
+  plugin.store.createBoard({boardId:"missing"});
+  const missing = projectDirectory(root,"missing");
+  mkdirSync(missing,{recursive:true});
+  writeFileSync(join(missing,"channel.json"),JSON.stringify({
+    parentDirectory:"/missing", limits:{}, projects:[], folders:[{name:"lost",github:"example/lost"}],
+  }));
   writeFileSync(join(root, ".bench-workbench.json"), "incomplete");
   let runtime = createProjects(options,plugin.store,router);
   try {
@@ -917,6 +950,19 @@ it("tests real repository edits and holds the exact commit until an owner decisi
     for (let i = 0; i < 100 && inspect("web","list").count; i++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.equal(inspect("web","list").count, 0);
     assert.equal(inspect("status").task_counts_by_status.done, 1);
+    runtime.stop();
+    const { createWorkbench } = await import("./workbench.ts");
+    const catalog = createWorkbench(binary!,root,options.workbench);
+    const signal = new AbortController().signal;
+    const receipt = join(root,".bench-workbench.json");
+    rmSync(receipt);
+    mkdirSync(receipt);
+    await catalog.reconcile([{directory:primary,label:registered.label}],signal);
+    assert.equal(inspect("web","list").count, 0, "must save intent before enrollment");
+    rmSync(receipt,{recursive:true});
+    inspect("web","enroll",primary,"--read-only","--label",registered.label);
+    await catalog.reconcile([],signal);
+    assert.equal(inspect("web","list").count, 1, "do not remove manual entries even with the same label");
   } finally {
     rmSync(home,{recursive:true,force:true});
     runtime.stop();

@@ -1,7 +1,7 @@
 // Only the embedding single-owner host can opt in. Guest daemons never see this catalog.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, lstatSync, realpathSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
@@ -43,20 +43,28 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
     console.warn("Unreadable Anvil Web receipts. Skipping cleanup of existing entries.");
     return {};
   }
+  function saveReceipts(owned: Record<string,string>) {
+    const temp = receipts + "." + randomUUID();
+    try {
+      writeFileSync(temp, JSON.stringify(owned), {mode:0o600, flag:"wx", flush:true});
+      renameSync(temp, receipts);
+    } finally {
+      rmSync(temp, {force:true});
+    }
+  }
   async function reconcile(targets: Target[], signal: AbortSignal) {
     const next = new Map<string,string>();
     const existing: Entry[] = (await web(signal, "list")).repositories;
     const owned = readReceipts();
-    let changed = false;
     const wanted = new Set(targets.map(t => t.directory));
     for (const entry of existing) {
       const dir = entry.repo_root;
-      if (owned[entry.id] === dir && dir.startsWith(base) && entry.label.startsWith("Bench · ") && entry.source === "config" &&
+      if (owned[dir] === entry.label && dir.startsWith(base) && entry.label.startsWith("Bench · ") && entry.source === "config" &&
           !entry.native_writer && entry.state_dir === join(dir, ".anvil-rs") &&
           (!wanted.has(dir) || !lstatSync(join(dir, ".anvil-rs/state.db"), {throwIfNoEntry:false})?.isFile())) {
         await web(signal, "unenroll", entry.id);
-        delete owned[entry.id];
-        changed = true;
+        delete owned[dir];
+        saveReceipts(owned);
       }
     }
     for (const { directory, label } of targets) {
@@ -65,11 +73,13 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
         if (!directory.startsWith(base) || realpathSync(state) !== state ||
             !lstatSync(join(state, "state.db")).isFile() || !lstatSync(join(directory, ".git")).isDirectory()) continue;
         const previous = existing.find(e => e.repo_root === directory);
-        const entry: Entry = previous ?? (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository;
         if (!previous) {
-          owned[entry.id] = directory;
-          changed = true;
+          // Log intent before changing the external catalog. On an interrupted
+          // enrollment the next pass can recognize the exact checkout and label.
+          owned[directory] = label;
+          saveReceipts(owned);
         }
+        const entry: Entry = previous ?? (await web(signal, "enroll", directory, "--read-only", "--label", label)).repository;
         if (entry.repo_root === directory && entry.state_dir === state && !entry.native_writer)
           next.set(directory, entry.label);
       } catch {
@@ -77,11 +87,6 @@ export function createWorkbench(binary: string, root: string, config: WorkbenchO
       }
     }
     linked = next;
-    if (changed) {
-      const temp = receipts + "." + randomUUID();
-      writeFileSync(temp, JSON.stringify(owned), {mode:0o600, flag:"wx", flush:true});
-      renameSync(temp, receipts);
-    }
   }
   function link(directory: string, indexing: boolean) {
     const label = linked.get(directory);
