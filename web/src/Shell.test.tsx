@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AnvilApiClient,
@@ -759,7 +759,7 @@ describe("Shell and pluggable App workspace slots", () => {
       screen.getByRole("button", { name: "Collapse navigation rail" })
     );
     expect(screen.getByTestId("app-shell").className).toContain("rail-collapsed");
-    expect(screen.getByRole("button", { name: "Active Bench" })).toBeTruthy();
+    expect(within(screen.getByLabelText("Primary navigation")).getByRole("button", { name: "Desktop" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Project chat" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Operator Console" })).toBeTruthy();
 
@@ -1089,6 +1089,41 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(screen.queryByText(expected === "chat" ? "runtime" : "chat")).toBeNull();
   });
 
+  it("keeps drafts and the last admin view until the session changes", async () => {
+    const { session, bench, benches } = memberWorkspace();
+    session.role = "admin";
+    const client = new AnvilApiClient({ fetchImpl: async url => Response.json(
+      String(url).endsWith("/me/session") ? { ...session, role: "member" } : { approvals: [] }
+    ) });
+    render(<App skipBootstrap initialWorkspace="swarm" apiClient={client} initialSession={session}
+      initialBench={bench} initialBenches={benches} slots={{ swarm: <textarea aria-label="Draft" /> }} />);
+    const draft = screen.getByLabelText("Draft");
+    fireEvent.change(draft, { target: { value: "unsent" } });
+    const open = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    open("Administration links");
+    open("Approvals");
+    expect(screen.queryByRole("textbox", { name: "Draft" })).toBeNull();
+    await screen.findByRole("heading", { name: "Router Approvals" });
+    open("Project chat");
+    expect(screen.getByDisplayValue("unsent")).toBe(draft);
+    open("Operator Console");
+    await screen.findByRole("heading", { name: "Router Approvals" });
+    await act(async () => {
+      await expect(client.forBench(bench.sandbox_id).getSession()).rejects.toMatchObject({ status: 401 });
+    });
+    expect(draft.isConnected).toBe(false);
+    expect(screen.queryByRole("button", { name: "Operator Console" })).toBeNull();
+  });
+
+  it("does not offer platform actions in a chat-only session", () => {
+    const { session, bench } = memberWorkspace();
+    bench.role = "admin";
+    render(<App skipBootstrap chatOnly initialSession={session} initialBench={bench}
+      initialWorkspace="admin" slots={{ swarm: <div>Channel</div> }} />);
+    expect(screen.getByText("Channel")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Desktop|Operator Console|My tools/ })).toBeNull();
+  });
+
   it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
     const { session, bench, benches } = memberWorkspace();
     window.history.replaceState(null, "", "/#active");
@@ -1134,7 +1169,7 @@ describe("Shell and pluggable App workspace slots", () => {
     fireEvent.click(screen.getByRole("button", { name: "Benches & Invites" }));
     expect(screen.getByTestId("slot-benches")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Capabilities" }));
+    fireEvent.click(screen.getByRole("button", { name: "My tools" }));
     expect(screen.getByTestId("slot-capabilities")).toBeTruthy();
   });
 
@@ -1770,7 +1805,7 @@ describe("Shell and pluggable App workspace slots", () => {
       expect(screen.getByTestId("in-shell-active").textContent).toContain(
         "prd=PRD-bench-web-integration-e2e"
       );
-      const adminBtn = screen.getByRole("button", { name: "Operator Console" });
+      const adminBtn = screen.getByRole("button", { name: "Open 2 pending approvals" });
       expect(adminBtn.textContent).toContain("2");
       const swarmBtn = screen.getByRole("button", { name: "Project chat" });
       expect(swarmBtn.textContent).toContain("2");

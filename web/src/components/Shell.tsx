@@ -11,7 +11,10 @@ import {
 } from "react";
 import { Icon } from "./Icon";
 
-export const ChannelNavigation = createContext<HTMLDivElement | null>(null);
+export const ChannelNavigation = createContext<{
+  target: HTMLDivElement | null;
+  openChat: () => void;
+} | null>(null);
 import type { UserRole } from "../api";
 
 export type WorkspaceId =
@@ -20,6 +23,14 @@ export type WorkspaceId =
   | "benches"
   | "capabilities"
   | "admin";
+
+export const ADMIN_PAGES = [
+  { id: "users", label: "Users & access", icon: "people" },
+  { id: "approvals", label: "Approvals", icon: "admin" },
+  { id: "fleet", label: "Benches & resources", icon: "benches" },
+  { id: "health", label: "System health", icon: "health" },
+] as const;
+export type AdminPage = (typeof ADMIN_PAGES)[number]["id"];
 
 export type ThemeMode = "light" | "dark";
 export type ToastKind = "ok" | "warn" | "error";
@@ -69,6 +80,10 @@ export interface ShellProps {
   swarmBadgeCount?: number;
   benchesBadgeCount?: number;
   adminBadgeCount?: number;
+  adminPage?: AdminPage;
+  onAdminPageChange?: (page: AdminPage) => void;
+  chat?: ReactNode;
+  chatOnly?: boolean;
   signedOut: boolean;
   signedOutError?: string | null;
   signedOutMessage?: string;
@@ -94,10 +109,10 @@ const WORKSPACE_NAV: Array<{
   mobileLabel: string;
   adminOnly?: boolean;
 }> = [
-  { id: "active", label: "Active Bench", mobileLabel: "Bench" },
   { id: "swarm", label: "Project chat", mobileLabel: "Chat" },
+  { id: "active", label: "Desktop", mobileLabel: "Desktop" },
   { id: "benches", label: "Benches & Invites", mobileLabel: "Benches" },
-  { id: "capabilities", label: "Capabilities", mobileLabel: "Keys" },
+  { id: "capabilities", label: "My tools", mobileLabel: "Tools" },
   {
     id: "admin",
     label: "Operator Console",
@@ -149,6 +164,10 @@ export function Shell({
   swarmBadgeCount = 0,
   benchesBadgeCount = 0,
   adminBadgeCount = 0,
+  adminPage = "users",
+  onAdminPageChange,
+  chat,
+  chatOnly = false,
   signedOut,
   signedOutError = null,
   signedOutMessage = "Your Anvil Bench session has ended. Your identity provider session may still be active on this browser.",
@@ -159,6 +178,10 @@ export function Shell({
   toasts = [],
   children,
 }: ShellProps) {
+  const [adminExpanded, setAdminExpanded] = useState(workspace === "admin");
+  useEffect(() => {
+    if (workspace === "admin") setAdminExpanded(true);
+  }, [workspace, adminPage]);
   const [channelNavigation, setChannelNavigation] = useState<HTMLDivElement | null>(null);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -193,8 +216,8 @@ export function Shell({
   const isDark = theme === "dark";
   const railInert = isMobileViewport && !mobileNavOpen;
   const visibleNav = useMemo(
-    () => WORKSPACE_NAV.filter((item) => !item.adminOnly || role === "admin"),
-    [role]
+    () => WORKSPACE_NAV.filter(item => chatOnly ? item.id === "swarm" : !item.adminOnly || role === "admin"),
+    [role, chatOnly]
   );
 
   // Track mobile viewport breakpoint so off-screen #nav-rail is inert when closed
@@ -409,7 +432,7 @@ export function Shell({
       });
     }
 
-    entries.push({
+    if (!chatOnly) entries.push({
       id: "action:signout",
       title: "Sign out of Anvil Bench",
       meta: "Session",
@@ -431,6 +454,7 @@ export function Shell({
   }, [
     benches,
     visibleNav,
+    chatOnly,
     workspace,
     isDark,
     onToggleTheme,
@@ -577,6 +601,7 @@ export function Shell({
 
   const shellClass = [
     "shell",
+    chatOnly ? "chat-only" : "",
     railCollapsed && !isMobileViewport ? "rail-collapsed" : "",
     mobileNavOpen ? "mobile-nav-open" : "",
   ]
@@ -584,7 +609,11 @@ export function Shell({
     .join(" ");
 
   const workspaceItems = visibleNav.filter((item) => !item.adminOnly);
-  const adminItems = visibleNav.filter((item) => item.adminOnly);
+  const collapsed = railCollapsed && !isMobileViewport;
+  const showAdmin = (page: AdminPage) => {
+    onAdminPageChange?.(page);
+    navigate("admin");
+  };
 
   return (
     <>
@@ -627,11 +656,11 @@ export function Shell({
             </button>
 
             <a
-              href="#active"
+              href="#swarm"
               className="brand"
               onClick={(event) => {
                 event.preventDefault();
-                navigate("active");
+                navigate("swarm");
               }}
             >
               <BrandMark />
@@ -649,14 +678,14 @@ export function Shell({
               aria-label="Switch bench or run command (Command K)"
               onClick={openPalette}
             >
-              <span
+              {!chatOnly && <span
                 className={statusDotClass(activeBenchStatus)}
                 aria-hidden="true"
-              />
-              <span className="switcher-owner">{activeBenchLabel}</span>
-              <span className="switcher-meta">
+              />}
+              <span className="switcher-owner">{chatOnly ? "My bench" : activeBenchLabel}</span>
+              {!chatOnly && <span className="switcher-meta">
                 · {activeBenchStatus} · {activeRuntimeName}
-              </span>
+              </span>}
               <kbd className="kbd desktop-only">⌘K</kbd>
               <Icon name="down" />
             </button>
@@ -688,7 +717,7 @@ export function Shell({
               <Icon name={isDark ? "sun" : "moon"} />
             </button>
 
-            <div className="identity-wrap" ref={identityWrapRef}>
+            {chatOnly ? <strong className="desktop-sm-hide">@{username}</strong> : <div className="identity-wrap" ref={identityWrapRef}>
               <button
                 ref={identityTriggerRef}
                 type="button"
@@ -772,7 +801,7 @@ export function Shell({
                   </button>
                 </div>
               )}
-            </div>
+            </div>}
           </div>
         </header>
 
@@ -820,6 +849,7 @@ export function Shell({
           inert={railInert ? true : undefined}
         >
           <div className="rail-scroll">
+            <div ref={setChannelNavigation} className="channel-slot" hidden={collapsed} />
             <div className="nav-group">
               <div className="nav-section-label">Workspace</div>
               {workspaceItems.map((item) => {
@@ -856,39 +886,38 @@ export function Shell({
               })}
             </div>
 
-            {workspace === "swarm" && !railCollapsed && !isMobileViewport && <div ref={setChannelNavigation} />}
-            {adminItems.length > 0 && (
-              <div className="nav-group">
-                <div className="nav-section-label">Administration</div>
-                {adminItems.map((item) => {
-                  const isActive = workspace === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`nav-item${isActive ? " active" : ""}`}
-                      aria-label={item.label}
-                      title={railCollapsed ? item.label : undefined}
-                      aria-current={isActive ? "page" : undefined}
-                      onClick={() => navigate(item.id)}
-                    >
-                      <span className="nav-icon">
-                        <Icon name={item.id} />
-                      </span>
-                      <span className="nav-text">{item.label}</span>
-                      {adminBadgeCount > 0 && (
-                        <span className="nav-badge tabular">
-                          {adminBadgeCount}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+            {!chatOnly && role === "admin" && (
+              <div className="nav-group admin-links">
+                <div className="admin-heading">
+                  <button type="button" className={`nav-item${workspace === "admin" && (collapsed || !adminExpanded) ? " active" : ""}`}
+                    aria-label="Operator Console" title={collapsed ? "Operator Console" : undefined}
+                    onClick={() => { setRailCollapsed(false); setAdminExpanded(true); showAdmin(adminPage); }}>
+                    <Icon name="admin" /><span className="nav-text">Administration</span>
+                  </button>
+                  {!collapsed && !adminExpanded && adminBadgeCount > 0 && (
+                    <button type="button" className="admin-queue" aria-label={`Open ${adminBadgeCount} pending approvals`}
+                      onClick={() => showAdmin("approvals")}><span className="nav-badge">{adminBadgeCount}</span></button>
+                  )}
+                  {!collapsed && <button type="button" className="admin-disclosure" aria-label="Administration links"
+                    aria-expanded={adminExpanded} aria-controls="admin-pages" onClick={() => setAdminExpanded(open => !open)}>
+                    <Icon name="down" />
+                  </button>}
+                </div>
+                <div id="admin-pages" hidden={collapsed || !adminExpanded}>
+                  {ADMIN_PAGES.map(page => {
+                    const current = workspace === "admin" && page.id === adminPage;
+                    return <button key={page.id} type="button" className={`nav-item${current ? " active" : ""}`}
+                      aria-current={current ? "page" : undefined} onClick={() => showAdmin(page.id)}>
+                      <Icon name={page.icon} /><span className="nav-text">{page.label}</span>
+                      {page.id === "approvals" && adminBadgeCount > 0 && <span className="nav-badge">{adminBadgeCount}</span>}
+                    </button>;
+                  })}
+                </div>
               </div>
             )}
           </div>
 
-          {storageSummary && (
+          {storageSummary && workspace === "benches" && (
             <div className="rail-footer">
               <div className="rail-stat">
                 <span>Storage</span>
@@ -914,16 +943,19 @@ export function Shell({
           className="main"
           tabIndex={-1}
         >
-          <div className="workspace" data-workspace={workspace}>
-            <ChannelNavigation.Provider value={channelNavigation}>{children}</ChannelNavigation.Provider>
-          </div>
+          {chat && <div className="workspace" data-workspace="swarm" hidden={workspace !== "swarm"} inert={workspace !== "swarm"}>
+            <ChannelNavigation.Provider value={{target: collapsed ? null : channelNavigation, openChat: () => navigate("swarm")}}>
+              {chat}
+            </ChannelNavigation.Provider>
+          </div>}
+          {children && <div className="workspace" data-workspace={workspace}>{children}</div>}
         </main>
 
-        <nav
+        {!chatOnly && <nav
           className="mobile-bottom-nav mobile-only"
           aria-label="Workspace shortcuts"
         >
-          {visibleNav.map((item) => {
+          {workspaceItems.map((item) => {
             const isActive = workspace === item.id;
             return (
               <button
@@ -938,7 +970,7 @@ export function Shell({
               </button>
             );
           })}
-        </nav>
+        </nav>}
       </div>
 
       <div

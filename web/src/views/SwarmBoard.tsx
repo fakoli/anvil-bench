@@ -101,6 +101,7 @@ export interface SwarmSummary {
 }
 
 export interface SwarmBoardProps {
+  visible?: boolean;
   context?: WorkspaceSlotContext;
   api?: AnvilApiClient;
   bench?: BenchResponse | null;
@@ -943,6 +944,7 @@ function parseSseBlock(block: string): ParsedSseEvent | null {
 
 export function SwarmBoard({
   context,
+  visible = true,
   api: apiProp,
   bench: benchProp,
   notify: notifyProp,
@@ -980,7 +982,8 @@ export function SwarmBoard({
   const sseFetch: typeof fetch = fetchImpl ?? defaultSseFetch;
 
   // Core swarm state
-  const navigation = useContext(ChannelNavigation);
+  const channelNavigation = useContext(ChannelNavigation);
+  const navigation = channelNavigation?.target;
   const projectPanel = useRef<{ draft: (source:number)=>void }>(null);
   const [catalog, setCatalog] = useState<string[]>([]);
   const [channelProjects, setChannelProjects] = useState(false);
@@ -1621,6 +1624,8 @@ export function SwarmBoard({
         }
         const msg = mapPlainLanguageError(response.status, errCode);
         if (response.status === 401 || response.status === 403) {
+          if (disposed || signal.aborted) return;
+          apiClient.invalidateSession();
           setSseState("offline");
           setSseBanner(msg);
           return;
@@ -1986,8 +1991,8 @@ export function SwarmBoard({
     followReplies.current = true;
   }, [selectedSwarmId, filterKind]);
   useLayoutEffect(() => {
-    if (feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [latestPost, mobilePane, sidePanel, filterKind]);
+    if (visible && feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [latestPost, mobilePane, sidePanel, filterKind, visible]);
 
   const addressAgent = (handle = "") => {
     if (submittingPost) return;
@@ -2907,7 +2912,7 @@ export function SwarmBoard({
     mobileTabRefs.current[nextPane]?.focus();
   };
 
-  const switcher = context?.benches && (incoming.length>0 || context.benches.owned.length + context.benches.invited.length>1) && (
+  const switcher = !channelNavigation && context?.benches && (incoming.length>0 || context.benches.owned.length + context.benches.invited.length>1) && (
     <select className="input chat-bench-switch" aria-label="Switch bench or shared channel"
       value={invited ? "channel:"+invited.invite_id : "bench:"+scopedBenchId}
       onChange={event=>{
@@ -2928,21 +2933,28 @@ export function SwarmBoard({
 
   return (
     <div className="swarm-room" data-testid="swarm-control-room">
-      {navigation && (selectedSwarmId||switcher) && createPortal(
+      {navigation && (selectedSwarmId||incoming.length>0) && createPortal(
         <div className="channel-navigation">
-          {switcher}
+          {invited && <button className="channel-link" onClick={() => { setInvitationId(""); channelNavigation.openChat(); }}>
+            Back to my channels
+          </button>}
           <div className="nav-group">
             <div className="nav-section-label channel-heading">Channels
-              {agentChat && viewerId === "bench" && <button title="New channel" aria-label="New channel"
-                onClick={() => syncDialogOpen(channelDialog.current, true)}>+</button>}
+              {visible && agentChat && viewerId === "bench" && <button title="New channel" aria-label="New channel"
+                onClick={() => { channelNavigation.openChat(); syncDialogOpen(channelDialog.current, true); }}>+</button>}
             </div>
             {swarms.map((channel) => (
               <button key={channel.id} className="channel-link" aria-pressed={selectedSwarmId === channel.id}
-                onClick={() => setSelectedSwarmId(channel.id)}>
+                onClick={() => { setSelectedSwarmId(channel.id); channelNavigation.openChat(); }}>
                 <span aria-hidden="true">#</span> {channel.id}
               </button>
             ))}
           </div>
+          {!invited && incoming.length > 0 && <div className="nav-group">
+            <div className="nav-section-label">Shared channels</div>
+            {incoming.map(item => <button key={item.invite_id} className="channel-link"
+              onClick={() => { setInvitationId(item.invite_id); channelNavigation.openChat(); }}>@{item.owner_username} / #{item.channel_id}</button>)}
+          </div>}
         </div>, navigation)}
       <header className="swarm-room-header">
         <div className="swarm-room-title-wrap">

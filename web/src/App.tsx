@@ -22,6 +22,7 @@ import {
 } from "./api";
 import {
   Shell,
+  type AdminPage,
   type ShellToast,
   type StorageSummary,
   type SwitcherBenchItem,
@@ -78,6 +79,7 @@ export interface AppProps {
   initialBench?: BenchResponse | null;
   initialBenches?: BenchesResponse | null;
   skipBootstrap?: boolean;
+  chatOnly?: boolean;
   onSwitchBench?: (targetPath: string, sandboxId: string) => void | Promise<void>;
   onSignOut?: () => void | Promise<void>;
   signOutUrl?: string;
@@ -306,7 +308,7 @@ function formatStorageSummary(
   };
 }
 
-export type OperatorConsoleTabId = "users" | "approvals" | "fleet" | "health";
+export type OperatorConsoleTabId = AdminPage;
 
 const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string; compact: string }> = [
   { id: "users", label: "Users & Grants", compact: "Users" },
@@ -318,6 +320,7 @@ const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string; co
 export interface OperatorConsoleProps {
   context: WorkspaceSlotContext;
   initialTab?: OperatorConsoleTabId;
+  page?: AdminPage;
   initialPendingApprovals?: number | null;
   onPendingApprovalsChange?: (count: number) => void;
 }
@@ -325,10 +328,12 @@ export interface OperatorConsoleProps {
 export function OperatorConsole({
   context,
   initialTab = "users",
+  page,
   initialPendingApprovals = null,
   onPendingApprovalsChange,
 }: OperatorConsoleProps) {
-  const [activeTab, setActiveTab] = useState<OperatorConsoleTabId>(initialTab);
+  const [tab, setActiveTab] = useState<OperatorConsoleTabId>(initialTab);
+  const activeTab = page ?? tab;
   const [pendingApprovals, setPendingApprovals] = useState<number | null>(
     initialPendingApprovals
   );
@@ -339,7 +344,7 @@ export function OperatorConsole({
     health: null,
   });
   const idPrefix = useId();
-  const effectiveRole = context.session?.role ?? context.bench?.role ?? null;
+  const effectiveRole = context.session?.role ?? null;
 
   useEffect(() => {
     if (initialPendingApprovals !== null) {
@@ -419,7 +424,7 @@ export function OperatorConsole({
 
   return (
     <div className="operator-console" data-testid="operator-console">
-      <div
+      {!page && <div
         className="subtabs"
         role="tablist"
         aria-label="Operator Console sections"
@@ -453,12 +458,12 @@ export function OperatorConsole({
             </button>
           );
         })}
-      </div>
+      </div>}
 
       <div
-        role="tabpanel"
+        role={page ? undefined : "tabpanel"}
         id={getPanelId(activeTab)}
-        aria-labelledby={getTabId(activeTab)}
+        aria-labelledby={page ? undefined : getTabId(activeTab)}
       >
         {activeTab === "users" && <AdminUsers context={context} />}
         {activeTab === "approvals" && (
@@ -545,6 +550,7 @@ export function App({
   initialBench = null,
   initialBenches = null,
   skipBootstrap = false,
+  chatOnly = false,
   onSwitchBench,
   onSignOut,
   signOutUrl,
@@ -560,13 +566,21 @@ export function App({
   const [theme, setTheme] = useState<ThemeMode>(initialTheme);
   const [session, setSession] = useState<SessionResponse | null>(initialSession);
   const [bench, setBench] = useState<BenchResponse | null>(initialBench);
-  const workspace = requestedWorkspace ?? (
+  const [adminPage, setAdminPage] = useState<AdminPage>("users");
+  const workspace = chatOnly ? "swarm" : requestedWorkspace ?? (
     (bench?.status === "ready" || bench?.status === "running") && bench.runtime?.ui?.capabilities?.native_swarm_board ? "swarm" : "active"
   );
   const [benches, setBenches] = useState<BenchesResponse | null>(initialBenches);
   const [activeBenchId, setActiveBenchId] = useState<string | null>(
     initialBenches?.active_sandbox_id ?? initialBench?.sandbox_id ?? null
   );
+  // Retain the live chat tree across workspace switches only in its original scope.
+  const scope = JSON.stringify([session?.principal, session?.sid, session?.epoch,
+    session?.role, activeBenchId]);
+  const [chatScope, setChatScope] = useState<string>();
+  useEffect(() => {
+    if (workspace === "swarm" && session) setChatScope(scope);
+  }, [workspace, scope, session]);
   const [linkedPrd, setLinkedPrd] = useState<string | undefined>(undefined);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
   const [activeSwarmsCount, setActiveSwarmsCount] = useState<number>(0);
@@ -595,6 +609,10 @@ export function App({
   const clearSessionState = useCallback(() => {
     apiClient.clearCsrfToken();
     setSession(null);
+    setWorkspace(null);
+    setChatScope(undefined);
+    setAdminPage("users");
+    setToasts([]);
     setBench(null);
     setBenches(null);
     setActiveBenchId(null);
@@ -625,7 +643,10 @@ export function App({
   // Apply data-theme="light" | "dark" onto root element
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    if (chatOnly) {
+      try { localStorage.setItem("theme", theme); } catch { /* Optional preference. */ }
+    }
+  }, [chatOnly, theme]);
 
   // Keep URL hash synchronized with workspace navigation (normalized onto root /#<workspace>)
   const navigate = useCallback((next: WorkspaceId) => {
@@ -708,7 +729,8 @@ export function App({
         setSignedOut(false);
         setSignedOutError(null);
         setBootstrapError(null);
-        await refreshBench(null);
+        if (chatOnly) setLoadState("ready");
+        else await refreshBench(null);
       } catch (err) {
         if (cancelled || isAbortError(err)) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -728,9 +750,9 @@ export function App({
       cancelled = true;
       controller.abort();
     };
-  }, [apiClient, clearSessionState, skipBootstrap]);
+  }, [apiClient, chatOnly, clearSessionState, skipBootstrap]);
 
-  const role: UserRole | null = session?.role ?? bench?.role ?? null;
+  const role: UserRole | null = session?.role ?? null;
   const username: string | null = session?.username ?? bench?.username ?? null;
 
   // A first sign-in can race allocation. There is no sandbox event stream
@@ -741,6 +763,15 @@ export function App({
     return () => clearTimeout(timer);
   }, [bench, refreshBench, signedOut, skipBootstrap]);
 
+  useEffect(() => {
+    if (!session || signedOut) return;
+    return apiClient.watchSession(session, () => {
+      clearSessionState();
+      setSignedOutMessage("Your access or account changed. Sign in to continue.");
+      setSignedOut(true);
+    });
+  }, [apiClient, session, signedOut, clearSessionState]);
+
   // A guest can be invited while already signed in on their own bench.
   useEffect(() => {
     if (skipBootstrap || signedOut || !session) return;
@@ -750,12 +781,18 @@ export function App({
       if (document.hidden || pending) return;
       pending = true;
       try {
+        await apiClient.getSession(controller.signal);
+        if (chatOnly || controller.signal.aborted) return;
         const list = await apiClient.listMyBenches(controller.signal);
         if (controller.signal.aborted) return;
         setBenches(list);
-        if (activeBenchId && list.owned.length &&
+        if (activeBenchId &&
             ![...list.owned, ...list.invited].some(item => item.sandbox_id === activeBenchId)) {
-          await refreshBench(list.owned[0].sandbox_id);
+          setChatScope(undefined);
+          setActiveBenchId(null);
+          setBench(null);
+          setWorkspace(null);
+          await refreshBench(list.owned[0]?.sandbox_id ?? null);
           notify("Bench access ended. Returned to your bench.", "warn");
         }
       } catch { /* Keep the last known list. The server checks every grant. */ }
@@ -768,11 +805,11 @@ export function App({
       window.removeEventListener("focus", update);
       window.clearInterval(timer);
     };
-  }, [activeBenchId, apiClient, notify, refreshBench, session, signedOut, skipBootstrap]);
+  }, [activeBenchId, apiClient, chatOnly, notify, refreshBench, session, signedOut, skipBootstrap]);
 
   // Background live nav badge polling: pending admin approvals (admin only)
   useEffect(() => {
-    if (skipBootstrap || signedOut || role !== "admin") return;
+    if (chatOnly || skipBootstrap || signedOut || role !== "admin") return;
     const controller = new AbortController();
     let cancelled = false;
     void apiClient
@@ -793,7 +830,7 @@ export function App({
       cancelled = true;
       controller.abort();
     };
-  }, [apiClient, role, signedOut, skipBootstrap]);
+  }, [apiClient, chatOnly, role, signedOut, skipBootstrap]);
 
   // Background live nav badges + linkedPrd hydration scoped to activeBenchId
   useEffect(() => {
@@ -834,9 +871,9 @@ export function App({
   // Enforce admin-only workspace only AFTER a confirmed non-admin role has resolved (R2-1)
   useEffect(() => {
     if (workspace === "admin" && role !== null && role !== "admin") {
-      navigate("active");
+      navigate(bench?.runtime?.ui?.capabilities?.native_swarm_board ? "swarm" : "active");
     }
-  }, [workspace, role, navigate]);
+  }, [workspace, role, navigate, bench]);
 
   const switcherBenches = useMemo<SwitcherBenchItem[]>(() => {
     const items: SwitcherBenchItem[] = [];
@@ -1067,7 +1104,7 @@ export function App({
         setAuthResolved(true);
         setSignedOut(false);
         setSignedOutError(null);
-        await refreshBench();
+        if (!chatOnly) await refreshBench();
       })
       .catch((err) => {
         if (isAbortError(err)) return;
@@ -1078,7 +1115,7 @@ export function App({
       .finally(() => {
         setSigningIn(false);
       });
-  }, [apiClient, clearSessionState, refreshBench, skipBootstrap]);
+  }, [apiClient, chatOnly, clearSessionState, refreshBench, skipBootstrap]);
 
   const effectiveAllowedRuntimeOrigins = useMemo(
     () => resolveAllowedRuntimeOrigins(allowedRuntimeOrigins),
@@ -1160,6 +1197,13 @@ export function App({
     notify,
   };
 
+  const chat = !signedOut && (workspace === "swarm" || (session && chatScope === scope)) &&
+    (session || skipBootstrap) && renderSlot(
+      slots.swarm ?? ((ctx) => (
+        <SwarmBoard context={ctx} visible={workspace === "swarm"} onBridgeMessage={handleSwarmBridgeMessage} />
+      )),
+      slotContext, "Project chat", "Channels, agents and projects.", loadState, bootstrapError
+    );
   let content: ReactNode;
   switch (workspace) {
     case "active":
@@ -1214,20 +1258,7 @@ export function App({
       );
       break;
     case "swarm":
-      content = renderSlot(
-        slots.swarm ??
-          ((ctx) => (
-            <SwarmBoard
-              context={ctx}
-              onBridgeMessage={handleSwarmBridgeMessage}
-            />
-          )),
-        slotContext,
-        "State & Swarm Control Room",
-        "Direct anvil-rs PRDs, task waves, persistent bots, and live Agent Message Board.",
-        loadState,
-        bootstrapError
-      );
+      content = !chat && loadState === "loading" ? <p role="status">Opening chat…</p> : null;
       break;
     case "admin":
       if (!authResolved || role !== "admin") {
@@ -1247,6 +1278,7 @@ export function App({
             ((ctx) => (
               <OperatorConsole
                 context={ctx}
+                page={adminPage}
                 initialPendingApprovals={pendingApprovalsCount}
                 onPendingApprovalsChange={setPendingApprovalsCount}
               />
@@ -1275,6 +1307,11 @@ export function App({
 
   return (
     <Shell
+      key={scope}
+      chatOnly={chatOnly}
+      chat={chat}
+      adminPage={adminPage}
+      onAdminPageChange={setAdminPage}
       workspace={workspace}
       onWorkspaceChange={navigate}
       theme={theme}
@@ -1291,7 +1328,7 @@ export function App({
       onReturnOwnBench={isGuestSession ? handleReturnOwnBench : undefined}
       benches={switcherBenches}
       onSelectBench={selectBench}
-      onShareBench={() => navigate("benches")}
+      onShareBench={chatOnly ? undefined : () => navigate("benches")}
       storageSummary={formatStorageSummary(bench?.storage)}
       swarmBadgeCount={
         activeSwarmsCount > 0 ? activeSwarmsCount : stateConflictCount
@@ -1311,14 +1348,14 @@ export function App({
       }
       toasts={toasts}
     >
-      {bootstrapError && (
+      {bootstrapError ? <>
         <div className="ws-body">
           <div className="inline-alert error" role="alert">
             {bootstrapError}
           </div>
         </div>
-      )}
-      {content}
+        {content}
+      </> : content}
     </Shell>
   );
 }
