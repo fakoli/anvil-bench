@@ -3347,7 +3347,7 @@ export function SwarmBoard({
                     const project = projectState?.projects.find(plan => plan.source === post.seq);
                     const prompts = ownerQuestions && projectState && canDraft(post) && (
                       project ? project.status === "draft" && project.questions :
-                        projectState.drafting !== post.seq && (authorMember?.owner?.id ?? "bench") === "bench" &&
+                        projectState.drafting !== post.seq && projectState.draftPreview?.source !== post.seq && (authorMember?.owner?.id ?? "bench") === "bench" &&
                         /^chat:\d+:[^:]+:(answer|direct)(:repo)?$/.test(post.requestId ?? "") &&
                         !answered.has("chat:" + post.seq + ":owner:answers") && chatQuestions(post.body)
                     );
