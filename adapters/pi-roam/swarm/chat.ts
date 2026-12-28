@@ -354,7 +354,10 @@ export function createChannelChat(
       Buffer.byteLength(current.content);
     // A full repo plan with two reports regularly exhausted the first 8K turn.
     const fullPlan = summarize && assignment.reviewRequest === "dynamic-source";
-    const output = Math.min(chain.retryAfterLimit || fullPlan ? 16384 : 8192, Math.floor(context / 4), available);
+    // Reasoning and visible output share the allowance. Give a truncated full plan
+    // the same single retry, with room to finish after reasoning over both reports.
+    const ceiling = fullPlan && chain.retryAfterLimit ? 24576 : chain.retryAfterLimit || fullPlan ? 16384 : 8192;
+    const output = Math.min(ceiling, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -390,7 +393,7 @@ export function createChannelChat(
       ...history,
       { ...current, content: messageContent(current.content + goal, refs?.images ?? []) },
     ];
-    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(120_000)]);
+    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(output > 16384 ? 180_000 : 120_000)]);
     let result;
     activity(boardId, memberName, true);
     try {

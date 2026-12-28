@@ -1791,7 +1791,13 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         return reply("REQUEST +API Expert | Check the interface");
       }
       if (system.startsWith("You are @coordinator")) {
-        assert.equal(max_tokens, round === 2 ? 8192 : 16384);
+        if (round === 1 && !system.includes("Your previous answer was cut off")) {
+          assert.equal(max_tokens, 16384);
+          assert.match(input, /Fresh lead 1/);
+          assert.match(input, /Fresh specialist 1/);
+          return Response.json({ choices: [{ finish_reason: "length" }], usage: { total_tokens: 10 } });
+        }
+        assert.equal(max_tokens, round === 2 ? 8192 : 24576);
         summaries.push(input);
         return reply("Combined plan " + round);
       }
