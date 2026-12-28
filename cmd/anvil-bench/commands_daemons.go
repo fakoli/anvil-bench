@@ -761,6 +761,7 @@ func runProvisioner(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stder
 	}
 
 	provCfg := provisioner.ConfigFromManifest(manifest)
+	provCfg.GuestUnits = opts.guestUnits
 	provCfg.Store = store
 	provCfg.OwnersPath = ownersPath
 	provCfg.ProviderStateDir = filepath.Join(manifest.Storage.DataRoot, "provisioner", "provider-state")

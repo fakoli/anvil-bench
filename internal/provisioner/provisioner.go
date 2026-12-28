@@ -1360,6 +1360,7 @@ func (w *AtomicRouteFileWriter) WriteRoutes(_ context.Context, routes []proxy.Ro
 
 // Config configures a Provisioner instance and its injectable seams.
 type Config struct {
+	GuestUnits bool
 	// Store persists principals, benches, volume receipts, and audit events.
 	Store *db.Store
 
@@ -1814,7 +1815,7 @@ func New(cfg Config) (*Provisioner, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("%w: Store is required", ErrInvalidConfig)
 	}
-	if cfg.Sandbox == nil {
+	if !cfg.GuestUnits && cfg.Sandbox == nil {
 		return nil, fmt.Errorf("%w: Sandbox backend is required", ErrInvalidConfig)
 	}
 	if cfg.Roster == nil {
@@ -1823,10 +1824,19 @@ func New(cfg Config) (*Provisioner, error) {
 	if cfg.Volumes == nil {
 		return nil, fmt.Errorf("%w: VolumeEnsurer is required", ErrInvalidConfig)
 	}
-	if cfg.RouterKeys == nil {
+	if cfg.GuestUnits {
+		if cfg.AutoEnrollMemory {
+			return nil, fmt.Errorf("%w: guest units use only the mounted local relay", ErrInvalidConfig)
+		}
+		units := GuestUnits{DataRoot: cfg.DataRoot}
+		cfg.Sandbox = units
+		cfg.IdentityLayers = units
+		cfg.ProviderStateDir = ""
+	}
+	if !cfg.GuestUnits && cfg.RouterKeys == nil {
 		return nil, fmt.Errorf("%w: RouterKeyClient is required", ErrInvalidConfig)
 	}
-	if cfg.ForwardUnits == nil {
+	if !cfg.GuestUnits && cfg.ForwardUnits == nil {
 		return nil, fmt.Errorf("%w: ForwardUnitManager is required", ErrInvalidConfig)
 	}
 	if cfg.Control == nil {
@@ -2239,6 +2249,9 @@ func (p *Provisioner) ReconcileOnce(ctx context.Context) (ReconcileReport, error
 // changed). This implements the explicit --upgrade-existing workflow; background 60s
 // reconciliation never invokes SandboxBackend.Upgrade.
 func (p *Provisioner) UpgradeExisting(ctx context.Context) (UpgradeReport, error) {
+	if p.cfg.GuestUnits {
+		return UpgradeReport{}, errors.ErrUnsupported
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2525,7 +2538,7 @@ func (p *Provisioner) ensureTrackAOperator(ctx context.Context, grant Grant, rep
 			if err := p.sendControlRevoke(ctx, "", existing.SandboxID, "operator switched to track A"); err != nil {
 				return err
 			}
-			if err := p.cfg.ForwardUnits.StopForwardUnit(ctx, existing.SandboxID, p.cred); err != nil {
+			if err := p.stopForwardUnit(ctx, existing.SandboxID); err != nil {
 				return fmt.Errorf("stop guest forward unit during track A switch: %w", err)
 			}
 			if err := p.cfg.Sandbox.Stop(ctx, existing.SandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
@@ -2882,22 +2895,26 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 
 	// Step 4/6: Mint scoped router key under dropped UID/GID 1000 and attempt optional personal memory enrollment.
 	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageAttachingCapabilities, 4,
-		"Minting scoped router key and attaching L7 inference/memory policy")
+		"Preparing scoped inference access")
 	if err := ValidateRuntimeCredential(p.cred); err != nil {
 		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, false, err)
 		return err
 	}
-	routerKey, err := p.cfg.RouterKeys.EnsureRouterKey(ctx, sandboxID, grant.PrincipalID, p.cred)
-	if err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, false, err)
-		return fmt.Errorf("ensure router key for %q: %w", sandboxID, err)
-	}
-	providers := []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
+	var providers []sandbox.ProviderSpec
 	providerDigests := make(map[string]string)
-	if reSHA256Hex.MatchString(routerKey.CredentialDigest) {
-		providerDigests[providers[0].Name] = routerKey.CredentialDigest
-	}
+	if !p.cfg.GuestUnits {
+		routerKey, err := p.cfg.RouterKeys.EnsureRouterKey(ctx, sandboxID, grant.PrincipalID, p.cred)
+		if err != nil {
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 4, ProvisionStageAttachingCapabilities, false, false, false, err)
+			return fmt.Errorf("ensure router key for %q: %w", sandboxID, err)
+		}
+		providers = []sandbox.ProviderSpec{p.buildRouterProviderSpec(routerKey)}
 
+		if reSHA256Hex.MatchString(routerKey.CredentialDigest) {
+			providerDigests[providers[0].Name] = routerKey.CredentialDigest
+		}
+
+	}
 	// Deferred enrollment NEVER blocks initial sandbox creation.
 	memoryAttached := exists && existing.MemoryAttached
 	memoryBankID := ""
@@ -2938,7 +2955,7 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 
 	// Step 5/6: Ensure and start sandbox via pluggable SandboxBackend and start loopback forward unit.
 	p.emitProgress(grant.PrincipalID, sandboxID, ProvisionEventProgress, ProvisionStageStartingSandbox, 5,
-		"Starting isolated container and loopback forward unit")
+		"Starting isolated workspace")
 	spec := sandbox.SandboxSpec{
 		SandboxID:  sandboxID,
 		Image:      imageRef,
@@ -2984,13 +3001,15 @@ func (p *Provisioner) ensureTrackBGuest(ctx context.Context, grant Grant, report
 		imageDigest = ensureRes.Status.ImageDigest
 	}
 
-	// Start loopback forward unit under dropped UID/GID 1000.
-	if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, sandboxID, workspaceName, port, p.cred); err != nil {
-		p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
-		return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
-	}
-	forwardStarted = true
+	if !p.cfg.GuestUnits {
+		// Start loopback forward unit under dropped UID/GID 1000.
+		if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, sandboxID, workspaceName, port, p.cred); err != nil {
+			p.failGuestProvision(ctx, sandboxID, grant.PrincipalID, 5, ProvisionStageStartingSandbox, sandboxStarted, false, false, err)
+			return fmt.Errorf("ensure forward unit for %q: %w", sandboxID, err)
+		}
+		forwardStarted = true
 
+	}
 	// Record provider digest tracking (SHA-256 digests only, never raw secrets).
 	if err := p.writeProviderDigestState(sandboxID, providerDigests); err != nil {
 		p.logger.Warn("failed to write provider digest state", "sandbox_id", sandboxID, "error", err)
@@ -3267,10 +3286,15 @@ func (p *Provisioner) reconcileRunningGuest(ctx context.Context, grant Grant, be
 		if err := ValidateRuntimeCredential(p.cred); err != nil {
 			return err
 		}
+		if p.cfg.GuestUnits {
+			if _, err := p.ensureSandboxRunDir(bench.SandboxID); err != nil {
+				return err
+			}
+		}
 		if err := p.cfg.Sandbox.Start(ctx, bench.SandboxID); err != nil {
 			return fmt.Errorf("restart crashed guest sandbox %q: %w", bench.SandboxID, err)
 		}
-		if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port, p.cred); err != nil {
+		if err := p.ensureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port); err != nil {
 			return fmt.Errorf("restart forward unit for crashed guest %q: %w", bench.SandboxID, err)
 		}
 		p.recordAudit(ctx, "provisioner", "restart", bench.SandboxID, "ok", map[string]any{
@@ -3489,7 +3513,7 @@ func (p *Provisioner) upgradeGuestBench(ctx context.Context, grant Grant, sandbo
 	if !upRes.DataVolumePreserved {
 		return fmt.Errorf("upgrade sandbox %q failed to verify data volume preservation", bench.SandboxID)
 	}
-	if err := p.cfg.ForwardUnits.EnsureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port, p.cred); err != nil {
+	if err := p.ensureForwardUnit(ctx, bench.SandboxID, bench.WorkspaceName, bench.Port); err != nil {
 		return fmt.Errorf("restart forward unit after upgrade %q: %w", bench.SandboxID, err)
 	}
 
@@ -3555,7 +3579,7 @@ func (p *Provisioner) revokePrincipal(ctx context.Context, principalID, reason s
 		if err := ValidateRuntimeCredential(p.cred); err != nil {
 			errs = append(errs, err)
 		} else {
-			if err := p.cfg.ForwardUnits.StopForwardUnit(ctx, bench.SandboxID, p.cred); err != nil {
+			if err := p.stopForwardUnit(ctx, bench.SandboxID); err != nil {
 				errs = append(errs, fmt.Errorf("stop forward unit %q: %w", bench.SandboxID, err))
 			}
 			if err := p.cfg.Sandbox.Stop(ctx, bench.SandboxID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
@@ -4588,4 +4612,17 @@ func verifyNoSymlinkFilePath(filePath string) error {
 		return fmt.Errorf("%w: %q is not a regular file", ErrInvalidConfig, filePath)
 	}
 	return nil
+}
+
+func (p *Provisioner) ensureForwardUnit(ctx context.Context, id, name string, port int) error {
+	if p.cfg.GuestUnits {
+		return nil
+	}
+	return p.cfg.ForwardUnits.EnsureForwardUnit(ctx, id, name, port, p.cred)
+}
+func (p *Provisioner) stopForwardUnit(ctx context.Context, id string) error {
+	if p.cfg.GuestUnits {
+		return nil
+	}
+	return p.cfg.ForwardUnits.StopForwardUnit(ctx, id, p.cred)
 }
