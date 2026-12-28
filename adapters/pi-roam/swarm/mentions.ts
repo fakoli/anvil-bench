@@ -6,6 +6,8 @@
  * excludes email addresses such as `alice@example.test`.
  */
 
+import { messageProse } from "./chat-lexer.mjs";
+
 export const MENTION_HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const MENTION_ALL = "all";
 export const MENTION_COORDINATOR = "coordinator";
@@ -60,27 +62,6 @@ export function scanMentionSpans(body: string): MentionSpan[] {
   return spans;
 }
 
-// Keep this dependency-free so the standalone daemon and web composer use the same routing rules.
-function messageProse(body: string): string {
-  let fence = "";
-  const lines = body.split("\n").map(line => {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (marker?.[1].startsWith(fence) && !line.slice(marker[0].length).trim()) fence = "";
-      return "";
-    }
-    if (marker && !(marker[1][0] === "`" && line.slice(marker[0].length).includes("`"))) {
-      fence = marker[1];
-      return "";
-    }
-    return line;
-  });
-  return lines.join("\n")
-    .replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, " ")
-    .replace(/\]\((?:[^()\\\n]|\\.|\((?:[^()\\\n]|\\.)*\))*\)/g, " ")
-    .replace(/https?:\/\/[^\s]+/gi, " ");
-}
-
 /**
  * Extracts unique `@mention` handles (without leading `@`) in first-seen order.
  *
@@ -93,7 +74,7 @@ function messageProse(body: string): string {
  *   `@alice@example.test`, `@implOne`)
  */
 export function extractMentions(body: string): string[] {
-  if (typeof body !== "string" || body.length === 0) {
+  if (typeof body !== "string" || !body.includes("@")) {
     return [];
   }
 
