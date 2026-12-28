@@ -3153,7 +3153,7 @@ export function SwarmBoard({
             plans={timeline.filter(canDraft)} lead={lead?.name}
             onShare={body=>{setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
             {bench && !invited && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
-          </ChannelProject> : invited ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
+          </ChannelProject> : invited || bench?.runtime?.ui?.capabilities?.state_unavailable ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
             benchId={scopedBenchId}
             onFocusWorktree={handleFocusWorktree}

@@ -835,6 +835,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
     setCreateSubmitError(null);
 
     const validationErrors = validateCreateUserForm(createForm);
+    if (connectEnrollment && !/^[a-z]/.test(createForm.username)) {
+      validationErrors.username = "Start the Connect username with a lowercase letter.";
+    }
     if (Object.keys(validationErrors).length > 0) {
       setCreateErrors(validationErrors);
       return;
@@ -861,7 +864,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
       setCreateForm(INITIAL_CREATE_FORM);
       setCreateErrors({});
       const successMessage = connectEnrollment
-        ? `Setup email requested for @${created.username}. Invite them to a channel from Members.`
+        ? `Setup email requested for @${created.username}. Open a channel and choose Invite.`
         : created.password_setup_requested
         ? `Created @${created.username} and dispatched password setup email.`
         : `Created @${created.username}.`;
@@ -876,7 +879,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
         return;
       }
       setCreateSubmitError(
-        err instanceof ApiError
+        connectEnrollment
+          ? "Invitation unconfirmed. Check Users & access and Connect before retrying."
+          : err instanceof ApiError
           ? err.userMessage
           : "Unable to create user account. Review the fields and try again."
       );

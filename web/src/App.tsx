@@ -745,7 +745,7 @@ export function App({
 
   // Background live nav badges + linkedPrd hydration scoped to activeBenchId
   useEffect(() => {
-    if (skipBootstrap || signedOut || !bench) return;
+    if (skipBootstrap || signedOut || !bench || bench.status === "provisioning") return;
     const controller = new AbortController();
     let cancelled = false;
     const opts = { benchId: activeBenchId, signal: controller.signal };
@@ -760,7 +760,7 @@ export function App({
         // Non-blocking badge hydration.
       });
 
-    void apiClient
+    if (!bench.runtime?.ui?.capabilities?.state_unavailable) void apiClient
       .listStatePrds<unknown>(opts)
       .then((raw) => {
         if (cancelled) return;
@@ -777,7 +777,7 @@ export function App({
       cancelled = true;
       controller.abort();
     };
-  }, [activeBenchId, apiClient, bench?.sandbox_id, signedOut, skipBootstrap]);
+  }, [activeBenchId, apiClient, bench?.sandbox_id, bench?.status, bench?.runtime?.ui?.capabilities?.state_unavailable, signedOut, skipBootstrap]);
 
   // Enforce admin-only workspace only AFTER a confirmed non-admin role has resolved (R2-1)
   useEffect(() => {
@@ -1108,7 +1108,7 @@ export function App({
   };
 
   const chat = !signedOut && (workspace === "swarm" || (session && chatScope === scope)) &&
-    (skipBootstrap || (session && (chatOnly || (bench && benches)))) && renderSlot(
+    (skipBootstrap || (session && (chatOnly || (bench && benches && bench.status !== "provisioning")))) && renderSlot(
       slots.swarm ?? ((ctx) => (
         <SwarmBoard key={benchVisit} context={ctx} visible={workspace === "swarm"} onBridgeMessage={handleSwarmBridgeMessage} />
       )),

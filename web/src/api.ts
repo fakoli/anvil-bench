@@ -38,6 +38,7 @@ export interface RuntimeCapabilityFlags {
   deep_link_conversation: boolean;
   native_swarm_board: boolean;
   guest_invites: boolean;
+  state_unavailable?: boolean;
   theme_sync: boolean;
 }
 
