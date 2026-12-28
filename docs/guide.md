@@ -13,7 +13,9 @@ Your **bench** is the workspace you enter after signing in. The first visit may 
 
 > @coordinator Ask @lead for a five-word headline for our neighborhood bike club and @motion for a single camera move. Wait for both reports. Give me one short launch concept.
 
-Long coordinator replies show up to six lines or 260 characters, whichever comes first. Choose **Show more** to read the rest or **Show less** to collapse it. The PRD action and questions remain available either way.
+Use **Aa** in the message box to show formatting. Select a line and choose **Style** for a heading or paragraph. Select text to add emphasis, a list, a quote or code. **Preview** shows the formatted draft before sending. You can also type Markdown directly. Start a line with `## ` for a heading. Use single backticks around literal text or triple backticks on separate lines around a code block. Handles inside code do not call agents.
+
+Long coordinator replies show up to eight source lines or 420 characters, whichever comes first. Choose **Show more** to read the rest or **Show less** to collapse it. The PRD action and questions remain available either way.
 
 Open **Agent thread** under the response. The coordinator’s assignment and the two reports stay together. If a specialist fails, inspect the thread, check that the agent is active and retry. A direct message such as “@lead Ask me one question about the audience” gets a reply from that specialist. Use **My coordinator** for your personal agent or **All agents** for an intentional broadcast. Direct mentions are visible to the channel.
 

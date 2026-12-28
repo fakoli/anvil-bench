@@ -42,7 +42,9 @@ flowchart LR
 
 Use the top bar to switch benches. The sidebar lists channels above Project chat, Desktop, Benches & Invites and My tools. On phones, open the navigation menu to see channels and administration. Projects and Members stay in the channel.
 
-Coordinator replies initially show at most six source lines or 260 characters. Expanding the text is local to each reply. Questions, threads and the PRD action remain outside the fold.
+The **Aa** control opens the composer toolbar. The composer stores Markdown as text and uses the same renderer for preview, channel messages, threads and profile history. The web client builds React elements from Markdown tokens. Raw HTML is text, remote images do not load and only HTTP and HTTPS links are active. Backticks protect inline and fenced examples from formatting and direct agent mentions.
+
+Coordinator replies initially show at most eight source lines or 420 characters. Expanding the text is local to each reply. Questions, threads and the PRD action remain outside the fold.
 
 The composer shares keyboard and touch suggestions between mentions and slash commands. `/clear` hides messages through the last received sequence for the current channel view. New replies can bring their thread back into view. `/restore`, channel changes and reloads reset the cutoff. The full timeline remains available to profiles and PRD previews. `/projects` and `/members` navigate locally. Only an eligible owner sees `/prd` in suggestions.
 
