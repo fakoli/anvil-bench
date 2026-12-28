@@ -563,6 +563,49 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
 });
 
 describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, and XSS safety", () => {
+  it("clears only my view, receives new posts and restores history without posting commands", async () => {
+    const stream = createSseStream();
+    const posted = vi.fn();
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: () => new Response(stream.stream, { headers: { "Content-Type": "text/event-stream" } }),
+      onPostMessage: posted,
+    });
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} batchWindowMs={1} />);
+    const input = await screen.findByLabelText("Board message") as HTMLTextAreaElement;
+    const type = (value: string) => fireEvent.change(input, { target: { value } });
+    const key = (key: string) => fireEvent.keyDown(input, { key });
+    const first = await screen.findByTestId("board-post-1");
+    type("/");
+    const menu = screen.getByRole("listbox", { name: "Slash commands" });
+    expect(within(menu).queryByText("/prd")).toBeNull();
+    key("ArrowDown");
+    expect(within(menu).getByRole("option", { selected: true }).textContent).toContain("/projects");
+    key("Escape");
+    expect(menu.isConnected).toBe(false);
+    type("/cl");
+    expect(screen.getAllByRole("option", { selected: true }).some(el => el.textContent?.includes("/clear"))).toBe(true);
+    key("Tab");
+    expect(input.value).toBe("/clear ");
+    key("Enter");
+    expect(first.hidden).toBe(true);
+    expect(input.value).toBe("");
+    const incoming = { ...makeSamplePosts()[0], seq: 5, requestId: "new-post", body: "New since clear" };
+    stream.push("id: 5\nevent: board.post\ndata: " + JSON.stringify(incoming) + "\n\n");
+    expect((await screen.findByTestId("board-post-5")).hidden).toBe(false);
+    type("Keep this draft");
+    fireEvent.click(screen.getByRole("button", { name: "Slash commands" }));
+    fireEvent.click(screen.getByText("/restore"));
+    expect(first.hidden).toBe(false);
+    expect(input.value).toBe("Keep this draft");
+    type("/prd #42");
+    key("Enter");
+    expect(screen.getByText(/channel owner can use/)).toBeTruthy();
+    type("/clearr");
+    key("Enter");
+    expect(screen.getByText(/Unknown command/)).toBeTruthy();
+    expect(posted).not.toHaveBeenCalled();
+  });
+
   it("supports @ autocomplete, Ctrl+Enter submit, reuses deterministic request_id on retry, and renders XSS safely", async () => {
     const submittedPayloads: Array<Record<string, unknown>> = [];
     let shouldFailFirst = true;
@@ -2583,6 +2626,63 @@ it("opens a channel invitation without listing the other bench's channels or sta
   expect(screen.queryByLabelText(/Limit tokens for my local agents/)).toBeNull();
   fireEvent.change(switcher, {target:{value:"bench:sb-bob"}});
   await screen.findByText("#general");
+});
+
+it("brings back a thread outside the window only for replies newer than the last clear", async () => {
+  const coordinator = { ...makeSampleMembers()[0], name: "coordinator", roleId: "coordinator" };
+  const stream = createSseStream();
+  const posts = [
+    { ...makeSamplePosts()[1], seq: 1, from: "coordinator", requestId: "chat:0:coordinator:assignment" },
+    { ...makeSamplePosts()[1], seq: 2, from: "alice", requestId: "other" },
+  ];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator], posts }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+    sseHandler: () => new Response(stream.stream, { headers: { "Content-Type": "text/event-stream" } }),
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} windowSize={1} batchWindowMs={1} />);
+  await screen.findByTestId("board-post-2");
+  const clear = () => {
+    const input = screen.getByLabelText("Board message");
+    fireEvent.change(input, { target: { value: "/clear" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  };
+  clear();
+  const reply = { ...makeSamplePosts()[1], seq: 3, requestId: "chat:1:impl-1:report" };
+  stream.push("id: 3\nevent: board.post\ndata: " + JSON.stringify(reply) + "\n\n");
+  expect((await screen.findByTestId("board-post-1")).hidden).toBe(false);
+  clear();
+  expect(screen.queryByTestId("board-post-1")).toBeNull();
+  expect(screen.queryByText("Load earlier posts")).toBeNull();
+});
+
+it("folds only long coordinator replies and keeps the thread and PRD action available", async () => {
+  const coordinator = { ...makeSampleMembers()[0], name: "coordinator", roleId: "coordinator" };
+  const post = (seq: number, from: string, requestId: string, body: string) =>
+    ({ ...makeSamplePosts()[1], seq, from, requestId, body, mentions: [] });
+  const posts = [
+    post(1, "alice", "request", "Context ".repeat(60)),
+    post(2, "coordinator", "chat:1:coordinator:assignment", "Checking"),
+    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\nFull details"),
+    post(4, "coordinator", "chat:1:coordinator:direct", "Done"),
+    post(5, "coordinator", "chat:4:coordinator:direct", "Long paragraph ".repeat(50)),
+  ];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, channelProjects: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator], posts }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const reply = await screen.findByTestId("board-post-3");
+  expect(screen.getAllByRole("button", { name: "Show more" })).toHaveLength(2);
+  expect(reply.textContent).not.toContain("Full details");
+  expect(reply.querySelector("summary")).toBeTruthy();
+  expect(within(reply).getByRole("button", { name: "Create or open PRD from #3" })).toBeTruthy();
+  fireEvent.click(within(reply).getByRole("button", { name: "Show more" }));
+  expect(reply.textContent).toContain("Full details");
+  fireEvent.click(within(reply).getByRole("button", { name: "Show less" }));
+  expect(reply.textContent).not.toContain("Full details");
 });
 
 it("threads both reports and worker progress without swallowing direct answers", () => {
