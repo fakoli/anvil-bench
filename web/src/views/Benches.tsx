@@ -190,6 +190,9 @@ interface StorageMetersProps {
 }
 
 function StorageMeters({ storage, scopeLabel }: StorageMetersProps) {
+  if (storage.limit_bytes <= 0) {
+    return <p className="mono-muted bench-note">No storage quota reported.</p>;
+  }
   const bytesPct = computePercent(storage.used_bytes, storage.limit_bytes);
   const inodesPct = computePercent(storage.used_inodes, storage.limit_inodes);
   const bytesSeverity = meterSeverity(bytesPct);

@@ -1607,10 +1607,12 @@ export function ActiveBench({
                   {activeContext?.conversationKey && (
                     <span>Session: {activeContext.conversationKey}</span>
                   )}
-                  <span>
-                    Volume: {formatBytesGiB(bench.storage.used_bytes)} /{" "}
-                    {formatBytesGiB(bench.storage.limit_bytes)} GiB
-                  </span>
+                  {bench.storage.limit_bytes > 0 && (
+                    <span>
+                      Volume: {formatBytesGiB(bench.storage.used_bytes)} /{" "}
+                      {formatBytesGiB(bench.storage.limit_bytes)} GiB
+                    </span>
+                  )}
                 </div>
               </footer>
             </div>
@@ -1671,7 +1673,7 @@ export function ActiveBench({
                           </span>
                         </div>
                       )}
-                      {bench && (
+                      {bench && bench.storage.limit_bytes > 0 && (
                         <div className="ab-kv-row">
                           <span className="muted">Storage</span>
                           <span className="ab-kv-val">

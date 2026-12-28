@@ -1104,6 +1104,10 @@ func (s *BenchService) buildRuntimeInfo(imageCurrent, guestInvites bool) api.Run
 }
 
 func (s *BenchService) buildStorageMetrics(b *provisioner.AdminBenchRecord) api.StorageMetrics {
+	// The operator runtime has no implicit guest volume. Trust only its own measurements.
+	if b.Track == provisioner.TrackOperator {
+		return computeStorageMetrics(b, 0, 0, s.diskStat)
+	}
 	return computeStorageMetrics(b, s.volumeSizeBytes, s.volumeInodeLimit, s.diskStat)
 }
 
