@@ -1,4 +1,5 @@
 import { channelTimeline } from "./channelThreads";
+import { chatQuestions } from "./InlineQuestions";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -2644,4 +2645,64 @@ it.each([false, true])("opens the same worker profile from chat, mentions, threa
   const row = screen.getByTestId((archived ? "archived-bot-" : "bot-card-") + worker.name);
   expect(within(row).getByText("Dynamic · @" + worker.name)).toBeTruthy();
   await checkProfile(within(row).getByRole("button", { name: "View profile of Storyboard Supervisor" }));
+});
+
+it("omits fenced code and unsupported interviews from inline questions", () => {
+  expect(chatQuestions("```js\nready ? yes : no\n```\n1. **Who?**")).toEqual(["Who?"]);
+  expect(chatQuestions("How?\n".repeat(7))).toEqual([]);
+  expect(chatQuestions("a".repeat(480) + "?")).toEqual([]);
+});
+
+it.each([false, true])("reviews inline decisions before a single explicit submission (draft=%s)", async saved => {
+  const coordinator = { ...makeSampleMembers()[0], name: "coordinator", roleId: "coordinator" };
+  const question = "Which format?";
+  const post = { ...makeSamplePosts()[1], from: coordinator.name, seq: 2, requestId: "chat:1:coordinator:direct",
+    kind: "message", body: saved ? "Ready?" : "1. Which format?\n2. Which channels?", mentions: [] };
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat:true, channelProjects:true, viewerId:"bench",
+      swarms:[{id:"design", members:[coordinator], posts:[post]}] }),
+    onMemberMutation: () => Response.json({ member:coordinator }),
+  });
+  const target = saved ? {source:2, digest:"plan", revision:2} : {source:2};
+  const questions = [question, "Which channels?"];
+  const project = { ...target, status:"draft", questions, tasks:[] };
+  const actions = vi.spyOn(api, "channelProject").mockResolvedValue({projects:saved ? [project] : []});
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const reply = within(await screen.findByTestId("board-post-2"));
+  const button = await reply.findByRole("button", {name:saved ? "Answer 2 questions" : "Answer questions"});
+  const formats = {question, choices:["Text","PDF"], multiple:false, recommended:1, reason:"Easy to edit"};
+  const channels = {question:questions[1], choices:["Web","Email"], multiple:true};
+  actions.mockClear().mockResolvedValueOnce([formats, saved ? {...channels, choices:[]} : channels]);
+  fireEvent.click(button);
+  expect(reply.getByRole("textbox")).toBeTruthy();
+  await reply.findByRole("radio",{name:/Text Recommended/});
+  const next = reply.getByRole("button", {name:"Next"});
+  expect(actions).toHaveBeenCalledWith("design", {action:"question-options", ...target});
+  expect(next.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(reply.getByRole("radio",{name:/Text Recommended/}));
+  fireEvent.click(next);
+  if (saved) {
+    actions.mockResolvedValueOnce([{...formats, choices:["Other","Video"]}, channels]);
+    fireEvent.click(reply.getByText("Retry suggestions"));
+    await reply.findByRole("checkbox",{name:"Email"});
+  }
+  for (const name of ["Web","Email"]) fireEvent.click(reply.getByRole("checkbox",{name}));
+  fireEvent.click(reply.getByText("Back"));
+  expect((reply.getByRole("radio",{name:/Text Recommended/}) as HTMLInputElement).checked).toBe(true);
+  fireEvent.change(reply.getByRole("textbox"), {target:{value:"Plain text"}});
+  fireEvent.click(reply.getByText("Next"));
+  fireEvent.click(reply.getByText("Review answers"));
+  expect(reply.getByText("Plain text")).toBeTruthy();
+  expect(reply.getByText("Web, Email")).toBeTruthy();
+  expect(actions).toHaveBeenCalledTimes(saved ? 2 : 1);
+  const submit = reply.getByText(saved ? "Save answers" : "Send answers");
+  actions.mockRejectedValueOnce(new Error());
+  fireEvent.click(submit);
+  await reply.findByRole("alert");
+  expect(actions).toHaveBeenLastCalledWith("design", {action:saved ? "answer" : "reply-questions", ...target,
+    answers:["Plain text","Web, Email"]});
+  actions.mockResolvedValueOnce(saved ? {projects:[]} : {...post, from:"alice", seq:3, requestId:"chat:2:owner:answers"});
+  fireEvent.click(submit);
+  await waitFor(() => expect(reply.queryByText("Review answers")).toBeNull());
+  expect(actions.mock.calls.filter(([,body]) => body)).toHaveLength(saved ? 4 : 3);
 });

@@ -122,6 +122,7 @@ type Props = {
   agentName?: (name: string) => string;
   visible: boolean;
   update?: number;
+  onState?: (state: ProjectState) => void;
   onShare: (body: string) => void;
   children?: ReactNode;
   ref: Ref<{ draft: (source: number) => void }>;
@@ -143,6 +144,7 @@ export function ChannelProject({
   children,
   visible,
   update,
+  onState,
   onAgent,
   agentName,
   plans = [],
@@ -185,6 +187,7 @@ export function ChannelProject({
       const result = await api.channelProject<ProjectState>(channel, body);
       if (seq !== request.current) return;
       setData(result);
+      onState?.(result);
       setError("");
       if (!result.cloning && (body || (data?.cloning && !result.folderError))) setAdding(undefined);
       if (body && document !== "files") dialog.current?.close();
@@ -197,8 +200,8 @@ export function ChannelProject({
     }
   };
   useEffect(() => {
-    if (visible && !busy) void refresh();
-  }, [api, channel, visible, update]);
+    if ((visible || onState) && !busy) void refresh();
+  }, [api, channel, visible, update, onState]);
   useEffect(() => {
     return () => {
       request.current++;

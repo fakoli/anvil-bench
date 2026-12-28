@@ -167,6 +167,9 @@ export function createChannelChat(
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
         "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
       "Be concise. Mention agents only to request work. A mention wakes the agent.",
+      ...(planner(member) && !broadcast && !delegate ? [
+        "When you need owner decisions, ask up to six short questions, one per numbered line ending in a question mark. Say when multiple choices apply. Give a recommendation and why when justified.",
+      ] : []),
       ...(broadcast ? ["Reply to the room directly. Do not assign work or conduct an interview."] : interview
         ? [
             "Lead a short PRD interview. Start by asking if the user is ready for questions, or ask one to three specific unresolved questions about goals, users, scope, constraints, risks or acceptance. Respect answers already given. Never invent decisions. Summarize the agreed requirements and remaining questions when asked to draft. End with a question. The owner can select PRD on your reply to save a draft.",

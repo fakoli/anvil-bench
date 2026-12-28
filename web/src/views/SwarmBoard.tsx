@@ -29,7 +29,8 @@ import type { WorkspaceSlotContext } from "../App";
 import { type PromptLayers, ThinkingLevel, DEFAULT_CONTEXT, MAX_CONTEXT, ToolPicker } from "./WorkTools";
 import { AgentProfile, agentLabel } from "./AgentProfile";
 import { channelTimeline, type ChannelPost } from "./channelThreads";
-import { ChannelProject } from "./ChannelProject";
+import { ChannelProject, type ProjectState } from "./ChannelProject";
+import { InlineQuestions, chatQuestions } from "./InlineQuestions";
 import { StatePanel } from "./StatePanel";
 import "./SwarmBoard.css";
 
@@ -984,6 +985,7 @@ export function SwarmBoard({
   const [catalog, setCatalog] = useState<string[]>([]);
   const [channelProjects, setChannelProjects] = useState(false);
   const [projectUpdate, setProjectUpdate] = useState(0);
+  const [projectState, setProjectState] = useState<ProjectState>();
   const [agentChat, setAgentChat] = useState(false);
   const [viewerId, setViewerId] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -1229,6 +1231,7 @@ export function SwarmBoard({
   // Reset swarm-scoped transient UI state whenever apiClient (bench) or selectedSwarmId changes
   useEffect(() => {
     selectionGenRef.current += 1;
+    setProjectState(undefined);
     setDraft("");
     setResponders([]);
     setPostKind("message");
@@ -2061,6 +2064,9 @@ export function SwarmBoard({
   const canDraft = (post: ChannelPost) => post.kind === "message" && post.thread?.[0].seq !== post.seq &&
     (memberRoleMap.get(post.from)?.roleId==="prd-lead" || (post.from==="coordinator" && (post.requestId?.endsWith(":answer:repo") || post.requestId?.endsWith(":direct:repo") || !post.mentions.some(name=>name!=="coordinator"))));
   const latestPlan = timeline.slice().reverse().find(canDraft)?.seq;
+  const ownerQuestions = hasProjects && viewerId === "bench" && agentChat && !!latestPlan;
+  const answered = new Set(posts.map(post => post.requestId));
+  const generation = selectionGenRef.current;
   const openProject = (source: number) => {
     setSidePanel("state");
     setMobilePane("state");
@@ -3103,7 +3109,7 @@ export function SwarmBoard({
           id="channel-state"
           className={`swarm-pane${mobilePane !== "state" ? " pane-hidden-mobile" : ""}`}
         >
-          {hasProjects ? <ChannelProject update={projectUpdate} key={selectedSwarmId} ref={projectPanel} api={apiClient}
+          {hasProjects ? <ChannelProject onState={ownerQuestions ? setProjectState : undefined} update={projectUpdate} key={selectedSwarmId} ref={projectPanel} api={apiClient}
             channel={selectedSwarmId!} owner={viewerId==="bench"} latest={latestPlan} visible={sidePanel==="state" || mobilePane==="state"}
             onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
             plans={timeline.filter(canDraft)} lead={lead?.name}
@@ -3336,8 +3342,15 @@ export function SwarmBoard({
                   </div>
                 ) : (
                   visiblePosts.map((post) => {
-                    const stamp = postKindStamp(post.kind);
                     const authorMember = memberRoleMap.get(post.from.replace(/^@/, ""));
+                    const stamp = postKindStamp(post.kind);
+                    const project = projectState?.projects.find(plan => plan.source === post.seq);
+                    const prompts = ownerQuestions && projectState && canDraft(post) && (
+                      project ? project.status === "draft" && project.questions :
+                        projectState.drafting !== post.seq && (authorMember?.owner?.id ?? "bench") === "bench" &&
+                        /^chat:\d+:[^:]+:(answer|direct)(:repo)?$/.test(post.requestId ?? "") &&
+                        !answered.has("chat:" + post.seq + ":owner:answers") && chatQuestions(post.body)
+                    );
                     return (
                       <article
                         key={post.thread?.[0].seq ?? post.seq}
@@ -3378,6 +3391,19 @@ export function SwarmBoard({
                           <p className="board-body">
                             {renderSafePostBody(post.body, name=>memberRoleMap.get(name), setProfileName)}
                           </p>
+                          {prompts && prompts.length > 0 && <InlineQuestions prompts={prompts}
+                            key={[channelKey, selectedSwarmId, post.seq, project?.digest, project?.revision].join(":")}
+                            api={apiClient} channel={selectedSwarmId!} source={post.seq} project={project}
+                            onSubmitted={result => {
+                              if (selectionGenRef.current !== generation) return;
+                              if (project) setProjectUpdate(value => value + 1);
+                              else {
+                                const reply = normalizePost(result);
+                                if (reply) setPosts(previous => mergePosts(previous, [reply]));
+                              }
+                            }} />}
+                          {ownerQuestions && project?.decisions?.length && project.status === "draft" ?
+                            <span className="plan-meta">Answers saved · Draft v{project.revision}</span> : null}
                           {post.thread && (
                             <details className="agent-thread">
                               <summary><Icon name="swarm" />Agent thread · {post.thread.length}
