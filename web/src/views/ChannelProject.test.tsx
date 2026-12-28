@@ -372,6 +372,25 @@ it.each([false, true])("pins the owner's merge to the displayed diff and target 
   } finally { cleanup(); }
 });
 
+it("lets the owner restrict dynamic specialists to a brief", async () => {
+  const api = new AnvilApiClient();
+  const limits = { workerModel:"anvil/llm.primary", contextTokens:32768, lifetimeMinutes:60, parallelism:2 };
+  const mock = vi.spyOn(api,"channelProject").mockResolvedValue({projects:[],limits,models:[limits.workerModel]});
+  try {
+    const view = render(<ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />);
+    const dialog = view.container.querySelector("dialog")!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    await screen.findByText("Working directory");
+    fireEvent.click(screen.getByLabelText("Dynamic agent settings"));
+    const access = screen.getByLabelText("Specialist access") as HTMLSelectElement;
+    expect(access.value).toBe("review");
+    fireEvent.change(access, {target:{value:"brief"}});
+    fireEvent.click(screen.getByText("Save settings"));
+    expect(mock).toHaveBeenLastCalledWith("general",expect.objectContaining({action:"settings",specialistAccess:"brief"}));
+  } finally { cleanup(); mock.mockRestore(); }
+});
+
 it("compares the source task with the proposed scope before saving", async () => {
   const api = new AnvilApiClient();
   const task = {id:"T001", wave:1, dependencies:[], title:"Implement report", scope:{paths:["board/src/lib.rs"],suite:"cargo"}};

@@ -99,6 +99,7 @@ export type ProjectState = {
   maxParallelism: number;
   availableWorkers?: number;
   limits: {
+    specialistAccess?: "brief" | "review";
     parallelism: number;
     workerModel: string;
     thinking?: string;
@@ -920,6 +921,7 @@ export function ChannelProject({
               void refresh({
                 action: "settings",
                 workerModel: fields.get("model"),
+                specialistAccess: fields.get("specialistAccess"),
                 thinking: fields.get("thinking"),
                 instructions: fields.get("instructions"),
                 parallelism: Number(fields.get("parallelism")),
@@ -944,6 +946,13 @@ export function ChannelProject({
                 </select>
               </label>
               <ThinkingLevel value={limits.thinking} />
+              <label>
+                Specialist access
+                <select className="input" name="specialistAccess" defaultValue={limits.specialistAccess ?? "review"}>
+                  <option value="review">Read-only on owner request</option>
+                  <option value="brief">Brief only</option>
+                </select>
+              </label>
               <label>
                 Parallel tasks
                 <input

@@ -998,6 +998,64 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   }
 });
 
+it("keeps later edits behind the split task that writes the same file", async () => {
+  const code = { ...task, kind:"repository", suite:"cargo", paths:["lib.rs"] };
+  const { tasks } = parsePlan(JSON.stringify({ ...plan, waves:[[code,task],[code]] }));
+  tasks[0].score = {complexity:5, explanation:"test"};
+  tasks[2].dependencies = ["T002"];
+  const revision = await splitTasks({ tasks, scoring:{autoScore:true,autoSplit:true,splitAbove:3} },
+    async () => JSON.stringify([task, { ...task, kind:"repository", title:"Integrate",instruction:"Integrate" }]));
+  const later = revision.tasks.find(t => t.id === "T003")!;
+  assert.equal(later.wave, 3);
+  assert.deepEqual(later.dependencies, ["T002","T005"]);
+});
+
+it("repairs same-wave writers against the chat graph and withholds unresolved previews", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-wave-"));
+  const plugin = createAnvilSwarmPlugin({socketPath:join(root,"chat.sock"),dbPath:join(root,"db"),
+    startStallMonitor:false, chatFetch:async () => { throw Error("Unexpected chat"); }});
+  await plugin.start();
+  let fixes = 0;
+  const code = { ...task, kind:"repository", suite:"cargo", paths:["lib.rs"] };
+  const runtime = createProjects({root,binary:"/unused",models:["anvil/llm.primary"]}, plugin.store, async (_, init) => {
+    const { messages } = JSON.parse(String(init?.body));
+    const reply = (value: object) => Response.json({choices:[{message:{content:JSON.stringify(value)}}],usage:{total_tokens:10}});
+    if (messages[0].content.startsWith("Separate conflicting edits")) {
+      assert.match(messages[1].content, /Wave 2 · T002 and T003 both edit lib.rs/);
+      fixes++;
+      const update = { ...code, paths:fixes === 2 ? ["lib.rs","test.rs"] : ["test.rs"] };
+      return reply({T002:code, T003:fixes === 3 ? {paths:update.paths} : update});
+    }
+    return reply({...plan, waves:[[{...code,id:"T001"}],[{...code,id:"T002"}],
+      [{...code,id:"T003",paths:["lib.rs","test.rs"]}]]});
+  });
+  const draft = async () => {
+    const post = plugin.store.postMessage({boardId:"general",from:"coordinator",kind:"message",
+      body:"T001 (Wave 1) — Collect\nT002 (Wave 2) — Update\nT003 (Wave 2) — Test"});
+    runtime.change("general", {action:"draft",source:post.seq});
+    for (let i=0; i<20 && runtime.view("general").drafting; i++) await new Promise(resolve => setImmediate(resolve));
+    return runtime.view("general");
+  };
+  try {
+    const first = (await draft()).draftPreview!;
+    assert.deepEqual(first.plan.tasks.map(t => [t.id,t.wave,t.scope?.paths]), [
+      ["T001",1,["lib.rs"]],["T002",2,["lib.rs"]],["T003",2,["test.rs"]],
+    ]);
+    runtime.change("general",{action:"discard-draft",source:first.source,digest:first.digest});
+    const second = await draft();
+    assert.equal(second.draftPreview, undefined);
+    assert.match(second.error!, /Wave 2 · T002 and T003 both edit lib.rs/);
+    const missingInstruction = await draft();
+    assert.equal(missingInstruction.draftPreview, undefined);
+    assert.match(missingInstruction.error!, /Missing or oversized plan field/);
+    assert.equal(fixes, 3);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 it("validates Rust scopes and requires the offline Cargo suite", async () => {
   const { testRepository, validScope } = await import("./repository-worker.ts");
   const paths = ["board/src/lib.rs", "board/Cargo.toml"];
@@ -1031,6 +1089,10 @@ it("keeps one task per ID when an outline is followed by labeled task details", 
   const outline = "T001 (Wave 1) — Collect\nT002 (Wave 2) [depends: T001] — Publish";
   const details = "\n**T001 — conflict_files:** `src/lib.rs`. **conflict_group:** core\n### T002 — Acceptance criteria: CLI works";
   assert.deepEqual(taskOutline(outline + details), taskOutline(outline));
+  const headings = "\n### T001 (Wave 1)\n- Edit: src/index.js\n### T002 (Wave 2) [depends: T001]";
+  assert.deepEqual(taskOutline(outline + headings), taskOutline(outline));
+  for (const bad of ["T002 (Wave 1)", "T002 (Wave 2) [depends: none]", "T003 (Wave 2)", "T002 (Wave 2) — New title"])
+    assert.throws(() => taskOutline(outline + "\n### " + bad), /one line per task/);
   const section = "\nWave 2 tasks run in parallel.\n## Task detail\n\n**T001 — Snapshot collection**\n- Sources: src/lib.rs\n### T002 — Publication";
   assert.deepEqual(taskOutline(outline + section), taskOutline(outline));
   assert.deepEqual(taskOutline(outline + section.replace("## Task detail", "## Task details\nWave 2 tasks run in parallel.")), taskOutline(outline));

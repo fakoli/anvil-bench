@@ -35,6 +35,7 @@ import {
   register as registerSwarmPlugin,
 } from "./plugin.ts";
 import { git } from "./project-workspace.ts";
+import { requestedReview } from "./chat.ts";
 import { parseBoardJsonl } from "./replay.ts";
 import {
   SqliteSwarmStore,
@@ -1716,6 +1717,17 @@ it("offers options only to the owner and sends one explicit answer to the coordi
   }
 });
 
+it("separates specialist source denials from restrictions on editing", () => {
+  const ask = "Delegate a repository review to the PRD Lead. Have the Lead request a dynamic API specialist. ";
+  for (const restriction of ["Brief only.", "Do not inspect source.", "The specialist shouldn’t inspect files.",
+    "Don't give the specialist\nsource access.", "The reviewer must work without source access.",
+    "The specialist won't read code.", "It doesn't need to see files.", "Never edit or read the repository."])
+    assert.equal(requestedReview(ask + restriction), "dynamic", restriction);
+  for (const limit of ["Do not edit the source files before reading index.js.", "Do not modify any files.",
+    "No edits. Inspect the source.", "Do not approve or start implementation."])
+    assert.equal(requestedReview(ask + limit), "dynamic-source", limit);
+});
+
 it("requires fresh Lead and dynamic reports even after an identical completed review", async () => {
   const root = makeTempDir();
   const socketPath = join(root, "review.sock");
@@ -1723,15 +1735,18 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
   mkdirSync(source);
   git(source, "init", "-q", "-b", "main");
   writeFileSync(join(source, "index.js"), "export const answer = 42;");
+  for (const name of ["a.js", "b.js", "c.js"]) writeFileSync(join(source, name), "// related");
+  writeFileSync(join(source, "other.js"), "export const outsideScope = true;");
   git(source, "add", ".");
   git(source, "commit", "-qm", "Fixture");
   const request = "@coordinator Delegate a fresh review of this repo to the PRD Lead. Have the Lead request a dynamic API specialist. " +
-    "Read index.js first." + "\nAdditional requirements.".repeat(60);
+    "Read index.js first. Do not edit the source files." + "\nAdditional requirements.".repeat(60);
   const summaries: string[] = [];
   const delayed = Promise.withResolvers<void>();
   let round = 1;
   let attempts = 0;
   let invalidAttempts = 0;
+  let specialistTurns = 0;
   let echoed = false;
   let truncated = false;
   const plugin = createAnvilSwarmPlugin({
@@ -1743,6 +1758,11 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       const input = messages.at(-1).content;
       const reply = (content: string) => Response.json({ choices: [{ message: { content } }], usage: { total_tokens: 10 } });
       if (system.includes("Select up to six")) {
+        if (system.includes("You are @api-expert,")) {
+          assert.doesNotMatch(input, /other.js/);
+          assert.match(input, /index.js/);
+          return reply('[{"path":"index.js"}]');
+        }
         assert.match(input, /Read index.js first/);
         if (round === 2) return Response.json({ choices: [{ finish_reason:"length" }], usage:{ total_tokens:10 } });
         return reply('[{"path":"index.js"}]');
@@ -1771,18 +1791,41 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
         return reply("REQUEST +API Expert | Check the interface");
       }
       if (system.startsWith("You are @coordinator")) {
+        assert.equal(max_tokens, round === 2 ? 8192 : 16384);
         summaries.push(input);
         return reply("Combined plan " + round);
       }
-      if (round === 2) await delayed.promise;
+      assert.equal(messages.length, 2);
+      if (round === 4) {
+        assert.match(input, /answer = 42/);
+        await setAccess("brief");
+        return reply("Report after revocation");
+      }
+      if (round === 1) {
+        assert.match(input, /answer = 42/);
+        assert.doesNotMatch(input, /outsideScope|Additional requirements/);
+        if (++specialistTurns === 1) return reply('READ [{"path":"other.js","line":1}]');
+        assert.match(input, /unavailable/);
+      } else {
+        // The identical role is reused for a request with an explicit restriction.
+        assert.doesNotMatch(input, /Git evidence|answer = 42|outsideScope/);
+        await delayed.promise;
+      }
       return reply("Fresh specialist " + round);
     },
   });
   const headers = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true", "Content-Type":"application/json" });
   const path = "/api/v1/swarms/general/board/";
-  const send = () => sendUnixHttp(socketPath, "POST", path + "posts", {
-    headers, body: JSON.stringify({ body: request, request_id: "review-" + round }),
+  const send = (suffix = "") => sendUnixHttp(socketPath, "POST", path + "posts", {
+    headers, body: JSON.stringify({ body: request + suffix, request_id: "review-" + round }),
   });
+  const setAccess = async (specialistAccess: string) => {
+    const settings = await sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/project", {
+      headers, body: JSON.stringify({ action: "settings", workerModel: "anvil/llm.primary", parallelism: 2,
+        contextTokens: 65536, lifetimeMinutes: 60, specialistAccess }),
+    });
+    assert.equal(settings.status, 200);
+  };
   try {
     await plugin.start();
     plugin.store.hireMember({ boardId:"general", name:"lead", roleId:"prd-lead" });
@@ -1791,8 +1834,10 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       await send();
       await stream.waitFor(s => s.includes("Combined plan 1"));
       assert.match(summaries[0], /Fresh lead 1/);
+      assert.match(summaries[0], /Partial source review [a-f0-9]{8} · index.js:1-1/);
+      assert.equal(specialistTurns, 2);
       round++;
-      await send();
+      await send("\nDo not give the specialist repository access.");
       await stream.waitFor(s => s.split(":coordinator:help").length >= 3);
       assert.equal(summaries.length, 1);
       delayed.resolve();
@@ -1800,12 +1845,19 @@ it("requires fresh Lead and dynamic reports even after an identical completed re
       assert.equal(attempts, 2);
       assert.equal(plugin.store.getPosts("general").filter(p => p.requestId?.endsWith(":coordinator:help")).length, 2);
       assert.match(summaries[1], /Fresh specialist 2/);
+      assert.match(summaries[1], /Brief only · No source inspected/);
+      assert.equal(plugin.store.listMembers("general").filter(m => m.conversation?.startsWith("project:consult:")).length, 1);
       assert.match(summaries[1], /Fresh lead 2/);
       assert.doesNotMatch(summaries[1], /Fresh (lead|specialist) 1/);
       round++;
       await send();
       await stream.waitFor(s => s.includes("No plan was issued"));
       assert.equal(invalidAttempts, 3);
+      round++;
+      await setAccess("review");
+      await send();
+      await stream.waitFor(s => s.includes("Specialist access changed"));
+      assert.ok(!plugin.store.getPosts("general").some(p => p.body.includes("Report after revocation")));
       assert.equal(summaries.length, 2);
       assert.ok(plugin.store.getPosts("general").every(p => !p.body.includes("Both previous reports")));
     } finally { stream.close(); }
@@ -2271,6 +2323,7 @@ it("restricts project changes to the owner and keeps worker routes and limits ch
     assert.equal((await post({ action: "select-folder", name: "unknown" })).status, 409);
     assert.equal((await post({ action: "select-folder", name: "" })).status, 200);
     assert.equal((await post(settings, defaultCallerHeaders())).status, 403);
+    assert.equal((await post({ ...settings, specialistAccess: "worktree" })).status, 409);
     assert.equal((await post({ ...settings, parallelism: 0 })).status, 409);
     assert.equal((await post({ ...settings, contextTokens: 1048577 })).status, 409);
     assert.equal(JSON.parse((await post({ ...settings, contextTokens: 1048576 })).body).limits.contextTokens, 1048576);

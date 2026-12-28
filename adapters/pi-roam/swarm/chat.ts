@@ -10,13 +10,24 @@ import { extractMentions } from "./mentions.ts";
 import type { WakeEvent } from "./wake.ts";
 
 // Only imperative requests in the owner's current message constrain routing.
-function requestedReview(body: string) {
+export function requestedReview(body: string) {
   const instructions = body.replace(/```[\s\S]*?```/g, "").replace(/^\s*@coordinator\b[,:]?/i, "")
     .split(/\n|[.!?;]\s+/).map(line => line.trim().split(/\b(?:without|never|not|no|don['’]t)\b/i, 1)[0])
     .filter(line => /^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:delegate|assign|ask|have|instruct|send|request|consult)\b/i.test(line));
   if (!instructions.some(line => /\bPRD[ -]lead\b/i.test(line))) return;
-  return instructions.some(line => /\b(?:dynamic|temporary)\b.{0,60}\b(?:specialist|agent|bot|worker|reviewer|architect|expert)\b/i.test(line))
-    ? "dynamic" : "lead";
+  if (!instructions.some(line => /\b(?:dynamic|temporary)\b.{0,60}\b(?:specialist|agent|bot|worker|reviewer|architect|expert)\b/i.test(line))) return "lead";
+  // "PRD Lead" alone triggers planning, never a grant to inspect source.
+  // Check denials across the whole message, including outside the delegation
+  // sentence. A prohibition on editing alone still allows read-only review.
+  const clauses = body.replace(/\s+/g, " ").split(/[.!?;] |\b(?:before|after|but|then)\b/i);
+  const denied = /\b(?:without|never|not|no|cannot|[a-z]+n['’]t|deny|disallow|forbid|avoid|withhold)\b/i;
+  const reading = /\b(?:access|read|inspect|see|share|send|expose|show|browse|view|open|give|grant|provide|disclose|allow|look|examine|fetch|load|review)\w*\b/i;
+  if (/\bbrief[\s-]+only\b/i.test(body) || clauses.some(clause => {
+    const start = clause.search(denied);
+    return start >= 0 && reading.test(clause.slice(start));
+  })) return "dynamic";
+  return instructions.some(line =>
+    /\b(?:repo(?:sitory)?|code(?:base)?|source|implementation)\b/i.test(line)) ? "dynamic-source" : "dynamic";
 }
 
 // Each line is a bounded request to the channel coordinator, never free-form routing.
@@ -98,7 +109,7 @@ export function createChannelChat(
     request: BoardPost;
     outstanding: Set<string>;
     reports: BoardPost[];
-    reviewRequest?: "lead" | "dynamic";
+    reviewRequest?: ReturnType<typeof requestedReview>;
     waitingLead?: { event: WakeEvent; chain: Chain };
   };
   type Chain = {
@@ -169,7 +180,9 @@ export function createChannelChat(
       member.roleId !== "coordinator" && (!member.owner || member.owner.id === "bench");
     const parentSeq = chain.consultation?.seq ?? chain.decision?.seq ?? post.seq;
     const interview = member.roleId === "prd-lead" && !delegate && !broadcast;
-    let review = planner(member) ? chain.review : undefined;
+    const consultant = delegate && assignment?.waitingLead && member.roleId === "specialist" &&
+      member.conversation?.startsWith("project:consult:");
+    let review = planner(member) || (consultant && chain.review?.allowedPaths) ? chain.review : undefined;
     if (chain.reviewError && planner(member)) {
       report(chain.reviewError);
       return;
@@ -191,21 +204,25 @@ export function createChannelChat(
       try {
         store.postMessage({ boardId, from: memberName, kind: "message",
           body: "@" + lead + " Review the active repository for #" + post.seq +
-            (route === "dynamic" ? ". Request the dynamic specialist and wait for its report." : "."),
+            (route !== "lead" ? ". Request the dynamic specialist and wait for its report." : "."),
           requestId: "chat:" + post.seq + ":" + memberName + ":assignment:repo" });
       } finally { publishing = undefined; }
       return;
     }
     const assignedReview = delegate && assignment?.reviewRequest ? assignment.request : undefined;
-    const needsSpecialist = assignedReview && assignment?.reviewRequest === "dynamic" && !chain.consultation;
+    const needsSpecialist = assignedReview && assignment?.reviewRequest !== "lead" && !chain.consultation;
+    const allowSource = needsSpecialist && chain.owner && assignment?.reviewRequest === "dynamic-source" &&
+      projects?.specialistAccess(boardId) === "review";
     const canRead = review && !chain.retryAfterLimit && reads < 2 && review.ranges.length < 12;
     const system = systemPrompt(describePrompt(member, role.instructions, channelRoster(board.members)), member.budget.instructions, [
       ...(canRead ? [
         'If evidence is missing, request up to three more committed excerpts BEFORE answering. Return ONLY READ [{"path":"src/main.rs","find":"fn list("},{"path":"src/main.rs","line":810}]. Use exact paths and a literal symbol or line number per item. Check definitions, not just call sites.',
       ] : []),
+      review?.allowedPaths ? reviewInstructions +
+        " Independently verify the brief against these excerpts. Check definitions with READ where needed. Report evidence and gaps only. No shell, checkout or edits." :
       review ? reviewInstructions + " You can only reply in this shared channel. " +
         "Flag missing evidence explicitly. Never infer that unobserved code is absent. " +
-        "For concrete task plans use one line per task: T001 (Wave 1) — title, then T002 (Wave 2) [depends: T001] — title. Give each task a stable T plus three digits. List dependencies from earlier waves. Keep previous IDs and parallel tasks when revising. " +
+        "For concrete task plans use one line per task: T001 (Wave 1) — title, then T002 (Wave 2) [depends: T001] — title. Give each task a stable T plus three digits. List dependencies from earlier waves. Keep previous IDs and parallel tasks when revising. Assign each edited file to only one task per wave. Separate read-only references from edits. " +
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
         "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
@@ -242,7 +259,8 @@ export function createChannelChat(
               : []),
       ...(canAsk && !needsSpecialist ? ["Only if blocked on project scope, return just REQUEST @coordinator | scope question. Never use this for staffing, agent handles or specialist requests."] : []),
       ...(needsSpecialist ? [
-        "A fresh dynamic consultation is mandatory before reporting. Previous reports do not count. Output exactly one line: REQUEST +Role Name | specific question. The plus sign is required. Never address an existing handle. Use the requested specialty and include relevant findings in under 60 words. The specialist has no checkout. Example: REQUEST +Database Expert | Does a shared lock protect this snapshot?",
+        "A fresh dynamic consultation is mandatory before reporting. Previous reports do not count. Output exactly one line: REQUEST +Role Name | specific question. The plus sign is required. Never address an existing handle. Copy the requested specialty including any programming language into the role name. Include relevant findings in under 60 words. " +
+          (allowSource ? "The specialist can inspect files you read or the owner named. Identify the relevant files and symbols." : "The specialist sees only your brief."),
         ...(retryAssignment ? ["The previous request was invalid. Start with REQUEST + and use only letters, spaces, numbers or hyphens in the role name (40 characters maximum)."] : []),
       ] : canConsult ? [
         "If asked to consult others or you need expertise, do this BEFORE interviewing or reporting. The coordinator routes REQUEST lines automatically. Address each specialist directly, never @coordinator. Output only one or two lines, one per specialist: REQUEST @handle | specific question. Keep each question under 60 words (1024 characters maximum). No other mentions, vertical bars or file references. Wait for the reports.",
@@ -331,7 +349,9 @@ export function createChannelChat(
       96 -
       Buffer.byteLength(system) -
       Buffer.byteLength(current.content);
-    const output = Math.min(chain.retryAfterLimit ? 16384 : 8192, Math.floor(context / 4), available);
+    // A full repo plan with two reports regularly exhausted the first 8K turn.
+    const fullPlan = summarize && assignment.reviewRequest === "dynamic-source";
+    const output = Math.min(chain.retryAfterLimit || fullPlan ? 16384 : 8192, Math.floor(context / 4), available);
     let space = available - output;
     if (output < 32) {
       report("Message exceeds the remaining context or budget. Shorten it or adjust agent settings.");
@@ -412,12 +432,14 @@ export function createChannelChat(
     if (choice?.finish_reason === "length") {
       // Retry this turn before publishing anything. New assignments start with their own retry allowance.
       const initialReview = chain.depth === 0 && chain.owner && review && member.roleId === "coordinator";
-      if ((initialReview || assignedReview || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
+      if ((initialReview || assignedReview || review?.allowedPaths || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
         return respond(event, { ...chain, retryAfterLimit: true }, retryAssignment, reads);
       if (!chain.retryAfterLimit)
         report("The reply hit its token limit. Ask for a shorter response or increase the agent’s context window.");
       else if (summarize)
         report("The final reply hit its token limit twice. The completed reports are in the thread. Ask for a shorter summary.");
+      else if (review?.allowedPaths)
+        report("The specialist hit its token limit twice. No report was issued.");
       else if (assignedReview)
         report("The PRD Lead hit its token limit twice. No plan was issued.");
       else
@@ -499,6 +521,13 @@ export function createChannelChat(
           assignment: { coordinator: "coordinator", request, outstanding: new Set(jobs.keys()), reports: [],
             waitingLead: { event, chain } },
         };
+        // Start the specialist's own read set. Nothing is stored on the member.
+        if (allowSource && assignedReview && review && projects?.specialistAccess(boardId) === "review") {
+          const named = assignedReview.body.split(/[^\w+./-]+/).map(word => word.replace(/\.$/, ""))
+            .filter(word => word.length <= 180 && /\.[a-z0-9]+$/i.test(word));
+          publishing.review = { folder: review.folder, commit: review.commit, ranges: [], turns: [],
+            allowedPaths: [...new Set([...review.ranges.map(r => r.path), ...named.slice(0, 32)])] };
+        }
         store.postMessage({
           boardId, from: "coordinator", kind: "message",
           body: [...jobs].map(([name, question]) => "@" + name + " " + question).join("\n"),
@@ -535,14 +564,20 @@ export function createChannelChat(
     if ((interview || firstReview) && !/[?？]/.test(text))
       text = text.trim() + "\n\nAre you ready to review the remaining PRD questions?";
     try {
-      const requestId = `chat:${parentSeq}:${memberName}:${step}` + (review ? ":repo" : "");
+      const requestId = `chat:${parentSeq}:${memberName}:${step}` + (review && !review.allowedPaths ? ":repo" : "");
       if (review && projects) {
-        try { projects.saveReview(boardId, requestId, review); }
+        try {
+          if (review.allowedPaths) projects.checkedReview(boardId, review);
+          else projects.saveReview(boardId, requestId, review);
+        }
         catch (error) {
           report(error instanceof ProjectError ? error.message : "Couldn’t save repository references. Retry the review.");
           return;
         }
-        text = text.trim() + "\n\nRead " + review.commit.slice(0, 8) + " · " + review.ranges.map(citation).join(", ");
+        const label = !review.allowedPaths ? "Read" : review.incomplete ? "Partial source review" : "Source inspected";
+        text = text.trim() + "\n\n" + label + " " + review.commit.slice(0, 8) + " · " + review.ranges.map(citation).join(", ");
+      } else if (consultant) {
+        text = text.trim() + "\n\nBrief only · No source inspected";
       }
       store.postMessage({
         boardId,
