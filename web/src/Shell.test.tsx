@@ -1,3 +1,4 @@
+import { lastLocation, rememberBench } from "./views/chatLocation";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -1647,6 +1648,9 @@ describe("Shell and pluggable App workspace slots", () => {
   it("switches benches in-shell over ?bench_id= staying on /#active, wires live badges/linkedPrd, and calls POST /api/v1/me/signout (R003)", async () => {
     const requestedUrls: string[] = [];
     let signOutCalled = false;
+    let returnDefault = true;
+    const principal = "human:" + "a".repeat(64);
+    rememberBench(principal, "sbx-bob");
 
     const makeBench = (sandboxId: string, owner: string): BenchResponse => ({
       principal: "human:" + "a".repeat(64),
@@ -1712,7 +1716,7 @@ describe("Shell and pluggable App workspace slots", () => {
         });
       }
       if (url === "/api/v1/me/bench?bench_id=sbx-bob") {
-        return new Response(JSON.stringify(makeBench("sbx-bob", "bob")), {
+        return new Response(JSON.stringify(returnDefault ? makeBench("sbx-alice", "alice") : makeBench("sbx-bob", "bob")), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -1823,6 +1827,13 @@ describe("Shell and pluggable App workspace slots", () => {
       const swarmBtn = screen.getByRole("button", { name: "Project chat" });
       expect(swarmBtn.textContent).toContain("2");
     });
+
+    // A stale saved bench can return the default bench. Never prime the wrong runtime.
+    expect(requestedUrls).toContain("GET /api/v1/me/bench?bench_id=sbx-bob");
+    expect(requestedUrls.some(url => url.includes("/_anvil/switch/"))).toBe(false);
+    expect(screen.getByTestId("in-shell-active").textContent).toContain("bench=sbx-alice");
+    expect(lastLocation(principal).bench).toBe("sbx-alice");
+    returnDefault = false;
 
     // Switch bench in-shell via Cmd+K (no onSwitchBench override)
     fireEvent.keyDown(window, { key: "k", metaKey: true });

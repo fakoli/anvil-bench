@@ -144,7 +144,9 @@ export function isSafeSameOriginSwitchPath(path: string): boolean {
 
 async function switchRuntime(api: AnvilApiClient, benchId: string, path: string) {
   const bench = await api.getMyBench({ benchId });
-  if (bench.sandbox_id !== benchId) throw new Error("The selected bench is unavailable.");
+  if (bench.sandbox_id !== benchId) {
+    throw new ApiError(200, "bench_mismatch", "The selected bench is unavailable.");
+  }
   await api.primeSwitchTarget(path);
   try { window.localStorage.removeItem("pi.sign-in"); } catch { /* Optional storage. */ }
   return bench;
@@ -598,9 +600,10 @@ export function App({
             try {
               benchRes = await switchRuntime(apiClient, grant.sandbox_id, path);
             } catch (err) {
-              if (!(err instanceof ApiError && [403, 404].includes(err.status))) throw err;
+              if (!(err instanceof ApiError && ([403, 404].includes(err.status) || err.code === "bench_mismatch"))) throw err;
             }
           }
+          if (benchRes === serverBench) rememberBench(restoreFor, serverBench.sandbox_id);
         }
         setBench(benchRes);
         setBenches(benchesRes);
