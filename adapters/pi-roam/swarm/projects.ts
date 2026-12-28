@@ -188,16 +188,24 @@ type PlannedTask = Pick<Task, "id" | "title" | "wave" | "dependencies">;
 export function taskOutline(body: string): PlannedTask[] {
   const tasks: PlannedTask[] = [];
   let heading = 0;
+  let details = false;
   const invalid = "Ask the planner for one line per task, e.g. T001 (Wave 1) — title. Give dependencies from earlier waves.";
   for (const raw of body.replace(/```[\s\S]*?(?:```|$)/g, "").split("\n")) {
     const text = raw.replace(/[*`]/g, "").trim().replace(/^(?:[-•#]+|\d+[.)])\s*/, "");
     const wave = /^Wave\s+(\d+)\b/i.exec(text);
-    if (wave) heading = Number(wave[1]);
+    if (wave) {
+      heading = Number(wave[1]);
+      details = false;
+    } else if (tasks.length && /^(?:(?:task|per[- ]task|implementation) )?details?:?$/i.test(text)) {
+      heading = 0;
+      details = true;
+    }
     const row = /^(T\d{3})\b(.*)/i.exec(text);
     if (!row) continue;
     const id = row[1].toUpperCase();
     // A labeled detail belongs to an earlier task. Keep it in the planner input, outside the graph.
-    if (/^\s*[-–—:]\s*(?:conflict[ _-](?:files|group)|instructions?|acceptance(?: criteria)?|verification|paths)\s*:/i.test(row[2])) {
+    if ((details && /^\s*(?:[-–—:]|$)/.test(row[2])) ||
+        /^\s*[-–—:]\s*(?:conflict[ _-](?:files|group)|instructions?|acceptance(?: criteria)?|verification|paths)\s*:/i.test(row[2])) {
       check(tasks.some(task => task.id === id), invalid);
       continue;
     }
