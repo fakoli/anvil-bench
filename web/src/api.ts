@@ -263,6 +263,7 @@ export interface AdminUser {
 }
 
 export interface AdminUsersResponse {
+  connect_enrollment?: boolean;
   users: AdminUser[];
 }
 

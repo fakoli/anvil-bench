@@ -350,6 +350,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
     null
   );
 
+  const [connectEnrollment, setConnectEnrollment] = useState(false);
   // Create user modal state
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] =
@@ -458,6 +459,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
         const byPrincipal = new Map(list.map((u) => [u.principal, u]));
 
         setAccessDenied(false);
+        setConnectEnrollment(res.connect_enrollment === true);
         setUsers(list);
         setHasLoadedDirectory(true);
         setDraftPatches((prev) => {
@@ -842,7 +844,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
       username: createForm.username,
       email: createForm.email,
       role: createForm.role,
-      grants: [...createForm.grants],
+      grants: connectEnrollment ? ["bench"] : [...createForm.grants],
       send_password_setup_email: createForm.sendPasswordSetupEmail,
     };
 
@@ -858,7 +860,9 @@ export function AdminUsers({ context }: AdminUsersProps) {
       setCreateOpen(false);
       setCreateForm(INITIAL_CREATE_FORM);
       setCreateErrors({});
-      const successMessage = created.password_setup_requested
+      const successMessage = connectEnrollment
+        ? `Setup email requested for @${created.username}. Invite them to a channel from Members.`
+        : created.password_setup_requested
         ? `Created @${created.username} and dispatched password setup email.`
         : `Created @${created.username}.`;
       setBannerFeedback({ kind: "ok", message: successMessage });
@@ -1012,7 +1016,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
             disabled={!hasLoadedDirectory}
             onClick={openCreateModal}
           >
-            + Create user
+            {connectEnrollment ? "+ Invite member" : "+ Create user"}
           </button>
         </div>
       </div>
@@ -1097,7 +1101,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
               className="btn btn-primary"
               onClick={openCreateModal}
             >
-              + Create user
+              {connectEnrollment ? "+ Invite member" : "+ Create user"}
             </button>
           </div>
         ) : filteredUsers.length === 0 ? (
@@ -1282,7 +1286,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                       id={roleSelectId}
                                       className="input"
                                       value={draft.role}
-                                      disabled={isSaving || lockPrivilegeFields}
+                                      disabled={connectEnrollment || isSaving || lockPrivilegeFields}
                                       onChange={(event) =>
                                         applyDraftField(
                                           user,
@@ -1329,16 +1333,15 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                       }
                                     />
                                     <span className="admin-checkbox-copy">
-                                      <strong>Disable account</strong>
+                                      <strong>{connectEnrollment ? "Disable Bench access" : "Disable account"}</strong>
                                       <span className="muted">
-                                        Blocks access and allows saving with 0
-                                        service grants.
+                                        {connectEnrollment ? "Sign-in and role are managed by Connect." : "Blocks access and allows saving with 0 service grants."}
                                       </span>
                                     </span>
                                   </label>
                                 </div>
 
-                                <fieldset className="admin-grants-fieldset">
+                                <fieldset disabled={connectEnrollment} className="admin-grants-fieldset">
                                   <legend>
                                     Service grants ({draft.grants.length})
                                   </legend>
@@ -1447,6 +1450,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                                     type="button"
                                     className="btn btn-danger-outline"
                                     disabled={
+                                      connectEnrollment ||
                                       isSaving ||
                                       isSelf ||
                                       isProtectedOperator
@@ -1520,7 +1524,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
             noValidate
           >
             <div className="dialog-head">
-              <h2 id={createTitleId}>Create user</h2>
+              <h2 id={createTitleId}>{connectEnrollment ? "Invite member" : "Create user"}</h2>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1604,6 +1608,12 @@ export function AdminUsers({ context }: AdminUsersProps) {
                 )}
               </div>
 
+              {connectEnrollment ? (
+                <p className="muted">
+                  Connect will email a setup link for a new Bench member. They get a private
+                  workspace. Invite them to your channel separately.
+                </p>
+              ) : <>
               <div className="admin-field">
                 <label className="label" htmlFor="create-user-role">
                   Role
@@ -1709,6 +1719,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                   </span>
                 </span>
               </label>
+              </>}
             </div>
 
             <div className="dialog-foot">
@@ -1726,7 +1737,7 @@ export function AdminUsers({ context }: AdminUsersProps) {
                 disabled={creating}
                 aria-busy={creating}
               >
-                {creating ? "Creating…" : "Create user"}
+                {creating ? "Creating…" : connectEnrollment ? "Send invitation" : "Create user"}
               </button>
             </div>
           </form>
