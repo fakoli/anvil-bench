@@ -1046,14 +1046,16 @@ it("checks facts beyond the initial excerpts and pins only product choices into 
   try {
     const request = "Verify reported bytes.\nPreserve the seven-file bundle.";
     const initial = {commit, ranges:[{path:"draft.md",first:1,last:1}],turns:[]};
+    const example = "Reads `value?.count` from /api?limit=10.\n```ts\nconst n = ok ? x : y;\n```\n";
     const check = () => runtime.verifyQuestions("general",initial,request,
-      "1. Are bytes reported and should we show them on mobile?\n2. Should we keep seven files?");
+      example + "1. Are bytes reported and should we show them on mobile?\n2. Should we keep seven files?");
     const result = await runtime.reviewCode("general","coordinator",initial,request,16000,
       new AbortController().signal,[],request);
     assert.match(result.text,/reported_bytes = 42/);
     assert.match(result.text,/bundle.files.length, 7/);
     assert.deepEqual(result.review.ranges.map(r=>r.path).sort(),["bundle.test.js","draft.md","metrics.js"]);
     const verified = await check();
+    assert.ok(verified.body.startsWith(example + "Verified · "));
     const requestId = "chat:1:coordinator:answer:repo";
     runtime.saveReview("general",requestId,verified.review);
     const post = plugin.store.postMessage({boardId:"general",from:"coordinator",kind:"message",requestId,body:verified.body});

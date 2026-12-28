@@ -175,11 +175,11 @@ function items(values: unknown, max: number) {
 }
 
 function questionLines(body: string) {
-  return body.replace(/```[\s\S]*?(?:```|$)/g, "").split(/\r?\n/).filter(line => /[?？]/.test(line));
-}
-
-function questionText(line: string) {
-  return line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replaceAll("**", "");
+  // Keep original line numbers so verification never rewrites examples in code blocks.
+  return body.replace(/```[\s\S]*?(?:```|$)/g, block => block.replace(/[^\n]/g, ""))
+    .split(/\r?\n/).map((line, index) => ({line, index}))
+    .filter(({line}) => /[?？](?=\s|$|[*）)”"’'])/.test(line.replace(/`[^`]*`/g, "")))
+    .map(({line, index}) => ({index, question:line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replaceAll("**", "")}));
 }
 
 function parsePlannerJSON(raw: string) {
@@ -1169,7 +1169,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   }
   async function verifyQuestions(id: string, review: Review, request: string, body: string) {
     const lines = questionLines(body);
-    const questions = lines.map(questionText);
+    const questions = lines.map(entry => entry.question);
     const invalid = "Couldn’t verify the proposed questions. Ask the coordinator to retry the review.";
     check(!review.allowedPaths && questions.length <= 6 && questions.every(q => q.length <= 480), invalid);
     const ownerQuestions: string[] = [];
@@ -1205,12 +1205,10 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
       }
       checkedReview(id, review);
       check(Array.isArray(rows) && rows.length === lines.length, invalid);
-      let index = 0;
-      body = body.replace(/```[\s\S]*?(?:```|$)|^.*[?？].*$/gm, original => {
-        if (original.startsWith("```")) return original;
+      const replacements = lines.map((entry, index) => {
         const row = rows[index];
-        check(original === lines[index] && row?.number === index + 1, invalid);
-        const question = line(questions[index++].replaceAll("`", ""), 480);
+        check(row?.number === index + 1, invalid);
+        const question = line(entry.question.replaceAll("`", ""), 480);
         if (row.kind === "decision") {
           ownerQuestions.push(question);
           return ownerQuestions.length + ". " + question;
@@ -1235,7 +1233,9 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
         }
         return "Verified · " + note + " (" + citation(range) + ")" + choice;
       });
-      check(index === lines.length, invalid);
+      const parts = body.split("\n");
+      lines.forEach(({index}, i) => { parts[index] = replacements[i]; });
+      body = parts.join("\n");
     }
     return { body, review: { ...review, ranges, ownerQuestions } };
   }
@@ -1268,7 +1268,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     if (post.requestId?.endsWith(":repo")) check(review, "Request a new repository review.");
     if (review) checkedReview(id, review);
     const questions = post.from === "coordinator" && review?.ownerQuestions
-      ? review.ownerQuestions : questionLines(post.body).map(questionText);
+      ? review.ownerQuestions : questionLines(post.body).map(entry => entry.question);
     check(questions.length && questions.length <= 6 && questions.every(q => q.length <= 480),
       "Ask for up to six short questions, one per line, or reply in chat.");
     return { questions, context: post.body.slice(0, 4000) };
