@@ -6,7 +6,7 @@
   "base_path": "/api/v1",
   "auth": "acai1-verified-plus-csrf-on-mutations",
   "endpoints": [
-    { "method": "GET", "path": "/me/session", "scope": "member", "description": "Authenticated session metadata, principal identity, and CSRF token bootstrap." },
+    { "method": "GET", "path": "/me/session", "scope": "member", "description": "Authenticated session metadata, principal identity, and CSRF token bootstrap. The verified admin role enables platform navigation. Bench ownership alone grants no admin access." },
     { "method": "POST", "path": "/me/signout", "scope": "member", "csrf": true, "description": "Expire CSRF cookie, record sign-out audit event, and return optional logout URL." },
     { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User or authorized collaborator bench state (supports ?bench_id= or verified __Host-roam-target), storage/inodes, runtime toolchains, and capability flags." },
     { "method": "GET", "path": "/me/bench/events", "scope": "member", "transport": "sse", "description": "Live provisioning and upgrade stage progress stream (supports ?bench_id= or verified __Host-roam-target)." },
