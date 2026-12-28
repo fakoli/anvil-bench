@@ -183,8 +183,13 @@ Operate-mode structural grid with strict `min-width: 0` containment and `overflo
 
 - **Persistent Shell:** Sticky `56px` top bar spanning full width; collapsible left navigation rail (`240px` expanded, `56px` icon-only collapsed on desktop; slide-over drawer + `56px` 5-tab bottom bar on `<= 768px` mobile).
 - **Guest Context Strip:** Full-width amber strip pinned immediately beneath the top bar whenever viewing a collaborator's bench (`Viewing @bob's bench · Return to my bench`).
-- **Active Bench Workspace:** Split grid (`minmax(0, 1fr)` runtime column + toggleable `368px` right State & Swarm drawer; `320px` below `1180px`, stacked below `960px`). The runtime column carries the pinned compact runtime header above the embedded viewport and a single-line bottom status strip.
-- **Project chat** opens with a channel rail, a full-width feed and a pinned composer. The 332px side panel switches between Project and Members and can close completely. At 960px and below, use Project, Chat and Members tabs. Group agents under the people who brought them, with settings and usage behind individual controls.
+- **Open Project chat first** at the root of a ready or running bench with `native_swarm_board`. Keep the channel rail, full-width feed and pinned composer together. Honor explicit workspace links. Conversation is the primary activity.
+  <!-- 2026-12-27: "something closer to Slack" -->
+- **Start with secondary panels closed.** On desktop, Projects and Members share one closable 332px panel. At 960px and below, start on Chat and switch views with tabs. Keep details collapsed until requested so users can concentrate on the conversation.
+  <!-- 2026-12-27: "it’s just too much information" -->
+- **Only Active Bench uses the runtime split grid.** Keep the runtime header, embedded viewport and status strip together. The optional State & Swarm drawer is 368px wide, narrows to 320px below 1180px and stacks below 960px.
+- **Show the project list before the task list when a channel has multiple projects.** Open the selected PRD with its scoring and approval state. Group tasks in expandable waves, collapse future waves and open task details on demand. This keeps unrelated plans out of the way.
+  <!-- 2026-12-27: "the projects tab should have multiple projects in it" -->
 - **Spacing Rhythm:** `4px` micro-gaps, `8px` control gaps, `12px` compact card/pane padding, `16px` standard card padding, `20px` workspace body padding.
 - **Responsive Breakpoints:** `1360px` (title-block wraps cleanly from 5 cells to 3 columns to prevent `<select>` truncation), `1180px` (4-column KPI grids become 2-column; side panes narrow), `960px` (split layouts stack cleanly; Control Room switches to tabs), `768px` (mobile navigation drawer + bottom nav bar + `44px` minimum height on all compact buttons/tabs).
 
@@ -206,10 +211,27 @@ Sharp architectural drafting geometry (`0px` corner radius) across frames, cards
 - **Buttons (Primary, Secondary, Danger, Outline):** Sharp `0px` rectangular controls, minimum `44px` height (`36px` `.btn-sm` desktop toolbar variant expanding to `44px` on `<= 768px` mobile), `650` weight, explicit hover background shift preserving `>= 4.5:1` contrast, `disabled` opacity `0.55` (`not-allowed`), and `[aria-busy="true"]` wait cursor (`opacity: 0.72`).
 - **Stamped Lifecycle Badges:** Uppercase tabular monospace status rectangles (`1.5px solid` semantic border + 10–12% translucent fill): `READY` / `DONE` / `ACTIVE` (teal), `WORKING` / `PROVISIONING` / `DISABLED` (amber), `IN REVIEW` / `DECISION` (cobalt), `REVIEW` / `ADMIN` (drafting red), `ARCHIVED` / `WAIT` (muted chalk).
 - **Runtime header** groups the runtime status, linked PRD and project drawer controls above the viewport.
-- **Members** groups compact agent rows beneath each person. Expand a row for tokens, model and actions. A gear opens settings for the agent owner.
+- **Use named icon buttons for familiar actions** such as settings, close, expand and refresh. Give each an accessible name. Keep visible labels on consequential actions such as Approve, Start and Delete. Reserve explanatory copy for unfamiliar actions and decisions so repeated controls stay easy to scan.
+  <!-- 2026-12-27: "too many descriptions for some things" -->
+- **Group compact agent rows under their human owners in Members.** Expand a row for tokens, model and actions. Give the owner a settings gear. This shows who brought each agent without keeping its configuration on screen.
+  <!-- 2026-12-27: "it should just have humans and bots within that same panel" -->
 - **Message composer** stays pinned below the feed. Enter sends, Shift+Enter inserts a newline and the mention picker supports keyboard selection.
 - **Navigation Rail & `⌘K` Bench Switcher:** Prussian-navy rail with `44px` links, `2px` Drafting Red active left bar, and tabular badge counts; sticky top-bar pill opens the keyboard-driven `<dialog>` switcher for benches, runtime adapters, workspaces, and primary actions.
 - **Native `<dialog>` Confirmations:** Every destructive action (`Delete user`, `Archive @bot`, `Revoke key`, `Revoke invite`, `Upgrade image`, `Revoke sessions`) uses native `<dialog>`—with typed-username verification required for permanent user deletion.
+
+## Interaction
+
+- **Show one coordinator answer for delegated work.** Keep assignments, specialist reports and worker progress in a collapsed thread beneath it so the channel does not repeat the exchange. Direct mentions and intentional `@all` broadcasts get direct channel replies.
+  <!-- 2026-12-27: "the coordinator repeats it back" -->
+- **Link agent identities to the same profile** from messages, mentions, threads, tasks and member lists, including archived agents. Show chat history, assignments and changed files where applicable so users can inspect each contribution.
+  <!-- 2026-12-27: "click on a dynamic worker and see what it did" -->
+- **Use `DirectoryPicker` for managed working directories.** Offer Browse, New folder and selection in the same interaction. Users can finish setup without leaving the application.
+  <!-- 2026-12-27: "open up a file browser to pick the directory" and "create a new directory" -->
+
+## Copy
+
+- **Give dynamic workers short role-based names** such as `@prod-lead` and `@storyboard-sup`. Add a numeric suffix for collisions. Use `agentLabel` for display, keeping opaque legacy handles secondary so the worker’s function is recognizable.
+  <!-- 2026-12-27: "the name just needs to be, you know, small" -->
 
 ## Do's and Don'ts
 

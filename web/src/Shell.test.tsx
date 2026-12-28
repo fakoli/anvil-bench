@@ -1004,7 +1004,7 @@ describe("Shell and pluggable App workspace slots", () => {
     expect(screen.queryByText("Connected")).toBeNull();
   });
 
-  it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
+  function memberWorkspace() {
     const session: SessionResponse = {
       principal: "human:" + "b".repeat(64),
       username: "bob",
@@ -1068,6 +1068,29 @@ describe("Shell and pluggable App workspace slots", () => {
       invites: [],
     };
 
+    return { session, bench, benches };
+  }
+
+  it.each([
+    ["/", "ready", true, "chat"],
+    ["/", "running", true, "chat"],
+    ["/", "ready", false, "runtime"],
+    ["/#active", "ready", true, "runtime"],
+  ] as const)("opens %s for a %s bench with native chat %s in %s", (path, status, chat, expected) => {
+    window.history.replaceState(null, "", path);
+    const { session, bench, benches } = memberWorkspace();
+    bench.status = status;
+    bench.runtime.ui.capabilities.native_swarm_board = chat;
+    render(
+      <App skipBootstrap initialSession={session} initialBench={bench} initialBenches={benches}
+        slots={{ active: <div>runtime</div>, swarm: <div>chat</div> }} />,
+    );
+    expect(screen.getByText(expected)).toBeTruthy();
+  });
+
+  it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
+    const { session, bench, benches } = memberWorkspace();
+    window.history.replaceState(null, "", "/#active");
     render(
       <App
         skipBootstrap={true}

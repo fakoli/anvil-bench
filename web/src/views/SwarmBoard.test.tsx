@@ -2408,6 +2408,30 @@ describe("SwarmBoard & StatePanel — T905 full integration requirements", () =>
   });
 });
 
+it("starts in chat and keeps the composer available when panels switch or close", async () => {
+  const { api, mockFetch } = createApiAndFetchFixture();
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const composer = await screen.findByLabelText("Board message");
+  const members = screen.getByRole("button", { name: /^Members/ });
+  const projects = screen.getByRole("button", { name: /^Projects?$/ });
+  expect(screen.getByRole("tab", { name: /^Chat/, selected: true })).toBeTruthy();
+  expect(screen.getByRole("log", { name: "Board post stream" }).contains(composer)).toBe(false);
+  expect(members.getAttribute("aria-expanded")).toBe("false");
+  expect(projects.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.change(composer, { target: { value: "Draft in progress" } });
+  fireEvent.click(members);
+  expect(members.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(projects);
+  expect(members.getAttribute("aria-expanded")).toBe("false");
+  expect(projects.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(projects);
+  expect(projects.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(screen.getByRole("tab", { name: /^Members/ }));
+  expect(screen.getByRole("tab", { name: /^Members/, selected: true })).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: /^Chat/ }));
+  expect(screen.getByDisplayValue("Draft in progress")).toBe(composer);
+});
+
 it("groups specialists under their owner and sends a single broadcast with Enter", async () => {
   const [lead] = makeSampleMembers();
   const coordinator = { ...lead, name: "coordinator", roleId: "coordinator", roleTitle: "Coordinator" };
@@ -2424,6 +2448,9 @@ it("groups specialists under their owner and sends a single broadcast with Enter
   const card = await screen.findByTestId("bot-card-motion");
   expect(card.closest(".member-group")?.textContent).toContain("@bob");
   expect(card.querySelector("details")?.open).toBe(false);
+  fireEvent.click(within(card).getByLabelText("Details for @motion"));
+  expect(card.querySelector("details")?.open).toBe(true);
+  expect(within(card).getByTestId("bot-tokens-motion").textContent).toContain("42,000");
   expect(within(card).queryByRole("button", { name: /Agent settings/ })).toBeNull();
   expect(screen.getByRole("button", { name: "Agent settings for @coordinator" })).toBeTruthy();
   const input = screen.getByLabelText("Board message") as HTMLTextAreaElement;
@@ -2493,4 +2520,62 @@ it("threads both reports and worker progress without swallowing direct answers",
   expect(timeline.map(item => item.seq)).toEqual([4, 6, 9]);
   expect(timeline[1].thread?.map(item => item.seq)).toEqual([2, 3, 5]);
   expect(timeline[2].thread?.map(item => item.seq)).toEqual([7, 8]);
+});
+
+it.each([false, true])("opens the same worker profile from chat, mentions, threads, tasks and members (archived=%s)", async (archived) => {
+  const [lead, implementer] = makeSampleMembers();
+  const coordinator = { ...lead, name: "coordinator", roleId: "coordinator" };
+  const worker = { ...implementer, name: "d3-t1-abcd", roleTitle: "Dynamic · Storyboard Supervisor",
+    conversation: "project:plan-3:storyboard-sup", archived };
+  const post = (seq: number, from: string, requestId: string, body: string) =>
+    ({ ...makeSamplePosts()[1], seq, from, requestId, body, mentions: [] });
+  const posts = [
+    post(1, "alice", "request", "Please ask @" + worker.name),
+    post(2, "coordinator", "chat:1:coordinator:assignment", "Plan the shots"),
+    post(3, worker.name, "chat:2:" + worker.name + ":report", "Six shots"),
+    post(4, "coordinator", "chat:3:coordinator:answer", "Plan ready"),
+    post(5, worker.name, "chat:1:" + worker.name + ":direct", "Timing confirmed"),
+  ];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, channelProjects: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator, worker], posts }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+  });
+  vi.spyOn(api, "channelProject").mockResolvedValue({
+    projects: [{ source: 3, title: "Launch", status: "complete", revision: 1, tasks: [
+      { id: "T001", title: "Storyboard", status: "done", wave: 1, agent: worker.name,
+        role: "Storyboard Supervisor", dependencies: [], changedFiles: ["shots.md"] },
+    ] }],
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const answer = await screen.findByTestId("board-post-4");
+  const thread = answer.querySelector("details")!;
+  expect(thread.open).toBe(false);
+  expect(screen.queryByTestId("board-post-3")).toBeNull();
+  fireEvent.click(within(answer).getByText(/Agent thread/));
+  expect(thread.open).toBe(true);
+
+  async function checkProfile(button: HTMLElement) {
+    expect(button.textContent).toContain("Storyboard Supervisor");
+    fireEvent.click(button);
+    const profile = within(screen.getByRole("dialog", { name: "Agent profile" }));
+    expect(profile.getByRole("heading", { name: "Storyboard Supervisor" })).toBeTruthy();
+    await profile.findByText("T001 · Storyboard");
+    fireEvent.click(profile.getByText("Chat"));
+    expect(profile.getByText("Six shots")).toBeTruthy();
+    fireEvent.click(profile.getByText("Files"));
+    expect(profile.getByText("shots.md")).toBeTruthy();
+    fireEvent.click(profile.getByRole("button", { name: "Close profile" }));
+  }
+  const workerButton = { name: "Storyboard Supervisor" };
+  await checkProfile(within(thread).getByRole("button", workerButton));
+  await checkProfile(within(screen.getByTestId("board-post-1")).getByRole("button", workerButton));
+  await checkProfile(within(screen.getByTestId("board-post-5")).getByRole("button", workerButton));
+  fireEvent.click(screen.getByRole("button", { name: "Projects" }));
+  await checkProfile(await within(screen.getByLabelText("Channel project")).findByRole("button", workerButton));
+  fireEvent.click(screen.getByRole("button", { name: /^Members/ }));
+  if (archived) fireEvent.click(screen.getByRole("button", { name: /Archived agents/ }));
+  const row = screen.getByTestId((archived ? "archived-bot-" : "bot-card-") + worker.name);
+  expect(within(row).getByText("Dynamic · @" + worker.name)).toBeTruthy();
+  await checkProfile(within(row).getByRole("button", { name: "View profile of Storyboard Supervisor" }));
 });

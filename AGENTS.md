@@ -4,6 +4,8 @@
 
 ## Working Conventions
 
+Before building or changing UI, read DESIGN.md.
+
 - **Public-safe hygiene (strict):** Treat every tracked file as public from commit 1. Never commit real operator names, emails, private org names, real hostnames, tailnet names, non-synthetic IPs, personal home paths, principal hashes, or literal credentials. Use synthetic placeholders everywhere:
   - Public origins: `https://bench.example.test`, `https://auth.example.test`, `https://portal.example.test`
   - Router / tailnet host: `router.example.ts.net`, `100.64.0.10`

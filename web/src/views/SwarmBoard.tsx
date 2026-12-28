@@ -765,6 +765,11 @@ export function renderSafePostBody(body: string, agentFor?: (handle: string) => 
   return nodes;
 }
 
+function rosterIdentity(member: SwarmMember) {
+  const label = agentLabel(member);
+  return { label, subtitle: label.startsWith("@") ? member.roleTitle : "Dynamic · @" + member.name };
+}
+
 function getProviderFromModel(model: string): string {
   const slashIdx = model.indexOf("/");
   if (slashIdx <= 0) return "";
@@ -3271,15 +3276,18 @@ export function SwarmBoard({
                             <details className="agent-thread">
                               <summary><Icon name="swarm" />Agent thread · {post.thread.length}
                                 <Icon name="down" /></summary>
-                              {post.thread.map(reply => (
-                                <div className="thread-reply" key={reply.seq}>
-                                  {memberRoleMap.has(reply.from)
-                                    ? <button type="button" className="board-author" onClick={() => setProfileName(reply.from)}>@{reply.from}</button>
-                                    : <strong>{reply.from}</strong>}
-                                  <time className="board-time">#{reply.seq} · {formatPostTime(reply.at)}</time>
-                                  <p className="board-body">{renderSafePostBody(reply.body, name=>memberRoleMap.get(name), setProfileName)}</p>
-                                </div>
-                              ))}
+                              {post.thread.map(reply => {
+                                const author = memberRoleMap.get(reply.from);
+                                return (
+                                  <div className="thread-reply" key={reply.seq}>
+                                    {author
+                                      ? <button type="button" className="board-author" onClick={() => setProfileName(author.name)}>{agentLabel(author)}</button>
+                                      : <strong>{reply.from}</strong>}
+                                    <time className="board-time">#{reply.seq} · {formatPostTime(reply.at)}</time>
+                                    <p className="board-body">{renderSafePostBody(reply.body, name=>memberRoleMap.get(name), setProfileName)}</p>
+                                  </div>
+                                );
+                              })}
                             </details>
                           )}
                         </div>
@@ -3446,6 +3454,7 @@ export function SwarmBoard({
                     </div>
                     <div className="roster-list">
                       {activeMembers.filter((member) => ownerOf(member) === person).map((member) => {
+                        const { label, subtitle } = rosterIdentity(member);
                         const editable = canManage(member);
                         const pendingAction = pendingByBot.get(member.name);
                         const isBotBusy = Boolean(pendingAction);
@@ -3478,14 +3487,14 @@ export function SwarmBoard({
                               <Icon name="gear" />
                             </button>}
                             <details>
-                              <summary className="bot-card-top" aria-label={"Details for @"+member.name}>
-                                <button type="button" className="agent-link bot-identity" aria-label={"View profile of @"+member.name}
+                              <summary className="bot-card-top" aria-label={"Details for " + label}>
+                                <button type="button" className="agent-link bot-identity" aria-label={"View profile of " + label}
                                   onClick={event=>{event.preventDefault();setProfileName(member.name)}}>
                                   <Avatar name={member.name} role={member.roleId} />
                                   <span className="bot-identity">
-                                  <strong className="bot-name">@{member.name}</strong>
+                                  <strong className="bot-name">{label}</strong>
                                   <span className="bot-role-title">
-                                    {member.roleTitle}{member.paused ? " · Paused" : ""}{member.fallbackActive ? " · Local fallback" : ""}
+                                    {subtitle}{member.paused ? " · Paused" : ""}{member.fallbackActive ? " · Local fallback" : ""}
                                   </span>
                                   </span>
                                 </button>
@@ -3699,6 +3708,7 @@ export function SwarmBoard({
                   {archivedOpen && (
                     <div id="archived-agents-list" className="archived-body">
                       {archivedMembers.map((member) => {
+                          const { label, subtitle } = rosterIdentity(member);
                           const pendingAction = pendingByBot.get(member.name);
                           const isBotBusy = Boolean(pendingAction);
                           return (
@@ -3709,11 +3719,9 @@ export function SwarmBoard({
                             >
                               <div className="bot-card-top">
                                 <div className="bot-identity">
-                                  <button type="button" className="agent-link" aria-label={"View profile of @"+member.name}
-                                    onClick={()=>setProfileName(member.name)}><strong className="bot-name">{agentLabel(member)}</strong></button>
-                                  <span className="bot-role-title">
-                                    {agentLabel(member).startsWith("@") ? member.roleTitle : "Dynamic · @"+member.name}
-                                  </span>
+                                  <button type="button" className="agent-link" aria-label={"View profile of " + label}
+                                    onClick={()=>setProfileName(member.name)}><strong className="bot-name">{label}</strong></button>
+                                  <span className="bot-role-title">{subtitle}</span>
                                 </div>
                                 <span className="stamp stamp-muted">
                                   ARCHIVED

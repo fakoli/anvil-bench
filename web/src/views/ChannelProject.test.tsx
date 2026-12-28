@@ -83,7 +83,10 @@ it("lists every project and keeps scoring options scoped to the selected revisio
       <ChannelProject api={api} channel="general" ref={null} onShare={vi.fn()} visible owner />,
     );
     await screen.findByText("Plan 3");
+    expect(screen.queryByText("Design")).toBeNull();
     fireEvent.click(screen.getByText("Plan 9"));
+    expect(screen.getByText("Design")).toBeTruthy();
+    expect(screen.queryByText("Plan 3")).toBeNull();
     const dialog = container.querySelector("dialog")!;
     dialog.showModal = () => {
       dialog.open = true;
@@ -155,7 +158,14 @@ it("shows the replacement IDs and requires explicit approval of the new revision
       dialog.open = false;
       fireEvent(dialog, new Event("close"));
     };
-    fireEvent.click(await screen.findByText("Review revision 2"));
+    const review = await screen.findByText("Review revision 2");
+    expect(screen.getByText("Wave 1").closest("details")?.open).toBe(true);
+    const future = screen.getByText("Wave 2").closest("details")!;
+    expect(future.open).toBe(false);
+    fireEvent.click(screen.getByText("Wave 2"));
+    expect(future.open).toBe(true);
+    expect(future.contains(screen.getByText("Shot 1"))).toBe(true);
+    fireEvent.click(review);
     expect(screen.getByText(/Sequence · 8 points/)).toBeTruthy();
     expect(screen.getByText("Replaced by T002, T003")).toBeTruthy();
     expect(screen.queryByText("Start")).toBeNull();
