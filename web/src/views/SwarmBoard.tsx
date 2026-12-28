@@ -135,6 +135,8 @@ const MORE_FILTER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
 
 const MOBILE_PANES: readonly MobilePane[] = ["state", "board", "roster"];
 
+const COMMAND_PREFIX = /^\/[a-z]*$/i;
+
 const COMPOSER_KINDS: Array<{ id: BoardPostKind; label: string }> = [
   { id: "message", label: "Message" },
   { id: "brief", label: "Brief" },
@@ -1033,6 +1035,7 @@ export function SwarmBoard({
   // Board filter & windowed view
   const [filterKind, setFilterKind] = useState<BoardFilterKind>("all");
   const [moreOpen, setMoreOpen] = useState(false);
+  const [clearedThrough, setClearedThrough] = useState(0);
   const [visibleLimit, setVisibleLimit] = useState(windowSize);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -1056,10 +1059,12 @@ export function SwarmBoard({
   } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Inline @mention autocomplete
+  // Commands and mentions share a keyboard-accessible suggestion list.
+  const suggestionListId = useId();
+  const [commandsOpen, setCommandsOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionStartIndex, setMentionStartIndex] = useState<number>(-1);
-  const [mentionIndex, setMentionIndex] = useState(0);
+  const [suggestionIndex, setSuggestionIndex] = useState(0);
 
   // Scoped per-bot pending/error/metered state using Map (avoids prototype collisions like "constructor")
   const [pendingByBot, setPendingByBot] = useState<Map<string, string>>(
@@ -1235,6 +1240,8 @@ export function SwarmBoard({
   useEffect(() => {
     selectionGenRef.current += 1;
     setProjectState(undefined);
+    setClearedThrough(0);
+    setCommandsOpen(false);
     setDraft("");
     setResponders([]);
     setPostKind("message");
@@ -1243,7 +1250,7 @@ export function SwarmBoard({
     draftRequestMetaRef.current = null;
     setMentionQuery(null);
     setMentionStartIndex(-1);
-    setMentionIndex(0);
+    setSuggestionIndex(0);
     setPendingByBot(new Map());
     setBotErrorByName(new Map());
     setPendingMeteredModel(new Map());
@@ -1955,10 +1962,15 @@ export function SwarmBoard({
   const timeline = useMemo<ChannelPost[]>(() => agentChat ? channelTimeline(posts, memberRoleMap) : posts,
     [agentChat, posts, memberRoleMap]);
 
+  // Keep the original timeline for PRD sources and mounted answer forms.
+  const afterClear = useCallback((post: ChannelPost) =>
+    post.seq > clearedThrough || (post.thread?.at(-1)?.seq ?? 0) > clearedThrough,
+    [clearedThrough]);
+
   // Post counts per kind
   const kindCounts = useMemo(() => {
     const counts: Record<BoardFilterKind, number> = {
-      all: timeline.length,
+      all: 0,
       message: 0,
       brief: 0,
       decision: 0,
@@ -1967,24 +1979,20 @@ export function SwarmBoard({
       system: 0,
     };
     for (const post of timeline) {
+      if (!afterClear(post)) continue;
+      counts.all += 1;
       counts[post.kind] += 1;
     }
     return counts;
-  }, [timeline]);
+  }, [timeline, afterClear]);
 
   const filteredPosts = useMemo(() => {
     if (filterKind === "all") return timeline;
     return timeline.filter((p) => p.kind === filterKind);
   }, [timeline, filterKind]);
 
-  const hiddenPostCount = Math.max(0, filteredPosts.length - visibleLimit);
-  const visiblePosts = useMemo(
-    () =>
-      hiddenPostCount > 0
-        ? filteredPosts.slice(filteredPosts.length - visibleLimit)
-        : filteredPosts,
-    [filteredPosts, hiddenPostCount, visibleLimit]
-  );
+  const hiddenPostCount = Math.max(0, kindCounts[filterKind] - visibleLimit);
+  const visiblePosts = filteredPosts.slice(-visibleLimit);
 
   const activeMoreFilter = MORE_FILTER_KINDS.find((k) => k.id === filterKind);
 
@@ -1996,7 +2004,7 @@ export function SwarmBoard({
   }, [selectedSwarmId, filterKind]);
   useLayoutEffect(() => {
     if (visible && feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [latestPost, mobilePane, sidePanel, filterKind, visible]);
+  }, [latestPost, mobilePane, sidePanel, filterKind, visible, clearedThrough]);
 
   const addressAgent = (handle = "") => {
     if (submittingPost) return;
@@ -2004,7 +2012,7 @@ export function SwarmBoard({
     const next = handle && extractMentions(draft).includes(handle) ? draft
       : draft.trimEnd() + (draft.trim() ? " " : "") + "@" + (handle ? handle + " " : "");
     setDraft(next);
-    updateMentionAutocomplete(next, next.length);
+    updateAutocomplete(next, next.length);
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(next.length, next.length);
@@ -2028,20 +2036,21 @@ export function SwarmBoard({
     );
   }, [activeMembers, mentionQuery]);
 
-  const updateMentionAutocomplete = (value: string, caret: number) => {
+  const updateAutocomplete = (value: string, caret: number) => {
+    setCommandsOpen(COMMAND_PREFIX.test(value));
     const beforeCaret = value.slice(0, caret);
     const match = ACTIVE_MENTION_QUERY_RE.exec(beforeCaret);
     if (!match) {
       setMentionQuery(null);
       setMentionStartIndex(-1);
-      setMentionIndex(0);
+      setSuggestionIndex(0);
       return;
     }
     const query = match[1] ?? "";
     const atPos = beforeCaret.length - query.length - 1;
     setMentionQuery(query);
     setMentionStartIndex(atPos);
-    setMentionIndex(0);
+    setSuggestionIndex(0);
   };
 
   const applyMentionCandidate = (handle: string) => {
@@ -2057,7 +2066,7 @@ export function SwarmBoard({
     setDraft(nextValue);
     setMentionQuery(null);
     setMentionStartIndex(-1);
-    setMentionIndex(0);
+    setSuggestionIndex(0);
 
     const nextCaret = before.length + inserted.length;
     window.requestAnimationFrame(() => {
@@ -2082,6 +2091,52 @@ export function SwarmBoard({
     projectPanel.current?.draft(source);
   };
 
+  const commands = [
+    { handle: "/clear", detail: "Hide earlier messages for me" },
+    ...(clearedThrough ? [{ handle: "/restore", detail: "Show earlier messages" }] : []),
+    { handle: "/projects", detail: "Open Projects" },
+    { handle: "/members", detail: "Open Members" },
+    ...(ownerQuestions ? [{ handle: "/prd", detail: "Preview PRD · optional #reply" }] : []),
+  ];
+  const commandPrefix = COMMAND_PREFIX.test(draft) ? draft.toLowerCase() : "";
+  const suggestions = commandsOpen
+    ? commands.filter(command => command.handle.startsWith(commandPrefix))
+    : mentionCandidates;
+  const activeSuggestion = suggestionIndex < suggestions.length ? suggestionIndex : 0;
+  const activeOptionId = suggestions.length ? suggestionListId + "-" + activeSuggestion : undefined;
+  useLayoutEffect(() => {
+    if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView?.({block: "nearest"});
+  }, [activeOptionId]);
+
+  function runCommand(command: string, consumeDraft: boolean, source = latestPlan) {
+    setCommandsOpen(false);
+    setComposerError(null);
+    if (command === "/clear" || command === "/restore") {
+      followReplies.current = true;
+      setClearedThrough(command === "/clear" ? posts.at(-1)?.seq ?? 0 : 0);
+      setFilterKind("all");
+    } else if (command === "/projects" || command === "/members") {
+      const panel = command === "/projects" ? "state" : "roster";
+      setSidePanel(panel);
+      setMobilePane(panel);
+    } else if (command === "/prd") {
+      if (!hasProjects || viewerId !== "bench" || !source || !timeline.some(p => p.seq === source && canDraft(p))) {
+        setComposerError("The channel owner can use /prd with a coordinator or PRD Lead reply number.");
+        return;
+      }
+      openProject(source);
+    } else {
+      setComposerError("Unknown command. Type / to see available commands.");
+      return;
+    }
+    if (consumeDraft) setDraft("");
+  }
+
+  function chooseSuggestion(handle: string) {
+    if (commandsOpen) runCommand(handle, !!commandPrefix);
+    else applyMentionCandidate(handle);
+  }
+
   // Composer submit with deterministic request_id reused ONLY on identical retry
   // Guarded by monotonic selectionGenRef + postOpSeqRef so A -> B -> A switches
   // cannot allow a stale POST response to wipe a newer draft on swarm A.
@@ -2095,17 +2150,13 @@ export function SwarmBoard({
     }
 
     const projectCommand = /^(?:@coordinator\s+)?\/prd(?:\s+#?(\d+))?$/i.exec(trimmed);
-    if (hasProjects && projectCommand) {
-      const source = projectCommand[1] ? Number(projectCommand[1]) : latestPlan;
-      if (viewerId !== "bench" || !source || !timeline.some(p=>p.seq===source && canDraft(p))) {
-        setComposerError("The channel owner can use /prd with a coordinator or PRD Lead reply number.");
-        return;
-      }
-      openProject(source);
-      setDraft("");
-      setComposerError(null);
+    if (projectCommand) return runCommand("/prd", true, projectCommand[1] ? Number(projectCommand[1]) : latestPlan);
+    if (/^\/[a-z-]*$/i.test(trimmed)) return runCommand(trimmed.toLowerCase(), true);
+    if (/^\/(clear|restore|projects|members|prd)\s/i.test(trimmed)) {
+      setComposerError("Check the command. Only /prd accepts a reply number.");
       return;
     }
+    setCommandsOpen(false);
     const expectedGen = selectionGenRef.current;
     const opSeq = ++postOpSeqRef.current;
     const isCurrentOp = () =>
@@ -2183,31 +2234,28 @@ export function SwarmBoard({
     event: ReactKeyboardEvent<HTMLTextAreaElement>
   ) => {
     if (event.nativeEvent.isComposing || (event.key === "Enter" && event.shiftKey)) return;
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey || !mentionCandidates.length)) {
+    if (event.key === "Escape" && (commandsOpen || mentionQuery !== null)) {
       event.preventDefault();
+      setCommandsOpen(false);
       setMentionQuery(null);
-      void submitBoardPost();
-      return;
-    }
-
-    if (mentionQuery !== null && mentionCandidates.length > 0) {
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        setMentionIndex(
-          (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
-        );
-      } else if (event.key === "Enter" || event.key === "Tab") {
-        event.preventDefault();
-        const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
-        if (chosen) {
-          applyMentionCandidate(chosen.handle);
-        }
-      } else if (event.key === "Escape") {
-        event.preventDefault();
+    } else if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      setSuggestionIndex((activeSuggestion + offset + suggestions.length) % suggestions.length);
+    } else if (event.key === "Tab" && suggestions.length) {
+      if (commandsOpen && draft && !commandPrefix) return;
+      event.preventDefault();
+      if (commandsOpen) {
+        setDraft(suggestions[activeSuggestion].handle + " ");
+        setCommandsOpen(false);
+      } else applyMentionCandidate(suggestions[activeSuggestion].handle);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (suggestions.length && !event.metaKey && !event.ctrlKey) {
+        chooseSuggestion(suggestions[activeSuggestion].handle);
+      } else {
         setMentionQuery(null);
+        void submitBoardPost();
       }
     }
   };
@@ -3299,6 +3347,10 @@ export function SwarmBoard({
                 </div>
               )}
 
+              {clearedThrough > 0 && <div className="board-window-bar">
+                <span role="status">Earlier messages hidden for you</span>
+                <button type="button" className="btn btn-sm" onClick={() => setClearedThrough(0)}>Restore history</button>
+              </div>}
               {/* Windowed, Monotonic #seq Feed */}
               <div
                 className="board-feed"
@@ -3315,7 +3367,7 @@ export function SwarmBoard({
                   <div className="board-window-bar">
                     <span className="mono-muted tabular">
                       Showing latest {visiblePosts.length} of{" "}
-                      {filteredPosts.length} posts ({hiddenPostCount} earlier
+                      {kindCounts[filterKind]} posts ({hiddenPostCount} earlier
                       windowed)
                     </span>
                     <button
@@ -3372,6 +3424,7 @@ export function SwarmBoard({
                     return (
                       <article
                         key={post.thread?.[0].seq ?? post.seq}
+                        hidden={!afterClear(post)}
                         className={`board-post${
                           post.kind === "budget"
                             ? " board-post-budget"
@@ -3466,26 +3519,23 @@ export function SwarmBoard({
                 )}
 
                 <div className="composer-input-wrap">
-                  {mentionQuery !== null && mentionCandidates.length > 0 && (
-                    <div
-                      className="mention-popover"
-                      role="listbox"
-                      aria-label="Mention suggestions"
-                      data-testid="mention-autocomplete"
-                    >
-                      {mentionCandidates.map((item, idx) => (
+                  {suggestions.length > 0 && (
+                    <div id={suggestionListId} className="mention-popover" role="listbox"
+                      aria-label={commandsOpen ? "Slash commands" : "Mention suggestions"}
+                      data-testid={commandsOpen ? "command-autocomplete" : "mention-autocomplete"}>
+                      {suggestions.map((item, idx) => (
                         <button
                           key={item.handle}
+                          id={suggestionListId + "-" + idx}
                           type="button"
                           role="option"
-                          aria-selected={idx === mentionIndex}
+                          tabIndex={-1}
+                          aria-selected={idx === activeSuggestion}
                           className="mention-option"
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            applyMentionCandidate(item.handle);
-                          }}
+                          onMouseDown={event => event.preventDefault()}
+                          onClick={() => chooseSuggestion(item.handle)}
                         >
-                          <span className="mention-handle">@{item.handle}</span>
+                          <span className="mention-handle">{commandsOpen ? "" : "@"}{item.handle}</span>
                           <span className="mono-muted">{item.detail}</span>
                         </button>
                       ))}
@@ -3509,23 +3559,36 @@ export function SwarmBoard({
                       if (!nextVal.trim()) {
                         draftRequestMetaRef.current = null;
                       }
-                      updateMentionAutocomplete(
+                      updateAutocomplete(
                         nextVal,
                         event.target.selectionStart ?? nextVal.length
                       );
                     }}
+                    aria-autocomplete="list"
+                    aria-controls={suggestions.length ? suggestionListId : undefined}
+                    aria-activedescendant={activeOptionId}
                     onKeyDown={handleComposerKeyDown}
+                    onBlur={() => { setCommandsOpen(false); setMentionQuery(null); }}
                     rows={2}
                   />
                 </div>
 
                 <div className="composer-footer">
                   <div className="composer-controls">
+                    <button type="button" className="btn btn-icon mention-trigger" aria-label="Slash commands"
+                      title="Slash commands" aria-expanded={commandsOpen && !!suggestions.length}
+                      disabled={submittingPost} onMouseDown={event => event.preventDefault()}
+                      onClick={() => {
+                        setSuggestionIndex(0);
+                        setMentionQuery(null);
+                        setCommandsOpen(!commandsOpen);
+                        textareaRef.current?.focus();
+                      }}>/</button>
                     <button type="button" className="btn btn-icon mention-trigger" aria-label="Mention an agent"
                       disabled={submittingPost} onClick={() => addressAgent()}>@</button>
-                    <button type="button" className="btn all-agents" title="Mention all active agents"
+                    <button type="button" className="btn all-agents" aria-label="All agents" title="Mention all active agents"
                       disabled={submittingPost || !activeMembers.length} onClick={() => addressAgent("all")}>
-                      <Icon name="people" /> All agents
+                      <Icon name="people" /><span>All agents</span>
                     </button>
                     {personalCoordinator && <button type="button" className="btn my-coordinator"
                       title={`Mention @${personalCoordinator.name}`} aria-label="Mention my coordinator"

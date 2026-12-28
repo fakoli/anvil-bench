@@ -563,6 +563,49 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
 });
 
 describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, and XSS safety", () => {
+  it("clears only my view, receives new posts and restores history without posting commands", async () => {
+    const stream = createSseStream();
+    const posted = vi.fn();
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: () => new Response(stream.stream, { headers: { "Content-Type": "text/event-stream" } }),
+      onPostMessage: posted,
+    });
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} batchWindowMs={1} />);
+    const input = await screen.findByLabelText("Board message") as HTMLTextAreaElement;
+    const type = (value: string) => fireEvent.change(input, { target: { value } });
+    const key = (key: string) => fireEvent.keyDown(input, { key });
+    const first = await screen.findByTestId("board-post-1");
+    type("/");
+    const menu = screen.getByRole("listbox", { name: "Slash commands" });
+    expect(within(menu).queryByText("/prd")).toBeNull();
+    key("ArrowDown");
+    expect(within(menu).getByRole("option", { selected: true }).textContent).toContain("/projects");
+    key("Escape");
+    expect(menu.isConnected).toBe(false);
+    type("/cl");
+    expect(screen.getAllByRole("option", { selected: true }).some(el => el.textContent?.includes("/clear"))).toBe(true);
+    key("Tab");
+    expect(input.value).toBe("/clear ");
+    key("Enter");
+    expect(first.hidden).toBe(true);
+    expect(input.value).toBe("");
+    const incoming = { ...makeSamplePosts()[0], seq: 5, requestId: "new-post", body: "New since clear" };
+    stream.push("id: 5\nevent: board.post\ndata: " + JSON.stringify(incoming) + "\n\n");
+    expect((await screen.findByTestId("board-post-5")).hidden).toBe(false);
+    type("Keep this draft");
+    fireEvent.click(screen.getByRole("button", { name: "Slash commands" }));
+    fireEvent.click(screen.getByText("/restore"));
+    expect(first.hidden).toBe(false);
+    expect(input.value).toBe("Keep this draft");
+    type("/prd #42");
+    key("Enter");
+    expect(screen.getByText(/channel owner can use/)).toBeTruthy();
+    type("/clearr");
+    key("Enter");
+    expect(screen.getByText(/Unknown command/)).toBeTruthy();
+    expect(posted).not.toHaveBeenCalled();
+  });
+
   it("supports @ autocomplete, Ctrl+Enter submit, reuses deterministic request_id on retry, and renders XSS safely", async () => {
     const submittedPayloads: Array<Record<string, unknown>> = [];
     let shouldFailFirst = true;
