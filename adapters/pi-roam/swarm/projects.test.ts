@@ -1027,6 +1027,20 @@ it("binds model details to chat IDs without collapsing the wave barriers", () =>
   assert.throws(() => taskOutline("T001 (Wave 1) [depends: T002] — Invalid"), /earlier waves/);
 });
 
+it("keeps one task per ID when an outline is followed by labeled task details", () => {
+  const outline = "T001 (Wave 1) — Collect\nT002 (Wave 2) [depends: T001] — Publish";
+  const details = "\n**T001 — conflict_files:** `src/lib.rs`. **conflict_group:** core\n### T002 — Acceptance criteria: CLI works";
+  assert.deepEqual(taskOutline(outline + details), taskOutline(outline));
+  const section = "\nWave 2 tasks run in parallel.\n## Task detail\n\n**T001 — Snapshot collection**\n- Sources: src/lib.rs\n### T002 — Publication";
+  assert.deepEqual(taskOutline(outline + section), taskOutline(outline));
+  assert.deepEqual(taskOutline(outline + section.replace("## Task detail", "## Task details\nWave 2 tasks run in parallel.")), taskOutline(outline));
+  assert.throws(() => taskOutline(outline + section + "\nWave 2: Delivery\nT002 — Duplicate"), /one line per task/);
+  assert.throws(() => taskOutline(outline + section + "\n**T002 (Wave 2) — Duplicate**"), /one line per task/);
+  assert.throws(() => taskOutline(outline + section + "\n**T003 — Unknown**"), /one line per task/);
+  for (const invalid of ["T001 — Replace", "T001 (Wave 2) — conflict_files: other", "T003 — conflict_files: unknown"])
+    assert.throws(() => taskOutline(outline + "\n" + invalid), /one line per task/);
+});
+
 it("executes only locked nonempty Cargo suites using a staged nested crate", {
   skip:process.env.ANVIL_TEST_SANDBOX !== "1",
 }, async () => {
