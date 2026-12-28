@@ -11,7 +11,16 @@ type Question = {
 };
 type Answer = { selected: string[]; custom: string };
 
-export function InlineQuestions({ api, channel, source, project, onSubmitted }: {
+// Match the daemon's pre-draft intake rules. Saved PRDs already have canonical questions.
+export function chatQuestions(body: string) {
+  const questions = body.replace(/```[\s\S]*?(?:```|$)/g, "").split("\n")
+    .filter(line => /[?？]/.test(line))
+    .map(line => line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replaceAll("**", ""));
+  return questions.length <= 6 && questions.every(q => q.length <= 480) ? questions : [];
+}
+
+export function InlineQuestions({ api, channel, source, prompts, project, onSubmitted }: {
+  prompts: string[];
   api: AnvilApiClient;
   channel: string;
   source: number;
@@ -22,6 +31,7 @@ export function InlineQuestions({ api, channel, source, project, onSubmitted }: 
   const [questions, setQuestions] = useState<Question[]>([]);
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [step, setStep] = useState(0);
+  const [suggesting, setSuggesting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [complete, setComplete] = useState(false);
@@ -33,20 +43,24 @@ export function InlineQuestions({ api, channel, source, project, onSubmitted }: 
   const target = { source, digest: project?.digest, revision: project?.revision };
   useEffect(() => {
     if (open && questions.length) heading.current?.focus();
-  }, [step, questions, open]);
+  }, [step, questions.length, open]);
 
   async function load() {
-    setBusy(true);
+    setSuggesting(true);
+    if (!questions.length) {
+      setQuestions(prompts.map(question => ({ question, choices: [], multiple: false })));
+      setAnswers(prompts.map(() => ({ selected: [], custom: "" })));
+    }
     setError("");
     try {
       const result = await api.channelProject<Question[]>(channel, { action: "question-options", ...target });
-      if (!Array.isArray(result) || !result.length) throw new Error();
-      setQuestions(result);
-      setAnswers(result.map(() => ({ selected: [], custom: "" })));
+      if (!Array.isArray(result) || result.length !== prompts.length || result.some((row, i) => row.question !== prompts[i])) throw new Error();
+      // Retrying missing choices must not replace an option the owner already picked.
+      setQuestions(previous => result.map((entry, index) => previous[index]?.choices.length ? previous[index] : entry));
     } catch (err) {
       setError(err instanceof ApiError ? err.userMessage : "Couldn’t load questions. Try again.");
     } finally {
-      setBusy(false);
+      setSuggesting(false);
     }
   }
 
@@ -77,27 +91,29 @@ export function InlineQuestions({ api, channel, source, project, onSubmitted }: 
   return <div className="inline-questions">
     <button type="button" className="btn btn-sm" aria-expanded={open} onClick={() => {
       setOpen(!open);
-      if (!open && !questions.length && !busy) void load();
+      if (!open && !questions.length && !suggesting) void load();
     }}>{open ? "Hide questions" : answers.length ? "Resume answers" : label}</button>
     {open && <div className="question-sheet">
       <div ref={heading} tabIndex={-1} className="question-step">
         {current ? "Question " + (step + 1) + " of " + questions.length : questions.length ? "Review answers" : "Questions"}
         {" · "}{project ? "Draft v" + project.revision : "Channel reply"}
       </div>
-      {busy && <span role="status">{questions.length ? "Submitting…" : "Getting choices from the coordinator…"}</span>}
+      {busy && <span role="status">Submitting…</span>}
+      {suggesting && (!questions.length || current) && <span role="status">Getting choices from the coordinator…</span>}
       {error && <div role="alert">{error}</div>}
-      {!questions.length && !busy && <button type="button" className="btn btn-sm" onClick={load}>Retry</button>}
       {current && <fieldset key={step}>
         <legend>{current.question}</legend>
-        <span className="plan-meta">{!current.choices.length ? "Suggestions unavailable. Write your answer below." :
-          current.multiple ? "Select all that apply" : "Choose one"}</span>
+        {current.choices.length ? <span className="plan-meta">{current.multiple ? "Select all that apply" : "Choose one"}</span> :
+          !suggesting && <div className="plan-meta">Suggestions unavailable.
+            <button type="button" className="btn btn-sm" onClick={load}>Retry suggestions</button>
+          </div>}
         {current.choices.map((choice, index) =>
           <label className="question-option" key={choice}>
             <input type={current.multiple ? "checkbox" : "radio"} name={group} checked={answer.selected.includes(choice)}
               onChange={event => update(current.multiple ? { ...answer, selected: event.target.checked ?
                 [...answer.selected, choice] : answer.selected.filter(value => value !== choice) } : { selected: [choice], custom: "" })} />
             <span>{choice}{current.recommended === index + 1 && <>
-              {" "}<strong>Recommended</strong><span className="plan-meta">{current.reason}</span>
+              {" "}<strong>Recommended</strong>{" "}<span className="plan-meta">{current.reason}</span>
             </>}</span>
           </label>
         )}

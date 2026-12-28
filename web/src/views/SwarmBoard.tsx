@@ -30,7 +30,7 @@ import { type PromptLayers, ThinkingLevel, DEFAULT_CONTEXT, MAX_CONTEXT, ToolPic
 import { AgentProfile, agentLabel } from "./AgentProfile";
 import { channelTimeline, type ChannelPost } from "./channelThreads";
 import { ChannelProject, type ProjectState } from "./ChannelProject";
-import { InlineQuestions } from "./InlineQuestions";
+import { InlineQuestions, chatQuestions } from "./InlineQuestions";
 import { StatePanel } from "./StatePanel";
 import "./SwarmBoard.css";
 
@@ -3345,12 +3345,12 @@ export function SwarmBoard({
                     const authorMember = memberRoleMap.get(post.from.replace(/^@/, ""));
                     const stamp = postKindStamp(post.kind);
                     const project = projectState?.projects.find(plan => plan.source === post.seq);
-                    const hasQuestions = ownerQuestions && projectState && canDraft(post) &&
-                      (project ? project.status === "draft" && !!project.questions?.length :
-                        projectState.drafting !== post.seq && /[?？]/.test(post.body) &&
-                        (authorMember?.owner?.id ?? "bench") === "bench" &&
+                    const prompts = ownerQuestions && projectState && canDraft(post) && (
+                      project ? project.status === "draft" && project.questions :
+                        projectState.drafting !== post.seq && (authorMember?.owner?.id ?? "bench") === "bench" &&
                         /^chat:\d+:[^:]+:(answer|direct)(:repo)?$/.test(post.requestId ?? "") &&
-                        !answered.has("chat:" + post.seq + ":owner:answers"));
+                        !answered.has("chat:" + post.seq + ":owner:answers") && chatQuestions(post.body)
+                    );
                     return (
                       <article
                         key={post.thread?.[0].seq ?? post.seq}
@@ -3391,7 +3391,7 @@ export function SwarmBoard({
                           <p className="board-body">
                             {renderSafePostBody(post.body, name=>memberRoleMap.get(name), setProfileName)}
                           </p>
-                          {hasQuestions && <InlineQuestions
+                          {prompts && prompts.length > 0 && <InlineQuestions prompts={prompts}
                             key={[channelKey, selectedSwarmId, post.seq, project?.digest, project?.revision].join(":")}
                             api={apiClient} channel={selectedSwarmId!} source={post.seq} project={project}
                             onSubmitted={result => {
