@@ -42,6 +42,8 @@ flowchart LR
 
 Use the top bar to switch benches. The sidebar lists channels above Project chat, Desktop, Benches & Invites and My tools. On phones, open the navigation menu to see channels and administration. Projects and Members stay in the channel.
 
+Drafts use tab session storage keyed by the authenticated principal, bench and channel. They preserve the exact text and post category. Only an explicit submission sends a post. A failed attempt keeps its request ID across refresh until the next edit. A late confirmation clears only the matching submission. Sign-out and session invalidation clear the tab’s drafts. When storage is unavailable, recovery lasts only while the page stays open.
+
 The **Aa** control opens the composer toolbar. The composer stores Markdown as text and uses the same renderer for preview, channel messages, threads and profile history. The web client builds React elements from Markdown tokens. Raw HTML is text, remote images do not load and only HTTP and HTTPS links are active. The browser and offline swarm daemon share a generated Markdown lexer. Rebuild it with `npm --prefix web run build:lexer` when changing the parser or its version. CI checks for drift. Only prose and explicit link labels can address agents. Code, link destinations and automatic URL labels stay literal.
 
 Coordinator replies initially show at most eight source lines or 420 characters. Expanding the text is local to each reply. Questions, threads and the PRD action remain outside the fold.

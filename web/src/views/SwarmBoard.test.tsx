@@ -1,3 +1,4 @@
+import { clearChatDrafts } from "./chatDrafts";
 import { channelTimeline } from "./channelThreads";
 import { chatQuestions } from "./InlineQuestions";
 import { readFileSync } from "node:fs";
@@ -23,6 +24,7 @@ import {
 import type { WorkspaceSlotContext } from "../App";
 
 afterEach(() => {
+  clearChatDrafts();
   cleanup();
   vi.restoreAllMocks();
 });
@@ -563,6 +565,49 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
 });
 
 describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, and XSS safety", () => {
+  it("keeps failed drafts per member and bench until an explicit retry succeeds", async () => {
+    const submitted: unknown[] = [];
+    const { api, mockFetch } = createApiAndFetchFixture({
+      sseHandler: () => new Response(createSseStream().stream, { headers: { "Content-Type": "text/event-stream" } }),
+      onPostMessage: body => {
+        submitted.push(body.request_id);
+        return submitted.length === 1 ? Response.json({ error: "busy" }, { status: 503 }) :
+          Response.json({ seq: 10, at: 1735200100000, from: "alice", ...body, requestId: body.request_id });
+      },
+    });
+    const board = (principal: string, activeBenchId: string) => <SwarmBoard fetchImpl={mockFetch} context={{
+      api, activeBenchId, session: { principal, username: principal, role: "member", csrf_token: "", expires_at: "" },
+      bench: null, benches: null, theme: "light", navigate: vi.fn(), selectBench: vi.fn(), refreshBench: vi.fn(), notify: vi.fn(),
+    }} />;
+    const input = () => screen.getByLabelText("Board message") as HTMLTextAreaElement;
+    const original = "  @lead\n\n## Proposal\nCheck `@all`  \n";
+    const view = render(board("alice", "one"));
+    await screen.findByTestId("board-post-1");
+    fireEvent.change(input(), {target:{value:original}});
+    fireEvent.change(screen.getByLabelText("Post category"), {target:{value:"brief"}});
+    fireEvent.keyDown(input(), {key:"Enter", ctrlKey:true});
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    await waitFor(() => expect(input().readOnly).toBe(false));
+    const saved = Object.keys(sessionStorage).find(key => key.startsWith("bench.chatDraft."));
+    expect(JSON.parse(sessionStorage.getItem(saved!)!).text).toBe(original);
+    view.unmount();
+    for (const [user, bench] of [["bob", "one"], ["alice", "two"]]) {
+      const other = render(board(user, bench));
+      await screen.findByTestId("board-post-1");
+      expect(input().value).toBe("");
+      other.unmount();
+    }
+    render(board("alice", "one"));
+    await screen.findByTestId("board-post-1");
+    expect(input().value).toBe(original);
+    expect((screen.getByLabelText("Post category") as HTMLSelectElement).value).toBe("brief");
+    expect(submitted).toHaveLength(1);
+    fireEvent.keyDown(input(), {key:"Enter", ctrlKey:true});
+    await waitFor(() => expect(input().value).toBe(""));
+    expect(submitted).toEqual([submitted[0], submitted[0]]);
+    expect(sessionStorage.getItem(saved!)).toBeNull();
+  });
+
   it("formats selected text, previews literal code and keeps the posted Markdown intact", async () => {
     const { api, mockFetch } = createApiAndFetchFixture({});
     render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
@@ -1689,7 +1734,10 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
       onPostMessage: () => deferredPost,
     });
 
-    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+    render(<SwarmBoard fetchImpl={mockFetch} context={{
+      api, activeBenchId: "one", session: { principal: "alice", username: "alice", role: "member", csrf_token: "", expires_at: "" },
+      bench: null, benches: null, theme: "light", navigate: vi.fn(), selectBench: vi.fn(), refreshBench: vi.fn(), notify: vi.fn(),
+    }} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("board-post-1")).toBeTruthy();
@@ -1711,6 +1759,7 @@ describe("SwarmBoard & StatePanel — Round 1 review regressions (F001–F012)",
     fireEvent.change(swarmSelect, { target: { value: "sw-b" } });
     fireEvent.change(swarmSelect, { target: { value: "sw-a" } });
 
+    expect((screen.getByLabelText("Board message") as HTMLTextAreaElement).value).toBe("Old slow post on A");
     // Type a brand-new draft on A
     fireEvent.change(screen.getByLabelText("Board message"), {
       target: { value: "Fresh newer draft on A" },

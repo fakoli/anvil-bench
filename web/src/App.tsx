@@ -35,6 +35,7 @@ import { AdminUsers } from "./views/AdminUsers";
 import { Benches } from "./views/Benches";
 import { Capabilities } from "./views/Capabilities";
 import { StatePanel } from "./views/StatePanel";
+import { clearChatDrafts } from "./views/chatDrafts";
 import { SwarmBoard } from "./views/SwarmBoard";
 
 export type { WorkspaceId, ThemeMode, ToastKind };
@@ -493,6 +494,7 @@ export function App({
 
   const clearSessionState = useCallback(() => {
     apiClient.clearCsrfToken();
+    clearChatDrafts();
     setSession(null);
     setWorkspace(null);
     setChatScope(undefined);
