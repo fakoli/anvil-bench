@@ -1044,7 +1044,7 @@ it("checks facts beyond the initial excerpts and pins only product choices into 
       return reply({...plan, questions:["Where is the reported count?"]});
     });
   try {
-    const request = "@coordinator, please verify reported bytes. Preserve the seven-file bundle.";
+    const request = "@coordinator, please verify reported bytes. Also preserve the seven-file bundle.";
     const initial = {commit, ranges:[{path:"draft.md",first:1,last:1}],turns:[]};
     const example = "Reads `value?.count` from /api?limit=10.\n```ts\nconst n = ok ? x : y;\n```\n";
     const check = () => runtime.verifyQuestions("general",initial,request,
