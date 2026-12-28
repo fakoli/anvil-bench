@@ -249,6 +249,7 @@ function isValidFleetEdge(value: unknown): value is FleetResponse["edge"] {
   if (!value || typeof value !== "object") return false;
   const e = value as Record<string, unknown>;
   return (
+    (e.telemetry_unavailable === undefined || typeof e.telemetry_unavailable === "boolean") &&
     typeof e.tunnel_healthy === "boolean" &&
     typeof e.authelia_healthy === "boolean" &&
     typeof e.proxy_healthy === "boolean" &&
@@ -740,7 +741,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
 
             <article className="fleet-gauge-card">
               <div className="fleet-gauge-top">
-                <h2 className="fleet-gauge-title">/data Storage Headroom</h2>
+                <h2 className="fleet-gauge-title">Guest storage headroom</h2>
                 <span
                   className={
                     dataTone === "danger"
@@ -762,13 +763,13 @@ export function AdminFleet({ context }: AdminFleetProps) {
                   {formatBytes(dataFreeBytes)} free
                 </span>
                 <span className="fleet-gauge-pct">
-                  {dataHeadroomPct}% headroom
+                  {dataHeadroomPct}% of target
                 </span>
               </div>
               <div
                 className={`fleet-progressbar${dataTone !== "ok" ? ` ${dataTone}` : ""}`}
                 role="progressbar"
-                aria-label="/data storage headroom"
+                aria-label="Guest storage headroom"
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={dataHeadroomPct}
@@ -780,13 +781,19 @@ export function AdminFleet({ context }: AdminFleetProps) {
                 />
               </div>
               <p className="fleet-gauge-sub">
-                Minimum safety floor: {formatBytes(dataMinFreeBytes)}
+                Minimum {formatBytes(dataMinFreeBytes)} · Target {formatBytes(2 * dataMinFreeBytes)}
               </p>
             </article>
           </section>
         )}
 
-        {edge && (
+        {edge?.telemetry_unavailable && (
+          <section className="fleet-edge-card" aria-label="Edge and control-plane readiness">
+            <h2>Edge telemetry unavailable</h2>
+            <p>Provisioner {edge.provisioner_healthy ? "healthy" : "degraded"}. See System health for individual checks.</p>
+          </section>
+        )}
+        {edge && !edge.telemetry_unavailable && (
           <section
             className="fleet-edge-card"
             data-testid="fleet-edge-card"
