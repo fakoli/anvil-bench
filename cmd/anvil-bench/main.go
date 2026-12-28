@@ -106,6 +106,7 @@ type cmdOptions struct {
 	controlSocket   string
 	provisionSocket string
 	routesPath      string
+	operatorSocket  string
 	stateDir        string
 	keyDir          string
 	identityKeyFile string
@@ -250,6 +251,7 @@ func allSubcommands() []subcommand {
 				fs.StringVar(&opts.listenAddr, "listen", proxy.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18470)")
 				fs.StringVar(&opts.controlSocket, "control-socket", proxy.DefaultControlSocketPath, "Private 0600 Unix control socket path")
 				fs.StringVar(&opts.provisionSocket, "provision-socket", provisioner.DefaultProvisionSocketPath, "Provisioner Unix socket path for on-demand bench creation")
+				fs.StringVar(&opts.operatorSocket, "operator-socket", "", "Only serve the protected operator desktop over this absolute Unix socket (no TCP or guest fallback)")
 				fs.StringVar(&opts.routesPath, "routes", defaultProxyRoutesPath, "Path to routes.json written by bench-provisioner")
 				fs.StringVar(&opts.stateDir, "state-dir", defaultProxyStateDir, "Private 0700 state directory for standalone revocations.db")
 				fs.StringVar(&opts.keyDir, "key-dir", defaultProxyKeyDir, "Directory containing connect-identity.key, ed25519.key, and cookie.key")

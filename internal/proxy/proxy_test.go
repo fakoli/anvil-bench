@@ -1943,3 +1943,56 @@ func TestProxyWebSocketIdleTimeoutAndNon101Bounds(t *testing.T) {
 		}
 	})
 }
+
+func TestIsolatedOperatorDesktop(t *testing.T) {
+	f := newTestFixture(t, 32)
+	socket := filepath.Join(t.TempDir(), "desktop.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(crypto.ARI1HeaderName) == "" || r.Header.Get("Cookie") != "" || r.Header.Get(crypto.ACAI1HeaderName) != "" {
+			t.Error("wrong identity boundary")
+		}
+		if r.URL.Path != "/" && r.URL.Path != "/chord" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	upstream.Listener.Close()
+	upstream.Listener = listener
+	upstream.Start()
+	defer upstream.Close()
+	tcp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected TCP fallback") }))
+	defer tcp.Close()
+	route := Route{SandboxID: "operator", OwnerPrincipal: operatorSub, OwnerUsername: "operator", AdminOnly: true, Upstream: tcp.URL}
+	cfg := func(c *Config) { c.OperatorSocket = socket; c.OperatorPrincipal = operatorSub }
+	proxy := f.newProxy(t, []Route{route}, cfg)
+	request := func(sub, role, path string, want int) {
+		t.Helper()
+		r := newOriginRequest("GET", path)
+		r.Header.Set(crypto.ACAI1HeaderName, f.signACAI(t, sub, role, "GET", path))
+		r.Header.Set("Cookie", "sample=private")
+		if path == "/chord" {
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Upgrade", "websocket")
+		}
+		rr := httptest.NewRecorder()
+		proxy.ServeHTTP(rr, r)
+		if rr.Code != want {
+			t.Fatalf("GET %s: got %d, want %d: %s", path, rr.Code, want, rr.Body)
+		}
+	}
+	request(operatorSub, "admin", "/_runtime/", 418)
+	request(operatorSub, "admin", "/chord", 418)
+	request(operatorSub, "member", "/_runtime/", 403)
+	request(aliceSub, "admin", "/_runtime/", 403)
+	request(operatorSub, "admin", "/_anvil/mine", 403)
+	upstream.Close()
+	request(operatorSub, "admin", "/_runtime/", 502)
+	request(operatorSub, "admin", "/chord", 502)
+	route.AdminOnly = false
+	proxy = f.newProxy(t, []Route{route}, cfg)
+	request(operatorSub, "admin", "/_runtime/", 403)
+}
