@@ -33,6 +33,8 @@ import { ChannelProject, type ProjectState } from "./ChannelProject";
 import { InlineQuestions, chatQuestions } from "./InlineQuestions";
 import { StatePanel } from "./StatePanel";
 import "./SwarmBoard.css";
+import { ChatMarkdown } from "./ChatMarkdown";
+import { ComposerFormatting } from "./ComposerFormatting";
 
 export type WorkspaceMode = "inherit" | "branch" | "share";
 export type BudgetLimitAction = "pause" | "fallback-local";
@@ -776,7 +778,8 @@ function scanMentionSpans(body: string): MentionSpan[] {
 export function extractMentions(body: string): string[] {
   const seen = new Set<string>();
   const mentions: string[] = [];
-  for (const span of scanMentionSpans(body)) {
+  const prose = body.replace(/```[\s\S]*?(?:```|$)|``[^`\n]*``|`[^`\n]*`|\]\([^\n)]*\)|https?:\/\/[^\s]+/gi, " ");
+  for (const span of scanMentionSpans(prose)) {
     if (!seen.has(span.handle)) {
       seen.add(span.handle);
       mentions.push(span.handle);
@@ -794,15 +797,8 @@ export function renderSafePostBody(body: string, agentFor?: (handle: string) => 
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let keyIdx = 0;
-  const addText = (text: string) => {
-    const parts = text.split(/\*\*([^*\n]+)\*\*/);
-    parts.forEach((part, index) => nodes.push(
-      index % 2 ? <strong key={`b-${keyIdx++}`}>{part}</strong> : part
-    ));
-  };
-
   for (const span of scanMentionSpans(body)) {
-    if (span.start > lastIndex) addText(body.slice(lastIndex, span.start));
+    if (span.start > lastIndex) nodes.push(body.slice(lastIndex, span.start));
     const agent = agentFor?.(span.handle);
     nodes.push(
       <mark key={`m-${keyIdx++}`} className="board-mention">
@@ -813,27 +809,24 @@ export function renderSafePostBody(body: string, agentFor?: (handle: string) => 
     lastIndex = span.end;
   }
 
-  if (lastIndex < body.length) addText(body.slice(lastIndex));
+  if (lastIndex < body.length) nodes.push(body.slice(lastIndex));
   return nodes;
 }
 
-function ChatBody({ body, compact, members, openAgent }: {
+function ChatBody({ body, compact, renderText }: {
   body: string;
   compact: boolean;
-  members: Map<string, SwarmMember>;
-  openAgent: (handle: string) => void;
+  renderText: (text: string) => ReactNode;
 }) {
   const id = useId();
   const [expanded, setExpanded] = useState(false);
   // Bound both lists and long paragraphs without leaving clipped links in the tab order.
-  const intro = compact ? Array.from(body.split("\n", 6).join("\n")).slice(0, 260).join("") : body;
+  const intro = compact ? Array.from(body.split("\n", 8).join("\n")).slice(0, 420).join("") : body;
   const truncated = intro.length < body.trimEnd().length;
   const excerpt = truncated && /\S/.test(body[intro.length]) ? intro.replace(/\s+\S{1,40}$/u, "") : intro;
-  const preview = truncated && !expanded ? excerpt.trim().replace(/\n+/g, "\n") + "…" : body;
+  const preview = truncated && !expanded ? excerpt.trimEnd() + "…" : body;
   return <>
-    <p className="board-body" id={id}>
-      {renderSafePostBody(preview, name => members.get(name), openAgent)}
-    </p>
+    <ChatMarkdown body={preview} id={id} renderText={renderText} />
     {truncated && <button type="button" className="plan-link reply-toggle" aria-controls={id}
       aria-expanded={expanded} onClick={event => {
         const button = event.currentTarget;
@@ -1856,6 +1849,8 @@ export function SwarmBoard({
     return () => controller.abort();
   }, [agentChat, apiClient, swarmsApiClient, notify]);
 
+  const renderMessageText = useCallback((text: string) =>
+    renderSafePostBody(text, name => memberRoleMap.get(name), setProfileName), [memberRoleMap]);
   const viewedMember = memberRoleMap.get(profileName);
   useEffect(() => setProfileName(""), [apiClient,selectedSwarmId]);
   useEffect(() => syncDialogOpen(profileDialog.current, !!viewedMember), [viewedMember]);
@@ -3491,7 +3486,7 @@ export function SwarmBoard({
                             </time>
                           </div>
                           <ChatBody key={post.seq} body={post.body} compact={authorMember?.roleId === "coordinator"}
-                            members={memberRoleMap} openAgent={setProfileName} />
+                            renderText={renderMessageText} />
                           {prompts && prompts.length > 0 && <InlineQuestions prompts={prompts}
                             key={[channelKey, selectedSwarmId, post.seq, project?.digest, project?.revision].join(":")}
                             api={apiClient} channel={selectedSwarmId!} source={post.seq} project={project}
@@ -3517,7 +3512,7 @@ export function SwarmBoard({
                                       ? <button type="button" className="board-author" onClick={() => setProfileName(author.name)}>{agentLabel(author)}</button>
                                       : <strong>{reply.from}</strong>}
                                     <time className="board-time">#{reply.seq} · {formatPostTime(reply.at)}</time>
-                                    <p className="board-body">{renderSafePostBody(reply.body, name=>memberRoleMap.get(name), setProfileName)}</p>
+                                    <ChatMarkdown body={reply.body} renderText={renderMessageText} />
                                   </div>
                                 );
                               })}
@@ -3549,6 +3544,13 @@ export function SwarmBoard({
                 )}
 
                 <div className="composer-input-wrap">
+                  <ComposerFormatting key={selectedSwarmId} input={textareaRef} value={draft} disabled={submittingPost}
+                    change={value => {
+                      setDraft(value);
+                      setComposerError(null);
+                      setCommandsOpen(false);
+                      setMentionQuery(null);
+                    }} />
                   {suggestions.length > 0 && (
                     <div id={suggestionListId} className="mention-popover" role="listbox"
                       aria-label={commandsOpen ? "Slash commands" : "Mention suggestions"}

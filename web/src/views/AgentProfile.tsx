@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { AnvilApiClient } from "../api";
 import { ToolMeter } from "./WorkTools";
+import { ChatMarkdown } from "./ChatMarkdown";
 import { Icon } from "../components/Icon";
 import type { BoardPost, SwarmMember } from "./SwarmBoard";
 import { download, type ProjectState } from "./ChannelProject";
@@ -148,7 +149,7 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
                   <strong>{p.from === member.name ? agentLabel(member) : p.from}</strong> #{p.seq} ·{" "}
                   {timestamp(p.at)}
                 </div>
-                <p>{p.body}</p>
+                <ChatMarkdown body={p.body} />
               </article>
             ))
           ) : (

@@ -1,6 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactNode } from "react";
 import { AnvilApiClient, ApiError } from "../api";
 import { DirectoryPicker } from "../components/DirectoryPicker";
+import { ChatMarkdown } from "./ChatMarkdown";
 import { Icon } from "../components/Icon";
 import { ThinkingLevel, DEFAULT_CONTEXT, MAX_CONTEXT, ToolMeter, ToolPicker, type ToolUsage } from "./WorkTools";
 import "./ChannelProject.css";
@@ -403,7 +404,7 @@ export function ChannelProject({
             </details>}
             {!proposal.outline.length && <details open>
               <summary>Original reply · no numbered task outline</summary>
-              <p className="board-body">{plans.find(p => p.seq === proposal.source)?.body}</p>
+              <ChatMarkdown body={plans.find(p => p.seq === proposal.source)?.body ?? ""} />
             </details>}
             <div className="plan-meta">{proposal.outline.length ? "Task IDs, waves and dependencies retained" : "Proposed tasks"}</div>
             {proposal.plan.tasks.map((item,index) => <details key={item.id}>

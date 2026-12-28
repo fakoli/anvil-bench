@@ -563,6 +563,37 @@ describe("SwarmBoard — live SSE ordering, budget alerts, token meters, and 4-t
 });
 
 describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, and XSS safety", () => {
+  it("formats selected text, previews literal code and keeps the posted Markdown intact", async () => {
+    const { api, mockFetch } = createApiAndFetchFixture({});
+    render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+    const input = await screen.findByLabelText("Board message") as HTMLTextAreaElement;
+    await screen.findByTestId("board-post-1");
+    fireEvent.click(screen.getByRole("button", { name: "Format message" }));
+    fireEvent.change(input, { target: { value: "Plan" } });
+    input.select();
+    fireEvent.change(screen.getByRole("combobox", { name: "Heading style" }), { target: { value: "## " } });
+    expect(input.value).toBe("## Plan");
+    input.setSelectionRange(3, 7);
+    fireEvent.click(screen.getByRole("button", { name: "Bold" }));
+    expect(input.value).toBe("## **Plan**");
+    const body = input.value + "\n- Ask @lead\n- `@all`\n\n> Next\n\n```md\n# **raw** @peer\n```\n\n![demo](https://bench.example.test/image)";
+    fireEvent.change(input, { target: { value: body } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const preview = screen.getByRole("region", { name: "Message preview" });
+    expect(within(preview).getByRole("heading").textContent).toBe("Plan");
+    expect(within(preview).getAllByRole("listitem")).toHaveLength(2);
+    expect(preview.querySelector("blockquote")?.textContent).toBe("Next");
+    expect(preview.querySelector("pre code")?.textContent).toBe("# **raw** @peer");
+    expect(preview.querySelector("img")).toBeNull();
+    expect(extractMentions(body)).toEqual(["lead"]);
+    expect(input.value).toBe(body);
+    fireEvent.keyDown(input, {key:"Enter", ctrlKey:true});
+    const message = await screen.findByTestId("board-post-10");
+    expect(message.querySelector("h4 strong")?.textContent).toBe("Plan");
+    expect(message.querySelectorAll("mark")).toHaveLength(1);
+    expect(message.querySelector("code")?.textContent).toBe("@all");
+  });
+
   it("clears only my view, receives new posts and restores history without posting commands", async () => {
     const stream = createSseStream();
     const posted = vi.fn();
@@ -2664,7 +2695,7 @@ it("folds only long coordinator replies and keeps the thread and PRD action avai
   const posts = [
     post(1, "alice", "request", "Context ".repeat(60)),
     post(2, "coordinator", "chat:1:coordinator:assignment", "Checking"),
-    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\nFull details"),
+    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\n6\n7\nFull details"),
     post(4, "coordinator", "chat:1:coordinator:direct", "Done"),
     post(5, "coordinator", "chat:4:coordinator:direct", "Long paragraph ".repeat(50)),
   ];
