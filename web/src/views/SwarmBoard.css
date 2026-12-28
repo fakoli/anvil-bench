@@ -591,6 +591,12 @@
   overflow-wrap: anywhere;
 }
 
+.reply-toggle { align-self: flex-start; min-height: 32px; }
+.reply-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+@media (max-width: 768px) {
+  .reply-toggle { min-height: 44px; }
+}
+
 .board-mention {
   background: var(--cobalt-bg);
   color: var(--cobalt);

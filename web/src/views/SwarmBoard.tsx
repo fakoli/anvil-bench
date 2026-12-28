@@ -817,6 +817,32 @@ export function renderSafePostBody(body: string, agentFor?: (handle: string) => 
   return nodes;
 }
 
+function ChatBody({ body, compact, members, openAgent }: {
+  body: string;
+  compact: boolean;
+  members: Map<string, SwarmMember>;
+  openAgent: (handle: string) => void;
+}) {
+  const id = useId();
+  const [expanded, setExpanded] = useState(false);
+  // Bound both lists and long paragraphs without leaving clipped links in the tab order.
+  const intro = compact ? Array.from(body.split("\n", 6).join("\n")).slice(0, 260).join("") : body;
+  const truncated = intro.length < body.trimEnd().length;
+  const excerpt = truncated && /\S/.test(body[intro.length]) ? intro.replace(/\s+\S{1,40}$/u, "") : intro;
+  const preview = truncated && !expanded ? excerpt.trim().replace(/\n+/g, "\n") + "…" : body;
+  return <>
+    <p className="board-body" id={id}>
+      {renderSafePostBody(preview, name => members.get(name), openAgent)}
+    </p>
+    {truncated && <button type="button" className="plan-link reply-toggle" aria-controls={id}
+      aria-expanded={expanded} onClick={event => {
+        const button = event.currentTarget;
+        setExpanded(!expanded);
+        if (expanded) requestAnimationFrame(() => button.scrollIntoView?.({ block: "nearest" }));
+      }}>{expanded ? "Show less" : "Show more"}<Icon name="down" /></button>}
+  </>;
+}
+
 function rosterIdentity(member: SwarmMember) {
   const label = agentLabel(member);
   return { label, subtitle: label.startsWith("@") ? member.roleTitle : "Dynamic · @" + member.name };
@@ -1992,7 +2018,11 @@ export function SwarmBoard({
   }, [timeline, filterKind]);
 
   const hiddenPostCount = Math.max(0, kindCounts[filterKind] - visibleLimit);
-  const visiblePosts = filteredPosts.slice(-visibleLimit);
+  const visiblePosts = (clearedThrough ? filteredPosts.filter(afterClear) : filteredPosts).slice(-visibleLimit);
+  // Preserve hidden forms without spending visible slots on them. A late reply can revive an older root.
+  const mountedPosts = clearedThrough
+    ? [...filteredPosts.slice(-visibleLimit).filter(post => !afterClear(post)), ...visiblePosts]
+    : visiblePosts;
 
   const activeMoreFilter = MORE_FILTER_KINDS.find((k) => k.id === filterKind);
 
@@ -2113,6 +2143,7 @@ export function SwarmBoard({
     setComposerError(null);
     if (command === "/clear" || command === "/restore") {
       followReplies.current = true;
+      // Raw posts are sequence-sorted and include every reply before channelTimeline groups them.
       setClearedThrough(command === "/clear" ? posts.at(-1)?.seq ?? 0 : 0);
       setFilterKind("all");
     } else if (command === "/projects" || command === "/members") {
@@ -3382,7 +3413,7 @@ export function SwarmBoard({
                   </div>
                 )}
 
-                {visiblePosts.length === 0 ? (
+                {mountedPosts.length === 0 ? (
                   <div
                     className="swarm-empty"
                     data-testid="board-filtered-empty"
@@ -3411,7 +3442,7 @@ export function SwarmBoard({
                     )}
                   </div>
                 ) : (
-                  visiblePosts.map((post) => {
+                  mountedPosts.map((post) => {
                     const authorMember = memberRoleMap.get(post.from.replace(/^@/, ""));
                     const stamp = postKindStamp(post.kind);
                     const project = projectState?.projects.find(plan => plan.source === post.seq);
@@ -3459,9 +3490,8 @@ export function SwarmBoard({
                               {formatPostTime(post.at)}
                             </time>
                           </div>
-                          <p className="board-body">
-                            {renderSafePostBody(post.body, name=>memberRoleMap.get(name), setProfileName)}
-                          </p>
+                          <ChatBody key={post.seq} body={post.body} compact={authorMember?.roleId === "coordinator"}
+                            members={memberRoleMap} openAgent={setProfileName} />
                           {prompts && prompts.length > 0 && <InlineQuestions prompts={prompts}
                             key={[channelKey, selectedSwarmId, post.seq, project?.digest, project?.revision].join(":")}
                             api={apiClient} channel={selectedSwarmId!} source={post.seq} project={project}

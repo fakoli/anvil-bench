@@ -2628,6 +2628,63 @@ it("opens a channel invitation without listing the other bench's channels or sta
   await screen.findByText("#general");
 });
 
+it("brings back a thread outside the window only for replies newer than the last clear", async () => {
+  const coordinator = { ...makeSampleMembers()[0], name: "coordinator", roleId: "coordinator" };
+  const stream = createSseStream();
+  const posts = [
+    { ...makeSamplePosts()[1], seq: 1, from: "coordinator", requestId: "chat:0:coordinator:assignment" },
+    { ...makeSamplePosts()[1], seq: 2, from: "alice", requestId: "other" },
+  ];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator], posts }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+    sseHandler: () => new Response(stream.stream, { headers: { "Content-Type": "text/event-stream" } }),
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} windowSize={1} batchWindowMs={1} />);
+  await screen.findByTestId("board-post-2");
+  const clear = () => {
+    const input = screen.getByLabelText("Board message");
+    fireEvent.change(input, { target: { value: "/clear" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  };
+  clear();
+  const reply = { ...makeSamplePosts()[1], seq: 3, requestId: "chat:1:impl-1:report" };
+  stream.push("id: 3\nevent: board.post\ndata: " + JSON.stringify(reply) + "\n\n");
+  expect((await screen.findByTestId("board-post-1")).hidden).toBe(false);
+  clear();
+  expect(screen.queryByTestId("board-post-1")).toBeNull();
+  expect(screen.queryByText("Load earlier posts")).toBeNull();
+});
+
+it("folds only long coordinator replies and keeps the thread and PRD action available", async () => {
+  const coordinator = { ...makeSampleMembers()[0], name: "coordinator", roleId: "coordinator" };
+  const post = (seq: number, from: string, requestId: string, body: string) =>
+    ({ ...makeSamplePosts()[1], seq, from, requestId, body, mentions: [] });
+  const posts = [
+    post(1, "alice", "request", "Context ".repeat(60)),
+    post(2, "coordinator", "chat:1:coordinator:assignment", "Checking"),
+    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\nFull details"),
+    post(4, "coordinator", "chat:1:coordinator:direct", "Done"),
+    post(5, "coordinator", "chat:4:coordinator:direct", "Long paragraph ".repeat(50)),
+  ];
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ agentChat: true, channelProjects: true, viewerId: "bench",
+      swarms: [{ id: "design", members: [coordinator], posts }] }),
+    onMemberMutation: () => Response.json({ member: coordinator }),
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const reply = await screen.findByTestId("board-post-3");
+  expect(screen.getAllByRole("button", { name: "Show more" })).toHaveLength(2);
+  expect(reply.textContent).not.toContain("Full details");
+  expect(reply.querySelector("summary")).toBeTruthy();
+  expect(within(reply).getByRole("button", { name: "Create or open PRD from #3" })).toBeTruthy();
+  fireEvent.click(within(reply).getByRole("button", { name: "Show more" }));
+  expect(reply.textContent).toContain("Full details");
+  fireEvent.click(within(reply).getByRole("button", { name: "Show less" }));
+  expect(reply.textContent).not.toContain("Full details");
+});
+
 it("threads both reports and worker progress without swallowing direct answers", () => {
   const members = new Map(makeSampleMembers().map(member => [member.name, member]));
   const post = (seq: number, from: string, requestId: string): BoardPost =>
