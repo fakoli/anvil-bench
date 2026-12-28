@@ -42,6 +42,8 @@ flowchart LR
 
 Use the top bar to switch benches. The sidebar lists channels above Project chat, Desktop, Benches & Invites and My tools. On phones, open the navigation menu to see channels and administration. Projects and Members stay in the channel.
 
+Coordinator replies initially show at most six source lines or 260 characters. Expanding the text is local to each reply. Questions, threads and the PRD action remain outside the fold.
+
 The composer shares keyboard and touch suggestions between mentions and slash commands. `/clear` hides messages through the last received sequence for the current channel view. New replies can bring their thread back into view. `/restore`, channel changes and reloads reset the cutoff. The full timeline remains available to profiles and PRD previews. `/projects` and `/members` navigate locally. Only an eligible owner sees `/prd` in suggestions.
 
 Within the same bench and session, changing pages keeps the chat mounted and connected. Return to a channel to resume its unsent text, reading position, thread, panel and unfinished answers. This state lives in the tab and clears on reload, sign-out, detected access loss or a change of bench or identity. For a server that provides only session and chat routes, build with `npm --prefix web run build -- --mode chat-only`. This hides unsupported controls. The server must authenticate each request and enforce its own route permissions. Use the default build for the full control plane.
