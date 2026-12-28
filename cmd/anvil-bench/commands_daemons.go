@@ -443,6 +443,7 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 	}
 
 	adminSvc, err := service.NewAdminService(service.AdminServiceConfig{
+		MemberEnrollmentSocket:     opts.memberEnrollmentSocket,
 		Client:                     adminClient,
 		ProtectedOperatorPrincipal: manifest.Identity.AdminHostPrincipal,
 		AuthOrigin:                 manifest.Identity.AuthOrigin,

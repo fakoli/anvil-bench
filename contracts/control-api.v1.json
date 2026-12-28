@@ -511,6 +511,7 @@
       "additionalProperties": false,
       "required": ["users"],
       "properties": {
+        "connect_enrollment": { "type": "boolean", "description": "Only the protected administrator can invite a new Connect member with just the bench grant and setup email." },
         "users": { "type": "array", "items": { "$ref": "#/$defs/AdminUser" } }
       }
     },

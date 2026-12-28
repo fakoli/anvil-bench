@@ -2317,3 +2317,50 @@ func TestOperatorChannelInvitationDoesNotShareOperatorBench(t *testing.T) {
 		t.Fatalf("revoked route: %v", err)
 	}
 }
+
+func TestConnectMemberEnrollment(t *testing.T) {
+	env := newServiceTestEnv(t)
+	path := filepath.Join(t.TempDir(), "member.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	svc, err := NewAdminService(AdminServiceConfig{SocketPath: env.adminSock, ProtectedOperatorPrincipal: testPrincipalOperator, MemberEnrollmentSocket: path, PublicOrigin: "https://bench.example.test", AuthOrigin: "https://auth.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := api.CreateUserRequest{Username: "alice", Email: "alice@example.test", Role: "member", Grants: []string{"bench"}, SendPasswordSetupEmail: true}
+	admin := api.Caller{Principal: testPrincipalOperator, Role: "admin"}
+	ctx := context.Background()
+	for _, wrong := range []api.Caller{{Principal: testPrincipalAlice, Role: "member"}, {Principal: testPrincipalAlice, Role: "admin"}} {
+		if _, err := svc.CreateUser(ctx, wrong, req); !errors.Is(err, api.ErrForbidden) {
+			t.Fatal(err)
+		}
+	}
+	req.Role = "admin"
+	if _, err := svc.CreateUser(ctx, admin, req); !errors.Is(err, api.ErrForbidden) {
+		t.Fatal(err)
+	}
+	req.Role = "member"
+	go func() {
+		conn, e := listener.Accept()
+		if e != nil {
+			return
+		}
+		defer conn.Close()
+		var msg map[string]string
+		if json.NewDecoder(conn).Decode(&msg) != nil || len(msg) != 2 || msg["username"] != req.Username || msg["email"] != req.Email {
+			return
+		}
+		setup := true
+		result, e := svc.client.Call(ctx, provisioner.AdminRequest{Action: "upsert_user", PrincipalID: testPrincipalAlice, Username: req.Username, Email: req.Email, Role: "member", Grants: req.Grants, HasGrants: true, PasswordSetupRequested: &setup})
+		if e == nil && result.OK {
+			_ = json.NewEncoder(conn).Encode(map[string]string{"principal": testPrincipalAlice})
+		}
+	}()
+	user, err := svc.CreateUser(ctx, admin, req)
+	if err != nil || user.Principal != testPrincipalAlice {
+		t.Fatalf("enroll: %v", err)
+	}
+}
