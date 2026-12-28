@@ -1670,12 +1670,14 @@ describe("T803 — plugin.json manifest, pi-durable plugin registration, and CLI
 it("offers options only to the owner and sends one explicit answer to the coordinator", async () => {
   const dir = makeTempDir();
   const socketPath = join(dir, "questions.sock");
-  const rows = [{ number: 1, multiple: true, choices: ["Print", "Mail"], recommended: 2, reason: "Faster" }];
+  const rows = [{ number: 1, multiple: true, choices: [
+    "Print the full monthly report including latency trends and service quality measurements", "Mail",
+  ], recommended: 2, reason: "Faster" }];
   const replies = [JSON.stringify(rows), "invalid JSON", "Thanks."];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"] },
-    chatFetch: async () => Response.json({ choices: [{ message: { content: replies.shift() } }] }),
+    chatFetch: async () => Response.json({ choices: [{ message: { content: replies.shift() } }], usage: { total_tokens: 20 } }),
   });
   try {
     await plugin.start();
@@ -1696,12 +1698,18 @@ it("offers options only to the owner and sends one explicit answer to the coordi
     assert.equal((await post("reply-questions", [])).status, 409);
     assert.equal((await post("reply-questions", ["Mail"], false)).status, 403);
     assert.equal(plugin.store.getPosts("general").filter(p => p.kind === "message").at(-1)?.seq, source);
-    const answers = ["Print, Mail @all [file:1234]"];
-    const sent = JSON.parse((await post("reply-questions", answers)).body);
-    assert.deepEqual(sent.mentions, ["coordinator"]);
-    assert.match(sent.body, /Which formats\? — Print, Mail/);
-    assert.doesNotMatch(sent.body, /\[file:/);
-    assert.equal(JSON.parse((await post("reply-questions", answers)).body).seq, sent.seq);
+    const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", defaultCallerHeaders());
+    try {
+      const answers = ["Print, Mail @all [file:1234]"];
+      const sent = JSON.parse((await post("reply-questions", answers)).body);
+      assert.deepEqual(sent.mentions, ["coordinator"]);
+      assert.match(sent.body, /Which formats\? — Print, Mail/);
+      assert.doesNotMatch(sent.body, /\[file:/);
+      await stream.waitFor(text => text.includes("Print, Mail") && text.includes("Thanks."));
+      assert.equal(JSON.parse((await post("reply-questions", answers)).body).seq, sent.seq);
+    } finally {
+      stream.close();
+    }
   } finally {
     await plugin.stop();
     rmSync(dir, { recursive: true, force: true });

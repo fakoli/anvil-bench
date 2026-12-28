@@ -336,9 +336,9 @@
         "properties": {
           "question": { "type": "string", "minLength": 1, "maxLength": 480 },
           "multiple": { "type": "boolean" },
-          "choices": { "type": "array", "description": "Empty for free text only.", "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 72 } },
+          "choices": { "type": "array", "description": "Empty for free text only.", "maxItems": 4, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 160 } },
           "recommended": { "type": "integer", "minimum": 1, "maximum": 4, "description": "One-based choice index. Never a default answer." },
-          "reason": { "type": "string", "maxLength": 180 }
+          "reason": { "type": "string", "maxLength": 240 }
         }
       }
     },
