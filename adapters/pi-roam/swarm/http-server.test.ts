@@ -1716,6 +1716,93 @@ it("offers options only to the owner and sends one explicit answer to the coordi
   }
 });
 
+it("requires fresh Lead and dynamic reports even after an identical completed review", async () => {
+  const root = makeTempDir();
+  const socketPath = join(root, "review.sock");
+  const source = join(root, "source");
+  mkdirSync(source);
+  git(source, "init", "-q", "-b", "main");
+  writeFileSync(join(source, "index.js"), "export const answer = 42;");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Fixture");
+  const request = "@coordinator Delegate a fresh review of this repo to the PRD Lead. Have the Lead request a dynamic API specialist. " +
+    "Read index.js first." + "\nAdditional requirements.".repeat(60);
+  const summaries: string[] = [];
+  const delayed = Promise.withResolvers<void>();
+  let round = 1;
+  let attempts = 0;
+  let truncated = false;
+  const plugin = createAnvilSwarmPlugin({
+    socketPath, dbPath: join(root, "chat.db"), startStallMonitor: false,
+    projects: { root, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
+    chatFetch: async (_, init) => {
+      const { messages, max_tokens } = JSON.parse(String(init?.body));
+      const system = messages[0].content;
+      const input = messages.at(-1).content;
+      const reply = (content: string) => Response.json({ choices: [{ message: { content } }], usage: { total_tokens: 10 } });
+      if (system.includes("Select up to six")) {
+        assert.match(input, /Read index.js first/);
+        return reply('[{"path":"index.js"}]');
+      }
+      if (system.startsWith("You are @lead")) {
+        assert.ok(input.includes(request) && input.includes("answer = 42"));
+        if (round === 2) assert.doesNotMatch(JSON.stringify(messages), /Fresh (lead|specialist) 1|Combined plan 1/);
+        if (input.includes("Consultation reports:")) {
+          assert.ok(input.includes("Fresh specialist " + round));
+          if (round === 2 && !truncated) {
+            truncated = true;
+            return Response.json({ choices: [{ finish_reason: "length" }], usage: { total_tokens: 10 } });
+          }
+          if (round === 2) assert.equal(max_tokens, 16384);
+          return reply("Fresh lead " + round);
+        }
+        if (round === 3 || (round === 2 && ++attempts === 1)) return reply("Both previous reports are in.");
+        return reply("REQUEST +API Expert | Check the interface");
+      }
+      if (system.startsWith("You are @coordinator")) {
+        summaries.push(input);
+        return reply("Combined plan " + round);
+      }
+      if (round === 2) await delayed.promise;
+      return reply("Fresh specialist " + round);
+    },
+  });
+  const headers = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true", "Content-Type":"application/json" });
+  const path = "/api/v1/swarms/general/board/";
+  const send = () => sendUnixHttp(socketPath, "POST", path + "posts", {
+    headers, body: JSON.stringify({ body: request, request_id: "review-" + round }),
+  });
+  try {
+    await plugin.start();
+    plugin.store.hireMember({ boardId:"general", name:"lead", roleId:"prd-lead" });
+    const stream = await openUnixSse(socketPath, path + "events", headers);
+    try {
+      await send();
+      await stream.waitFor(s => s.includes("Combined plan 1"));
+      round++;
+      await send();
+      await stream.waitFor(s => s.split(":coordinator:help").length >= 3);
+      assert.equal(summaries.length, 1);
+      delayed.resolve();
+      await stream.waitFor(s => s.includes("Combined plan 2"));
+      assert.equal(attempts, 2);
+      assert.equal(plugin.store.getPosts("general").filter(p => p.requestId?.endsWith(":coordinator:help")).length, 2);
+      assert.match(summaries[1], /Fresh specialist 2/);
+      assert.match(summaries[1], /Fresh lead 2/);
+      assert.doesNotMatch(summaries[1], /Fresh (lead|specialist) 1/);
+      round++;
+      await send();
+      await stream.waitFor(s => s.includes("No plan was issued"));
+      assert.equal(summaries.length, 2);
+      assert.ok(plugin.store.getPosts("general").every(p => !p.body.includes("Both previous reports")));
+    } finally { stream.close(); }
+  } finally {
+    delayed.resolve();
+    await plugin.stop();
+    rmSync(root, { recursive:true, force:true });
+  }
+});
+
 it("grounds the owner's planning thread in one committed snapshot and refuses stale drafts", async () => {
   const dir = makeTempDir();
   const source = join(dir, "source");
