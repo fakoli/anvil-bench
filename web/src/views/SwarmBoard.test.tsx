@@ -576,7 +576,10 @@ describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, 
     input.setSelectionRange(3, 7);
     fireEvent.click(screen.getByRole("button", { name: "Bold" }));
     expect(input.value).toBe("## **Plan**");
-    const body = input.value + "\n- Ask @lead\n- `@all`\n\n> Next\n\n```md\n# **raw** @peer\n```\n\n![demo](https://bench.example.test/image)";
+    input.setSelectionRange(5, 9);
+    fireEvent.click(screen.getByRole("button", { name: "Italic" }));
+    expect(input.value).toBe("## ***Plan***");
+    const body = input.value + "\n- Ask [**@lead**](https://bench.example.test/docs(a)/@all)\n- `@all`\n\n> Next\n\n```md\n# **raw** @peer\n```\n\n![demo](https://bench.example.test/image)";
     fireEvent.change(input, { target: { value: body } });
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     const preview = screen.getByRole("region", { name: "Message preview" });
@@ -589,7 +592,9 @@ describe("SwarmBoard — Composer, Cmd/Ctrl+Enter, @ autocomplete, idempotency, 
     expect(input.value).toBe(body);
     fireEvent.keyDown(input, {key:"Enter", ctrlKey:true});
     const message = await screen.findByTestId("board-post-10");
-    expect(message.querySelector("h4 strong")?.textContent).toBe("Plan");
+    expect(message.querySelector("h4 em")?.textContent).toBe("Plan");
+    expect(message.querySelector("a strong mark")?.textContent).toBe("@lead");
+    expect(message.querySelector("a button")).toBeNull();
     expect(message.querySelectorAll("mark")).toHaveLength(1);
     expect(message.querySelector("code")?.textContent).toBe("@all");
   });

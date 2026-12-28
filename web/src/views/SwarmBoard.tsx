@@ -33,6 +33,8 @@ import { ChannelProject, type ProjectState } from "./ChannelProject";
 import { InlineQuestions, chatQuestions } from "./InlineQuestions";
 import { StatePanel } from "./StatePanel";
 import "./SwarmBoard.css";
+import { extractMentions, scanMentionSpans } from "../../../adapters/pi-roam/swarm/mentions";
+export { extractMentions };
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ComposerFormatting } from "./ComposerFormatting";
 
@@ -170,9 +172,6 @@ const DEFAULT_ROLES: Array<{
 
 const SAFE_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RESERVED_BOT_HANDLES = new Set(["all"]);
-const MENTION_SCAN_REGEX = /@([a-z0-9][a-z0-9_-]{0,31})/g;
-const PRECEDING_EMAIL_CHAR = /[A-Za-z0-9._%+@-]/;
-const TRAILING_HANDLE_CHAR = /[A-Za-z0-9_@-]/;
 const ACTIVE_MENTION_QUERY_RE = /(?:^|[\s(])@([a-z0-9_-]{0,32})$/i;
 
 // Module-level stable default fetch wrapper so SSE useEffect never tears down on re-render.
@@ -730,62 +729,6 @@ function mergeMemberPatch(
   const copy = existing.slice();
   copy[idx] = updated;
   return copy;
-}
-
-interface MentionSpan {
-  start: number;
-  end: number;
-  handle: string;
-  token: string;
-}
-
-function scanMentionSpans(body: string): MentionSpan[] {
-  if (typeof body !== "string" || body.length === 0) {
-    return [];
-  }
-  const spans: MentionSpan[] = [];
-  MENTION_SCAN_REGEX.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = MENTION_SCAN_REGEX.exec(body)) !== null) {
-    const startIndex = match.index;
-    const token = match[0];
-    const handle = match[1];
-    const endIndex = startIndex + token.length;
-
-    if (startIndex > 0) {
-      const prevChar = body[startIndex - 1];
-      if (PRECEDING_EMAIL_CHAR.test(prevChar)) {
-        continue;
-      }
-    }
-
-    if (endIndex < body.length) {
-      const nextChar = body[endIndex];
-      if (TRAILING_HANDLE_CHAR.test(nextChar)) {
-        continue;
-      }
-    }
-
-    spans.push({ start: startIndex, end: endIndex, handle, token });
-  }
-  return spans;
-}
-
-/**
- * Exact port of `adapters/pi-roam/swarm/mentions.ts` case-sensitive `@mention`
- * extractor so UI highlighting matches backend wakeup semantics 1:1.
- */
-export function extractMentions(body: string): string[] {
-  const seen = new Set<string>();
-  const mentions: string[] = [];
-  const prose = body.replace(/```[\s\S]*?(?:```|$)|``[^`\n]*``|`[^`\n]*`|\]\([^\n)]*\)|https?:\/\/[^\s]+/gi, " ");
-  for (const span of scanMentionSpans(prose)) {
-    if (!seen.has(span.handle)) {
-      seen.add(span.handle);
-      mentions.push(span.handle);
-    }
-  }
-  return mentions;
 }
 
 /**
@@ -1849,8 +1792,8 @@ export function SwarmBoard({
     return () => controller.abort();
   }, [agentChat, apiClient, swarmsApiClient, notify]);
 
-  const renderMessageText = useCallback((text: string) =>
-    renderSafePostBody(text, name => memberRoleMap.get(name), setProfileName), [memberRoleMap]);
+  const renderMessageText = useCallback((text: string, inLink = false) =>
+    renderSafePostBody(text, name => memberRoleMap.get(name), inLink ? undefined : setProfileName), [memberRoleMap]);
   const viewedMember = memberRoleMap.get(profileName);
   useEffect(() => setProfileName(""), [apiClient,selectedSwarmId]);
   useEffect(() => syncDialogOpen(profileDialog.current, !!viewedMember), [viewedMember]);

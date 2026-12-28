@@ -38,7 +38,11 @@ export function ComposerFormatting({ input, value, change, disabled }: Props) {
       const block = marker === "```";
       const prefix = block ? (start && value[start-1] !== "\n" ? "\n" : "") + marker + "\n" : marker;
       const suffix = block ? "\n" + marker + (end < value.length && value[end] !== "\n" ? "\n" : "") : marker;
-      if (text && value.slice(0,start).endsWith(prefix) && value.slice(end).startsWith(suffix)) {
+      const before = value.slice(0, start);
+      const after = value.slice(end);
+      const boldOnly = marker === "*" && before.endsWith("**") && !before.endsWith("***")
+        && after.startsWith("**") && !after.startsWith("***");
+      if (text && !boldOnly && before.endsWith(prefix) && after.startsWith(suffix)) {
         start -= prefix.length;
         end += suffix.length;
         selectFrom = start;
