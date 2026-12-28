@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
-import { inspectRepository, requestsReview } from "./repository-review.ts";
+import { inspectRepository, questionEvidence, requestsReview } from "./repository-review.ts";
 import { uploadFile } from "./channel-files.ts";
 import { configuredRepositories, createAnvilSwarmPlugin } from "./plugin.ts";
 import { git, githubRepository, initWorkspace, projectWorktree, sandboxTest } from "./project-workspace.ts";
@@ -1008,6 +1008,23 @@ it("keeps later edits behind the split task that writes the same file", async ()
   const later = revision.tasks.find(t => t.id === "T003")!;
   assert.equal(later.wave, 3);
   assert.deepEqual(later.dependencies, ["T002","T005"]);
+});
+
+it("finds inline checks for existing output conventions despite repeated generic terms", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "bench-evidence-"));
+  try {
+    initWorkspace(repo, "Existing formats");
+    writeFileSync(join(repo,"dump.rs"), "let report = json!({});\n".repeat(25));
+    writeFileSync(join(repo,"cli.rs"), "#[test]\nfn missing_usage() { assert!(json_output.usage.is_null()); }");
+    writeFileSync(join(repo,"status.rs"), "fn missing_usage_json() { let usage = null; }");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "Output convention");
+    const review = { commit: git(repo, "rev-parse", "HEAD"), ranges: [], turns: [] };
+    const hits = await questionEvidence(repo,review,["Should missing usage be null in JSON?"],4096,new AbortController().signal);
+    assert.deepEqual(hits.map(h => h.range.path), ["status.rs","cli.rs"]);
+  } finally {
+    rmSync(repo,{recursive:true,force:true});
+  }
 });
 
 it("checks facts beyond the initial excerpts and pins only product choices into the preview", async () => {

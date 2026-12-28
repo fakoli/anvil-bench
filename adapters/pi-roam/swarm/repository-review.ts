@@ -135,16 +135,20 @@ export async function questionEvidence(repo: string, review: Review, questions: 
     const lines = await sourceLines(repo, file, signal);
     if (!lines) continue;
     // Keep independent candidates for implementation, tests and documentation.
-    const group = /\.mdx?$/i.test(file.path) ? 2 : /(?:^|[./_-])(?:tests?|spec)(?:[./_-]|$)/i.test(file.path) ? 1 : 0;
+    const testFile = /(?:^|[./_-])(?:tests?|spec)(?:[./_-]|$)/i.test(file.path);
     for (let start = 0; start < lines.length; start += 16) {
       const block = lines.slice(start, start + 32).join("\n");
       if (!block.trim() || block.length > 4096) continue;
+      // Rust unit tests often sit next to the implementation in the same file.
+      const inlineTest = file.path.endsWith(".rs") && /#\[test\]|\bassert(?:_eq|_ne)?!/.test(block);
+      const group = /\.mdx?$/i.test(file.path) ? 2 : testFile || inlineTest ? 1 : 0;
       const lower = " " + block.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/[^a-z0-9]+/g, " ");
       const literals = block.match(/(?<![.\w])\d+(?![.\w])/g);
       for (const search of searches) {
         const matches = search.words.filter(word => lower.includes(" " + word));
         if (!matches.length) continue;
-        const score = matches.reduce((n, word) => n + 3 + Math.min(16, lower.split(" " + word).length - 2), 0) +
+        // Repeated generic terms like "json" should not swamp distinct matches.
+        const score = matches.reduce((n, word) => n + 4 + Math.min(6, lower.split(" " + word).length - 2), 0) +
           (search.counts.some(n => literals?.includes(n)) ? 18 : 0) +
           (matches.some(word => file.path.toLowerCase().includes(word)) ? 3 : 0);
         if (score <= (search.hits[group]?.score ?? 0)) continue;
