@@ -1785,6 +1785,7 @@ it("persists channel limits and routes coordinator handoffs through local models
     await plugin.start();
     const budget = { instructions:"Prefer bullets.", trigger:"Plan new releases", thinking: "high", contextTokens: 131072, maxTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
     const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
+    assert.equal((await post("members", {...hire, conversation:"project:consult:lead"})).status, 400);
     for (const invalid of [{thinking:"invalid"}, {instructions:"絵".repeat(700)}, {trigger:"ping @all"}, {routing:"changed"}])
       assert.equal((await post("members", { ...hire, budget: invalid })).status, 400);
     assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);

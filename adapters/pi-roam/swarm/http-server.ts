@@ -32,7 +32,7 @@ import { createConnection } from "node:net";
 import type { AddressInfo } from "node:net";
 import { ChannelFileError } from "./channel-files.ts";
 import { ownerMessage } from "./repository-review.ts";
-import { promptLayers } from "./agent-prompt.ts";
+import { channelRoster, describePrompt } from "./agent-prompt.ts";
 import { ProjectError, validChannelFolder, type createProjects } from "./projects.ts";
 import { dirname } from "node:path";
 
@@ -1739,14 +1739,17 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         writeError(res, 404, "not_found", `swarm "${swarmId}" not found`, isHead);
         return;
       }
+      const roster = this.#agentChat ? channelRoster(board.members) : "";
       writeJson(
         res,
         200,
         {...serializeSwarmSummary(swarmId, board, this.#store.getPolicy()),
           toolSizes: this.#projects?.toolSizes,
-          promptLayers: this.#agentChat ? Object.fromEntries(board.members.filter(m => !m.archived &&
-            (m.owner?.id ?? "bench") === caller.viewerId && this.#store.getRole(m.roleId))
-            .map(m => [m.name, promptLayers(this.#store, swarmId, m)])) : undefined,
+          promptLayers: this.#agentChat ? Object.fromEntries(board.members.flatMap(member => {
+            if (member.archived || (member.owner?.id ?? "bench") !== caller.viewerId) return [];
+            const role = this.#store.getRole(member.roleId);
+            return role ? [[member.name, describePrompt(member, role.instructions, roster)]] : [];
+          })) : undefined,
           viewerId:caller.viewerId,agentChat:this.#agentChat,channelProjects:!!this.#projects, workTools:this.#projects?.catalog},
         isHead,
       );
@@ -2284,6 +2287,9 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         if (this.#agentChat && (roleIdAlias.value === "coordinator" || memberName === "coordinator" ||
             memberName.startsWith("coord-") || body.roleSpec !== undefined)) {
           throw new HttpRequestError(400, "invalid_request", "Use join for a personal coordinator and a registered role for other agents");
+        }
+        if (this.#agentChat && typeof body.conversation === "string" && body.conversation.startsWith("project:")) {
+          throw new HttpRequestError(400, "invalid_request", "Only Projects can create dynamic agents");
         }
         const specialty = body.specialty;
         if (specialty !== undefined && (roleIdAlias.value !== "specialist" ||
