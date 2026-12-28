@@ -1144,6 +1144,9 @@ var (
 		"requestId":      {},
 	}
 	allowedMemberBudgetFields = map[string]struct{}{
+		"instructions":      {},
+		"trigger":           {},
+		"thinking":          {},
 		"workTools":         {},
 		"contextTokens":     {},
 		"memoryMessages":    {},
@@ -1525,6 +1528,8 @@ func validateMemberControlBody(raw []byte, urlMemberName, urlAction string) ([]b
 
 var workToolID = regexp.MustCompile(`^(plugin|skill|mcp):[a-z0-9][a-z0-9._-]{0,62}$`)
 
+var triggerDescription = regexp.MustCompile(`^[\pL\pN .,+&()_-]{0,80}$`)
+
 func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 	fields, err := decodeStrictJSONObject(raw, allowedMemberBudgetFields)
 	if err != nil {
@@ -1533,6 +1538,27 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 
 	canonical := make(map[string]any, len(fields))
 
+	if raw, ok := fields["instructions"]; ok {
+		value, err := decodeStrictString(raw)
+		if err != nil || len(value) > 2048 || strings.ContainsRune(value, 0) {
+			return nil, errors.New("invalid agent instructions")
+		}
+		canonical["instructions"] = value
+	}
+	if raw, ok := fields["trigger"]; ok {
+		value, err := decodeStrictString(raw)
+		if err != nil || !triggerDescription.MatchString(value) {
+			return nil, errors.New("invalid agent trigger")
+		}
+		canonical["trigger"] = value
+	}
+	if raw, ok := fields["thinking"]; ok {
+		level, err := decodeStrictString(raw)
+		if err != nil || (level != "auto" && level != "low" && level != "medium" && level != "high" && level != "xhigh") {
+			return nil, errors.New("invalid thinking level")
+		}
+		canonical["thinking"] = level
+	}
 	if raw, ok := fields["workTools"]; ok {
 		tools, err := decodeStrictStringSlice(raw)
 		if err != nil || len(tools) > 16 {
