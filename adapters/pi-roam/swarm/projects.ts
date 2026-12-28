@@ -13,7 +13,7 @@ import { cloneGithub, githubRepository, git, projectWorktree, sandboxTest } from
 import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { SwarmStore } from "./server.ts";
 import { memberTokenLimit, evaluateModelAccess } from "./policy.ts";
@@ -452,8 +452,13 @@ export async function splitTasks(
 
 function save(file: string, data: Channel) {
   const temp = file + "." + randomUUID();
-  writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: "wx", flush: true });
-  renameSync(temp, file);
+  try {
+    writeFileSync(temp, JSON.stringify(data), { mode: 0o600, flag: "wx", flush: true });
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 export function validChannelFolder(folder:unknown):folder is string {
@@ -1000,11 +1005,15 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   }
   function changeFolder(id: string, state: Channel, input: Record<string, unknown>) {
     check(!state.drafting && !state.cloning, "Wait for the current draft or clone to finish.");
+    function saveFolder(changes: Partial<Channel>) {
+      const next = { ...state, folderError: undefined, ...changes };
+      save(file(id), next);
+      Object.assign(state, next);
+    }
     if (input.action === "select-folder") {
       check(typeof input.name === "string", "Select a channel folder.");
       primaryRepo(id, state, input.name);
-      state.activeFolder = input.name || undefined;
-      delete state.folderError;
+      saveFolder({ activeFolder: input.name || undefined });
       return;
     }
     const github = input.action === "clone-github" ? githubRepository(input.repository) : undefined;
@@ -1018,39 +1027,50 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     const target = folderPath(id, name);
     check(!state.folders?.some(f => f.name === name) && !lstatSync(target, { throwIfNoEntry: false }),
       "That folder already exists. Choose a different name.");
-    const select = () => {
-      (state.folders ??= []).push({ name, github });
-      state.activeFolder = name;
-      delete state.folderError;
-    };
+    const register = () => saveFolder({
+      folders: [...(state.folders ?? []), { name, github }], activeFolder: name, cloning: undefined,
+    });
     if (!github) {
       mkdirSync(target, { mode: 0o700 });
-      select();
+      try { register(); }
+      catch {
+        rmdirSync(target);
+        throw new ProjectError("Check workspace storage before adding a folder.");
+      }
       return;
     }
     // Fetch outside the request so an import cannot block chat or outlive the bridge timeout.
     const temp = mkdtempSync(join(dirname(target), ".clone-"));
-    state.cloning = name;
-    delete state.folderError;
+    try { saveFolder({ cloning: name }); }
+    catch {
+      rmdirSync(temp);
+      throw new ProjectError("Check workspace storage before cloning.");
+    }
     void cloneGithub(temp, github, shutdown.signal, input.private === true, !!options.guestProxy)
       .then(() => {
         check(!shutdown.signal.aborted && !lstatSync(target, { throwIfNoEntry: false }),
           "The folder is no longer available.");
         renameSync(temp, target);
-        select();
+        try { register(); }
+        catch {
+          // Only publish a folder after its registration is durable.
+          renameSync(target, temp);
+          throw new ProjectError("Couldn’t save the folder. Check workspace storage and retry.");
+        }
       })
       .catch(error => {
-        state.folderError = error.message === "Reserved paths in source repository."
-          ? "The repo uses a reserved path (.anvil-rs, .state-home or bench-projects)."
-          : "Couldn’t clone " + github + ". Check the repository, GitHub access and network, then retry.";
-      })
-      .finally(() => {
-        delete state.cloning;
-        if (!shutdown.signal.aborted) persist(id);
+        if (!shutdown.signal.aborted) {
+          delete state.cloning;
+          state.folderError = error instanceof ProjectError ? error.message :
+            error.message === "Reserved paths in source repository."
+              ? "The repo uses a reserved path (.anvil-rs, .state-home or bench-projects)."
+              : "Couldn’t clone " + github + ". Check the repository, GitHub access and network, then retry.";
+        }
         rmSync(temp, { recursive: true, force: true });
+        if (!shutdown.signal.aborted) persist(id);
       })
       .catch(() => {
-        state.folderError = "Check workspace storage before retrying. The folder change could not be saved or cleaned up.";
+        state.folderError = "Check workspace storage before retrying. The import failed and needs cleanup.";
       });
   }
   function change(id: string, input: Record<string, unknown>) {
@@ -1059,6 +1079,7 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     check(store.getBoardSummary(id)?.status === "active", "Resume the channel first.");
     if (input.action === "add-folder" || input.action === "select-folder" || input.action === "clone-github") {
       changeFolder(id, state, input);
+      return view(id);
     } else if (input.action==="directory") {
       check(!state.drafting && !state.cloning && !state.folders?.length && !state.projects.length && !state.files?.length,
         "Choose a directory before drafting, adding folders or uploading.");
@@ -1586,19 +1607,20 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   function publish(id: string, dir: string, project: Project, task: Task) {
     check(task.commit && /^[0-9a-f]{40,64}$/.test(task.commit), "Missing task commit.");
     // Integrate locally using the project's original checkout, never the current selection.
-    if (project.mode !== "shared") git(dir, "merge", "--no-edit", "--no-ff", task.commit);
-    if (project.branch) {
+    const primary = project.branch ? primaryRepo(id, channel(id), project.workspaceFolder) : undefined;
+    if (primary) {
       // Anvil releases multi-parent dependencies only after their checked
       // commits land on the channel's local integration branch.
-      const primary = primaryRepo(id, channel(id), project.workspaceFolder);
       check(
+        git(dir, "branch", "--show-current") === project.branch &&
         git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir") ===
           git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir") &&
         git(primary, "branch", "--show-current") === "main" && !git(primary, "status", "--porcelain"),
         "Check the channel repository before publishing.",
       );
-      git(primary, "merge", "--no-edit", "--no-ff", task.commit);
     }
+    if (project.mode !== "shared") git(dir, "merge", "--no-edit", "--no-ff", task.commit);
+    if (primary) git(primary, "merge", "--no-edit", "--no-ff", task.commit);
     task.status = "done";
     delete task.error;
   }

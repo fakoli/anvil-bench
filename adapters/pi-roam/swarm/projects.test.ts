@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import childProcess, { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
@@ -297,13 +297,27 @@ it("uses the owner helper only on explicit clones and publishes only a checked f
     const folders = join(root, first.directory, "folders");
     assert.equal(git(join(folders, "Site"), "status", "--porcelain"), "");
     assert.doesNotMatch(readFileSync(join(folders, "Site", ".git/config"), "utf8"), /credential|helper/);
+    // Block the atomic metadata rename after Git starts but before registration.
+    const metadata = join(root, first.directory, "channel.json");
+    const interrupted = clone("Retry", false);
+    renameSync(metadata, metadata + ".saved");
+    mkdirSync(metadata);
+    const rejected = await interrupted;
+    assert.ok(rejected.folderError);
+    assert.equal(rejected.activeFolder, "Site");
+    assert.deepEqual(readdirSync(folders), ["Site"]);
+    assert.deepEqual(readdirSync(join(root, first.directory)).sort(), ["channel.json", "channel.json.saved", "folders"]);
+    rmSync(metadata, { recursive: true });
+    renameSync(metadata + ".saved", metadata);
+    assert.equal((await clone("Retry", false)).activeFolder, "Retry");
+    runtime.change("general", { action: "select-folder", name: "Site" });
     writeFileSync(join(fixture, ".state-home"), "reserved");
     git(fixture, "add", "-f", ".state-home");
     git(fixture, "commit", "-qm", "Reserved path");
     const failed = await clone("Broken", false);
     assert.match(failed.folderError!, /reserved/);
     assert.equal(existsSync(join(folders, "Broken")), false);
-    assert.deepEqual(helpers, [true, false]);
+    assert.deepEqual(helpers, [true, false, false, false]);
     runtime.stop();
     runtime = open();
     assert.equal(runtime.view("general").activeFolder, "Site");
@@ -316,7 +330,7 @@ it("uses the owner helper only on explicit clones and publishes only a checked f
   }
 });
 
-for (const layout of ["legacy", "channel", "shared", "named"])
+for (const layout of ["legacy", "channel", "shared", "named", "dirty"])
   it(layout + ": gates splits, integrates worktrees and reuses one worker until idle", async (context) => {
     const root = mkdtempSync(join(tmpdir(), "bench-worker-"));
     const dir = projectDirectory(root, "general");
@@ -339,7 +353,7 @@ for (const layout of ["legacy", "channel", "shared", "named"])
       idleMinutes: 5,
       lifetimeMinutes: 30,
     };
-    const named = layout === "named";
+    const named = layout === "named" || layout === "dirty";
     const primary = named ? join(dir, "folders", "Site") : join(dir, "repository");
     if (named) {
       Object.assign(project, { workspaceFolder: "Site" });
@@ -473,6 +487,18 @@ for (const layout of ["legacy", "channel", "shared", "named"])
       assert.equal(existsSync(join(dir, "planned")), false);
       assert.ok(runtime.view("general").projects[0].tasks.every((t) => t.score?.points === 5));
       assert.throws(() => change("start", { ...current, revision: 1 }), /current revision/);
+      if (layout === "dirty") {
+        const before = git(primary, "rev-parse", "project/plan-3");
+        writeFileSync(join(primary, "unrelated.txt"), "keep");
+        change("start", current);
+        await new Promise(resolve => setImmediate(resolve));
+        const failed = runtime.view("general").projects[0];
+        assert.equal(failed.status, "paused");
+        assert.match(failed.tasks[0].error!, /before publishing/);
+        assert.equal(git(primary, "rev-parse", "project/plan-3"), before);
+        assert.equal(readFileSync(join(primary, "unrelated.txt"), "utf8"), "keep");
+        return;
+      }
       if (layout === "shared") {
         const fail = join(dir, "fail-submit");
         writeFileSync(fail, "");
