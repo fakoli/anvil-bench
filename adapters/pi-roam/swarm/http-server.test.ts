@@ -1758,7 +1758,7 @@ it("persists channel limits and routes coordinator handoffs through local models
   const calls: Array<{ model: string; messages: Array<{ content: string }> }> = [];
   const folder = join(dir, ".bench-tools", "skills", "writing");
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "SKILL.md"), "Explain with concrete examples.");
+  writeFileSync(join(folder, "SKILL.md"), "Explain with concrete examples.".repeat(500));
   const other = join(dir, ".bench-tools", "skills", "editing");
   mkdirSync(other);
   writeFileSync(join(other, "SKILL.md"), "Check spelling.");
@@ -1783,7 +1783,7 @@ it("persists channel limits and routes coordinator handoffs through local models
     });
   try {
     await plugin.start();
-    const budget = { contextTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
+    const budget = { contextTokens: 131072, maxTokens: 4096, memoryMessages: 0, lifetimeMinutes: 30, workTools: ["skill:writing"] };
     const hire = { action: "hire", name: "lead", roleId: "prd-lead", model: "anvil/llm.secondary", budget };
     assert.equal((await post("members", { ...hire, budget: { memoryMessages: -1 } })).status, 400);
     assert.equal((await post("members", { ...hire, budget: { workTools: ["skill:absent"] } })).status, 409);
@@ -1799,7 +1799,9 @@ it("persists channel limits and routes coordinator handoffs through local models
       assert.equal((await post("board/posts", message)).status, 200);
       assert.deepEqual(calls.map((c) => c.model), ["llm.primary", "llm.secondary", "llm.primary"]);
       assert.equal(calls[1].messages.length, 2);
-      assert.match(calls[1].messages[1].content, /Explain with concrete examples/);
+      const user = calls[1].messages[1].content;
+      assert.match(user, /Explain with concrete examples/);
+      assert.ok(Buffer.byteLength(user.slice(user.indexOf("\n\nTool reference"))) <= budget.maxTokens / 5);
       assert.doesNotMatch(JSON.stringify(calls[0]), /Explain with concrete examples/);
       assert.match(calls[2].messages.at(-1)!.content, /lead: @coordinator Start with a draft/);
     } finally {

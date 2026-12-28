@@ -376,7 +376,7 @@
             { "if": { "properties": { "decision": { "const": "merge" } } }, "then": { "required": ["base"] } },
             { "if": { "properties": { "decision": { "const": "changes" } } }, "then": { "required": ["feedback"], "properties": { "feedback": { "minLength": 1 } } } }
           ] },
-        { "properties": { "action": { "const": "edit-task" } }, "dependentRequired": { "paths": ["suite"] }, "required": ["source", "digest", "revision", "task", "instruction", "acceptance"] },
+        { "properties": { "action": { "const": "edit-task" } }, "if": { "required": ["paths"], "properties": { "paths": { "minItems": 1 } } }, "then": { "required": ["suite"] }, "required": ["source", "digest", "revision", "task", "instruction", "acceptance"] },
         { "properties": { "action": { "const": "answer" } }, "required": ["source", "digest", "revision", "answers"] },
         { "properties": { "action": { "const": "draft" } }, "required": ["source"] },
         { "properties": { "action": { "enum": ["approve", "start"] } }, "required": ["source", "digest", "revision"] },

@@ -590,20 +590,22 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   }
   function referencesFor(id: string, name: string, query: string, plan?: Project) {
     const member = store.getMember(id, name);
-    const ids = member?.budget.workTools ?? [];
-    if (!ids.length) return { text: "", usage: [] };
+    if (!member?.budget.workTools?.length) return { text: "", usage: [] };
+    const ids = member.budget.workTools;
     const state = channel(id);
     const project = plan ?? (member?.conversation?.startsWith("project:")
       ? state.projects.find(p => member.conversation?.startsWith("project:plan-" + p.source + ":"))
       : state.projects.find(p => p.status === "running") ?? state.projects[0]);
     try {
-      const context = member?.budget.contextTokens ?? DEFAULT_CONTEXT;
-      const refs = toolContext(tools, validateTools(ids, context), context, query,
+      const context = member.budget.contextTokens ?? DEFAULT_CONTEXT;
+      const limit = memberTokenLimit(member, store.getPolicy());
+      const remaining = limit && !member.fallbackActive ? Math.min(context, limit - member.tokensUsed) : context;
+      const refs = toolContext(tools, ids, remaining, query,
         options.binary, project && { dir: repo(id, project.source), source: project.source });
       state.toolUsage = { ...state.toolUsage, [name]: { context, segments: refs.usage } };
       persist(id);
       return refs;
-    } catch { throw new ProjectError("Couldn’t load the selected tools. Check the catalog, project and context limit."); }
+    } catch { throw new ProjectError("Couldn’t load the selected tools. Check the catalog, project and remaining token budget."); }
   }
   const shutdown = new AbortController();
   const executing = new Set<string>();
@@ -1074,7 +1076,9 @@ Each task needs strings for title (≤120), role (≤48), instruction (self-cont
           else delete task.error;
         } catch {
           delete task.reviewBase;
-          task.error = "Cannot merge cleanly. Request changes or check the project branch.";
+          task.error = task.approvedCommit
+            ? "Anvil already accepted this change. Restore a clean, compatible channel branch and refresh the diff to finish the merge."
+            : "Cannot merge cleanly. Request changes or check the project branch.";
         }
       }
     }

@@ -311,7 +311,8 @@ it("adds folders, clones a selected repo and keeps the displayed PRD in its orig
   }
 });
 
-it("ties the owner's decision to the displayed diff, tested commit and target", async () => {
+it.each([false, true])("pins the owner's merge to the displayed diff and target (retry %s)", async retry => {
+  let blocked = retry;
   const api = new AnvilApiClient();
   const revision = { source: 3, revision: 2, digest: "a".repeat(64) };
   const commit = "b".repeat(40), base = "c".repeat(40);
@@ -322,7 +323,7 @@ it("ties the owner's decision to the displayed diff, tested commit and target", 
       projects: [{ ...revision, title: "Timing", status: "review", tasks: [{
         id: "T001", title: "Change duration", wave: 1, status: "review", dependencies: [],
         testResult: { command: "node --test", passed: true, durationMs: 80, log: "ok" },
-        commit, reviewBase: base, diff: "-37\n+45", toolUsage: [{id:"skill:writing", bytes: 512}],
+        commit, approvedCommit: retry ? commit : undefined, reviewBase: blocked ? undefined : base, diff: "-37\n+45", toolUsage: [{id:"skill:writing", bytes: 512}],
         workerContext: 2048,
       }] }] };
   });
@@ -332,11 +333,17 @@ it("ties the owner's decision to the displayed diff, tested commit and target", 
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; };
     fireEvent.click(await screen.findByText("Review changes · T001"));
-    expect(screen.getByText("+45")).toBeTruthy();
+    if (blocked) {
+      expect(screen.queryByText("Request changes")).toBeNull();
+      expect(screen.queryByText("+45")).toBeNull();
+      blocked = false;
+      fireEvent.click(screen.getByText("Refresh diff"));
+    }
+    expect(await screen.findByText("+45")).toBeTruthy();
     expect(screen.getByText(/Passed · node --test/)).toBeTruthy();
     expect(screen.getByRole("img", { name: /Tool context · 25.0%/ })).toBeTruthy();
     expect(actions).toHaveLength(0);
-    fireEvent.click(screen.getByText("Approve & merge"));
+    fireEvent.click(screen.getByText(retry ? "Retry local merge" : "Approve & merge"));
     await waitFor(() => expect(actions).toEqual([{...revision, action: "review-task", task: "T001",
       decision: "merge", commit, base}]));
   } finally { cleanup(); }

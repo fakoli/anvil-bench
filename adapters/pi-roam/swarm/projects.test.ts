@@ -891,7 +891,7 @@ it("tests real repository edits and holds the exact commit until an owner decisi
 });
 
 it("limits worker edits to unambiguous source changes and operator-installed references", async () => {
-  const { validScope, applyEdits } = await import("./repository-worker.ts");
+  const { validScope, applyEdits, sourceExcerpt } = await import("./repository-worker.ts");
   const { loadWorkTools, toolContext } = await import("./work-tools.ts");
   const dir = mkdtempSync(join(tmpdir(), "bench-scope-"));
   try {
@@ -899,6 +899,7 @@ it("limits worker edits to unambiguous source changes and operator-installed ref
     const scope = {paths:["feature.js"], suite:"node" as const};
     for (const path of ["../feature.js", ".git/config", "credentials.ts", ".env", "bench-projects/draft.md"])
       assert.equal(validScope([path], "node"), false);
+    assert.throws(() => sourceExcerpt(dir, scope, "feature", 8), /context/);
     writeFileSync(join(dir, "feature.js"), "one one");
     git(dir, "add", "feature.js");
     const edit = { path: "feature.js", find: "one", replace: "two" };

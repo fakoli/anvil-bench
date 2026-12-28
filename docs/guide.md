@@ -82,7 +82,7 @@ Open **Projects → Review changes**. Check the test output, branch, commit and 
 - **Request changes** sends your notes to a worker for a fresh attempt. Review the new commit.
 - **Reject** holds the task until you request changes. The channel’s main branch stays unchanged.
 
-If Anvil has accepted the work but publication was interrupted, reopen the task and choose **Retry local merge**. This finishes the accepted change without generating a replacement.
+If Anvil has accepted the work but publication was interrupted, reopen the task and choose **Retry local merge**. This finishes the accepted change without generating a replacement. If Git cannot prepare a diff, have the operator restore a clean, compatible channel branch, then choose **Refresh diff** and review it again.
 
 **Shared workspace → Local merge** defaults to owner review. You can opt into automatic local merges before Start. Tests run on the worker snapshot, without network access, installation steps or host caches. Choose Node’s test runner, npm test, Python unittest or Go. Provide dependencies in the repository when necessary. A successful npm command relies on the repository’s test script. Inspect the test coverage yourself.
 

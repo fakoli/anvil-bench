@@ -42,9 +42,9 @@ export function sourceExcerpt(dir: string, scope: Scope, query: string, budget: 
   return scope.paths.map(path => {
     const text = source(dir, path);
     const head = "\n--- " + path + "\n";
-    if (text === undefined) return head + "(new file)";
     const size = Math.floor(budget / scope.paths.length) - head.length;
     if (size < 128) throw Error("Increase worker context");
+    if (text === undefined) return head + "(new file)";
     if (Buffer.byteLength(text) <= size) return head + text;
     const lines = text.split("\n");
     let best = 0, index = 0;
@@ -53,7 +53,7 @@ export function sourceExcerpt(dir: string, scope: Scope, query: string, budget: 
       const score = words.reduce((sum, word) => sum + (lower.includes(word) ? word.length : 0), 0);
       if (score > best) { best = score; index = i; }
     }
-    return head + "(excerpt)\n" + Buffer.from(lines.slice(Math.max(0, index - 3)).join("\n")).subarray(0, size).toString();
+    return head + "(excerpt)\n" + Buffer.from(lines.slice(Math.max(0, index - 3)).join("\n")).subarray(0, size - 10).toString().replace(/\uFFFD$/, "");
   }).join("");
 }
 

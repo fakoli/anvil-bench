@@ -173,6 +173,7 @@ export function ChannelProject({
       setError("");
       if (!result.cloning && (body || (data?.cloning && !result.folderError))) setAdding(undefined);
       if (body && document !== "files") dialog.current?.close();
+      return result;
     } catch (err) {
       if (seq === request.current)
         setError(err instanceof ApiError ? err.userMessage : "Couldn’t load this project.");
@@ -967,12 +968,19 @@ export function ChannelProject({
                     )}
                     <ToolMeter usage={task.toolUsage} context={task.workerContext ?? limits?.contextTokens ?? DEFAULT_CONTEXT} />
                     {task.feedback && <p>{task.feedback}</p>}
-                    {!!task.diff && (
+                    {!!task.diff && (task.status !== "review" || task.reviewBase) && (
                       <details open={task.status === "review"}>
                         <summary>Review changes</summary>
                         <pre className="review-diff">{task.diff.split("\n").map((line, i) =>
                           <span key={i} className={line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : ""}>{line}{"\n"}</span>)}</pre>
                       </details>
+                    )}
+                    {task.status === "review" && !task.reviewBase && (
+                      <button type="button" className="btn" disabled={busy} onClick={async () => {
+                        const latest = await refresh();
+                        const updated = latest?.projects.find(p => p.source === project.source)?.tasks.find(t => t.id === task.id);
+                        if (updated) setDocument(current => current === document ? updated : current);
+                      }}>Refresh diff</button>
                     )}
                     {owner && typeof document === "object" && !running && ["review", "rejected"].includes(task.status) && (
                       task.commit !== document.commit || task.reviewBase !== document.reviewBase ?
