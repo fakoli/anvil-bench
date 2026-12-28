@@ -1116,12 +1116,14 @@ describe("Shell and pluggable App workspace slots", () => {
   });
 
   it("does not offer platform actions in a chat-only session", () => {
-    const { session, bench } = memberWorkspace();
+    const { session, bench, benches } = memberWorkspace();
     bench.role = "admin";
-    render(<App skipBootstrap chatOnly initialSession={session} initialBench={bench}
+    render(<App skipBootstrap chatOnly initialBenches={benches} initialSession={session} initialBench={bench}
       initialWorkspace="admin" slots={{ swarm: <div>Channel</div> }} />);
     expect(screen.getByText("Channel")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Desktop|Operator Console|My tools/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(screen.queryByRole("option", { name: /My Bench|Sign out|Operator/ })).toBeNull();
   });
 
   it("hides admin console for members, toggles data-theme, and mounts pluggable App slots", () => {
@@ -1451,7 +1453,7 @@ describe("Shell and pluggable App workspace slots", () => {
       notify: vi.fn(),
     };
 
-    render(<OperatorConsole context={ctx} />);
+    render(<OperatorConsole context={ctx} page="users" />);
     expect(screen.getByTestId("operator-console-denied")).toBeTruthy();
     expect(screen.getByText("403 Forbidden")).toBeTruthy();
     fireEvent.click(

@@ -1625,7 +1625,11 @@ export function SwarmBoard({
         const msg = mapPlainLanguageError(response.status, errCode);
         if (response.status === 401 || response.status === 403) {
           if (disposed || signal.aborted) return;
-          apiClient.invalidateSession();
+          apiClient.handleAccessDenial(response.status, errCode);
+          setInvitationId("");
+          setSelectedSwarmId(null);
+          setSwarms([]);
+          setSwarmError({ status: response.status, message: msg });
           setSseState("offline");
           setSseBanner(msg);
           return;
@@ -2912,8 +2916,9 @@ export function SwarmBoard({
     mobileTabRefs.current[nextPane]?.focus();
   };
 
-  const switcher = !channelNavigation && context?.benches && (incoming.length>0 || context.benches.owned.length + context.benches.invited.length>1) && (
-    <select className="input chat-bench-switch" aria-label="Switch bench or shared channel"
+  const switcher = !navigation && context?.benches && (incoming.length > 0 ||
+    (!channelNavigation && context.benches.owned.length + context.benches.invited.length > 1)) && (
+    <select className="input chat-bench-switch" aria-label={channelNavigation ? "Shared channels" : "Switch bench or shared channel"}
       value={invited ? "channel:"+invited.invite_id : "bench:"+scopedBenchId}
       onChange={event=>{
         const value=event.target.value;
@@ -2922,10 +2927,11 @@ export function SwarmBoard({
         if(target===context.activeBenchId)setInvitationId("");
         else void context.selectBench(target).then(ok=>{if(ok)setInvitationId("");});
       }}>
+      {channelNavigation ? <option value={"bench:"+context.activeBenchId}>My channels</option> :
       <optgroup label="Benches">
         {[...context.benches.owned,...context.benches.invited].map(b=>
           <option key={b.sandbox_id} value={"bench:"+b.sandbox_id}>{b.relationship==="owner"?"My bench":"@"+b.owner_username+"’s bench"}</option>)}
-      </optgroup>
+      </optgroup>}
       {!!incoming.length && <optgroup label="Shared channels">{incoming.map(item=>
         <option key={item.invite_id} value={"channel:"+item.invite_id}>@{item.owner_username} / #{item.channel_id}</option>)}</optgroup>}
     </select>
@@ -2933,7 +2939,7 @@ export function SwarmBoard({
 
   return (
     <div className="swarm-room" data-testid="swarm-control-room">
-      {navigation && (selectedSwarmId||incoming.length>0) && createPortal(
+      {channelNavigation && navigation && (selectedSwarmId||incoming.length>0) && createPortal(
         <div className="channel-navigation">
           {invited && <button className="channel-link" onClick={() => { setInvitationId(""); channelNavigation.openChat(); }}>
             Back to my channels
@@ -3002,7 +3008,7 @@ export function SwarmBoard({
               </span>
             )}
           </div>
-          {!navigation && switcher}
+          {switcher}
           {invited && <span className="hint">Shared by @{invited.owner_username} · Channel only</span>}
           {goal && <p className="swarm-room-goal" title={goal}>{goal}</p>}
         </div>

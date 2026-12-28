@@ -372,7 +372,7 @@ export function Shell({
   const paletteEntries = useMemo<PaletteEntry[]>(() => {
     const entries: PaletteEntry[] = [];
 
-    for (const bench of benches) {
+    for (const bench of chatOnly ? [] : benches) {
       entries.push({
         id: `bench:${bench.sandboxId}`,
         title: `${bench.ownerLabel} · ${bench.label}`,

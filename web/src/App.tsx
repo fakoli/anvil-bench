@@ -1,11 +1,8 @@
 import {
   useCallback,
   useEffect,
-  useId,
   useMemo,
-  useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import {
@@ -308,84 +305,16 @@ function formatStorageSummary(
   };
 }
 
-export type OperatorConsoleTabId = AdminPage;
-
-const OPERATOR_TABS: ReadonlyArray<{ id: OperatorConsoleTabId; label: string; compact: string }> = [
-  { id: "users", label: "Users & Grants", compact: "Users" },
-  { id: "approvals", label: "Router Approvals", compact: "Approvals" },
-  { id: "fleet", label: "Fleet & Storage", compact: "Fleet" },
-  { id: "health", label: "Edge & Health", compact: "Health" },
-];
-
-export interface OperatorConsoleProps {
-  context: WorkspaceSlotContext;
-  initialTab?: OperatorConsoleTabId;
-  page?: AdminPage;
-  initialPendingApprovals?: number | null;
-  onPendingApprovalsChange?: (count: number) => void;
-}
-
 export function OperatorConsole({
   context,
-  initialTab = "users",
   page,
-  initialPendingApprovals = null,
   onPendingApprovalsChange,
-}: OperatorConsoleProps) {
-  const [tab, setActiveTab] = useState<OperatorConsoleTabId>(initialTab);
-  const activeTab = page ?? tab;
-  const [pendingApprovals, setPendingApprovals] = useState<number | null>(
-    initialPendingApprovals
-  );
-  const tabRefs = useRef<Record<OperatorConsoleTabId, HTMLButtonElement | null>>({
-    users: null,
-    approvals: null,
-    fleet: null,
-    health: null,
-  });
-  const idPrefix = useId();
-  const effectiveRole = context.session?.role ?? null;
-
-  useEffect(() => {
-    if (initialPendingApprovals !== null) {
-      setPendingApprovals(initialPendingApprovals);
-    }
-  }, [initialPendingApprovals]);
-
-  const handlePendingApprovalsChange = useCallback(
-    (count: number) => {
-      setPendingApprovals(count);
-      onPendingApprovalsChange?.(count);
-    },
-    [onPendingApprovalsChange]
-  );
-
-  const getTabId = (tabId: OperatorConsoleTabId) => `${idPrefix}-admin-tab-${tabId}`;
-  const getPanelId = (tabId: OperatorConsoleTabId) =>
-    `${idPrefix}-admin-panel-${tabId}`;
-
-  const handleTabKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
-    index: number
-  ) => {
-    let nextIndex: number | null = null;
-    if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % OPERATOR_TABS.length;
-    } else if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + OPERATOR_TABS.length) % OPERATOR_TABS.length;
-    } else if (event.key === "Home") {
-      nextIndex = 0;
-    } else if (event.key === "End") {
-      nextIndex = OPERATOR_TABS.length - 1;
-    }
-    if (nextIndex === null) return;
-    event.preventDefault();
-    const nextTab = OPERATOR_TABS[nextIndex].id;
-    setActiveTab(nextTab);
-    tabRefs.current[nextTab]?.focus();
-  };
-
-  if (effectiveRole !== "admin") {
+}: {
+  context: WorkspaceSlotContext;
+  page: AdminPage;
+  onPendingApprovalsChange?: (count: number) => void;
+}) {
+  if (context.session?.role !== "admin") {
     return (
       <div className="operator-console" data-testid="operator-console-denied">
         <div className="ws-head">
@@ -424,57 +353,12 @@ export function OperatorConsole({
 
   return (
     <div className="operator-console" data-testid="operator-console">
-      {!page && <div
-        className="subtabs"
-        role="tablist"
-        aria-label="Operator Console sections"
-      >
-        {OPERATOR_TABS.map((tab, index) => {
-          const isSelected = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                tabRefs.current[tab.id] = el;
-              }}
-              type="button"
-              role="tab"
-              id={getTabId(tab.id)}
-              aria-selected={isSelected}
-              aria-label={tab.label}
-              aria-controls={getPanelId(tab.id)}
-              tabIndex={isSelected ? 0 : -1}
-              className={`subtab${isSelected ? " active" : ""}`}
-              onClick={() => setActiveTab(tab.id)}
-              onKeyDown={(event) => handleTabKeyDown(event, index)}
-            >
-              <span className="desktop-sm-hide">{tab.label}</span>
-              <span className="mobile-only">{tab.compact}</span>
-              {tab.id === "approvals" &&
-                pendingApprovals !== null &&
-                pendingApprovals > 0 && (
-                  <span className="tab-count tabular">{pendingApprovals}</span>
-                )}
-            </button>
-          );
-        })}
-      </div>}
-
-      <div
-        role={page ? undefined : "tabpanel"}
-        id={getPanelId(activeTab)}
-        aria-labelledby={page ? undefined : getTabId(activeTab)}
-      >
-        {activeTab === "users" && <AdminUsers context={context} />}
-        {activeTab === "approvals" && (
-          <AdminApprovals
-            context={context}
-            onPendingCountChange={handlePendingApprovalsChange}
-          />
-        )}
-        {activeTab === "fleet" && <AdminFleet context={context} />}
-        {activeTab === "health" && <AdminHealth context={context} />}
-      </div>
+      {page === "users" && <AdminUsers context={context} />}
+      {page === "approvals" && (
+        <AdminApprovals context={context} onPendingCountChange={onPendingApprovalsChange} />
+      )}
+      {page === "fleet" && <AdminFleet context={context} />}
+      {page === "health" && <AdminHealth context={context} />}
     </div>
   );
 }
@@ -1279,7 +1163,6 @@ export function App({
               <OperatorConsole
                 context={ctx}
                 page={adminPage}
-                initialPendingApprovals={pendingApprovalsCount}
                 onPendingApprovalsChange={setPendingApprovalsCount}
               />
             )),

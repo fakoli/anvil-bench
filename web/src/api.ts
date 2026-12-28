@@ -642,8 +642,13 @@ export class AnvilApiClient {
     };
   }
 
-  invalidateSession() {
-    this.csrfBox.guard?.invalidate();
+  // The control API reserves "revoked" for a revoked session. A channel
+  // permission denial ("forbidden") leaves other memberships intact.
+  handleAccessDenial(status: number, code: string, sessionRequest = false) {
+    if (status === 401 || (status === 403 &&
+        (code === "revoked" || code === "admin_required" || sessionRequest))) {
+      this.csrfBox.guard?.invalidate();
+    }
   }
 
   getDefaultBenchId(): string | null {
@@ -1300,9 +1305,8 @@ export class AnvilApiClient {
         // Ignore non-JSON error bodies and rely on plain-language status mapping.
       }
 
-      if (response.status === 401 || (response.status === 403 &&
-          (["admin_required", "revoked"].includes(errorCode) || path === "/me/session"))) {
-        guard?.invalidate();
+      if (guard === this.csrfBox.guard) {
+        this.handleAccessDenial(response.status, errorCode, path === "/me/session");
       }
       const retryAfterRaw = response.headers.get("Retry-After");
       const retryAfterSeconds = retryAfterRaw
