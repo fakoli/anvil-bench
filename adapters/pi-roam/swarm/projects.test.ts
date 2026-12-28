@@ -18,6 +18,7 @@ import {
   splitTasks,
   createProjects,
   parsePlan,
+  taskOutline,
   projectDirectory,
   renderPlan,
   workerBrief,
@@ -997,12 +998,12 @@ it("tests real repository edits and holds the exact commit until an owner decisi
   }
 });
 
-it("keeps Cargo checks visible in plans and outside the executable suites", async () => {
+it("validates Rust scopes and requires the offline Cargo suite", async () => {
   const { testRepository, validScope } = await import("./repository-worker.ts");
   const paths = ["board/src/lib.rs", "board/Cargo.toml"];
   const rust = {...task, kind:"repository", paths, suite:"cargo"};
   const draft = parsePlan(JSON.stringify({...plan, waves:[[rust]]}));
-  assert.match(renderPlan(draft), /cargo test .*planning only/i);
+  assert.match(renderPlan(draft), /cargo test --locked --offline/);
   assert.deepEqual(parsePlan(JSON.stringify({...plan, waves:[{tasks:[rust]}]})), draft);
   assert.throws(() => parsePlan(JSON.stringify({...plan, waves:[{tasks:[rust], dependsOn:["T099"]}]})));
   assert.equal(validScope(["vendor/Cargo.toml"], "cargo"), false);
@@ -1010,28 +1011,53 @@ it("keeps Cargo checks visible in plans and outside the executable suites", asyn
   assert.throws(() => parsePlan(JSON.stringify({...plan, waves:[[{...rust, kind:"text"}]]})), /repository task/);
   assert.equal(validScope(["board/src/lib.rs"], "node"), false);
   assert.equal(validScope(["../Cargo.toml"], "cargo"), false);
-  await assert.rejects(testRepository("/unused", "cargo", new AbortController().signal), /planning only/);
+  assert.equal((await testRepository("/unused","cargo",new AbortController().signal,paths)).passed, false);
+});
 
-  // No CLI or model should be reached even if planning approval has been recorded.
+it("binds model details to chat IDs without collapsing the wave barriers", () => {
+  const outline = taskOutline("- **T001** (Wave 1) — Collect\nT002 (Wave 2) — Parse\nT003 (Wave 2) — Save\nT004 (Wave 3) [depends: T003] — Publish");
+  const details = outline.map(row => ({...task,id:row.id,title:row.title}));
+  const expand = (entries:typeof details) => parsePlan(JSON.stringify({...plan,waves:[entries]}), outline);
+  const draft = expand([...details].reverse());
+  assert.deepEqual(draft.tasks.map(t => [t.id,t.title,t.dependencies,t.wave]), [
+    ["T001","Collect",[],1], ["T002","Parse",["T001"],2], ["T003","Save",["T001"],2], ["T004","Publish",["T003"],3],
+  ]);
+  assert.throws(() => expand(details.slice(1)), /omitted/);
+  assert.throws(() => expand([...details,details[0]]), /repeated/);
+  assert.throws(() => taskOutline("T001 (Wave 1) [depends: T002] — Invalid"), /earlier waves/);
+});
+
+it("executes only locked nonempty Cargo suites using a staged nested crate", {
+  skip:process.env.ANVIL_TEST_SANDBOX !== "1",
+}, async () => {
+  const { testRepository } = await import("./repository-worker.ts");
   const root = mkdtempSync(join(tmpdir(), "bench-cargo-"));
-  const dir = projectDirectory(root, "general");
-  mkdirSync(dir);
-  writeFileSync(join(dir, "channel.json"), JSON.stringify({
-    limits:{idleMinutes:5}, projects:[{...draft, source:1, digest:"test", status:"approved"}],
-  }));
-  const plugin = createAnvilSwarmPlugin({
-    socketPath:join(root,"chat.sock"), dbPath:join(root,"board.db"), startStallMonitor:false,
-    chatFetch:async () => {throw Error("Unexpected model call");},
-  });
-  await plugin.start();
-  const runtime = createProjects({root, binary:"/unused", models:["anvil/llm.primary"]}, plugin.store, fetch);
+  const run = (cargoVmDirectory = process.env.ANVIL_TEST_CARGO_VM) =>
+    testRepository(root, "cargo", AbortSignal.timeout(30000), ["board/src/lib.rs"], {root, cargoVmDirectory});
   try {
-    assert.throws(() => runtime.change("general", {action:"start", source:1, digest:"test"}), /planning only/);
-  } finally {
-    runtime.stop();
-    await plugin.stop();
-    rmSync(root, {recursive:true,force:true});
-  }
+    initWorkspace(root, "Cargo fixture");
+    mkdirSync(join(root,"board","src"),{recursive:true});
+    writeFileSync(join(root,"board","Cargo.toml"), '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n');
+    const file = join(root,"board/src/lib.rs");
+    writeFileSync(file, '#[test] fn healthy() { assert!(!std::path::Path::new("/work/.git").exists()); assert!(!std::path::Path::new("/work/private.txt").exists()); assert!(std::fs::write("/work/unexpected","data").is_err()); }');
+    git(root,"add","board");
+    assert.equal((await run()).passed,false);
+    writeFileSync(join(root,"private.txt"),"untracked");
+    writeFileSync(join(root,"board","Cargo.lock"), 'version = 3\n[[package]]\nname = "sample"\nversion = "0.1.0"\n');
+    git(root,"add","board");
+    const first = await run();
+    assert.equal(first.command,"cargo test --locked --offline --manifest-path board/Cargo.toml");
+    assert.ok(first.passed, first.log);
+    const unavailable = await run("not-an-absolute-image-directory");
+    assert.equal(unavailable.passed, false);
+    assert.match(unavailable.log, /Offline Cargo VM unavailable/);
+    for (const content of ["", "#[test] fn fails() {panic!()}"]) {
+      writeFileSync(file,content);
+      git(root,"add","board");
+      assert.equal((await run()).passed,false);
+    }
+    assert.ok(!existsSync(join(root,"board","target")));
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
 it("limits worker edits to unambiguous source changes and operator-installed references", async () => {

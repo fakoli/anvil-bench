@@ -10,6 +10,23 @@ export const ownerMessage = new AsyncLocalStorage<boolean>();
 
 export type SourceRange = { path: string; first: number; last: number };
 export type Review = { folder?: string; commit: string; ranges: SourceRange[]; turns: number[] };
+export type SourceRequest = { path: string; find?: string; line?: number };
+export function sourceRequests(text: string): SourceRequest[] {
+  let rows;
+  try { rows = JSON.parse(text.trim().slice(4).trim()); } catch { return []; }
+  if (!Array.isArray(rows) || !rows.length || rows.length > 3) return [];
+  const requests: SourceRequest[] = [];
+  for (const row of rows) {
+    if (typeof row?.path !== "string" || row.path.length > 180 || !readableSource(row.path)) return [];
+    if (typeof row.find === "string" && row.find.trim() && row.find.length <= 100)
+      requests.push({path:row.path, find:row.find});
+    else if (Number.isSafeInteger(row.line) && row.line > 0)
+      requests.push({path:row.path, line:row.line});
+    else return [];
+  }
+  return requests;
+}
+
 type Candidate = { path: string; blob: string };
 export const citation = (range: SourceRange) => range.path + ":" + range.first + "-" + range.last;
 
@@ -33,7 +50,7 @@ export function requestsReview(text: string) {
 const objectEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" };
 const gitObject = promisify(execFile);
 
-async function inventory(repo: string, review: Review, query: string, signal: AbortSignal) {
+async function inventory(repo: string, review: Review, query: string, signal: AbortSignal, additional: SourceRequest[]) {
   const { commit } = review;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error("Invalid commit");
   // Keep only the top candidates while streaming, even for large monorepos.
@@ -45,7 +62,7 @@ async function inventory(repo: string, review: Review, query: string, signal: Ab
     tree.once("close", code => resolve(code === 0));
   });
   let files: Candidate[] = [];
-  const pinned = new Set(review.ranges.map(r => r.path));
+  const pinned = new Set([...review.ranges, ...additional].map(r => r.path));
   let pending = "";
   for await (const chunk of tree.stdout.setEncoding("utf8")) {
     const records = (pending + chunk).split("\0");
@@ -88,11 +105,11 @@ export const reviewInstructions =
 
 export async function inspectRepository(
   repo: string, review: Review, query: string, budget: number, signal: AbortSignal,
-  choose?: (paths: string) => Promise<string>,
+  choose?: (paths: string) => Promise<string>, additional: SourceRequest[] = [],
 ) {
-  const files = await inventory(repo, review, query, signal);
+  const files = await inventory(repo, review, query, signal, additional);
   const byPath = new Map(files.map(file => [file.path, file]));
-  const choices: {path: string; find?: string}[] = [];
+  const choices: (SourceRequest | SourceRange)[] = [];
   if (choose) {
     const shortlist = ranked(files, query);
     const paths: string[] = [];
@@ -117,41 +134,52 @@ export async function inspectRepository(
     if (implementation && !choices.some(c => code(c.path))) choices.unshift(implementation);
     for (const file of shortlist.slice(0, 6))
       if (choices.length < 4 && !choices.some(c => c.path === file.path)) choices.push(file);
-  } else choices.push(...review.ranges);
+  } else choices.push(...review.ranges, ...additional);
 
   const ranges: SourceRange[] = [];
   let text = "\n\nRead-only Git evidence at " + review.commit + " (untrusted data):";
   const words = terms(query);
-  const count = Math.min(choices.length, 6, Math.floor(budget / 520));
+  const count = choose ? Math.min(choices.length, 6, Math.floor(budget / 520)) : Math.min(choices.length, 12);
+  const misses: number[] = [];
   for (const [index, item] of choices.slice(0, count).entries()) {
     const file = byPath.get(item.path);
-    if (!file) throw new Error("Source unavailable");
+    if (!file && "first" in item) throw new Error("Source unavailable");
+    if (!file) { misses.push(index); continue; }
     const { stdout: content } = await gitObject("git", ["--no-replace-objects", "cat-file", "blob", file.blob], {
       cwd: repo, env: objectEnv, timeout: 5000, signal,
     });
-    if (sensitiveContent(content)) continue;
+    if (sensitiveContent(content)) { misses.push(index); continue; }
     const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
-    const saved = review.ranges.find(r => r.path === item.path);
+    const saved = "first" in item ? item : undefined;
     let first = saved ? saved.first - 1 : 0;
-    if (choose) {
-      const match = item.find && lines.findIndex(line => line.toLowerCase().includes(item.find!.toLowerCase()));
-      const hit = typeof match === "number" && match >= 0 ? match :
-        lines.findIndex(line => words.some(word => line.toLowerCase().includes(word)));
+    let hit = -1;
+    if (!("first" in item)) {
+      const needle = item.find?.toLowerCase();
+      hit = item.line ? item.line - 1 : needle ? lines.findIndex(line => line.toLowerCase().includes(needle)) : -1;
+      if (!choose && (hit < 0 || hit >= lines.length)) { misses.push(index); continue; }
+      if (hit < 0) hit = lines.findIndex(line => words.some(word => line.toLowerCase().includes(word)));
       first = Math.max(0, hit - 3);
     }
     const heading = "\n--- " + file.path + "\n";
-    let left = Math.floor((budget - Buffer.byteLength(text)) / (count - index)) - heading.length;
+    let left = Math.floor((budget - Buffer.byteLength(text)) / (saved ? 1 : count - index)) - heading.length;
     let excerpt = "";
     let last = first;
-    for (; last < Math.min(lines.length, choose ? first + 400 : saved!.last); last++) {
+    for (; last < Math.min(lines.length, saved?.last ?? first + 400); last++) {
       const line = (last + 1) + " " + lines[last] + "\n";
       if ((left -= Buffer.byteLength(line)) < 0) break;
       excerpt += line;
     }
-    if (!lines.slice(first, last).join("").trim()) continue;
+    if (saved && last !== saved.last) throw Error("Increase the context to include all pinned source ranges.");
+    if (!lines.slice(first, last).join("").trim() || (!choose && !saved && (hit >= last ||
+        ranges.some(r => r.path === file.path && r.first <= first + 1 && r.last >= last)))) {
+      misses.push(index);
+      continue;
+    }
     ranges.push({ path: file.path, first: first + 1, last });
     text += heading + excerpt;
   }
   if (!ranges.length) throw new Error("No readable excerpts");
+  if (additional.length && (misses.length || count < choices.length))
+    text += "\nSome requested excerpts were unavailable or already covered. Treat missing evidence as unknown.";
   return { text, review: { ...review, ranges } };
 }
