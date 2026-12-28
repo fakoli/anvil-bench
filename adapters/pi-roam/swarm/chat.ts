@@ -10,7 +10,7 @@ import { extractMentions } from "./mentions.ts";
 import type { WakeEvent } from "./wake.ts";
 
 // Only imperative requests in the owner's current message constrain routing.
-function requestedReview(body: string) {
+export function requestedReview(body: string) {
   const instructions = body.replace(/```[\s\S]*?```/g, "").replace(/^\s*@coordinator\b[,:]?/i, "")
     .split(/\n|[.!?;]\s+/).map(line => line.trim().split(/\b(?:without|never|not|no|don['’]t)\b/i, 1)[0])
     .filter(line => /^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:delegate|assign|ask|have|instruct|send|request|consult)\b/i.test(line));
@@ -19,8 +19,14 @@ function requestedReview(body: string) {
   // "PRD Lead" alone triggers planning, never a grant to inspect source.
   // Check denials across the whole message, including outside the delegation
   // sentence. A prohibition on editing alone still allows read-only review.
-  const restricted = /\bbrief[ -]only\b|\b(?:without|never|not|no|don['’]t|mustn['’]t|can['’]t|cannot)\b[^.!?;\n]*\b(?:access|read(?:ing)?|inspect(?:ing)?|see|share|send|expose|show|browse|view|open|give|grant|provide|disclose|allow)\b/i;
-  return !restricted.test(body) && instructions.some(line =>
+  const clauses = body.replace(/\s+/g, " ").split(/[.!?;] |\b(?:before|after|but|then)\b/i);
+  const denied = /\b(?:without|never|not|no|cannot|[a-z]+n['’]t|deny|disallow|forbid|avoid|withhold)\b/i;
+  const reading = /\b(?:access|read|inspect|see|share|send|expose|show|browse|view|open|give|grant|provide|disclose|allow|look|examine|fetch|load|review)\w*\b/i;
+  if (/\bbrief[\s-]+only\b/i.test(body) || clauses.some(clause => {
+    const start = clause.search(denied);
+    return start >= 0 && reading.test(clause.slice(start));
+  })) return "dynamic";
+  return instructions.some(line =>
     /\b(?:repo(?:sitory)?|code(?:base)?|source|implementation)\b/i.test(line)) ? "dynamic-source" : "dynamic";
 }
 
@@ -253,7 +259,7 @@ export function createChannelChat(
               : []),
       ...(canAsk && !needsSpecialist ? ["Only if blocked on project scope, return just REQUEST @coordinator | scope question. Never use this for staffing, agent handles or specialist requests."] : []),
       ...(needsSpecialist ? [
-        "A fresh dynamic consultation is mandatory before reporting. Previous reports do not count. Output exactly one line: REQUEST +Role Name | specific question. The plus sign is required. Never address an existing handle. Use the requested specialty and include relevant findings in under 60 words. " +
+        "A fresh dynamic consultation is mandatory before reporting. Previous reports do not count. Output exactly one line: REQUEST +Role Name | specific question. The plus sign is required. Never address an existing handle. Copy the requested specialty including any programming language into the role name. Include relevant findings in under 60 words. " +
           (allowSource ? "The specialist can inspect files you read or the owner named. Identify the relevant files and symbols." : "The specialist sees only your brief."),
         ...(retryAssignment ? ["The previous request was invalid. Start with REQUEST + and use only letters, spaces, numbers or hyphens in the role name (40 characters maximum)."] : []),
       ] : canConsult ? [

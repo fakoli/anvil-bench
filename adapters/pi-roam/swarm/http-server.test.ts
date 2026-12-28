@@ -35,6 +35,7 @@ import {
   register as registerSwarmPlugin,
 } from "./plugin.ts";
 import { git } from "./project-workspace.ts";
+import { requestedReview } from "./chat.ts";
 import { parseBoardJsonl } from "./replay.ts";
 import {
   SqliteSwarmStore,
@@ -1714,6 +1715,17 @@ it("offers options only to the owner and sends one explicit answer to the coordi
     await plugin.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("separates specialist source denials from restrictions on editing", () => {
+  const ask = "Delegate a repository review to the PRD Lead. Have the Lead request a dynamic API specialist. ";
+  for (const restriction of ["Brief only.", "Do not inspect source.", "The specialist shouldn’t inspect files.",
+    "Don't give the specialist\nsource access.", "The reviewer must work without source access.",
+    "The specialist won't read code.", "It doesn't need to see files.", "Never edit or read the repository."])
+    assert.equal(requestedReview(ask + restriction), "dynamic", restriction);
+  for (const limit of ["Do not edit the source files before reading index.js.", "Do not modify any files.",
+    "No edits. Inspect the source.", "Do not approve or start implementation."])
+    assert.equal(requestedReview(ask + limit), "dynamic-source", limit);
 });
 
 it("requires fresh Lead and dynamic reports even after an identical completed review", async () => {
