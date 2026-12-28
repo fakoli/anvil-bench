@@ -17,8 +17,9 @@ const sourceFile = /(?:\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|cs|cpp|cc|c|h|hpp|swif
 const excluded = /(?:^|\/)(?:\.|bench-projects\/|node_modules\/|vendor\/|dist\/|build\/|target\/|coverage\/)|(?:credential|secret|password|private[_.-]?key|\.min\.|\.generated\.)/i;
 
 export function requestsReview(text: string) {
-  return /(?:^|\s)(?:repo(?:sitory)?|code(?:base)?|implementation|source|prd|tests?)\b/i.test(text) ||
-    text.split(/[\s`"'(),:;]+/).some(word => sourceFile.test(word));
+  const words = text.match(/\w+(?:\.\w+)*/g) ?? [];
+  return words.some(word => /^(?:repo(?:sitory)?|code(?:base)?|implementation|source|prd|tests?)$/i.test(word) ||
+    sourceFile.test(word));
 }
 
 const objectEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" };

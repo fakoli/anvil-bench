@@ -908,8 +908,8 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     if (post.requestId?.endsWith(":repo")) check(reviewed, "Repository evidence is missing. Request a new review.");
     if (reviewed) check(user && (!user.owner || user.owner.id === "bench"), "Use an owner planner for repository drafts.");
     const instructions = reviewed ? reviewInstructions + `
-Return only compact PRD JSON with title, summary, goals and requirements (string arrays), questions (up to 6 unresolved product questions, [] if settled), waves (arrays of independent task objects, each wave depends on the previous one). Respect owner answers. Use 2–4 waves when appropriate, under 600 words total.
-Each task needs title, role, instruction (self-contained, cite real source paths), acceptance (one measurable criterion), kind ("text" for specs or proposed changes, "python" or "javascript" only for standalone modules and tests, no in-place edits), context ("task" unless research requires "project").` :
+Return only compact PRD JSON with title (string ≤100 characters), summary (string ≤800), goals and requirements (arrays of short strings), questions (up to 6 unresolved product questions, [] if settled), waves (arrays of independent task objects, each wave depends on the previous one). Respect owner answers. Use 2–4 waves when appropriate, under 600 words total.
+Each task needs strings for title (≤120), role (≤48), instruction (self-contained, cite real source paths), acceptance (one measurable criterion ≤420), kind ("text" for specs or proposed changes, "python" or "javascript" only for standalone modules and tests, no in-place edits), context ("task" unless research requires "project").` :
       planner.replace("channel coordinator", lead ? "PRD Lead" : "channel coordinator") +
       " Include questions, a JSON array of up to 6 concise unresolved product questions. Use [] if everything is decided. Do not invent decisions or ask about permission to draft.";
     const history = reviewed ? interview(id, reviewed, user?.budget.memoryMessages ?? 24) : lead
@@ -930,18 +930,27 @@ Each task needs title, role, instruction (self-contained, cite real source paths
     // Limit repeated source to leave room for the structured response.
     const evidence = reviewed && await reviewCode(id, author, reviewed, reply,
       Math.min(16000, Math.max(1024, Math.floor(context / 2) - Buffer.byteLength(instructions + history + reply))), shutdown.signal);
-    const plan = parsePlan(
-      await askPlanner(
-        id,
-        instructions +
-          (ids.length
-            ? " Assign relevant files to tasks using fileIds (array of exact 16-character IDs only). Each file must be used."
-            : ""),
-        [history, reply, evidence?.text].filter(Boolean).join("\n"),
-        author,
-        refs,
-      ),
+    const requestPlan = (hint = "") => askPlanner(
+      id,
+      instructions + hint + (ids.length
+        ? " Assign relevant files to tasks using fileIds (array of exact 16-character IDs only). Each file must be used."
+        : ""),
+      [history, reply, evidence?.text].filter(Boolean).join("\n"),
+      author,
+      refs,
     );
+    const raw = await requestPlan();
+    let plan: Plan;
+    try {
+      plan = parsePlan(raw);
+    } catch (error) {
+      if (!evidence || !(error instanceof ProjectError || error instanceof SyntaxError)) throw error;
+      checkedReview(id, evidence.review);
+      plan = parsePlan(await requestPlan(
+        " Your last draft failed format validation. Return a shorter JSON object with all required fields. " +
+        "Use one string per task field and arrays of task arrays for waves, e.g. [[task],[task]].",
+      ));
+    }
     const assigned = new Set(plan.tasks.flatMap((t) => t.fileIds ?? []));
     check(
       [...assigned].every((key) => ids.includes(key)) && ids.every((key) => assigned.has(key)),

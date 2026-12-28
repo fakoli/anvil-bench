@@ -268,7 +268,8 @@ it("finds a late source in a large tree and reuses space from skipped excerpts",
     assert.deepEqual(result.review.ranges, [{path:"z-deadline.js", first:1, last:1}]);
     assert.match(result.text, / deadline/);
     assert.equal(requestsReview("See e.g. bench.example.test"), false);
-    assert.equal(requestsReview("Check src/holds.js"), true);
+    for (const prompt of ["Check src/holds.js", "Check src/holds.js.", "What is in [src/holds.js]?", "Draft (PRD)!"])
+      assert.equal(requestsReview(prompt), true, prompt);
   } finally {
     rmSync(dir, {recursive:true, force:true});
   }

@@ -1721,14 +1721,28 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       }
       const reply = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 }).at(-1)!;
       assert.match(reply.body, /holds\.js:1-1/);
+      // A malformed draft gets one budgeted retry. Two failures leave nothing to approve.
+      replies.push("{}", "{}");
+      await post("project", { action:"draft", source:reply.seq });
+      const projectView = async () =>
+        JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
+      let state = await projectView();
+      for (let i = 0; state.drafting && i < 100; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        state = await projectView();
+      }
+      assert.match(state.error, /waves/);
+      assert.deepEqual(state.projects, []);
+      assert.equal(prompts.length, 8);
+      assert.equal(prompts[6], prompts[7]);
       git(source, "commit", "--allow-empty", "-qm", "Moved");
       await post("board/posts", { body:"@lead No exceptions", request_id:"stale" });
       await stream.waitFor(s => s.includes("active repository changed"));
       await post("project", { action:"draft", source:reply.seq });
-      const state = JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
+      state = await projectView();
       assert.match(state.error, /active repository changed/);
       assert.equal(state.reviews, undefined);
-      assert.equal(prompts.length, 6);
+      assert.equal(prompts.length, 8);
     } finally {
       stream.close();
     }
