@@ -432,6 +432,11 @@ describe("mentions.ts — deterministic @mention extraction", () => {
     ]);
   });
 
+  it("ignores handles inside inline and fenced code", () => {
+    assert.deepEqual(extractMentions("[guide](https://bench.example.test/@all) @lead"), ["lead"]);
+    assert.deepEqual(extractMentions("@lead example `@all`\n```txt\n@verifier\n```\n@peer"), ["lead", "peer"]);
+  });
+
   it("excludes email addresses and malformed or over-long handles", () => {
     const body = [
       "Contact alice@example.test or bob.smith+dev@bench.example.test.",

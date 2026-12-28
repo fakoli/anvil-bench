@@ -40,6 +40,8 @@ export function extractMentions(body: string): string[] {
   const seen = new Set<string>();
   const mentions: string[] = [];
 
+  // Handles in code examples or link destinations do not address bots.
+  body = body.replace(/```[\s\S]*?(?:```|$)|``[^`\n]*``|`[^`\n]*`|\]\([^\n)]*\)|https?:\/\/[^\s]+/gi, " ");
   MENTION_SCAN_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = MENTION_SCAN_REGEX.exec(body)) !== null) {
