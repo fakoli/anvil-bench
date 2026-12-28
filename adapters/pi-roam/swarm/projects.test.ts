@@ -1010,6 +1010,69 @@ it("keeps later edits behind the split task that writes the same file", async ()
   assert.deepEqual(later.dependencies, ["T002","T005"]);
 });
 
+it("checks facts beyond the initial excerpts and pins only product choices into the preview", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-decisions-"));
+  const source = join(root, "source");
+  initWorkspace(source, "Delivery constraints");
+  writeFileSync(join(source,"metrics.js"), "export const reported_bytes = 42;");
+  writeFileSync(join(source,"bundle.test.js"), "assert.equal(bundle.files.length, 7);");
+  git(source, "add", ".");
+  git(source, "commit", "-qm", "Committed behavior");
+  const commit = git(source, "rev-parse", "HEAD");
+  const plugin = createAnvilSwarmPlugin({socketPath:join(root,"chat.sock"),dbPath:join(root,"db"),
+    startStallMonitor:false, chatFetch:async () => { throw Error("Unexpected chat"); }});
+  await plugin.start();
+  let mode = "truncated";
+  const runtime = createProjects({root,binary:"/unused",models:["anvil/llm.primary"],repositories:{general:source}},
+    plugin.store, async (_, init) => {
+      const { messages } = JSON.parse(String(init?.body));
+      const reply = (data: object) => Response.json({choices:[{message:{content:JSON.stringify(data)}}],usage:{total_tokens:10}});
+      if (messages[0].content.startsWith("Verify proposed")) {
+        if (mode === "truncated") {
+          mode = "retry";
+          return Response.json({choices:[{finish_reason:"length"}],usage:{total_tokens:10}});
+        }
+        if (mode === "retry") assert.equal(JSON.parse(String(init?.body)).max_tokens,8192);
+        const { sources } = JSON.parse(messages[1].content);
+        const index = sources.findIndex((s: string) => s.includes("reported_bytes = 42"));
+        assert.ok(index >= 0);
+        if (mode === "stale") git(source, "commit", "--allow-empty", "-qm", "Changed");
+        return reply([{number:1,kind:"verified",source:mode === "invalid" ? 999 : index + 1,
+          note:"Reported bytes are exposed.",choice:"Should we show them on mobile?"},
+          {number:2,kind:"settled",note:"The owner chose seven files."}]);
+      }
+      return reply({...plan, questions:["Where is the reported count?"]});
+    });
+  try {
+    const request = "Verify reported bytes.\nPreserve the seven-file bundle.";
+    const initial = {commit, ranges:[{path:"draft.md",first:1,last:1}],turns:[]};
+    const check = () => runtime.verifyQuestions("general",initial,request,
+      "1. Are bytes reported and should we show them on mobile?\n2. Should we keep seven files?");
+    const result = await runtime.reviewCode("general","coordinator",initial,request,16000,
+      new AbortController().signal,[],request);
+    assert.match(result.text,/reported_bytes = 42/);
+    assert.match(result.text,/bundle.files.length, 7/);
+    assert.deepEqual(result.review.ranges.map(r=>r.path).sort(),["bundle.test.js","draft.md","metrics.js"]);
+    const verified = await check();
+    const requestId = "chat:1:coordinator:answer:repo";
+    runtime.saveReview("general",requestId,verified.review);
+    const post = plugin.store.postMessage({boardId:"general",from:"coordinator",kind:"message",requestId,body:verified.body});
+    runtime.change("general",{action:"draft",source:post.seq});
+    for(let i=0; i<100 && runtime.view("general").drafting; i++) await new Promise(resolve=>setTimeout(resolve,10));
+    const preview = runtime.view("general").draftPreview!;
+    assert.deepEqual(preview.plan.questions,["Should we show them on mobile?"]);
+    assert.equal(preview.plan.evidence!.ranges.at(-1)?.path,"metrics.js");
+    mode = "invalid";
+    await assert.rejects(check, /verify the proposed questions/);
+    mode = "stale";
+    await assert.rejects(check, /active repository changed/);
+  } finally {
+    runtime.stop();
+    await plugin.stop();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 it("repairs same-wave writers against the chat graph and withholds unresolved previews", async () => {
   const root = mkdtempSync(join(tmpdir(), "bench-wave-"));
   const plugin = createAnvilSwarmPlugin({socketPath:join(root,"chat.sock"),dbPath:join(root,"db"),
@@ -1091,6 +1154,7 @@ it("keeps one task per ID when an outline is followed by labeled task details", 
   assert.deepEqual(taskOutline(outline + details), taskOutline(outline));
   const headings = "\n### T001 (Wave 1)\n- Edit: src/index.js\n### T002 (Wave 2) [depends: T001]";
   assert.deepEqual(taskOutline(outline + headings), taskOutline(outline));
+  assert.deepEqual(taskOutline(outline + "\n**T001 (Wave 1)**\n**T002 (Wave 2)**"), taskOutline(outline));
   for (const bad of ["T002 (Wave 1)", "T002 (Wave 2) [depends: none]", "T003 (Wave 2)", "T002 (Wave 2) — New title"])
     assert.throws(() => taskOutline(outline + "\n### " + bad), /one line per task/);
   const section = "\nWave 2 tasks run in parallel.\n## Task detail\n\n**T001 — Snapshot collection**\n- Sources: src/lib.rs\n### T002 — Publication";
