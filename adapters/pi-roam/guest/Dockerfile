@@ -130,6 +130,7 @@ COPY --chown=root:root --chmod=0444 \
     adapters/pi-roam/swarm/work-tools.ts \
     adapters/pi-roam/swarm/project-score.py \
     adapters/pi-roam/swarm/contract.ts \
+    adapters/pi-roam/swarm/chat-lexer.mjs \
     adapters/pi-roam/swarm/mentions.ts \
     adapters/pi-roam/swarm/policy.ts \
     adapters/pi-roam/swarm/replay.ts \
@@ -169,6 +170,7 @@ RUN chown -R root:root /etc/pi \
         /etc/pi/plugins/anvil.swarm/work-tools.ts \
         /etc/pi/plugins/anvil.swarm/project-score.py \
         /etc/pi/plugins/anvil.swarm/contract.ts \
+        /etc/pi/plugins/anvil.swarm/chat-lexer.mjs \
         /etc/pi/plugins/anvil.swarm/mentions.ts \
         /etc/pi/plugins/anvil.swarm/policy.ts \
         /etc/pi/plugins/anvil.swarm/replay.ts \

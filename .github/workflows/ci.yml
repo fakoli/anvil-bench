@@ -36,7 +36,13 @@ jobs:
         with:
           node-version: 24
       - name: Web install, test, build, dist drift check
-        run: npm --prefix web ci --no-audit --no-fund && npm --prefix web test && npm --prefix web run build && git diff --exit-code -- web/dist
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build:lexer
+          git diff --exit-code -- adapters/pi-roam/swarm/chat-lexer.mjs
+          npm --prefix web test
+          npm --prefix web run build
+          git diff --exit-code -- web/dist
       - name: Bench shell plugin tests
         run: npm --prefix plugins/anvil-bench-shell test
       - name: Pi Roam plugin server tests

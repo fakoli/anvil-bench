@@ -6,6 +6,8 @@
  * excludes email addresses such as `alice@example.test`.
  */
 
+import { messageProse } from "./chat-lexer.mjs";
+
 export const MENTION_HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const MENTION_ALL = "all";
 export const MENTION_COORDINATOR = "coordinator";
@@ -21,31 +23,25 @@ export function isValidMentionHandle(handle: string): boolean {
   return MENTION_HANDLE_PATTERN.test(handle);
 }
 
-/**
- * Extracts unique `@mention` handles (without leading `@`) in first-seen order.
- *
- * Excludes:
- * - email addresses or user@host tokens where `@` is preceded by
- *   `[A-Za-z0-9._%+-@]` (e.g., `alice@example.test`, `a.b+tag@bench.example.test`,
- *   `@@verifier`)
- * - over-long or mixed-case tokens where the matched handle is immediately
- *   followed by `[A-Za-z0-9_-@]` (e.g., `@handleWithMoreThan32Characters...`,
- *   `@alice@example.test`, `@implOne`)
- */
-export function extractMentions(body: string): string[] {
+interface MentionSpan {
+  start: number;
+  end: number;
+  handle: string;
+  token: string;
+}
+
+export function scanMentionSpans(body: string): MentionSpan[] {
   if (typeof body !== "string" || body.length === 0) {
     return [];
   }
-
-  const seen = new Set<string>();
-  const mentions: string[] = [];
-
+  const spans: MentionSpan[] = [];
   MENTION_SCAN_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = MENTION_SCAN_REGEX.exec(body)) !== null) {
     const startIndex = match.index;
+    const token = match[0];
     const handle = match[1];
-    const endIndex = startIndex + match[0].length;
+    const endIndex = startIndex + token.length;
 
     if (startIndex > 0) {
       const prevChar = body[startIndex - 1];
@@ -61,13 +57,29 @@ export function extractMentions(body: string): string[] {
       }
     }
 
-    if (!seen.has(handle)) {
-      seen.add(handle);
-      mentions.push(handle);
-    }
+    spans.push({ start: startIndex, end: endIndex, handle, token });
+  }
+  return spans;
+}
+
+/**
+ * Extracts unique `@mention` handles (without leading `@`) in first-seen order.
+ *
+ * Excludes:
+ * - email addresses or user@host tokens where `@` is preceded by
+ *   `[A-Za-z0-9._%+-@]` (e.g., `alice@example.test`, `a.b+tag@bench.example.test`,
+ *   `@@verifier`)
+ * - over-long or mixed-case tokens where the matched handle is immediately
+ *   followed by `[A-Za-z0-9_-@]` (e.g., `@handleWithMoreThan32Characters...`,
+ *   `@alice@example.test`, `@implOne`)
+ */
+export function extractMentions(body: string): string[] {
+  if (typeof body !== "string" || !body.includes("@")) {
+    return [];
   }
 
-  return mentions;
+  const mentions = new Set(scanMentionSpans(messageProse(body)).map(span => span.handle));
+  return [...mentions];
 }
 
 /**
