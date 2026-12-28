@@ -2432,6 +2432,41 @@ it("starts in chat and keeps the composer available when panels switch or close"
   expect(screen.getByDisplayValue("Draft in progress")).toBe(composer);
 });
 
+it("only removes the owner's local caps after saving the bench preference", async () => {
+  const [lead] = makeSampleMembers();
+  const visitor = { ...lead, name: "motion", owner: { id: "guest", username: "bob" } };
+  let rejectSave = true;
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ viewerId: "bench", agentChat: true,
+      policy: { ownerTokenBudgetsEnabled: true },
+      swarms: [{ id: "design", members: [lead, visitor], posts: [] }] }),
+    onMemberMutation: body => {
+      if (body.action === "join") return Response.json({ member: lead });
+      if (rejectSave) return Response.json({});
+      expect(body.action).toBe("set_owner_budgets");
+      return Response.json({ policy: { ownerTokenBudgetsEnabled: body.enabled } });
+    },
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const toggle = await screen.findByLabelText(/Limit tokens for my local agents/) as HTMLInputElement;
+  expect(toggle.checked).toBe(true);
+  fireEvent.click(toggle);
+  await screen.findByText(/Couldn’t save token budgets/);
+  expect(toggle.checked).toBe(true);
+  rejectSave = false;
+  fireEvent.click(toggle);
+  await waitFor(() => expect(screen.getByTestId("bot-tokens-prd-lead").textContent).toContain("Unlimited"));
+  expect(screen.queryByLabelText("Token budget for @prd-lead")).toBeNull();
+  expect(screen.getByTestId("bot-tokens-motion").textContent).toContain("200,000");
+  fireEvent.click(screen.getByRole("button", { name: "Agent settings for @prd-lead" }));
+  const dialog = within(screen.getByTestId("budget-dialog"));
+  expect(dialog.queryByLabelText("Max tokens")).toBeNull();
+  expect(dialog.getByLabelText("Context window (tokens)")).toBeTruthy();
+  fireEvent.click(dialog.getByLabelText("Close budget dialog"));
+  fireEvent.click(toggle);
+  await waitFor(() => expect(screen.getByTestId("bot-tokens-prd-lead").textContent).toContain("200,000"));
+});
+
 it("groups specialists under their owner and sends a single broadcast with Enter", async () => {
   const [lead] = makeSampleMembers();
   const coordinator = { ...lead, name: "coordinator", roleId: "coordinator", roleTitle: "Coordinator" };
@@ -2474,7 +2509,7 @@ it("opens a channel invitation without listing the other bench's channels or sta
       headers: { "Content-Type": "text/event-stream" },
     });
     if (url.includes("/swarms/design?bench_id=sb-alice"))
-      return Response.json({id: "design", agentChat:true, viewerId:"guest", goal:"Design a new map", members:[],posts:[]});
+      return Response.json({id: "design", agentChat:true, viewerId:"guest", policy:{ownerTokenBudgetsEnabled:true}, goal:"Design a new map", members:[],posts:[]});
     if (url.includes("/swarms?bench_id=sb-bob"))
       return Response.json({swarms:[{id:"general",members:[],posts:[]}],agentChat:true,viewerId:"bench"});
     return Response.json({});
@@ -2498,6 +2533,7 @@ it("opens a channel invitation without listing the other bench's channels or sta
   await waitFor(()=>expect(requests.some(url=>url.includes("/design/board/events?bench_id=sb-alice"))).toBe(true));
   expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/design"))).toBe(true);
   expect(screen.queryByRole("button",{name:"Invite"})).toBeNull();
+  expect(screen.queryByLabelText(/Limit tokens for my local agents/)).toBeNull();
   fireEvent.change(switcher, {target:{value:"bench:sb-bob"}});
   await screen.findByText("#general");
 });

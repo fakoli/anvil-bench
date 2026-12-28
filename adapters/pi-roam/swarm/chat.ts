@@ -1,7 +1,7 @@
 /** Board-only turns for the standalone guest daemon. The guest's L7 proxy owns authentication. */
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
 import type { BoardPost, SwarmMember } from "./contract.ts";
-import { createDefaultRoleBudget, effectiveMaxTokens, evaluateModelAccess } from "./policy.ts";
+import { createDefaultRoleBudget, memberTokenLimit, evaluateModelAccess } from "./policy.ts";
 import type { SwarmStore } from "./server.ts";
 import { extractMentions } from "./mentions.ts";
 import type { WakeEvent } from "./wake.ts";
@@ -188,7 +188,7 @@ export function createChannelChat(
       }
       current.content += refs.text;
     }
-    const cap = effectiveMaxTokens(member.budget, policy);
+    const cap = memberTokenLimit(member, policy);
     const remaining = cap && !member.fallbackActive ? cap - member.tokensUsed : Infinity;
     const context = Math.min(member.budget.contextTokens ?? 8192, remaining);
     // Conservative UTF-8 byte bound, with space for the chat template and completion.

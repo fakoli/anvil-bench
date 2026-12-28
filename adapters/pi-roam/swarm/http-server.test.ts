@@ -1792,6 +1792,69 @@ for (const truncated of [false, true]) {
   });
 }
 
+it("persists a bench owner's opt-out without uncapping guests or resetting usage", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "room.sock");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
+  const open = () => createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "room.db"), startStallMonitor: false,
+    chatFetch: async () => Response.json({
+      choices: [{ message: { content: "Still working." } }], usage: { total_tokens: 30 },
+    }),
+  });
+  let plugin = open();
+  const post = (headers: typeof owner, body: unknown, route = "members") =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/" + route, {
+      headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  const toggle = { action: "set_owner_budgets", enabled: false };
+  const target = { boardId: "general", memberName: "coordinator" };
+  try {
+    await plugin.start();
+    for (const caller of [owner, guest]) assert.equal((await post(caller, { action: "join" })).status, 200);
+    assert.equal((await post(guest, toggle)).status, 403);
+    assert.equal((await sendUnixHttp(socketPath, "PATCH", "/api/v1/swarms/general/policy", {
+      headers: guest, body: JSON.stringify({ ownerTokenBudgetsEnabled: false }),
+    })).status, 403);
+    assert.equal((await post(owner, { ...toggle, enabled: "false" })).status, 400);
+    assert.equal(plugin.store.getPolicy().ownerTokenBudgetsEnabled, true);
+    plugin.store.updateMemberBudget({ ...target, budget: { maxTokens: 1 } });
+    plugin.store.recordUsage({ ...target, deltaTokens: 2 });
+    const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", owner);
+    try {
+      const response = await post(owner, toggle);
+      assert.equal(response.status, 200);
+      assert.equal(JSON.parse(response.body).policy.ownerTokenBudgetsEnabled, false);
+      await stream.waitFor(data => data.includes('"ownerTokenBudgetsEnabled":false'));
+      assert.equal(plugin.store.getMember("general", "coordinator")?.paused, true);
+      assert.equal((await post(owner, { action: "resume", name: "coordinator" })).status, 200);
+      await post(owner, { body: "@coordinator status", request_id: "uncapped" }, "board/posts");
+      await stream.waitFor(data => data.includes("Still working."));
+    } finally {
+      stream.close();
+    }
+    await plugin.stop();
+    plugin = open();
+    await plugin.start();
+    assert.equal(plugin.store.getPolicy().ownerTokenBudgetsEnabled, false);
+    const member = plugin.store.getMember("general", "coordinator")!;
+    assert.equal(member.tokensUsed, 32);
+    assert.equal(member.budget.maxTokens, 1);
+    assert.equal(member.paused, false);
+    const visitor = { ...target, memberName: "coord-bob" };
+    plugin.store.updateMemberBudget({ ...visitor, budget: { maxTokens: 1 } });
+    plugin.store.recordUsage({ ...visitor, deltaTokens: 2 });
+    assert.equal(plugin.store.getMember("general", "coord-bob")?.paused, true);
+    assert.equal((await post(owner, { ...toggle, enabled: true })).status, 200);
+    plugin.store.recordUsage({ ...target, deltaTokens: 1 });
+    assert.equal(plugin.store.getMember("general", "coordinator")?.paused, true);
+  } finally {
+    await plugin.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("keeps guest coordinators personal and routes shared work to the owner's coordinator", async () => {
   const dir = makeTempDir();
   const socketPath = join(dir, "room.sock");

@@ -52,6 +52,7 @@ Built on `@earendil-works/pi-durable` and Chord, `anvil.swarm` turns standing pr
 - **Per-role token budgets (`RoleBudget`):** Tracks `tokensUsed` against `maxTokens` with explicit `allowedProviders` and `onLimit`:
   - `pause` *(default)*: halts the member and posts a `kind: "budget"` alert targeting `@coordinator` and the human operator.
   - `fallback-local`: switches the member to the place policy's local `defaultModel` via `AgentKind.setModel` and logs a `budget` alert post.
+- **Owner budgets** default to on. In agent chat the bench owner can POST `{"action":"set_owner_budgets","enabled":false}` to the channel members collection. The daemon checks the authenticated owner, persists `ownerTokenBudgetsEnabled` in the bench policy and broadcasts `policy.updated` across channels. Only the owner's unmetered `anvil` agents skip cumulative limits, including the coordinator and dynamic workers. A zero role limit still inherits the policy default. Usage, saved limits, pause state and per-turn checks are preserved. The preference stays on the originating bench.
 - **Place-level inheritance (`anvil.swarm.policy`):** Seeded once at root (`override: true`, `defaultModel: "anvil/llm.primary"`, `allowedProviders: ["anvil"]`, `requireOptInForMetered: true`, `maxWorkers: 4`, `defaultOnLimit: "pause"`) and overrideable downward per project workspace.
 
 ## 3. Agent Message Board (`anvil.swarm.board`)

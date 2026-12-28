@@ -54,6 +54,7 @@ import {
   createDefaultPolicyConfig,
   createDefaultRoleBudget,
   effectiveMaxTokens,
+  memberTokenLimit,
   evaluateModelAccess,
   extractModelProvider,
   mergePolicyConfig,
@@ -473,6 +474,7 @@ describe("policy.ts — defaults, provider allowlist, and metered opt-in", () =>
       maxWorkers: 4,
       defaultOnLimit: "pause",
       defaultMaxTokens: 200000,
+      ownerTokenBudgetsEnabled: true,
       monitorIntervalSeconds: 300,
       autoCreateBoardOnPrdInit: true,
     });
@@ -570,6 +572,12 @@ describe("policy.ts — defaults, provider allowlist, and metered opt-in", () =>
         err instanceof PolicyViolationError &&
         err.code === "INVALID_DEFAULT_MODEL",
     );
+
+    const uncapped = { ...policy, ownerTokenBudgetsEnabled: false };
+    const worker = makeMember({ conversation: "project:example" });
+    assert.equal(memberTokenLimit(worker, uncapped), 0);
+    assert.equal(memberTokenLimit(worker, { ...uncapped, meteredProviders: ["anvil"] }), 200000);
+    assert.equal(memberTokenLimit(makeMember({ model: "external/model" }), uncapped), 200000);
 
     // effectiveMaxTokens falls back to policy.defaultMaxTokens when budget.maxTokens === 0
     assert.equal(

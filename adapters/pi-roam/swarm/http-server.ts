@@ -1342,11 +1342,14 @@ export class SwarmHttpServer {
       if (client.closed) {
         continue;
       }
-      if (!("boardId" in event) || event.boardId !== client.boardId) {
+      if (event.type !== "policy.updated" && (!("boardId" in event) || event.boardId !== client.boardId)) {
         continue;
       }
       try {
         switch (event.type) {
+          case "policy.updated":
+            client.res.write(`event: policy.updated\ndata: ${JSON.stringify({ policy: event.policy })}\n\n`);
+            break;
           case "project.changed":
             client.res.write("event: project.changed\ndata: {}\n\n");
             break;
@@ -1569,6 +1572,8 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
 
       // /api/v1/swarms/{id}/policy
       if (rest.length === 1 && rest[0] === "policy") {
+        if (this.#agentChat && (method === "PATCH" || method === "PUT") && caller.viewerId !== "bench")
+          return writeError(res, 403, "forbidden", "Bench owner required");
         await this.#handleSwarmPolicy(req, res, method, isHead, swarmId);
         return;
       }
@@ -1921,6 +1926,8 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
         );
         lastSentSeq = post.seq;
       }
+      if (this.#agentChat)
+        res.write(`event: policy.updated\ndata: ${JSON.stringify({ policy: this.#store.getPolicy() })}\n\n`);
     }
 
     if (this.#agentChat) res.write(this.#activityEvent(swarmId));
@@ -2016,6 +2023,15 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       const body = (await readJsonBody(req, this.#maxBodyBytes, {
         required: true,
       }))!;
+      if (this.#agentChat && body.action === "set_owner_budgets") {
+        if (caller.viewerId !== "bench") return writeError(res, 403, "forbidden", "Bench owner required");
+        if (typeof body.enabled !== "boolean" || Object.keys(body).length !== 2)
+          return writeError(res, 400, "invalid_request", "Expected only action and a boolean enabled");
+        if (!this.#store.getBoardSummary(swarmId)) return writeError(res, 404, "not_found", "Unknown channel");
+        const policy = this.#store.updatePolicy({ ownerTokenBudgetsEnabled: body.enabled });
+        writeJson(res, 200, { policy });
+        return;
+      }
       if (this.#agentChat && body.action === "join" && Object.keys(body).length === 1) {
         this.#reconcileParticipants(req, swarmId);
         const member = this.#joinChannel(swarmId, caller);

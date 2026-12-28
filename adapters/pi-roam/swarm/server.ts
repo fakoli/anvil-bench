@@ -50,7 +50,7 @@ import {
   assertModelAllowed,
   assertPolicyEnforceable,
   createDefaultPolicyConfig,
-  effectiveMaxTokens,
+  memberTokenLimit,
   mergePolicyConfig,
 } from "./policy.ts";
 
@@ -317,6 +317,7 @@ function clonePolicy(policy: ResolvedPolicyConfig): ResolvedPolicyConfig {
     maxWorkers: policy.maxWorkers,
     defaultOnLimit: policy.defaultOnLimit,
     defaultMaxTokens: policy.defaultMaxTokens,
+    ownerTokenBudgetsEnabled: policy.ownerTokenBudgetsEnabled,
     monitorIntervalSeconds: policy.monitorIntervalSeconds,
     autoCreateBoardOnPrdInit: policy.autoCreateBoardOnPrdInit,
   };
@@ -646,7 +647,7 @@ export class SwarmStore {
     }
     for (const entry of this.#boards.values()) {
       for (const member of entry.board.members) {
-        const limit = effectiveMaxTokens(member.budget, this.#policy);
+        const limit = memberTokenLimit(member, this.#policy);
         const limitReached = limit > 0 && member.tokensUsed >= limit;
         if (!limitReached) {
           clearMemberBudgetAlertLatches(entry.budgetAlertLatches, member.name);
@@ -1227,7 +1228,7 @@ export class SwarmStore {
       );
     }
 
-    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const limit = memberTokenLimit(member, this.#policy);
     if (
       !input.force &&
       limit > 0 &&
@@ -1299,7 +1300,7 @@ export class SwarmStore {
       }
     }
 
-    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const limit = memberTokenLimit(member, this.#policy);
     const stillOverPauseLimit =
       limit > 0 &&
       member.tokensUsed >= limit &&
@@ -1352,7 +1353,7 @@ export class SwarmStore {
   setMemberModel(input: SetMemberModelInput): SwarmMember {
     const { entry, member } = this.#requireMember(input.boardId, input.memberName);
 
-    const limit = effectiveMaxTokens(member.budget, this.#policy);
+    const limit = memberTokenLimit(member, this.#policy);
     const overFallbackLimit =
       limit > 0 &&
       member.tokensUsed >= limit &&
@@ -1414,7 +1415,7 @@ export class SwarmStore {
     stagedMember: SwarmMember,
     at?: number,
   ): StagedBudgetResult {
-    const limit = effectiveMaxTokens(stagedMember.budget, this.#policy);
+    const limit = memberTokenLimit(stagedMember, this.#policy);
     const limitReached = limit > 0 && stagedMember.tokensUsed >= limit;
     if (!limitReached) {
       assertSwarmMember(stagedMember);
