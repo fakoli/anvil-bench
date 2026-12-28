@@ -165,3 +165,7 @@ the data root. Its start must wait for both the board and desktop sockets.
 Only the signed owner reaches `ID/io/roam.sock` below the guest socket root.
 No desktop sharing, per-user provider injection or automatic upgrades are
 available in this mode. The default OpenShell lifecycle is unchanged.
+
+Hosts advertising `host_managed_guests` manage their own image versions. The
+fleet UI omits individual image upgrades. With `state_unavailable`, channel
+projects remain usable without a separate Bench state panel.

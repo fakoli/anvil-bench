@@ -67,7 +67,7 @@ type DiskStatFunc func(mountTarget string) (usedBytes, limitBytes, usedInodes, l
 
 // BenchServiceConfig configures the concrete admin.sock-backed api.BenchService.
 type BenchServiceConfig struct {
-	ChannelInvitesOnly bool
+	GuestUnits bool
 	// Client communicates with bench-provisioner over admin.sock.
 	// If nil, SocketPath is used to construct a provisioner.UnixAdminClient.
 	Client AdminRPCClient
@@ -119,7 +119,7 @@ type BenchServiceConfig struct {
 // api.ScopedBenchService, and api.AuditRecorder strictly over bench-provisioner's
 // scoped admin.sock NDJSON RPC (bench-api never opens control.db).
 type BenchService struct {
-	channelInvitesOnly    bool
+	guestUnits            bool
 	client                AdminRPCClient
 	publicOrigin          string
 	embedURL              string
@@ -212,7 +212,7 @@ func NewBenchService(cfg BenchServiceConfig) (*BenchService, error) {
 	}
 
 	return &BenchService{
-		channelInvitesOnly:    cfg.ChannelInvitesOnly,
+		guestUnits:            cfg.GuestUnits,
 		client:                client,
 		publicOrigin:          publicOrigin,
 		embedURL:              embedURL,
@@ -579,7 +579,7 @@ func (s *BenchService) ListMyBenches(ctx context.Context, caller api.Caller) (ap
 		})
 	}
 
-	if ownedGuestSandboxID != "" && !s.channelInvitesOnly {
+	if ownedGuestSandboxID != "" && !s.guestUnits {
 		invResp, invErr := s.client.Call(ctx, provisioner.AdminRequest{
 			Action:    "list_invites",
 			Actor:     caller.Principal,
@@ -601,7 +601,7 @@ func (s *BenchService) ListMyBenches(ctx context.Context, caller api.Caller) (ap
 
 // CreateInvite creates an expiring single-origin invite link for the caller's owned Track B bench.
 func (s *BenchService) CreateInvite(ctx context.Context, caller api.Caller, req api.CreateInviteRequest) (api.InviteRecord, error) {
-	if s != nil && s.channelInvitesOnly && (req.ChannelID == "" || req.Recipient == "") {
+	if s != nil && s.guestUnits && (req.ChannelID == "" || req.Recipient == "") {
 		return api.InviteRecord{}, api.ErrForbidden
 	}
 	if s == nil || s.client == nil {
@@ -1103,8 +1103,9 @@ func (s *BenchService) buildRuntimeInfo(imageCurrent, guestInvites bool) api.Run
 				EmbeddedViewport:     true,
 				DeepLinkConversation: true,
 				NativeSwarmBoard:     true,
-				GuestInvites:         guestInvites && !s.channelInvitesOnly,
-				StateUnavailable:     s.channelInvitesOnly,
+				GuestInvites:         guestInvites && !s.guestUnits,
+				HostManagedGuests:    s.guestUnits,
+				StateUnavailable:     s.guestUnits,
 				ThemeSync:            true,
 			},
 		},
@@ -1414,7 +1415,7 @@ func zeroBytes(b []byte) {
 // JoinBench sends only a digest to the provisioner. Access requires a valid
 // invitation for this sandbox and an enabled, authenticated recipient.
 func (s *BenchService) JoinBench(ctx context.Context, caller api.Caller, sandboxID, code string) error {
-	if s != nil && s.channelInvitesOnly {
+	if s != nil && s.guestUnits {
 		return api.ErrForbidden
 	}
 	if !db.IsValidPrincipalID(caller.Principal) || !db.IsValidSandboxID(sandboxID) || len(code) != 32 {

@@ -431,7 +431,7 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		AccountURL:            manifest.Identity.AuthOrigin,
 		DefaultModels:         defaultModels,
 		InternetEgressEnabled: !opts.guestUnits,
-		ChannelInvitesOnly:    opts.guestUnits,
+		GuestUnits:            opts.guestUnits,
 		AutoProvisionOnGet:    true,
 		VolumeSizeBytes:       manifest.Storage.VolumeSizeBytes,
 		VolumeInodeLimit:      manifest.Storage.VolumeInodeLimit,
