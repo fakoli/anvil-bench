@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
+import { inspectRepository, requestsReview } from "./repository-review.ts";
 import { uploadFile } from "./channel-files.ts";
 import { configuredRepositories, createAnvilSwarmPlugin } from "./plugin.ts";
 import { git, githubRepository, initWorkspace, projectWorktree, sandboxTest } from "./project-workspace.ts";
@@ -245,6 +246,32 @@ it("uses the installed Anvil rules for all six dimensions", { skip: !process.env
   assert.equal(tasks[0].score?.complexity, 2);
   assert.equal(tasks[1].score?.complexity, 4);
   assert.equal(tasks[1].score?.explanation.split("\n").length, 6);
+});
+
+it("finds a late source in a large tree and reuses space from skipped excerpts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "source-review-"));
+  try {
+    git(dir, "init", "-q", "-b", "main");
+    const object = (args: string[], input: string) =>
+      execFileSync("git", args, { cwd: dir, input, encoding:"utf8" }).trim();
+    const empty = object(["hash-object","-w","--stdin"], "  \n");
+    const source = object(["hash-object","-w","--stdin"], "// " + "x".repeat(760) + " deadline\n");
+    // Exceed 8 MiB of ls-tree output without creating thousands of working files.
+    const rows = Array.from({ length: 40000 }, (_, i) => "100644 blob " + empty + "\tmodule" + i + "-".repeat(150) + ".js\n");
+    const tree = object(["mktree"], rows.join("") + "100644 blob " + empty + "\tblank.js\n100644 blob " + source + "\tz-deadline.js\n");
+    const commit = git(dir, "commit-tree", tree, "-m", "Large source tree");
+    const review = { commit, ranges: [], turns: [] };
+    const result = await inspectRepository(dir, review, "deadline", 1200, new AbortController().signal, async paths => {
+      assert.match(paths, /z-deadline\.js/);
+      return '[{"path":"blank.js"},{"path":"z-deadline.js"}]';
+    });
+    assert.deepEqual(result.review.ranges, [{path:"z-deadline.js", first:1, last:1}]);
+    assert.match(result.text, / deadline/);
+    assert.equal(requestsReview("See e.g. bench.example.test"), false);
+    assert.equal(requestsReview("Check src/holds.js"), true);
+  } finally {
+    rmSync(dir, {recursive:true, force:true});
+  }
 });
 
 it("accepts repository names and canonical GitHub HTTPS URLs only", () => {

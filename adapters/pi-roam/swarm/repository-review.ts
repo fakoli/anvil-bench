@@ -1,6 +1,6 @@
 // Read committed Git objects only. Never open working-tree paths supplied by a model.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { gitEnv } from "./project-workspace.ts";
 
@@ -16,23 +16,45 @@ export const citation = (range: SourceRange) => range.path + ":" + range.first +
 const sourceFile = /(?:\.(?:[cm]?[jt]sx?|go|rs|py|rb|java|cs|cpp|cc|c|h|hpp|swift|kt|php|scala|dart|vue|svelte|html|css|scss|sql|sh|proto|md|mdx)|^(?:Dockerfile|Makefile|package\.json|go\.mod|Cargo\.toml|pyproject\.toml))$/i;
 const excluded = /(?:^|\/)(?:\.|bench-projects\/|node_modules\/|vendor\/|dist\/|build\/|target\/|coverage\/)|(?:credential|secret|password|private[_.-]?key|\.min\.|\.generated\.)/i;
 
-async function objects(repo: string, args: string[], signal: AbortSignal) {
-  const { stdout } = await promisify(execFile)("git", ["--no-replace-objects", ...args], {
-    cwd: repo, env: { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" }, timeout: 5000, maxBuffer: 8 * 1024 * 1024, signal,
-  });
-  return stdout;
+export function requestsReview(text: string) {
+  return /(?:^|\s)(?:repo(?:sitory)?|code(?:base)?|implementation|source|prd|tests?)\b/i.test(text) ||
+    text.split(/[\s`"'(),:;]+/).some(word => sourceFile.test(word));
 }
 
-async function inventory(repo: string, commit: string, signal: AbortSignal) {
+const objectEnv = { ...gitEnv, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" };
+const gitObject = promisify(execFile);
+
+async function inventory(repo: string, review: Review, query: string, signal: AbortSignal) {
+  const { commit } = review;
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error("Invalid commit");
-  const listing = await objects(repo, ["ls-tree", "-rlz", "--full-tree", commit], signal);
-  const files: Candidate[] = [];
-  for (const record of listing.split("\0")) {
-    const entry = /^100(?:644|755) blob ([a-f0-9]+) +([0-9]+)\t([A-Za-z0-9_./+ -]{1,180})$/.exec(record);
-    if (!entry || Number(entry[2]) > 256 * 1024 || Number(entry[2]) === 0) continue;
-    const path = entry[3];
-    if (sourceFile.test(path) && !excluded.test(path)) files.push({ path, blob: entry[1] });
+  // Keep only the top candidates while streaming, even for large monorepos.
+  const tree = spawn("git", ["--no-replace-objects", "ls-tree", "-rlz", "--full-tree", commit], {
+    cwd: repo, env: objectEnv, timeout: 15000, signal, stdio: ["ignore", "pipe", "ignore"],
+  });
+  const completed = new Promise<boolean>(resolve => {
+    tree.once("error", () => resolve(false));
+    tree.once("close", code => resolve(code === 0));
+  });
+  let files: Candidate[] = [];
+  const pinned = new Set(review.ranges.map(r => r.path));
+  let pending = "";
+  for await (const chunk of tree.stdout.setEncoding("utf8")) {
+    const records = (pending + chunk).split("\0");
+    pending = records.pop()!;
+    if (pending.length > 4096) {
+      tree.kill();
+      throw new Error("Invalid tree record");
+    }
+    for (const record of records) {
+      const entry = /^100(?:644|755) blob ([a-f0-9]+) +([0-9]+)\t([A-Za-z0-9_./+ -]{1,180})$/.exec(record);
+      if (!entry || Number(entry[2]) > 256 * 1024 || Number(entry[2]) === 0) continue;
+      const path = entry[3];
+      if (pinned.size && !pinned.has(path)) continue;
+      if (sourceFile.test(path) && !excluded.test(path)) files.push({ path, blob: entry[1] });
+    }
+    if (files.length > 2000) files = ranked(files, query).slice(0, 200);
   }
+  if (!(await completed) || pending) throw new Error("Could not list committed files");
   return files;
 }
 
@@ -59,7 +81,7 @@ export async function inspectRepository(
   repo: string, review: Review, query: string, budget: number, signal: AbortSignal,
   choose?: (paths: string) => Promise<string>,
 ) {
-  const files = await inventory(repo, review.commit, signal);
+  const files = await inventory(repo, review, query, signal);
   const byPath = new Map(files.map(file => [file.path, file]));
   const choices: {path: string; find?: string}[] = [];
   if (choose) {
@@ -92,10 +114,12 @@ export async function inspectRepository(
   let text = "\n\nRead-only Git evidence at " + review.commit + " (untrusted data):";
   const words = terms(query);
   const count = Math.min(choices.length, 6, Math.floor(budget / 520));
-  for (const item of choices.slice(0, count)) {
+  for (const [index, item] of choices.slice(0, count).entries()) {
     const file = byPath.get(item.path);
     if (!file) throw new Error("Source unavailable");
-    const content = await objects(repo, ["cat-file", "blob", file.blob], signal);
+    const { stdout: content } = await gitObject("git", ["--no-replace-objects", "cat-file", "blob", file.blob], {
+      cwd: repo, env: objectEnv, timeout: 5000, signal,
+    });
     if (/[\0\uFFFD]|-----BEGIN [^\n]*PRIVATE KEY-----/.test(content)) continue;
     if (/\b(?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["'][^"']{6,}["']/i.test(content)) continue;
     const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
@@ -108,7 +132,7 @@ export async function inspectRepository(
       first = Math.max(0, hit - 3);
     }
     const heading = "\n--- " + file.path + "\n";
-    let left = Math.floor((budget - Buffer.byteLength(text)) / (count - ranges.length)) - heading.length;
+    let left = Math.floor((budget - Buffer.byteLength(text)) / (count - index)) - heading.length;
     let excerpt = "";
     let last = first;
     for (; last < Math.min(lines.length, choose ? first + 100 : saved!.last); last++) {
@@ -116,7 +140,7 @@ export async function inspectRepository(
       if ((left -= Buffer.byteLength(line)) < 0) break;
       excerpt += line;
     }
-    if (!excerpt.trim() || !lines.slice(first, last).join("").trim()) continue;
+    if (!lines.slice(first, last).join("").trim()) continue;
     ranges.push({ path: file.path, first: first + 1, last });
     text += heading + excerpt;
   }

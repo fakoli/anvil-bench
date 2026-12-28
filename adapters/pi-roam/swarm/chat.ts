@@ -81,7 +81,7 @@ export function createChannelChat(
   };
   type Chain = {
     review?: Review;
-    reviewFailed?: boolean;
+    reviewError?: string;
     depth: number;
     allowance: { remaining: number };
     assignment?: Assignment;
@@ -140,8 +140,8 @@ export function createChannelChat(
     const broadcast = event.reason === "broadcast";
     const interview = member.roleId === "prd-lead" && !delegate && !broadcast;
     let review = planner(member) ? chain.review : undefined;
-    if (chain.reviewFailed && planner(member)) {
-      report("Couldn’t open the active repository. Check the working directory in Projects.");
+    if (chain.reviewError && planner(member)) {
+      report(chain.reviewError);
       return;
     }
     const system = [
@@ -386,7 +386,10 @@ export function createChannelChat(
         const member = store.getMember(event.boardId, event.memberName);
         if (member && planner(member)) {
           try { chain.review = projects.beginReview(event.boardId, event.post); }
-          catch { chain.reviewFailed = true; }
+          catch (error) {
+            chain.reviewError = error instanceof ProjectError ? error.message :
+              "Couldn’t open the active repository. Check the working directory in Projects.";
+          }
         }
       }
       const assignment = chain.assignment;

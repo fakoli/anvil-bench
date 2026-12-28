@@ -9,7 +9,7 @@ import {
   type ChannelFile,
   type FileInput,
 } from "./channel-files.ts";
-import { citation, inspectRepository, reviewInstructions, type Review } from "./repository-review.ts";
+import { citation, inspectRepository, requestsReview, reviewInstructions, type Review } from "./repository-review.ts";
 import type { BoardPost } from "./contract.ts";
 import { checkedSource, cloneGithub, githubRepository, git, projectWorktree, sandboxTest } from "./project-workspace.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -840,6 +840,10 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
     }
     return { repo, folder, commit: git(repo, "rev-parse", "refs/heads/main") };
   }
+  function savedReview(state: Channel, post?: BoardPost) {
+    const key = post?.requestId;
+    return key && state.reviews && Object.hasOwn(state.reviews, key) ? state.reviews[key] : undefined;
+  }
   function checkedReview(id: string, review: Review) {
     const current = snapshot(id);
     check(current && current.folder === review.folder && current.commit === review.commit,
@@ -848,25 +852,28 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   }
   function beginReview(id: string, post: BoardPost): Review | undefined {
     const state = channel(id);
-    const previous = store.getPosts(id, { sinceSeq: Math.max(0, post.seq - 7), limit: 6 })
-      .reverse().find(p => p.seq < post.seq && p.kind === "message");
-    const last = previous?.requestId && state.reviews?.[previous.requestId];
-    const request = /\b(repo(?:sitory)?|code(?:base)?|implementation|source|prd|tests?)\b|\.[a-z]{1,5}\b/i.test(post.body);
-    if (!request && !(last && /[?？]/.test(previous!.body))) return;
-    if (!request && last) checkedReview(id, last);
+    // Other participants can speak between the owner's question and answer.
+    const previous = store.getPosts(id, { sinceSeq: Math.max(0, post.seq - 25), limit: 24 })
+      .reverse().find(p => p.seq < post.seq && p.kind === "message" &&
+        (p.from === post.from || !!savedReview(state, p)));
+    const last = savedReview(state, previous);
+    const turns = previous && last ? [...last.turns, previous.seq].slice(-6) : [];
+    if (!requestsReview(post.body)) {
+      if (!last || !previous || !/[?？]/.test(previous.body)) return;
+      checkedReview(id, last);
+      return { ...last, turns: [...turns, post.seq] };
+    }
     const active = snapshot(id);
     if (!active) return;
     const same = last && last.folder === active.folder && last.commit === active.commit;
-    const history = same ? [...last.turns, previous!.seq].slice(-6) : [];
-    return { folder: active.folder, commit: active.commit, ranges: same && !request ? last.ranges : [],
-      turns: [...history, post.seq] };
+    return { folder: active.folder, commit: active.commit, ranges: [], turns: same ? [...turns, post.seq] : [post.seq] };
   }
   function interview(id: string, review: Review, memory: number) {
     const conversation = review.turns.slice(-Math.max(1, memory)).map(seq => {
       const post = store.getPosts(id, { sinceSeq: seq - 1, limit: 1 })[0];
       if (post?.seq !== seq) return "";
       const reply = post.body.split("\n\nRead " + review.commit.slice(0, 8) + " · ")[0];
-      return post.from + ": " + (post.requestId && channel(id).reviews?.[post.requestId] ? reply.slice(-240) : reply);
+      return post.from + ": " + (savedReview(channel(id), post) ? reply.slice(-240) : reply);
     });
     return Buffer.from(conversation.join("\n")).subarray(-1000).toString();
   }
@@ -890,15 +897,15 @@ export function createProjects(options: ProjectOptions, store: SwarmStore, route
   }
   async function draft(id: string, state: Channel, source: number) {
     const post = store.getPosts(id, { sinceSeq: source - 1, limit: 1 })[0];
-    const lead = post && store.getMember(id, post.from)?.roleId === "prd-lead";
+    const user = post && store.getMember(id, post.from);
+    const lead = user?.roleId === "prd-lead";
     check(
       post?.seq === source && (post.from === "coordinator" || lead) && post.kind === "message",
       "Select a coordinator or PRD Lead reply.",
     );
     const author = post.from;
-    const reviewed = post.requestId ? state.reviews?.[post.requestId] : undefined;
+    const reviewed = savedReview(state, post);
     if (post.requestId?.endsWith(":repo")) check(reviewed, "Repository evidence is missing. Request a new review.");
-    const user = store.getMember(id, author);
     if (reviewed) check(user && (!user.owner || user.owner.id === "bench"), "Use an owner planner for repository drafts.");
     const instructions = reviewed ? reviewInstructions + `
 Return only compact PRD JSON with title, summary, goals and requirements (string arrays), questions (up to 6 unresolved product questions, [] if settled), waves (arrays of independent task objects, each wave depends on the previous one). Respect owner answers. Use 2–4 waves when appropriate, under 600 words total.

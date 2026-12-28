@@ -1684,7 +1684,7 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
   const socketPath = join(dir, "review.sock");
   const prompts: string[] = [];
   const replies = ["No repository attached.", '[{"path":"alias.js"},{"path":"holds.js"}]',
-    "@lead check the deadline", "The default is 37.", "Which duration?", "Use the new duration."];
+    "@lead check the deadline", "The default is 37.", "Which duration?", "Use the new duration. Any exceptions?"];
   const plugin = createAnvilSwarmPlugin({
     socketPath, dbPath: join(dir, "chat.db"), startStallMonitor: false,
     projects: { root: dir, binary: "/unused", models: ["anvil/llm.primary"], repositories: { general: source } },
@@ -1709,6 +1709,8 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       assert.doesNotMatch(prompts[0], /holds\.js/);
       await post("board/posts", { ...request, request_id:"owner" });
       await stream.waitFor(s => s.includes("Which duration?"));
+      const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
+      assert.equal((await post("board/posts", { body:"@alice I agree?", request_id:"constructor" }, guest)).status, 201);
       await post("board/posts", { body:"@lead 45 minutes", request_id:"answer" });
       await stream.waitFor(s => s.includes("Use the new duration."));
       assert.equal(prompts.length, 6);
@@ -1720,6 +1722,8 @@ it("grounds the owner's planning thread in one committed snapshot and refuses st
       const reply = plugin.store.getPosts("general", { sinceSeq: 0, limit: 30 }).at(-1)!;
       assert.match(reply.body, /holds\.js:1-1/);
       git(source, "commit", "--allow-empty", "-qm", "Moved");
+      await post("board/posts", { body:"@lead No exceptions", request_id:"stale" });
+      await stream.waitFor(s => s.includes("active repository changed"));
       await post("project", { action:"draft", source:reply.seq });
       const state = JSON.parse((await sendUnixHttp(socketPath, "GET", path + "project", {headers:owner})).body);
       assert.match(state.error, /active repository changed/);
