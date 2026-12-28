@@ -15,8 +15,9 @@ function helpRequests(text: string) {
   if (lines.length > 2) return;
   const requests = [];
   for (const line of lines) {
-    const match = /^REQUEST (@[a-z0-9][a-z0-9_-]{0,31}|\+[A-Za-z0-9][a-zA-Z0-9 -]{0,39})\s*\|\s*([^@|\r\n]{1,500})$/.exec(line.trim());
-    if (!match || !match[2].trim() || fileReferences(match[2]).length) return;
+    const match = /^REQUEST (@[a-z0-9][a-z0-9_-]{0,31}|\+[A-Za-z0-9][a-zA-Z0-9 -]{0,39})\s*\|\s*([^@|\r\n]{1,1024})$/.exec(line.trim());
+    if (!match || !match[2].trim() || fileReferences(match[2]).length ||
+        (match[1] === "@coordinator" && match[2].length > 500)) return;
     requests.push({ target:match[1].trim(), question: match[2].trim() });
   }
   return requests;
@@ -206,7 +207,7 @@ export function createChannelChat(
               : []),
       ...(canAsk ? ["Only if blocked on project scope, return just REQUEST @coordinator | scope question. Never use this for staffing, agent handles or specialist requests."] : []),
       ...(canConsult ? [
-        "If asked to consult others or you need expertise, do this BEFORE interviewing or reporting. The coordinator routes REQUEST lines automatically. Address each specialist directly, never @coordinator. Output only one or two lines, one per specialist: REQUEST @handle | specific question. No other mentions or file references. Wait for the reports.",
+        "If asked to consult others or you need expertise, do this BEFORE interviewing or reporting. The coordinator routes REQUEST lines automatically. Address each specialist directly, never @coordinator. Output only one or two lines, one per specialist: REQUEST @handle | specific question. Keep each question under 60 words (1024 characters maximum). No other mentions, vertical bars or file references. Wait for the reports.",
         ...(chain.owner && projects ? [
           "Temporary specialists have no existing handle. Never ask for a handle. Create one through the coordinator with REQUEST +Role Name | specific question. Example for one existing and one new specialist (replace both and their questions):\nREQUEST @artist | Which palette?\nREQUEST +Sound Designer | Which ambience?",
         ] : []),
@@ -364,7 +365,7 @@ export function createChannelChat(
     const choice = result?.choices?.[0];
     if (choice?.finish_reason === "length") {
       // Retry this turn before publishing anything. New assignments start with their own retry allowance.
-      const initialReview = chain.depth === 0 && chain.owner && review && memberName === "coordinator";
+      const initialReview = chain.depth === 0 && chain.owner && review && member.roleId === "coordinator";
       if ((initialReview || summarize) && !chain.retryAfterLimit && !usageResult.limitReached)
         return respond(event, { ...chain, retryAfterLimit: true });
       if (!chain.retryAfterLimit)
@@ -410,6 +411,10 @@ export function createChannelChat(
         }
       }
       const coordinator = store.getMember(boardId, "coordinator");
+      if (canConsult && !requests) {
+        report("Invalid help request. Use one line per question without extra mentions or file references. A specialist question can have up to 1024 characters and a coordinator clarification up to 500.");
+        return;
+      }
       if (!canConsult || !requests || !coordinator || coordinator.roleId !== "coordinator" ||
           coordinator.archived || coordinator.paused || expired(coordinator) ||
           chain.allowance.remaining < requests.length + 1) {
