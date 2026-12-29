@@ -16,6 +16,7 @@ import {
   type StorageMetrics,
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
+import { accessLabel } from "./ChannelAccess";
 import "./Benches.css";
 
 export interface BenchesProps {
@@ -476,6 +477,13 @@ export function Benches({ context }: BenchesProps) {
   const currentActiveId =
     activeBenchId ?? benchesData?.active_sandbox_id ?? bench?.sandbox_id ?? null;
 
+  const channelInvites = benchesData?.channel_invites?.filter(item => Date.parse(item.expires_at) > Date.now()) ?? [];
+  const ownChannel = ownedBenches.some(item => item.sandbox_id === currentActiveId &&
+    (item.track === "guest" || context.session?.role === "admin"));
+  function openChannel(action: { inviteId?: string; channel?: string }) {
+    context.setChannelAction?.(action);
+    navigate("swarm");
+  }
   const guestInvitesEnabled =
     !ownedBenches.some(item => item.track === "operator") &&
     bench?.runtime?.ui?.capabilities?.guest_invites !== false;
@@ -750,7 +758,7 @@ export function Benches({ context }: BenchesProps) {
       <div className="ws-head">
         <h1>Benches &amp; Invites</h1>
         <div className="ws-actions">
-          <RefreshButton loading={loading} onRefresh={reloadBenches} />
+          <RefreshButton loading={loading} onRefresh={context.setChannelAction ? refreshBench : reloadBenches} />
           <button
             type="button"
             className="btn btn-primary"
@@ -759,7 +767,7 @@ export function Benches({ context }: BenchesProps) {
             title={
               guestInvitesEnabled
                 ? undefined
-                : "Guest invites are disabled by the active runtime adapter."
+                : "Whole-bench links are off. Use a channel invitation instead."
             }
           >
             <Icon name="link" /> Create invite link
@@ -768,6 +776,18 @@ export function Benches({ context }: BenchesProps) {
       </div>
 
       <div className="ws-body">
+        {context.setChannelAction && (ownChannel || channelInvites.length > 0) &&
+          <section className="bench-card" aria-label="Channel access">
+            <h2>Channel access</h2>
+            <p className="hint">Share one channel with a registered member. Desktops stay private.</p>
+            {ownChannel && <button className="btn btn-primary" onClick={() => openChannel({})}>Invite to a channel</button>}
+            {channelInvites.map(item => <div className="channel-file" key={item.invite_id}>
+              <span>{item.outgoing ? "Shared with @" + item.recipient : "Shared by @" + item.owner_username}
+                {" · #"}{item.channel_id}<br/>{accessLabel(item)}</span>
+              {!item.outgoing ? <button className="btn btn-sm" onClick={() => openChannel({ inviteId: item.invite_id })}>Open channel</button>
+                : item.sandbox_id === currentActiveId && <button className="btn btn-sm" onClick={() => openChannel({ channel: item.channel_id })}>Manage access</button>}
+            </div>)}
+          </section>}
         {invitation && (
           <section className="bench-card">
             <h2>Join @{invitation.split("/")[3]}’s bench?</h2>
@@ -958,7 +978,7 @@ export function Benches({ context }: BenchesProps) {
                           title={
                             guestInvitesEnabled
                               ? undefined
-                              : "Guest invites are disabled by the active runtime adapter."
+                              : "Whole-bench links are off. Use a channel invitation instead."
                           }
                         >
                           <Icon name="share" /> Share bench
@@ -1163,12 +1183,8 @@ export function Benches({ context }: BenchesProps) {
               role="status"
               data-testid="guest-invites-disabled-notice"
             >
-              <h3>Guest invites disabled by runtime</h3>
-              <p>
-                The active runtime adapter does not advertise{" "}
-                <code className="mono">guest_invites</code> support, so creating
-                or managing invite links is unavailable for this bench.
-              </p>
+              <h3>Whole-bench links are off</h3>
+              <p>Channel invitations are managed separately in Project chat.</p>
             </div>
           ) : activeInvites.length === 0 ? (
             <div className="bench-empty-card">

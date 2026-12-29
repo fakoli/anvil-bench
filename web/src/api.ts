@@ -111,7 +111,10 @@ export interface InviteRecord {
   uses: number;
 }
 
+export type ChannelAccessLevel = "read" | "post" | "agents";
 export interface ChannelInvite {
+  channel_access?: ChannelAccessLevel;
+  until_revoked?: boolean;
   invite_id:string;
   sandbox_id:string;
   channel_id:string;
@@ -130,6 +133,8 @@ export interface BenchesResponse {
 }
 
 export interface CreateInviteRequest {
+  channel_access?: ChannelAccessLevel;
+  channel_expiry?: string;
   channel_id?:string;
   recipient?:string;
   label?: string;

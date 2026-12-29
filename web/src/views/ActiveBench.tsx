@@ -1738,7 +1738,7 @@ export function ActiveBench({
                           className="mono-muted"
                           data-testid="cap-notice-guest-invites"
                         >
-                          Guest invites are disabled for this runtime.
+                          Whole-bench links are off. Use Invite in a channel to share just that chat.
                         </p>
                       )}
                       <button
