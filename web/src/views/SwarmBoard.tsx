@@ -55,6 +55,11 @@ export interface RoleBudget {
   memoryMessages?: number;
   workTools?: string[];
   thinking?: string;
+  participation?: string;
+  guestParticipationLimit?: string;
+  responseLength?: string;
+  cooldownSeconds?: number;
+  askFollowUps?: boolean;
   instructions?: string;
   trigger?: string;
   lifetimeMinutes?: number;
@@ -324,6 +329,62 @@ function normalizePolicy(
   return applyPolicyPatch(raw, fallback) ?? { ...fallback };
 }
 
+const participationOptions = [
+  ["direct", "Direct only", "Wait for a mention, broadcast or assignment."],
+  ["reserved", "Reserved", "Help with clear questions or blockers."],
+  ["balanced", "Balanced", "Add a useful insight when it matters."],
+  ["proactive", "Proactive", "Suggest evidence, risks or alternatives on topic."],
+  ["collaborative", "Collaborative", "Join work discussions and suggest next steps."],
+];
+const levelIndex = (level: string) => Math.max(0, participationOptions.findIndex(([value]) => value === level));
+const levelOptions = participationOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>);
+
+function defaultParticipation(role: string, title: string, guest: boolean) {
+  if (role === "coordinator" && !guest) return "balanced";
+  return /\bresearch(?:er)?\b/i.test(title) ? "proactive" : "direct";
+}
+
+function ParticipationSettings({ budget, role, title, guestLimit }: {
+  budget?: RoleBudget; role: string; title: string; guestLimit?: string;
+}) {
+  const [choice, setChoice] = useState(budget?.participation);
+  const selected = choice ?? defaultParticipation(role, title, !!guestLimit);
+  const effective = guestLimit && levelIndex(guestLimit) < levelIndex(selected) ? guestLimit : selected;
+  return (
+    <fieldset className="agent-limits">
+      <legend>Channel conversation</legend>
+      <div className="form-grid-2">
+        <label>Participation
+          <select className="input" name="participation" value={selected}
+            onChange={event => setChoice(event.currentTarget.value)}>{levelOptions}</select>
+        </label>
+        <label>Reply length
+          <select className="input" name="responseLength" defaultValue={budget?.responseLength ?? "standard"}>
+            <option value="brief">Brief</option>
+            <option value="standard">Standard</option>
+            <option value="detailed">Detailed</option>
+          </select>
+        </label>
+      </div>
+      <p className="hint" role="status">
+        {guestLimit && <>Guest limit here · {participationOptions[levelIndex(guestLimit)][1]}. </>}
+        {participationOptions[levelIndex(effective)][2]}
+      </p>
+      <div className="form-grid-2">
+        <label>Cooldown (seconds)
+          <input className="input" name="cooldownSeconds" type="number" min={0} max={3600}
+            required defaultValue={budget?.cooldownSeconds ?? 60} />
+        </label>
+        <label className="checkbox-row">
+          <input type="checkbox" name="askFollowUps" defaultChecked={budget?.askFollowUps ?? true} />
+          Ask follow-up questions
+        </label>
+      </div>
+      <small className="hint">Cooldown spaces out unprompted replies. Set 0 to turn it off.</small>
+    </fieldset>
+  );
+}
+
 function AgentLimits({ budget, enabled }: { budget?: RoleBudget; enabled: boolean }) {
   return (
     <fieldset className="agent-limits" disabled={!enabled}>
@@ -389,6 +450,10 @@ function readAgentLimits(form: HTMLFormElement) {
   const data = new FormData(form);
   return {
     ...readPreferences(form),
+    participation: String(data.get("participation")),
+    cooldownSeconds: Number(data.get("cooldownSeconds")),
+    responseLength: String(data.get("responseLength")),
+    askFollowUps: data.has("askFollowUps"),
     contextTokens: Number(data.get("contextTokens")),
     memoryMessages: Number(data.get("memoryMessages")),
     ...(data.has("toolCatalog") && { workTools: data.getAll("workTools").map(String) }),
@@ -423,6 +488,11 @@ function normalizeBudget(
     onLimit,
     contextTokens: typeof rec?.contextTokens === "number" ? rec.contextTokens : fallback?.contextTokens,
     instructions: typeof rec?.instructions === "string" ? rec.instructions : fallback?.instructions,
+    participation: typeof rec?.participation === "string" ? rec.participation : fallback?.participation,
+    guestParticipationLimit: typeof rec?.guestParticipationLimit === "string" ? rec.guestParticipationLimit : fallback?.guestParticipationLimit,
+    responseLength: typeof rec?.responseLength === "string" ? rec.responseLength : fallback?.responseLength,
+    cooldownSeconds: typeof rec?.cooldownSeconds === "number" ? rec.cooldownSeconds : fallback?.cooldownSeconds,
+    askFollowUps: typeof rec?.askFollowUps === "boolean" ? rec.askFollowUps : fallback?.askFollowUps,
     trigger: typeof rec?.trigger === "string" ? rec.trigger : fallback?.trigger,
     thinking: typeof rec?.thinking === "string" ? rec.thinking : fallback?.thinking,
     workTools: Array.isArray(rec?.workTools) ? rec.workTools.filter((id): id is string => typeof id === "string") : fallback?.workTools,
@@ -1849,6 +1919,8 @@ export function SwarmBoard({
       if (!controller.signal.aborted) setSavingOwnerBudgets(false);
     }
   }
+  const sharedCoordinator = activeMembers.find(member => member.roleId === "coordinator" && (member.owner?.id ?? "bench") === "bench");
+  const guestLimit = sharedCoordinator?.budget.guestParticipationLimit ?? "direct";
   const personalCoordinator = activeMembers.find((member) => member.roleId === "coordinator" && canManage(member));
   const participants = new Set<string>();
   if (benchOwner) participants.add(benchOwner);
@@ -3659,6 +3731,19 @@ export function SwarmBoard({
                     </span>
                   </label>
                 )}
+                {agentChat && viewerId === "bench" && sharedCoordinator && (
+                  <label className="label">Guest participation limit
+                    <select className="input" value={guestLimit} disabled={pendingByBot.has(sharedCoordinator.name)}
+                      onChange={event => {
+                        const budget = { guestParticipationLimit: event.currentTarget.value };
+                        void runScopedBotAction(sharedCoordinator.name, "Saving limit",
+                          { action: "update_budget", name: sharedCoordinator.name, budget },
+                          previous => ({ ...previous, budget: { ...previous.budget, ...budget } }),
+                          "Guest participation limit saved");
+                      }}>{levelOptions}</select>
+                    <span className="muted">Maximum for all guest agents in this channel</span>
+                  </label>
+                )}
                 {ownerBudgetError && <div className="inline-alert error" role="alert">{ownerBudgetError}</div>}
                 {Array.from(participants).map((person) => (
                   <div key={person} className="member-group">
@@ -3685,6 +3770,9 @@ export function SwarmBoard({
                         const isBotBusy = Boolean(pendingAction);
                         const botError = botErrorByName.get(member.name);
                         const pendingMetered = pendingMeteredModel.get(member.name);
+                        const guest = (member.owner?.id ?? "bench") !== "bench";
+                        const requested = levelIndex(member.budget.participation ?? defaultParticipation(member.roleId, member.roleTitle, guest));
+                        const effective = member.conversation?.startsWith("project:") ? 0 : guest ? Math.min(requested, levelIndex(guestLimit)) : requested;
                         const maxTokens = budgetOff(member) ? 0 : member.budget.maxTokens || policy.defaultMaxTokens || 0;
                         const ratio =
                           maxTokens > 0
@@ -3740,6 +3828,8 @@ export function SwarmBoard({
                                   <span className="chip">{member.workspaceMode}</span>
                                 </div>
 
+                                {agentChat && <span className="hint">Participation · {participationOptions[effective][1]}
+                                  {guest && effective < requested && " (channel limit)"}</span>}
                                 {member.worktreePath && (
                                   <div className="bot-worktree" title={member.worktreePath}>
                                     Worktree · {member.worktreePath}
@@ -4113,6 +4203,8 @@ export function SwarmBoard({
                   {botErrorByName.get(budgetTarget.name) && <span role="alert">{botErrorByName.get(budgetTarget.name)}</span>}
                 </label>
               )}
+              {agentChat && <ParticipationSettings key={budgetTarget.name} budget={budgetTarget.budget}
+                role={budgetTarget.roleId} title={budgetTarget.roleTitle} guestLimit={viewerId === "bench" ? undefined : guestLimit} />}
               <AgentLimits enabled={agentChat} budget={budgetTarget.budget} />
               <TokenBudgetFields prefix="budget" disabled={budgetOff(budgetTarget)}
                 maxTokens={budgetMaxTokens} setMaxTokens={setBudgetMaxTokens}
@@ -4338,6 +4430,8 @@ export function SwarmBoard({
                 </div>
               </div>
 
+              {agentChat && <ParticipationSettings key={"participation-" + profileIndex} budget={profile?.budget}
+                role={hireRoleId} title={hireRoleId === "specialist" ? specialty : ""} guestLimit={viewerId === "bench" ? undefined : guestLimit} />}
               <AgentLimits key={profileIndex} enabled={agentChat} budget={profile?.budget} />
               <ToolPicker key={"tools-"+profileIndex} preferences={agentChat ? profile?.budget ?? {} : undefined} catalog={catalog} context={profile?.budget.contextTokens} />
               <TokenBudgetFields prefix="hire" disabled={unlimited(viewerId, hireModel)}
