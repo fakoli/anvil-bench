@@ -2200,6 +2200,29 @@ func TestNamedChannelInvitationIsNotBenchAccess(t *testing.T) {
 			t.Fatalf("unexpected access to %q: %v", id, err)
 		}
 	}
+	if inv.ChannelAccess != "agents" {
+		t.Fatalf("legacy access: %q", inv.ChannelAccess)
+	}
+	for _, access := range []string{"post", "read", "agents"} {
+		edited, err := svc.CreateInvite(ctx, owner, api.CreateInviteRequest{ChannelID: "design", Recipient: "bob", ChannelAccess: access, ChannelExpiry: "never"})
+		if err != nil || edited.InviteID != inv.InviteID || !edited.UntilRevoked {
+			t.Fatalf("edit: %+v %v", edited, err)
+		}
+		route, err := resolver.Resolve(ctx, caller, "alice")
+		if err != nil || route.ChannelAccess != access || (route.ChannelParticipants != "bench") != (access == "agents") {
+			t.Fatalf("permission: %+v %v", route, err)
+		}
+	}
+	for _, invalid := range []api.CreateInviteRequest{
+		{ChannelID: "design", Recipient: "bob", ChannelAccess: "admin"},
+		{ChannelID: "design", Recipient: "bob", ChannelExpiry: "2000-01-01T00:00:00Z"},
+		{ChannelID: "design", Recipient: "bob", ChannelExpiry: "never", TTLSeconds: 60},
+		{ChannelExpiry: "never"}, {TTLSeconds: 30 * 86400},
+	} {
+		if _, err := svc.CreateInvite(ctx, owner, invalid); err == nil {
+			t.Fatalf("accepted invalid grant: %+v", invalid)
+		}
+	}
 	if err := svc.RevokeInvite(ctx, guest, inv.InviteID); err == nil {
 		t.Fatal("guest revoked owner's invitation")
 	}

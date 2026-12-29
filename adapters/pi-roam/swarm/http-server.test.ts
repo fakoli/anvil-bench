@@ -2290,6 +2290,11 @@ it("keeps guest coordinators personal and routes shared work to the owner's coor
       await stream.waitFor((data) => data.includes("id: 10\n"));
       assert.deepEqual(plugin.store.getPosts("general").slice(7).map((p) => p.from).sort(),
         ["coord-bob", "coordinator", "motion"]);
+      localReplies.push("[SILENT]", "Direct answer");
+      for (const [i,body] of ["hello", "How is it going?", "I will meet you there, Alice.", "@coordinator hello"].entries())
+        await post(guest, {body,request_id:"room-"+i}, "board/posts");
+      await stream.waitFor(data => data.includes("Direct answer"));
+      assert.deepEqual(plugin.store.getPosts("general").slice(10).map(p => p.from), ["bob","bob","bob","bob","coordinator"]);
     } finally {
       stream.close();
     }

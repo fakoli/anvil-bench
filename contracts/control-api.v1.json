@@ -171,6 +171,8 @@
         "channel_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
         "recipient": { "type": "string" },
         "owner_username": { "type": "string" },
+        "channel_access": { "enum": ["read", "post", "agents"], "default": "agents" },
+        "until_revoked": { "type": "boolean", "default": false },
         "outgoing": { "type": "boolean", "default": false },
         "created_at": { "type": "string", "format": "date-time" },
         "expires_at": { "type": "string", "format": "date-time" },
@@ -195,13 +197,17 @@
     "CreateInviteRequest": {
       "type": "object",
       "additionalProperties": false,
-      "dependentRequired": { "recipient": ["channel_id"], "channel_id": ["recipient"] },
-      "not": { "required": ["channel_id", "max_uses"] },
+      "dependentRequired": { "recipient": ["channel_id"], "channel_id": ["recipient"], "channel_access": ["channel_id"], "channel_expiry": ["channel_id"] },
+      "if": { "required": ["channel_id"] },
+      "then": { "not": { "anyOf": [{ "required": ["max_uses"] }, { "required": ["ttl_seconds", "channel_expiry"] }] } },
+      "else": { "properties": { "ttl_seconds": { "maximum": 604800 } } },
       "properties": {
         "channel_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
         "recipient": { "type": "string", "minLength": 1, "maxLength": 64 },
         "label": { "type": "string", "maxLength": 120 },
-        "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "channel_access": { "enum": ["read", "post", "agents"], "default": "agents" },
+        "channel_expiry": { "oneOf": [{ "const": "never" }, { "type": "string", "format": "date-time" }] },
+        "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 2592000 },
         "max_uses": { "type": "integer", "minimum": 1, "maximum": 100 }
       }
     },

@@ -2799,3 +2799,22 @@ func TestOpenUpgradesV2ChannelInvites(t *testing.T) {
 		t.Fatalf("channel invite table and index = %d, error = %v", objects, err)
 	}
 }
+
+func TestChannelAccessMigration(t *testing.T) {
+	store, path := openTestStore(t)
+	if _, err := store.DB().Exec("ALTER TABLE channel_invites DROP COLUMN channel_access; PRAGMA user_version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var access string
+	if err := upgraded.DB().QueryRow("SELECT dflt_value FROM pragma_table_info('channel_invites') WHERE name='channel_access'").Scan(&access); err != nil || access != "'agents'" {
+		t.Fatalf("legacy access = %q, error = %v", access, err)
+	}
+}

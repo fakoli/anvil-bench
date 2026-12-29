@@ -731,7 +731,7 @@ describe("Benches & Invites workspace (T504)", () => {
       ).disabled
     ).toBe(true);
     expect(screen.getByTestId("guest-invites-disabled-notice")).toBeTruthy();
-    expect(screen.getByText(/guest invites disabled by runtime/i)).toBeTruthy();
+    expect(screen.getByText(/whole-bench links are off/i)).toBeTruthy();
   });
 
   it("uses Vellum Drafting tokens and zero external CDNs in Benches.css", () => {

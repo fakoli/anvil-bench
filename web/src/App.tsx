@@ -41,7 +41,11 @@ import { SwarmBoard } from "./views/SwarmBoard";
 
 export type { WorkspaceId, ThemeMode, ToastKind };
 
+type ChannelAction = { inviteId?: string; channel?: string };
+
 export interface WorkspaceSlotContext {
+  channelAction?: ChannelAction;
+  setChannelAction?: (action?: ChannelAction) => void;
   api: AnvilApiClient;
   session: SessionResponse | null;
   bench: BenchResponse | null;
@@ -473,6 +477,7 @@ export function App({
   // Retain the live chat tree across workspace switches only in its original scope.
   const scope = JSON.stringify([session?.principal, session?.sid, session?.epoch,
     session?.role, activeBenchId]);
+  const [channelAction, setChannelAction] = useState<ChannelAction>();
   const [benchVisit, setBenchVisit] = useState(0);
   const [chatScope, setChatScope] = useState<string>();
   useEffect(() => {
@@ -511,6 +516,7 @@ export function App({
     setSession(null);
     setWorkspace(null);
     setChatScope(undefined);
+    setChannelAction(undefined);
     setAdminPage("users");
     setToasts([]);
     setBench(null);
@@ -1093,6 +1099,7 @@ export function App({
   );
 
   const slotContext: WorkspaceSlotContext = {
+    channelAction, setChannelAction,
     api: scopedApi,
     session,
     bench,

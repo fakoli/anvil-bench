@@ -303,6 +303,7 @@ CREATE TABLE IF NOT EXISTS channel_invites (
     principal_id TEXT NOT NULL REFERENCES principals(principal_id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    channel_access TEXT NOT NULL DEFAULT 'agents' CHECK(channel_access IN ('read','post','agents')),
     UNIQUE (sandbox_id, channel_id, principal_id)
 );
 CREATE INDEX IF NOT EXISTS idx_channel_invites_recipient ON channel_invites(principal_id, expires_at);

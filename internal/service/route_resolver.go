@@ -186,6 +186,7 @@ func (r *RouteResolver) resolveViaAdminRPC(ctx context.Context, caller swarmbrid
 	if limited {
 		route.StateUpstream = ""
 		route.ChannelOnly = caller.ChannelID
+		route.ChannelAccess = resp.ChannelInvites[0].ChannelAccess
 	}
 	return route, err
 }
