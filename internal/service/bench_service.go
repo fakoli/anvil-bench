@@ -638,7 +638,7 @@ func (s *BenchService) CreateInvite(ctx context.Context, caller api.Caller, req 
 
 	createResp, err := s.client.Call(ctx, provisioner.AdminRequest{
 		Action:    "create_invite",
-		ChannelID: req.ChannelID, Username: req.Recipient,
+		ChannelID: req.ChannelID, Username: req.Recipient, ChannelAccess: req.ChannelAccess, ChannelExpiry: req.ChannelExpiry,
 		Actor:      caller.Principal,
 		SandboxID:  benchResp.Bench.SandboxID,
 		Label:      strings.TrimSpace(req.Label),
@@ -1150,7 +1150,7 @@ func computeStorageMetrics(b *provisioner.AdminBenchRecord, defaultBytes, defaul
 
 func toAPIInviteRecord(inv provisioner.AdminInviteRecord) api.InviteRecord {
 	return api.InviteRecord{
-		ChannelID: inv.ChannelID, Recipient: inv.Recipient, OwnerUsername: inv.OwnerUsername, Outgoing: inv.Outgoing,
+		ChannelID: inv.ChannelID, Recipient: inv.Recipient, ChannelAccess: inv.ChannelAccess, UntilRevoked: inv.UntilRevoked, OwnerUsername: inv.OwnerUsername, Outgoing: inv.Outgoing,
 		InviteID:  inv.InviteID,
 		SandboxID: inv.SandboxID,
 		JoinPath:  inv.JoinPath,

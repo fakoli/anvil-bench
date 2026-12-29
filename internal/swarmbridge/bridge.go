@@ -155,6 +155,7 @@ func TargetBenchIDFromContext(ctx context.Context) (string, bool) {
 // BenchRoute describes the authorized loopback upstream endpoints for a user's bench.
 type BenchRoute struct {
 	ChannelOnly         string // empty for full membership
+	ChannelAccess       string
 	ChannelParticipants string // channel-scoped roster of authorized agent owners
 	SandboxID           string
 	OwnerPrincipal      string
@@ -679,6 +680,10 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.writeResolveError(w, route.service, ErrForbidden)
 			return
 		}
+		if r.Method != http.MethodGet && (r.Method != http.MethodPost || (route.kind != routeBoardPost && route.kind != routeMemberControl) || !ChannelCanWrite(resolved.ChannelAccess, route.kind == routeMemberControl)) {
+			b.writeResolveError(w, route.service, ErrForbidden)
+			return
+		}
 		caller.channelOnly = true
 	}
 	caller.ownsBench = resolved.OwnerPrincipal == caller.Principal
@@ -696,6 +701,11 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.proxyHTTP(w, r, upstream, caller, resolved.SandboxID, route, sanitizedQuery, forwardBody, idempotencyKey)
+}
+
+// ChannelCanWrite is checked against the current grant at both routing boundaries.
+func ChannelCanWrite(access string, members bool) bool {
+	return access == "agents" || (!members && access == "post")
 }
 
 type bytesReaderOrNil = bytes.Reader

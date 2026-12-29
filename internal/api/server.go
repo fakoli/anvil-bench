@@ -187,6 +187,8 @@ type BenchSummary struct {
 
 // InviteRecord describes an active single-origin invite link.
 type InviteRecord struct {
+	ChannelAccess string `json:"channel_access,omitempty"`
+	UntilRevoked  bool   `json:"until_revoked,omitempty"`
 	ChannelID     string `json:"channel_id,omitempty"`
 	Recipient     string `json:"recipient,omitempty"`
 	OwnerUsername string `json:"owner_username,omitempty"`
@@ -214,11 +216,13 @@ type BenchesResponse struct {
 
 // CreateInviteRequest is accepted by POST /api/v1/me/invites.
 type CreateInviteRequest struct {
-	ChannelID  string `json:"channel_id,omitempty"`
-	Recipient  string `json:"recipient,omitempty"`
-	Label      string `json:"label,omitempty"`
-	TTLSeconds int    `json:"ttl_seconds,omitempty"`
-	MaxUses    int    `json:"max_uses,omitempty"`
+	ChannelAccess string `json:"channel_access,omitempty"`
+	ChannelExpiry string `json:"channel_expiry,omitempty"`
+	ChannelID     string `json:"channel_id,omitempty"`
+	Recipient     string `json:"recipient,omitempty"`
+	Label         string `json:"label,omitempty"`
+	TTLSeconds    int    `json:"ttl_seconds,omitempty"`
+	MaxUses       int    `json:"max_uses,omitempty"`
 }
 
 // RouterKeySummary exposes non-secret metadata for a user's scoped router API key.
@@ -1258,7 +1262,7 @@ func (s *Server) handleMeBenches(w http.ResponseWriter, r *http.Request, caller 
 }
 
 var allowedCreateInviteKeys = map[string]struct{}{
-	"channel_id": {}, "recipient": {},
+	"channel_id": {}, "recipient": {}, "channel_access": {}, "channel_expiry": {},
 	"label":       {},
 	"ttl_seconds": {},
 	"max_uses":    {},
@@ -1288,6 +1292,24 @@ func (s *Server) handleMeCreateInvite(w http.ResponseWriter, r *http.Request, ca
 		req.ChannelID = id
 		req.Recipient = strings.TrimSpace(name)
 	}
+	if raw, ok := fields["channel_access"]; ok {
+		access, err := decodeStrictString(raw)
+		if err != nil || !channel || (access != "read" && access != "post" && access != "agents") {
+			writeAPIError(w, 400, "invalid_request", "Choose read, post or agents for channel access")
+			return
+		}
+		req.ChannelAccess = access
+	}
+	if raw, ok := fields["channel_expiry"]; ok {
+		value, err := decodeStrictString(raw)
+		_, hasTTL := fields["ttl_seconds"]
+		_, parseErr := time.Parse(time.RFC3339, value)
+		if err != nil || !channel || hasTTL || (value != "never" && parseErr != nil) {
+			writeAPIError(w, 400, "invalid_request", "Use one channel expiration date or never")
+			return
+		}
+		req.ChannelExpiry = value
+	}
 	if rawLabel, exists := fields["label"]; exists {
 		label, err := decodeStrictString(rawLabel)
 		if err != nil {
@@ -1302,8 +1324,12 @@ func (s *Server) handleMeCreateInvite(w http.ResponseWriter, r *http.Request, ca
 	}
 	if rawTTL, exists := fields["ttl_seconds"]; exists {
 		ttl, err := decodeStrictInt64(rawTTL)
-		if err != nil || ttl < 60 || ttl > 604800 {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request", "ttl_seconds must be an integer in [60, 604800]")
+		limit := int64(604800)
+		if channel {
+			limit = 30 * 86400
+		}
+		if err != nil || ttl < 60 || ttl > limit {
+			writeAPIError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("ttl_seconds must be an integer in [60, %d]", limit))
 			return
 		}
 		req.TTLSeconds = int(ttl)
@@ -1634,7 +1660,7 @@ func invitedChannelRequest(r *http.Request, benches BenchesResponse, benchID str
 		case "", "/project", "/board/events":
 			return r.Method == http.MethodGet
 		case "/board/posts", "/members":
-			return r.Method == http.MethodGet || r.Method == http.MethodPost
+			return r.Method == http.MethodGet || (r.Method == http.MethodPost && swarmbridge.ChannelCanWrite(inv.ChannelAccess, r.URL.Path == path+"/members"))
 		}
 	}
 	return false
