@@ -2239,6 +2239,92 @@ it("persists a bench owner's opt-out without uncapping guests or resetting usage
   }
 });
 
+it("limits unsolicited turns to one eligible bot and rechecks the channel limit before publication", async () => {
+  const dir = makeTempDir();
+  const socketPath = join(dir, "participation.sock");
+  const owner = defaultCallerHeaders({ "X-Anvil-Bench-Owner": "true" });
+  const guest = defaultCallerHeaders({ "X-Anvil-Caller-Username": "bob", "X-Anvil-Caller-Sub": BOB_SUB });
+  const prompts: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const open = () => createAnvilSwarmPlugin({
+    socketPath, dbPath: join(dir, "room.db"), startStallMonitor: false,
+    chatFetch: async (_, init) => {
+      const { messages } = JSON.parse(String(init!.body));
+      prompts.push(messages[0].content);
+      const index = prompts.length;
+      if (index === 1) {
+        started.resolve();
+        await resume.promise;
+      }
+      return Response.json({ choices: [{ message: { content: "Finding " + index } }], usage: { total_tokens: 12 } });
+    },
+  });
+  let plugin = open();
+  const post = (headers: typeof guest, body: unknown, route = "members") =>
+    sendUnixHttp(socketPath, "POST", "/api/v1/swarms/general/" + route, {
+      headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  const patch = async (caller: typeof guest, name: string, budget: unknown, status = 200) =>
+    assert.equal((await post(caller, { action:"update_budget", name, budget })).status, status);
+  let id = 0;
+  const send = async (body: string) =>
+    assert.equal((await post(owner, { body, request_id: "message-" + ++id }, "board/posts")).status, 201);
+  try {
+    await plugin.start();
+    const hire = { action:"hire", name:"scout", roleId:"specialist", specialty:"Researcher" };
+    const raise = {guestParticipationLimit:"collaborative"};
+    assert.equal((await post(guest, {...hire, budget:raise})).status, 403);
+    assert.equal((await post(guest, {...hire, budget:{responseLength:"brief", askFollowUps:false}})).status, 201);
+    await patch(guest, "scout", raise, 403);
+    await patch(guest, "coordinator", raise, 403);
+    await patch(owner, "coordinator", {cooldownSeconds: -1}, 400);
+    await patch(guest, "scout", {participation: "always"}, 400);
+    await patch(owner, "coordinator", {participation:"direct"});
+    const link = "Evidence from https://example.test/study";
+    await send(link);
+    await patch(owner, "coordinator", {guestParticipationLimit:"reserved"});
+    await send(link);
+    assert.equal(prompts.length, 0);
+    await patch(owner, "coordinator", raise);
+    const stream = await openUnixSse(socketPath, "/api/v1/swarms/general/board/events", owner);
+    try {
+      await send(link);
+      await started.promise;
+      assert.match(prompts[0], /@scout.*Researcher/);
+      assert.match(prompts[0], /Volunteer useful evidence/);
+      assert.match(prompts[0], /one or two short sentences/);
+      assert.match(prompts[0], /Skip optional questions/);
+      await patch(owner, "coordinator", {guestParticipationLimit:"direct"});
+      resume.resolve();
+      await send("@scout review this finding");
+      await stream.waitFor(data => data.includes("Finding 2"));
+      assert.ok(!plugin.store.getPosts("general").some(p => p.body === "Finding 1"));
+      await patch(owner, "coordinator", {guestParticipationLimit:"balanced", participation:"balanced"});
+      await send(link);
+      const events = await stream.waitFor(data => data.includes("Finding 3"));
+      assert.match(prompts[2], /high-value insight/);
+      assert.equal((events.match(/"responders":\["scout"\]/g) ?? []).length, 1);
+      assert.equal(plugin.store.getPosts("general").at(-1)?.from, "scout");
+    } finally {
+      stream.close();
+    }
+    await plugin.stop();
+    plugin = open();
+    await plugin.start();
+    await send(link);
+    assert.equal(prompts.length, 3);
+    await patch(guest, "scout", {cooldownSeconds:0, participation:"direct"});
+    await send(link);
+    assert.equal(prompts.length, 4);
+    assert.match(prompts[3], /^You are @coordinator/);
+  } finally {
+    resume.resolve();
+    await plugin.stop();
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
+
 it("keeps guest coordinators personal and routes shared work to the owner's coordinator", async () => {
   const dir = makeTempDir();
   const socketPath = join(dir, "room.sock");

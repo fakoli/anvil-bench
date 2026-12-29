@@ -19,6 +19,7 @@
  * no TypeScript enums or parameter properties).
  */
 
+import { roomResponder } from "./participation.ts";
 import { CONTRACT_LIMITS } from "./contract.ts";
 import type { BoardPost, SwarmMember } from "./contract.ts";
 import {
@@ -478,7 +479,9 @@ export class SwarmWakeCarrier {
         // Skip whole-message pleasantries before inference. Greetings followed by work still pass.
         const words = post.body.trim().toLowerCase().replace(/[.,!?…]+$/u, "");
         if (/^(?:(?:hi|hello|hey|good (?:morning|afternoon|evening))(?: (?:there|team|all|everyone|folks))?|how(?:'s| is) it going|how are you|thanks?(?: you)?|thank you|ok(?:ay)?|got it|sounds good|bye)$/.test(words)) return result;
-        recipients = [MENTION_COORDINATOR];
+        const responder = roomResponder(board.members, post.body);
+        if (!responder || this.#store.coolingDown(boardId, responder)) return result;
+        recipients = [responder.name];
       }
       else if (addressed && post.body.trimStart().startsWith("@" + addressed.name))
         recipients = [addressed.name];
