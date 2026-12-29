@@ -104,6 +104,7 @@ export const DEFAULT_CONTEXT = 131072;
 export const CHAT_LIMITS = Object.freeze({
   contextTokens: [1024, 1048576],
   memoryMessages: [0, 200],
+  cooldownSeconds: [0, 3600],
   lifetimeMinutes: [0, 525600],
 } as const);
 
@@ -123,13 +124,27 @@ export function validTrigger(value: unknown): value is string {
   return typeof value === "string" && /^[\p{L}\p{N} .,+&()_-]{0,80}$/u.test(value);
 }
 
+export const participationLevels = ["direct", "reserved", "balanced", "proactive", "collaborative"] as const;
+export type Participation = typeof participationLevels[number];
+export function validParticipation(value: unknown): value is Participation {
+  return participationLevels.some(level => level === value);
+}
+export function validResponseLength(value: unknown): value is "brief" | "standard" | "detailed" {
+  return value === "brief" || value === "standard" || value === "detailed";
+}
+
 export interface RoleBudget {
+  participation?: Participation;
+  guestParticipationLimit?: Participation;
+  responseLength?: "brief" | "standard" | "detailed";
+  askFollowUps?: boolean;
   instructions?: string;
   trigger?: string;
   thinking?: Thinking;
   workTools?: string[];
   contextTokens?: number;
   memoryMessages?: number;
+  cooldownSeconds?: number;
   lifetimeMinutes?: number;
   allowedProviders: string[];
   maxTokens: number;
@@ -418,7 +433,7 @@ const ROLE_BUDGET_REQUIRED = [
   "maxTokens",
   "onLimit",
 ] as const;
-const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "instructions", "trigger", "thinking", "workTools", ...Object.keys(CHAT_LIMITS)]);
+const ROLE_BUDGET_ALLOWED = new Set<string>([...ROLE_BUDGET_REQUIRED, "instructions", "trigger", "thinking", "participation", "guestParticipationLimit", "responseLength", "askFollowUps", "workTools", ...Object.keys(CHAT_LIMITS)]);
 
 export function validWorkTools(ids: unknown): ids is string[] {
   return Array.isArray(ids) && ids.length <= 16 && new Set(ids).size === ids.length &&
@@ -442,6 +457,14 @@ function collectRoleBudgetIssues(
     issues.push({ path: path + ".trigger", message: "invalid trigger description" });
   if (value.thinking !== undefined && !validThinking(value.thinking))
     issues.push({ path: path + ".thinking", message: "invalid thinking level" });
+  for (const key of ["participation", "guestParticipationLimit"]) {
+    if (value[key] !== undefined && !validParticipation(value[key]))
+      issues.push({ path: path + "." + key, message: "invalid participation level" });
+  }
+  if (value.responseLength !== undefined && !validResponseLength(value.responseLength))
+    issues.push({ path: path + ".responseLength", message: "invalid response length" });
+  if (value.askFollowUps !== undefined && typeof value.askFollowUps !== "boolean")
+    issues.push({ path: path + ".askFollowUps", message: "expected a boolean" });
   if (value.workTools !== undefined && !validWorkTools(value.workTools))
     issues.push({ path: `${path}.workTools`, message: "expected up to 16 distinct work tool IDs" });
   for (const [key, [min, max]] of Object.entries(CHAT_LIMITS)) {

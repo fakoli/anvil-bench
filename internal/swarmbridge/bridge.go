@@ -1154,19 +1154,24 @@ var (
 		"requestId":      {},
 	}
 	allowedMemberBudgetFields = map[string]struct{}{
-		"instructions":      {},
-		"trigger":           {},
-		"thinking":          {},
-		"workTools":         {},
-		"contextTokens":     {},
-		"memoryMessages":    {},
-		"lifetimeMinutes":   {},
-		"allowedProviders":  {},
-		"allowed_providers": {},
-		"maxTokens":         {},
-		"max_tokens":        {},
-		"onLimit":           {},
-		"on_limit":          {},
+		"instructions":            {},
+		"trigger":                 {},
+		"thinking":                {},
+		"participation":           {},
+		"guestParticipationLimit": {},
+		"responseLength":          {},
+		"askFollowUps":            {},
+		"cooldownSeconds":         {},
+		"workTools":               {},
+		"contextTokens":           {},
+		"memoryMessages":          {},
+		"lifetimeMinutes":         {},
+		"allowedProviders":        {},
+		"allowed_providers":       {},
+		"maxTokens":               {},
+		"max_tokens":              {},
+		"onLimit":                 {},
+		"on_limit":                {},
 	}
 )
 
@@ -1569,6 +1574,29 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 		}
 		canonical["thinking"] = level
 	}
+	for _, key := range []string{"participation", "guestParticipationLimit"} {
+		if raw, ok := fields[key]; ok {
+			level, err := decodeStrictString(raw)
+			if err != nil || (level != "direct" && level != "reserved" && level != "balanced" && level != "proactive" && level != "collaborative") {
+				return nil, errors.New("invalid participation level")
+			}
+			canonical[key] = level
+		}
+	}
+	if raw, ok := fields["responseLength"]; ok {
+		length, err := decodeStrictString(raw)
+		if err != nil || (length != "brief" && length != "standard" && length != "detailed") {
+			return nil, errors.New("invalid response length")
+		}
+		canonical["responseLength"] = length
+	}
+	if raw, ok := fields["askFollowUps"]; ok {
+		enabled, err := decodeStrictBool(raw)
+		if err != nil {
+			return nil, errors.New("invalid follow-up setting")
+		}
+		canonical["askFollowUps"] = enabled
+	}
 	if raw, ok := fields["workTools"]; ok {
 		tools, err := decodeStrictStringSlice(raw)
 		if err != nil || len(tools) > 16 {
@@ -1587,6 +1615,7 @@ func validateMemberBudgetPatch(raw json.RawMessage) (map[string]any, error) {
 	for key, limits := range map[string][2]int64{
 		"contextTokens":   {1024, 1048576},
 		"memoryMessages":  {0, 200},
+		"cooldownSeconds": {0, 3600},
 		"lifetimeMinutes": {0, 525600},
 	} {
 		if rawValue, ok := fields[key]; ok {
