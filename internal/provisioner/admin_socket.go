@@ -81,6 +81,8 @@ type AdminSocketConfig struct {
 
 // AdminRequest is one bounded NDJSON RPC command sent over admin.sock.
 type AdminRequest struct {
+	ChannelAccess          string         `json:"channel_access,omitempty"`
+	ChannelExpiry          string         `json:"channel_expiry,omitempty"`
 	InviteDigest           string         `json:"invite_digest,omitempty"`
 	ChannelID              string         `json:"channel_id,omitempty"`
 	Action                 string         `json:"action"`
@@ -157,6 +159,8 @@ type AdminBenchRecord struct {
 // AdminInviteRecord describes a single-origin invite link record.
 // JoinPath contains the raw invite token ONLY in the creation response.
 type AdminInviteRecord struct {
+	ChannelAccess string `json:"channel_access,omitempty"`
+	UntilRevoked  bool   `json:"until_revoked,omitempty"`
 	ChannelID     string `json:"channel_id,omitempty"`
 	Recipient     string `json:"recipient,omitempty"`
 	OwnerUsername string `json:"owner_username,omitempty"`
@@ -1012,14 +1016,17 @@ func (s *AdminSocketServer) handleCreateInvite(ctx context.Context, req AdminReq
 	}
 
 	ttl := req.TTLSeconds
-	if ttl <= 0 {
+	if req.ChannelID != "" || req.Username != "" {
+		return s.inviteChannel(ctx, req, ttl)
+	}
+	if req.ChannelAccess != "" || req.ChannelExpiry != "" {
+		return AdminResponse{Action: "create_invite", Error: "invalid_request", Message: "Channel required"}
+	}
+	if ttl == 0 {
 		ttl = defaultInviteTTLSeconds
 	}
 	if ttl < 60 || ttl > maxInviteTTLSeconds {
 		return AdminResponse{OK: false, Action: "create_invite", Error: "invalid_request", Message: fmt.Sprintf("ttl_seconds must be between 60 and %d", maxInviteTTLSeconds)}
-	}
-	if req.ChannelID != "" || req.Username != "" {
-		return s.inviteChannel(ctx, req, ttl)
 	}
 	maxUses := req.MaxUses
 	if maxUses <= 0 {
