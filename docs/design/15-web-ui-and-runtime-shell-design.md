@@ -140,8 +140,24 @@ from the channel. A named grant is separate from a bench invite. It allows
 the scoped chat and member routes only. It never selects another desktop,
 creates a collaborator, or unlocks the State service. The bridge rechecks
 the channel on each request and every three seconds for a live stream.
-A member can bring an agent from their own bench. The copy uses the
-receiving channel's history and tools, with its owner attached.
+**Benches & Invites** lists channel grants separately from whole-bench links.
+Owners open **Invite** from chat or edit a grant from **Members**. Only platform
+admins can look up eligible usernames. Other owners enter an exact username.
+Pick **Read only**, **Read and post** or **Read, post and bring agents**. All
+three include history. The last allows a member to bring an agent with their
+settings and the receiving channel's history. Removing that permission archives
+the member’s agents on the next roster reconciliation. Return to the previous
+channel with the back arrow. Each channel keeps its own unsent draft.
+
+The API accepts `channel_access` values `read`, `post` and `agents` (legacy
+default). Choose either `ttl_seconds` from 60 to 2592000 or `channel_expiry`
+with a future RFC 3339 time or `never`. Whole-bench links retain their seven-day
+limit. Reissuing a named grant updates it in place. The API and bridge check
+posting and member writes separately.
+
+The channel coordinator skips simple greetings and can abstain from casual
+conversation. Direct mentions, broadcasts and delegated reports retain their
+usual routing. A conversation that needs model judgment still uses tokens.
 
 ### Managed member invitations
 

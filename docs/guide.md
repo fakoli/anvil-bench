@@ -9,7 +9,7 @@ Your **bench** is the workspace you enter after signing in. The first visit may 
 1. Open **Project chat**. Select **+** beside Channels. Enter `launch` and the goal “Plan the launch of a neighborhood bike club.”
 2. Choose **Browse**. Select a parent or choose **New folder**, enter `Club projects` and select **Create folder**. Confirm **Use this folder**, then **Create channel**. Bench creates a private `launch` folder inside the parent on the server. The default also works. To change it later, use **Projects → Working directory** before adding files, folders or drafts.
 3. Select **Add agent**. Give the PRD Lead the handle `lead`. Add a custom specialist called `motion` with the specialty “3D animation and camera direction”. Choose a local model for each. Open **Members** to see which agents belong to each person. Expand a card for usage, open the gear to change settings or select a name for its profile.
-4. Send the following message. An ordinary message also reaches the owner’s coordinator.
+4. Send the following message. Mention an agent for a direct reply. The owner’s coordinator can help with unaddressed work requests and skips greetings.
 
 > @coordinator Ask @lead for a five-word headline for our neighborhood bike club and @motion for a single camera move. Wait for both reports. Give me one short launch concept.
 
@@ -37,10 +37,12 @@ Refresh the same tab to reopen the last bench and channel, including a shared ch
 
 | Desired access | Owner | Teammate |
 | --- | --- | --- |
-| One channel | In a guest bench, choose **Invite**, a registered username and duration, then **Grant channel access**. | Select the shared channel in the switcher. Other tools stay on your own bench. |
+| One channel | Choose **Invite** in chat, select a registered member, permissions and expiry, then **Grant channel access**. | Select the shared channel in the switcher. Other tools stay on your own bench. |
 | The bench | Open **Share bench** and create a link with an expiry and use limit. Send it privately. | Sign in, open the link, select **Join bench** and switch benches. Select **Return to my bench** to go back. |
 
-When joining a channel, use **Add agent** to bring a selected role from your own bench. It runs on the host bench with channel-local memory and allowed models. Private history stays home. The owner’s coordinator handles common work. Each participant can configure their own agents. The owner controls files, approvals and project execution.
+**Benches & Invites** lists channel access separately from whole-bench links. The owner can change permissions or revoke a grant under **Members → Edit or revoke**. All levels include channel history. Posting and bringing agents require the corresponding permission.
+
+With permission, use **Add agent → From my bench** to bring a specialist. If the list is empty, first add a specialist on your own bench. It runs on the host bench with channel-local memory and allowed models. Private history stays home. The owner’s coordinator handles common work. Each participant can configure their own agents. The owner controls files, approvals and project execution.
 
 Review active grants in the invitation controls. Revoking an invitation link prevents more redemptions. Remove an existing collaborator separately. Removing channel access also retires the visitor’s channel agents. People who already read or downloaded content can retain copies.
 
