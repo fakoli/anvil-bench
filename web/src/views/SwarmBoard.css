@@ -1240,3 +1240,9 @@ details[open] > .wave-head::after, details[open] > .bot-card-top > svg { transfo
 .question-sheet .input { margin-top: 4px; }
 .question-sheet [role="alert"] { color: var(--mark-red); }
 .question-sheet .project-actions { justify-content: flex-end; }
+
+.channel-grant { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-bottom: 8px; }
+.channel-grant .hint { flex: 1 1 150px; }
+.channel-return { font-size: 20px; min-width: 44px; }
+.swarm-room-title-row:has(.channel-return) h1 { flex: 1 1 100px; }
+.channel-file > span { min-width: 0; overflow-wrap: anywhere; }

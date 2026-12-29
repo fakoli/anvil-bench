@@ -22,6 +22,7 @@ import {
   mapPlainLanguageError,
   type BenchResponse,
   type BoardPostKind,
+  type ChannelInvite,
   type MutateSwarmMemberRequest,
   type RuntimeBridgeMessage,
 } from "../api";
@@ -37,6 +38,7 @@ import { extractMentions, scanMentionSpans } from "../../../adapters/pi-roam/swa
 export { extractMentions };
 import { ChatMarkdown } from "./ChatMarkdown";
 import { channelKeyFor, invitationKey, lastLocation, rememberBench } from "./chatLocation";
+import { accessLabel, ChannelAccess } from "./ChannelAccess";
 import { useChatDraft } from "./chatDrafts";
 import { ComposerFormatting } from "./ComposerFormatting";
 
@@ -938,9 +940,9 @@ export function SwarmBoard({
   const scopedBenchId = invited?.sandbox_id ?? parentBench;
   const invitedChannel=invited?.channel_id;
   const channelKey = !invited && principal ? channelKeyFor(principal, parentBench) : null;
-  const inviteDialog=useRef<HTMLDialogElement>(null);
-  const [inviteError,setInviteError]=useState("");
-  const [inviting,setInviting]=useState(false);
+  const [inviteEditor, setInviteEditor] = useState<ChannelInvite | "new">();
+  const canPost = !invited || invited.channel_access !== "read";
+  const canBring = !invited || (invited.channel_access ?? "agents") === "agents";
   useEffect(() => {
     if (invitationId && !invited) setInvitationId("");
   }, [invitationId, invited]);
@@ -1124,7 +1126,7 @@ export function SwarmBoard({
     setOwnerBudgets(undefined);
     setOwnerBudgetError("");
     setSavingOwnerBudgets(false);
-    syncDialogOpen(inviteDialog.current, false);
+    setInviteEditor(undefined);
     setResponders([]);
     setAgentChat(false);
     setViewerId("");
@@ -1225,6 +1227,7 @@ export function SwarmBoard({
     setProjectState(undefined);
     setClearedThrough(0);
     setCommandsOpen(false);
+    setInviteEditor(undefined);
     setResponders([]);
     setSubmittingPost(false);
     setComposerError(null);
@@ -1614,6 +1617,7 @@ export function SwarmBoard({
           if (disposed || signal.aborted) return;
           apiClient.handleAccessDenial(response.status, errCode);
           setInvitationId("");
+          if (invitedChannel) void context?.refreshBench();
           setSelectedSwarmId(null);
           setSwarms([]);
           setSwarmError({ status: response.status, message: msg });
@@ -1818,7 +1822,7 @@ export function SwarmBoard({
   const username = context?.session?.username;
   const benchOwner = invited?.owner_username ?? [...(context?.benches?.owned ?? []), ...(context?.benches?.invited ?? [])]
     .find((item) => item.sandbox_id === scopedBenchId)?.owner_username ?? bench?.username ?? username;
-  const canManage = (member: SwarmMember) => !agentChat ||
+  const canManage = (member: SwarmMember) => !agentChat || canBring &&
     (!member.conversation?.startsWith("project:") && (member.owner?.id ?? "bench") === viewerId);
   const ownerOf = (member: SwarmMember) => member.owner?.username ?? benchOwner ?? "channel";
   const unlimited = (owner: string, model: string | null) =>
@@ -1856,15 +1860,18 @@ export function SwarmBoard({
       participants.add(author.startsWith("human:") && participants.has(author.slice(6)) ? author.slice(6) : author);
     }
   }
+  const outgoing = invitations.filter(item => item.outgoing && item.sandbox_id === scopedBenchId && item.channel_id === selectedSwarmId);
+  for (const grant of outgoing) participants.add(grant.recipient);
   const memberCount = participants.size + activeMembers.length;
 
   const accessVersion = viewerId === "bench" ? JSON.stringify([
-    invitations.filter(item => item.outgoing && item.channel_id === selectedSwarmId).map(item => item.invite_id),
+    outgoing.map(item => [item.invite_id, item.channel_access]),
     Object.keys(context?.benches?.collaborators ?? {}),
   ]) : "";
   // Joining is an authenticated write. The server assigns the handle and owner.
   useEffect(() => {
     setJoinError(null);
+    if (!canBring) { setHireOpen(false); return; }
     if (!agentChat || !viewerId || !selectedSwarmId || swarmsApiClient !== apiClient) return;
     const controller = new AbortController();
     apiClient.mutateSwarmMember<{ member: SwarmMember; members?: SwarmMember[] }>(
@@ -1877,19 +1884,30 @@ export function SwarmBoard({
       if (!controller.signal.aborted) setJoinError(error instanceof ApiError ? error.userMessage : "Couldn’t join the channel.");
     });
     return () => controller.abort();
-  }, [agentChat, viewerId, selectedSwarmId, swarmsApiClient, apiClient, accessVersion]);
+  }, [canBring, agentChat, viewerId, selectedSwarmId, swarmsApiClient, apiClient, accessVersion]);
 
   const homeBenchId = context?.benches?.owned[0]?.sandbox_id;
   const canInvite = agentChat && viewerId === "bench" && !!selectedSwarmId && !!context?.benches?.owned.some(
     b => b.sandbox_id === scopedBenchId && (b.track === "guest" || (b.track === "operator" && context.session?.role === "admin"))
   );
-  const outgoing=invitations.filter(item=>item.outgoing && item.sandbox_id===scopedBenchId && item.channel_id===selectedSwarmId);
-  const updateInvite=async(request:Promise<unknown>, form?: HTMLFormElement)=>{
-    setInviting(true);setInviteError("");
-    try {await request; form?.reset(); await context?.refreshBench(); }
-    catch(err){setInviteError(err instanceof ApiError?err.userMessage:"Couldn’t update this invitation.");}
-    finally{setInviting(false);}
-  };
+  const action = context?.channelAction;
+  useEffect(() => {
+    if (!visible || !action || !context) return;
+    if (action.inviteId) {
+      if (incoming.some(item => item.invite_id === action.inviteId)) setInvitationId(action.inviteId);
+      else context.notify("This channel invitation is no longer available.", "error");
+    } else {
+      if (invitationId) { setInvitationId(""); return; }
+      if (!swarmsApiClient) return;
+      if (action.channel && swarms.some(item => item.id === action.channel) && action.channel !== selectedSwarmId) {
+        setSelectedSwarmId(action.channel);
+        return;
+      }
+      if (canInvite && (!action.channel || action.channel === selectedSwarmId)) setInviteEditor("new");
+      else context.notify("Open an owned chat channel to invite a member.", "error");
+    }
+    context.setChannelAction?.();
+  }, [action, visible, context, incoming, invitationId, swarmsApiClient, swarms, selectedSwarmId, canInvite]);
   useEffect(() => {
     if (!hireOpen || !agentChat || !homeBenchId) return;
     const controller = new AbortController();
@@ -2132,7 +2150,7 @@ export function SwarmBoard({
   // cannot allow a stale POST response to wipe a newer draft on swarm A.
   const submitBoardPost = async () => {
     const targetSwarmId = selectedSwarmId;
-    if (!targetSwarmId || submittingPost) return;
+    if (!canPost || !targetSwarmId || submittingPost) return;
     const trimmed = draft.trim();
     if (!trimmed) {
       setComposerError("Enter a message before posting to the board.");
@@ -2614,7 +2632,7 @@ export function SwarmBoard({
   const handleHireSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const targetSwarmId = selectedSwarmId;
-    if (!targetSwarmId || hireSubmitting) return;
+    if (!canBring || !targetSwarmId || hireSubmitting) return;
 
     if (agentChat && !modelOptions.includes(hireModel)) {
       setHireError("Choose a model available on this bench.");
@@ -2671,7 +2689,7 @@ export function SwarmBoard({
         name: cleanName,
         roleId: hireRoleId.trim() || "implementer",
         ...(hireRoleId === "specialist" && { specialty: specialty.trim() }),
-        workspaceMode: hireWorkspaceMode,
+        workspaceMode: agentChat && !hasProjects ? "inherit" : hireWorkspaceMode,
         model: hireModel.trim() || policy.defaultModel,
         budget: {
           allowedProviders: policy.allowedProviders,
@@ -2701,7 +2719,7 @@ export function SwarmBoard({
             hireRoleId,
           roleSource: "local",
           conversation: null,
-          workspaceMode: hireWorkspaceMode,
+          workspaceMode: agentChat && !hasProjects ? "inherit" : hireWorkspaceMode,
           worktreePath: null,
           model: hireModel.trim() || policy.defaultModel,
           budget: {
@@ -2963,7 +2981,7 @@ export function SwarmBoard({
       {channelNavigation && navigation && (selectedSwarmId||incoming.length>0) && createPortal(
         <div className="channel-navigation">
           {invited && <button className="channel-link" onClick={() => { setInvitationId(""); channelNavigation.openChat(); }}>
-            Back to my channels
+            <span aria-hidden="true">←</span> Back to my channels
           </button>}
           <div className="nav-group">
             <div className="nav-section-label channel-heading">Channels
@@ -2986,7 +3004,9 @@ export function SwarmBoard({
       <header className="swarm-room-header">
         <div className="swarm-room-title-wrap">
           <div className="swarm-room-title-row">
-            <h1>{selectedSwarmId ? "#" + selectedSwarmId : "Project chat"}</h1>
+            {invited && <button className="btn btn-sm channel-return" title="Back to my channels" aria-label="Return to my channels"
+              onClick={() => setInvitationId("")}>←</button>}
+            <h1>{invited && <span>@{invited.owner_username}’s bench / </span>}<span>{selectedSwarmId ? "#" + selectedSwarmId : "Project chat"}</span></h1>
             {selectedSwarmId && swarmStatus !== "active" && (
               <span
                 className={
@@ -3030,7 +3050,7 @@ export function SwarmBoard({
             )}
           </div>
           {switcher}
-          {invited && <span className="hint">Shared by @{invited.owner_username} · Channel only</span>}
+          {invited && <span className="hint">Channel only · {accessLabel(invited)}</span>}
           {goal && <p className="swarm-room-goal" title={goal}>{goal}</p>}
         </div>
 
@@ -3065,7 +3085,7 @@ export function SwarmBoard({
               </select>
             </label>
           )}
-          {canInvite && <button className="btn btn-sm" onClick={()=>{setInviteError("");syncDialogOpen(inviteDialog.current, true)}}>Invite</button>}
+          {canInvite && <button className="btn btn-sm" onClick={() => setInviteEditor("new")}>Invite</button>}
           {!invited && <button
             type="button"
             className="btn btn-sm btn-icon"
@@ -3077,14 +3097,14 @@ export function SwarmBoard({
           >
             <Icon name="download" />
           </button>}
-          <button
+          {canBring && <button
             type="button"
             className="btn btn-primary btn-sm"
             disabled={!selectedSwarmId}
             onClick={(e) => openHireModal(e.currentTarget)}
           >
             + Add agent
-          </button>
+          </button>}
         </div>
       </header>
 
@@ -3152,7 +3172,7 @@ export function SwarmBoard({
             channel={selectedSwarmId!} owner={viewerId==="bench"} latest={latestPlan} visible={sidePanel==="state" || mobilePane==="state"}
             onAgent={setProfileName} agentName={name=>{const member=memberRoleMap.get(name);return member ? agentLabel(member) : "@"+name}}
             plans={timeline.filter(canDraft)} lead={lead?.name}
-            onShare={body=>{setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
+            onShare={body=>{if(!canPost){context?.notify("This channel is read only.", "warn");return;}setDraft([draft,body].filter(Boolean).join("\n"));setSidePanel(null);setMobilePane("board");textareaRef.current?.focus()}}>
             {bench && !invited && !stateUnavailable && <StatePanel api={apiClient} benchId={scopedBenchId} onFocusWorktree={handleFocusWorktree} onSummaryChange={setStateSummary}/>}
           </ChannelProject> : invited || stateUnavailable ? <p className="hint">This channel has no project workspace.</p> : <StatePanel
             api={apiClient}
@@ -3479,7 +3499,7 @@ export function SwarmBoard({
                 </div>
               )}
               {!agentChat && <div className="board-mode">Board only · Agent replies are off</div>}
-              <form
+              {!canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
                 className="board-composer"
                 onSubmit={handleComposerFormSubmit}
                 aria-label="Post to Agent Message Board"
@@ -3604,7 +3624,7 @@ export function SwarmBoard({
                     {submittingPost ? "Posting…" : "Send"}
                   </button>
                 </div>
-              </form>
+              </form>}
             </>
           )}
         </section>
@@ -3651,6 +3671,12 @@ export function SwarmBoard({
                         </span>
                       </span>
                     </div>
+                    {canInvite && outgoing.filter(grant => grant.recipient === person).map(grant =>
+                      <div key={grant.invite_id} className="channel-grant">
+                        <span className="hint">{accessLabel(grant)}</span>
+                        <button className="btn btn-sm" aria-label={"Manage access for @" + person}
+                          onClick={() => setInviteEditor(grant)}>Edit or revoke</button>
+                      </div>)}
                     <div className="roster-list">
                       {activeMembers.filter((member) => ownerOf(member) === person).map((member) => {
                         const { label, subtitle } = rosterIdentity(member);
@@ -3826,7 +3852,7 @@ export function SwarmBoard({
                                 )}
 
                                 <div className="bot-actions">
-                                  <button type="button" className="btn btn-sm" disabled={submittingPost}
+                                  <button type="button" className="btn btn-sm" disabled={submittingPost || !canPost}
                                     aria-label={`Mention @${member.name}`} onClick={() => addressAgent(member.name)}>
                                     @ Mention
                                   </button>
@@ -3961,7 +3987,7 @@ export function SwarmBoard({
         {viewedMember && selectedSwarmId && <AgentProfile key={selectedSwarmId+":"+viewedMember.name}
           member={viewedMember} owner={ownerOf(viewedMember)} channel={selectedSwarmId} posts={posts}
           api={hasProjects?apiClient:undefined} close={()=>setProfileName("")}
-          mention={()=>{setProfileName("");addressAgent(viewedMember.name)}}/>}
+          mention={canPost ? ()=>{setProfileName("");addressAgent(viewedMember.name)} : undefined}/>}
       </dialog>
 
       {/* Confirm Archive <dialog> */}
@@ -4131,29 +4157,9 @@ export function SwarmBoard({
         )}
       </dialog>
 
-      <dialog className="dialog dialog-sm" ref={inviteDialog} aria-label="Invite to channel">
-        <form className="dialog-shell" onSubmit={event=>{
-          event.preventDefault();
-          if(!canInvite || !selectedSwarmId || inviting)return;
-          const form=event.currentTarget;
-          const values=new FormData(form);
-          void updateInvite(baseApiClient.createInvite({channel_id:selectedSwarmId,recipient:String(values.get("recipient")).trim().replace(/^@/, ""),ttl_seconds:Number(values.get("duration"))}), form);
-        }}>
-          <div className="dialog-head"><h2>Invite to #{selectedSwarmId}</h2></div>
-          <div className="dialog-body project-form">
-            <label>Registered username<input className="input" name="recipient" required maxLength={64} placeholder="bob" /></label>
-            <label>Access duration<select name="duration" className="input" defaultValue="86400"><option value="3600">One hour</option><option value="86400">One day</option><option value="604800">One week</option></select></label>
-            <p className="hint">Members can see this channel’s history, post and bring agents. This invitation gives no desktop or other channel access.</p>
-            {outgoing.map(inv=><div key={inv.invite_id} className="channel-file"><span>@{inv.recipient} · until {new Date(inv.expires_at).toLocaleString()}</span>
-              <button type="button" className="btn btn-sm" disabled={inviting} onClick={()=>void updateInvite(baseApiClient.revokeInvite(inv.invite_id))}>Revoke</button></div>)}
-            {inviteError && <p role="alert">{inviteError}</p>}
-          </div>
-          <div className="dialog-foot">
-            <button type="button" className="btn" onClick={()=>syncDialogOpen(inviteDialog.current, false)}>Close</button>
-            <button className="btn btn-primary" disabled={inviting||!canInvite}>Grant channel access</button>
-          </div>
-        </form>
-      </dialog>
+      {inviteEditor && canInvite && selectedSwarmId && context && <ChannelAccess
+        context={context} channel={selectedSwarmId} grants={outgoing}
+        initial={inviteEditor === "new" ? undefined : inviteEditor} close={() => setInviteEditor(undefined)} />}
 
       <dialog className="dialog dialog-sm" ref={channelDialog} aria-label="New channel"
         onClose={() => { setParentDirectory(undefined); setChannelError(""); channelDialog.current?.querySelector("form")?.reset(); }}>
@@ -4213,8 +4219,8 @@ export function SwarmBoard({
                 </div>
               )}
 
-              {profiles.length > 0 && <label className="label">From my bench
-                <select className="input" value={profileIndex} onChange={(event) => {
+              {(invited || profiles.length > 0) && <label className="label">From my bench
+                <select className="input" disabled={!profiles.length} value={profileIndex} onChange={(event) => {
                   const index = event.target.value;
                   const source = index === "" ? undefined : profiles[Number(index)].member;
                   setProfileIndex(index);
@@ -4232,6 +4238,7 @@ export function SwarmBoard({
                     @{member.name} · {member.roleTitle} · #{channel}
                   </option>)}
                 </select>
+                {!profiles.length && <span className="hint">No agents to bring. Go back to your channels, choose Add agent and create a specialist first.</span>}
                 {profile && <span className="hint">Copies settings and starts with this channel’s history. Select tools from this bench separately.</span>}
               </label>}
               <div className="form-grid-2">
@@ -4286,7 +4293,7 @@ export function SwarmBoard({
                   onChange={(event) => setSpecialty(event.target.value)} />
               </label>}
               <div className="form-grid-2">
-                <div>
+                {agentChat && !hasProjects ? <p className="hint">Chat only · No project workspace</p> : <div>
                   <label className="label" htmlFor="hire-workspace-mode">
                     Workspace mode
                   </label>
@@ -4302,7 +4309,7 @@ export function SwarmBoard({
                     <option value="branch">branch (isolated clone)</option>
                     <option value="share">share (isolated worktree)</option>
                   </select>
-                </div>
+                </div>}
 
                 <div>
                   <label className="label" htmlFor="hire-bot-model">

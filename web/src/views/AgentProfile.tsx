@@ -19,7 +19,7 @@ type Props = {
   posts: BoardPost[];
   api?: AnvilApiClient;
   close: () => void;
-  mention: () => void;
+  mention?: () => void;
 };
 
 function timestamp(at?: number) {
@@ -253,7 +253,7 @@ export function AgentProfile({ member, owner, channel, posts, api, close, mentio
           <p>No recorded file changes for this agent.</p>
         )}
       </div>
-      {!member.archived && !member.paused && (
+      {mention && !member.archived && !member.paused && (
         <div className="dialog-foot">
           <button className="btn btn-primary" onClick={mention}>
             Mention @{member.name}
