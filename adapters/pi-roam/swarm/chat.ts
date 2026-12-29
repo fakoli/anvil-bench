@@ -1,11 +1,12 @@
 /** Channel chat with optional read-only planning. The guest's L7 proxy owns authentication. */
-import { channelRoster, describePrompt, expired, systemPrompt, SYSTEM_LIMIT } from "./agent-prompt.ts";
+import { channelCoordinator, channelRoster, describePrompt, expired, systemPrompt, SYSTEM_LIMIT } from "./agent-prompt.ts";
 import { citation, ownerMessage, reviewInstructions, sourceRequests, type SourceRequest, type Review } from "./repository-review.ts";
 import { ProjectError, type createProjects } from "./projects.ts";
 import { fileReferences, messageContent, type FileInput } from "./channel-files.ts";
 import { DEFAULT_CONTEXT, reasoningEffort, type BoardPost, type SwarmMember } from "./contract.ts";
 import { createDefaultRoleBudget, memberTokenLimit, evaluateModelAccess } from "./policy.ts";
 import type { SwarmStore } from "./server.ts";
+import { participation, replyStyle, roomResponder } from "./participation.ts";
 import { extractMentions } from "./mentions.ts";
 import type { WakeEvent } from "./wake.ts";
 
@@ -127,7 +128,7 @@ export function createChannelChat(
   let publishing: Chain | undefined;
   function planner(member: SwarmMember) {
     return (!member.owner || member.owner.id === "bench") &&
-      ((member.name === "coordinator" && member.roleId === "coordinator") || member.roleId === "prd-lead");
+      (channelCoordinator(member) || member.roleId === "prd-lead");
   }
 
   async function respond(event: WakeEvent, chain: Chain, retryAssignment = false, reads = 0, sourceReads: SourceRequest[] = []): Promise<void> {
@@ -146,8 +147,19 @@ export function createChannelChat(
     )
       return;
 
+    const unaddressed = chain.depth === 0 && !chain.assignment && event.reason !== "broadcast" &&
+      post.kind === "message" && !post.mentions.length;
+    const level = unaddressed ? participation(member, board.members) : undefined;
+    function stillEligible() {
+      if (!unaddressed) return true;
+      const members = store.getBoardSummary(boardId)?.members ?? [];
+      const selected = roomResponder(members, post.body);
+      return selected?.name === memberName && participation(selected, members) === level && !store.coolingDown(boardId, selected);
+    }
+    if (!stillEligible()) return;
     const target = { boardId, memberName };
     const report = (body: string) => {
+      if (unaddressed && !chain.review && !chain.reviewError) return;
       store.postMessage({
         boardId, from: "system", kind: "system", body: memberName + " · " + body,
         requestId: chain.assignment ? `chat:${post.seq}:${memberName}:error` : undefined,
@@ -174,14 +186,12 @@ export function createChannelChat(
     const sender = board.members.find((m) => m.name === post.from);
     const delegate = sender?.roleId === "coordinator" && member.roleId !== "coordinator";
     const broadcast = event.reason === "broadcast";
-    const unaddressed = chain.depth === 0 && memberName === "coordinator" &&
-      !assignment && !broadcast && !sender && post.kind === "message" && !post.mentions.length;
-    const canConsult = member.roleId === "prd-lead" && planner(member) && !broadcast &&
+    const canConsult = !unaddressed && member.roleId === "prd-lead" && planner(member) && !broadcast &&
       !chain.consultation && !assignment?.waitingLead && (!delegate || post.from === "coordinator");
-    const canAsk = projects && !chain.decision && !chain.consultation && !broadcast && !assignment?.waitingLead &&
+    const canAsk = !unaddressed && projects && !chain.decision && !chain.consultation && !broadcast && !assignment?.waitingLead &&
       member.roleId !== "coordinator" && (!member.owner || member.owner.id === "bench");
     const parentSeq = chain.consultation?.seq ?? chain.decision?.seq ?? post.seq;
-    const interview = member.roleId === "prd-lead" && !delegate && !broadcast;
+    const interview = !unaddressed && member.roleId === "prd-lead" && !delegate && !broadcast;
     const consultant = delegate && assignment?.waitingLead && member.roleId === "specialist" &&
       member.conversation?.startsWith("project:consult:");
     let review = planner(member) || (consultant && chain.review?.allowedPaths) ? chain.review : undefined;
@@ -190,7 +200,7 @@ export function createChannelChat(
       return;
     }
     // Route an explicit handoff before inference. A direct answer cannot satisfy it.
-    const route = review && chain.owner && !chain.depth && !broadcast && memberName === "coordinator" && member.roleId === "coordinator"
+    const route = review && chain.owner && !chain.depth && !broadcast && channelCoordinator(member)
       ? requestedReview(post.body) : undefined;
     if (route) {
       const leads = active.filter(m => m.roleId === "prd-lead" && planner(m));
@@ -228,10 +238,8 @@ export function createChannelChat(
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
         "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
-      ...(unaddressed ? [
-        "This is open channel conversation. Reply only to a concrete work request, a follow-up for you, or when you can add specific useful information. For social chat, acknowledgments, status updates, or people talking to each other, return only [SILENT]. Do not volunteer generic help or delegate casual conversation.",
-      ] : []),
-      "Be concise. Mention agents only to request work. A mention wakes the agent.",
+      ...replyStyle(member, level),
+      "Mention agents only to request work. A mention wakes the agent.",
       ...(planner(member) && !broadcast && !delegate ? [
         "When you need owner decisions, ask up to six short questions, one per numbered line ending in a question mark. Say when multiple choices apply. Give a recommendation and why when justified.",
       ] : []),
@@ -400,7 +408,7 @@ export function createChannelChat(
     ];
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(output > 16384 ? 180_000 : 120_000)]);
     let result;
-    activity(boardId, memberName, true);
+    if (!unaddressed || review) activity(boardId, memberName, true);
     try {
       const response = await routerFetch("http://127.0.0.1:8000/v1/chat/completions", {
         method: "POST",
@@ -423,7 +431,7 @@ export function createChannelChat(
       }
       return;
     } finally {
-      activity(boardId, memberName, false);
+      if (!unaddressed || review) activity(boardId, memberName, false);
     }
     if (shutdown.signal.aborted) return;
     const latest = store.getMember(boardId, memberName);
@@ -462,7 +470,7 @@ export function createChannelChat(
       report("The model did not return a usable message.");
       return;
     }
-    if (unaddressed && text.trim() === "[SILENT]") return;
+    if (unaddressed && (text.trim().startsWith("[SILENT]") || !stillEligible())) return;
     if (review && /^READ\s/.test(text.trim())) {
       const extra = sourceRequests(text);
       if (canRead && extra.length && review.ranges.length + extra.length <= 12)
@@ -555,7 +563,7 @@ export function createChannelChat(
     for (const id of ids) if (!text.includes("[file:" + id + "]")) text += "\n[file:" + id + "]";
     const mentions = extractMentions(text);
     const handoff = delegate && !mentions.includes(post.from);
-    const specialists = !delegate && member.roleId === "coordinator" && !summarize && !broadcast
+    const specialists = !delegate && (!unaddressed || channelCoordinator(member)) && member.roleId === "coordinator" && !summarize && !broadcast
       ? active.filter(m => m.roleId !== "coordinator" && mentions.includes(m.name) && (!review || planner(m))) : [];
     // Finish asynchronous verification before setting the synchronous wake context.
     if (review && projects && memberName === "coordinator" && !delegate && !specialists.length) {
@@ -574,6 +582,7 @@ export function createChannelChat(
       if (!current || current.archived || current.paused || expired(current) || current.joinedAt !== member.joinedAt ||
           current.model !== member.model || shutdown.signal.aborted || store.getBoardSummary(boardId)?.status !== "active") return;
     }
+    if (review && !stillEligible()) return;
     // A direct answer (including @all) is terminal, even if its prose mentions another bot.
     publishing = { owner: chain.owner, review: review ?? chain.review, depth: chain.depth + 1, allowance: chain.allowance, final: summarize || broadcast || (!delegate && member.roleId !== "coordinator") };
     if (delegate) {

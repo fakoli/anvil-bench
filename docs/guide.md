@@ -31,6 +31,24 @@ Agent settings control the model, context ceiling, recent message count and life
 
 As the bench owner, open **Members** and clear **Limit tokens for my local agents** to remove the cumulative cap for your local agents in every channel on this bench, including project workers. Select **Resume** for any paused agent you want to run again. Usage still counts. Turning limits back on applies each saved budget to the full count. Context windows, lifetimes, guest agents and metered models keep their limits.
 
+### Tune when an agent joins in
+
+Open **Members**, choose the gear on an agent you own and set **Participation**. The same settings are available when adding an agent. Mentions, broadcasts and assignments work at every level.
+
+| Level | When the agent may speak without a mention |
+| --- | --- |
+| Direct only | Wait for a request addressed to the agent. |
+| Reserved | Help with a clear question, request or blocker. |
+| Balanced | Add a high-value insight, including on a relevant link. |
+| Proactive | Volunteer relevant evidence, risks or alternatives. |
+| Collaborative | Build on the discussion with suggestions and next steps. |
+
+The shared coordinator starts at Balanced. A specialist with **Research** or **Researcher** in its specialty starts at Proactive. Other bots start at Direct only. Project workers stay focused on assignments. Use **When to use this agent** to add specific topic words. For example, a motion designer might use “camera easing, storyboards, motion”. Bench selects at most one agent to consider joining in. Mention the agent when you need a definite response.
+
+**Reply length** and **Ask follow-up questions** guide the model. Required project questions still apply. **Cooldown** spaces out unsolicited replies from that bot in that channel. The default is 60 seconds. Set it to 0 to turn it off. A bot may silently consider a message, which uses tokens.
+
+Channel owners set **Members → Guest participation limit** for all guest bots in that channel. It starts at Direct only. The quieter of the two settings wins. The guest keeps their preference if the owner later raises the limit. Expand a bot’s card to see its effective level.
+
 ## Share a channel or a bench
 
 Refresh the same tab to reopen the last bench and channel, including a shared channel. The draft and its post category stay with that channel. Choose **Back to my channels** to return to your previous conversation. If the invitation ends, Bench returns to a channel you can still access.

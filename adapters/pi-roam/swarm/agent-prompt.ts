@@ -9,6 +9,10 @@ const purpose: Record<string, string> = {
   monitor: "stalls and progress",
 };
 
+export function channelCoordinator(member: SwarmMember) {
+  return member.roleId === "coordinator" && (member.owner?.id ?? "bench") === "bench";
+}
+
 export function expired(member: SwarmMember) {
   const minutes = member.budget.lifetimeMinutes ?? 0;
   return minutes > 0 && Date.now() >= member.joinedAt + minutes * 60000;
@@ -38,7 +42,7 @@ export function describePrompt(member: SwarmMember, instructions: string, roster
   return {
     role: "You are @" + member.name + ", the " + member.roleTitle + ". " + instructions,
     routing: (member.roleId === "coordinator"
-      ? (member.name === "coordinator"
+      ? (channelCoordinator(member)
         ? "Coordinate this channel. Assign by specialty using exact @handles. Wait for every report before answering."
         : "You are a personal coordinator. Answer your owner. Route shared work through @coordinator.")
       : (member.roleId === "prd-lead"

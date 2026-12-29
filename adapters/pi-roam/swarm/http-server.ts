@@ -32,12 +32,14 @@ import { createConnection } from "node:net";
 import type { AddressInfo } from "node:net";
 import { ChannelFileError } from "./channel-files.ts";
 import { ownerMessage } from "./repository-review.ts";
-import { channelRoster, describePrompt } from "./agent-prompt.ts";
+import { channelCoordinator, channelRoster, describePrompt } from "./agent-prompt.ts";
 import { ProjectError, validChannelFolder, type createProjects } from "./projects.ts";
 import { dirname } from "node:path";
 
 import {
   CHAT_LIMITS,
+  validParticipation,
+  validResponseLength,
   validWorkTools,
   validThinking,
   validInstructions,
@@ -942,7 +944,7 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
   const allowedKeys = new Set([
     ...Object.keys(CHAT_LIMITS),
     "workTools",
-    "thinking",
+    "thinking", "participation", "guestParticipationLimit", "responseLength", "askFollowUps",
     "trigger",
     "instructions",
     "allowedProviders",
@@ -973,6 +975,20 @@ function parseBudgetPatch(raw: unknown): Partial<RoleBudget> {
   if (raw.thinking !== undefined) {
     if (!validThinking(raw.thinking)) throw new HttpRequestError(400, "invalid_request", "Invalid thinking level");
     patch.thinking = raw.thinking;
+  }
+  for (const key of ["participation", "guestParticipationLimit"] as const) {
+    const level = raw[key];
+    if (level === undefined) continue;
+    if (!validParticipation(level)) throw new HttpRequestError(400, "invalid_request", "Invalid participation level");
+    patch[key] = level;
+  }
+  if (raw.responseLength !== undefined) {
+    if (!validResponseLength(raw.responseLength)) throw new HttpRequestError(400, "invalid_request", "Invalid response length");
+    patch.responseLength = raw.responseLength;
+  }
+  if (raw.askFollowUps !== undefined) {
+    if (typeof raw.askFollowUps !== "boolean") throw new HttpRequestError(400, "invalid_request", "Invalid follow-up setting");
+    patch.askFollowUps = raw.askFollowUps;
   }
   if (raw.workTools !== undefined) {
     if (!validWorkTools(raw.workTools))
@@ -2268,6 +2284,11 @@ sys.exit(0 if uid not in (os.getuid(), 65534) and gid not in (os.getgid(), 65534
       }
     }
     if (isPlainObject(body.budget)) {
+      if (body.budget.guestParticipationLimit !== undefined &&
+          (!this.#agentChat || caller.viewerId !== "bench" || action !== "update_budget" ||
+           !target || !channelCoordinator(target))) {
+        throw new HttpRequestError(403, "forbidden", "Only the channel owner can set the guest limit on the shared coordinator");
+      }
       const ids = body.budget.workTools ?? target?.budget.workTools;
       if (ids !== undefined && !(Array.isArray(ids) && ids.length === 0)) {
         if (!this.#projects) throw new HttpRequestError(400, "invalid_request", "Work tools unavailable");

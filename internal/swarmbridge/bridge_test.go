@@ -2613,10 +2613,17 @@ func TestSSEKeepaliveAndStalledWriterDeadlineZeroLeak(t *testing.T) {
 }
 
 func TestMemberChatLimits(t *testing.T) {
-	for _, raw := range []string{`{"instructions":false}`, `{"trigger":"@all"}`, `{"thinking":null}`, `{"thinking":"unknown"}`, `{"contextTokens":1023}`, `{"contextTokens":1048577}`, `{"memoryMessages":201}`, `{"lifetimeMinutes":-1}`, `{"memoryMessages":1.5}`, `{"workTools":[42]}`, `{"workTools":null}`, `{"workTools":["bad"]}`, `{"workTools":["skill:a","skill:a"]}`} {
+	for _, raw := range []string{
+		`{"participation":"off"}`, `{"guestParticipationLimit":null}`, `{"responseLength":"huge"}`,
+		`{"askFollowUps":1}`, `{"cooldownSeconds":3601}`, `{"cooldownSeconds":0.1}`,
+		`{"instructions":false}`, `{"trigger":"@all"}`, `{"thinking":null}`, `{"thinking":"unknown"}`, `{"contextTokens":1023}`, `{"contextTokens":1048577}`, `{"memoryMessages":201}`, `{"lifetimeMinutes":-1}`, `{"memoryMessages":1.5}`, `{"workTools":[42]}`, `{"workTools":null}`, `{"workTools":["bad"]}`, `{"workTools":["skill:a","skill:a"]}`} {
 		if _, err := validateMemberBudgetPatch([]byte(raw)); err == nil {
 			t.Fatalf("accepted invalid limits %s", raw)
 		}
+	}
+	preferences, err := validateMemberBudgetPatch([]byte(`{"participation":"balanced","guestParticipationLimit":"direct","responseLength":"brief","askFollowUps":false,"cooldownSeconds":0}`))
+	if err != nil || len(preferences) != 5 || preferences["askFollowUps"] != false || preferences["cooldownSeconds"] != int64(0) {
+		t.Fatalf("lost participation preferences: %v %v", preferences, err)
 	}
 	patch, err := validateMemberBudgetPatch([]byte(`{"instructions":"Use bullets","trigger":"Roadmaps","thinking":"high","contextTokens":1048576,"memoryMessages":0,"lifetimeMinutes":60,"workTools":["skill:writing"]}`))
 	if err != nil || len(patch) != 7 || patch["instructions"] != "Use bullets" || patch["trigger"] != "Roadmaps" || patch["thinking"] != "high" || patch["workTools"].([]string)[0] != "skill:writing" || patch["memoryMessages"] != int64(0) {

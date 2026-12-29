@@ -452,6 +452,11 @@ function buildHirePayloadKey(input: HireMemberInput): string {
                   instructions: input.roleSpec.budget.instructions,
                   trigger: input.roleSpec.budget.trigger,
                   thinking: input.roleSpec.budget.thinking,
+                  participation: input.roleSpec.budget.participation,
+                  guestParticipationLimit: input.roleSpec.budget.guestParticipationLimit,
+                  responseLength: input.roleSpec.budget.responseLength,
+                  askFollowUps: input.roleSpec.budget.askFollowUps,
+                  cooldownSeconds: input.roleSpec.budget.cooldownSeconds,
                   contextTokens: input.roleSpec.budget.contextTokens,
                   memoryMessages: input.roleSpec.budget.memoryMessages,
                   lifetimeMinutes: input.roleSpec.budget.lifetimeMinutes,
@@ -479,6 +484,11 @@ function buildHirePayloadKey(input: HireMemberInput): string {
           instructions: input.budget.instructions,
           trigger: input.budget.trigger,
           thinking: input.budget.thinking,
+          participation: input.budget.participation,
+          guestParticipationLimit: input.budget.guestParticipationLimit,
+          responseLength: input.budget.responseLength,
+          askFollowUps: input.budget.askFollowUps,
+          cooldownSeconds: input.budget.cooldownSeconds,
           contextTokens: input.budget.contextTokens,
           memoryMessages: input.budget.memoryMessages,
           lifetimeMinutes: input.budget.lifetimeMinutes,
@@ -1012,6 +1022,25 @@ export class SwarmStore {
     const out = clonePost(candidate);
     this.#emit({ type: "board.post", boardId: input.boardId, post: out });
     return clonePost(candidate);
+  }
+
+  // Derive the cooldown from committed replies so it survives a restart. A
+  // silent assessment, mention, broadcast or delegated report never starts it.
+  coolingDown(boardId: string, member: SwarmMember): boolean {
+    const seconds = member.budget.cooldownSeconds ?? 60;
+    if (!seconds) return false;
+    const cutoff = Math.max(member.joinedAt, this.#now() - seconds * 1000);
+    const posts = this.#requireBoard(boardId).board.posts;
+    for (let index = posts.length - 1; index >= 0 && posts[index].at >= cutoff; index--) {
+      const reply = posts[index];
+      if (reply.from !== member.name) continue;
+      const match = /^chat:(\d+):[^:]+:direct$/.exec(reply.requestId ?? "");
+      if (!match) continue;
+      const seq = Number(match[1]);
+      const [parent] = this.getPosts(boardId, { sinceSeq: seq - 1, limit: 1 });
+      if (parent?.seq === seq && parent.kind === "message" && !parent.mentions.length) return true;
+    }
+    return false;
   }
 
   getPosts(

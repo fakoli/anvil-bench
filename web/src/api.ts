@@ -208,6 +208,11 @@ export interface CreateBoardPostRequest {
 
 export interface SwarmMemberBudgetPatch {
   thinking?: string;
+  participation?: string;
+  guestParticipationLimit?: string;
+  responseLength?: string;
+  cooldownSeconds?: number;
+  askFollowUps?: boolean;
   instructions?: string;
   trigger?: string;
   contextTokens?: number;

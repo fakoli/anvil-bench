@@ -2620,6 +2620,10 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   fireEvent.click(screen.getByRole("button", { name: "Agent settings for @prd-lead" }));
   const dialog = within(screen.getByTestId("budget-dialog"));
   expect(dialog.queryByLabelText("Max tokens")).toBeNull();
+  fireEvent.change(dialog.getByLabelText("Participation"), {target:{value:"proactive"}});
+  fireEvent.change(dialog.getByLabelText("Reply length"), {target:{value:"brief"}});
+  fireEvent.change(dialog.getByLabelText("Cooldown (seconds)"), {target:{value:"0"}});
+  fireEvent.click(dialog.getByLabelText("Ask follow-up questions"));
   await dialog.findByText("Lead requirements");
   expect(dialog.queryByDisplayValue("Wait for answers")).toBeNull();
   fireEvent.change(dialog.getByLabelText("Additional instructions"), {target:{value:"Use bullets."}});
@@ -2638,6 +2642,7 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   expect(widths.reduce((total, width) => total + width, 0)).toBeCloseTo(100);
   fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(savedLimits).toMatchObject({
+    participation: "proactive", responseLength: "brief", cooldownSeconds: 0, askFollowUps: false,
     thinking: "high", instructions:"Use bullets.", trigger:"Product discovery", contextTokens: 4096, workTools: ["plugin:docs", "skill:writing", "mcp:anvil-rs.status"],
   }));
   expect(savedLimits).not.toHaveProperty("maxTokens");

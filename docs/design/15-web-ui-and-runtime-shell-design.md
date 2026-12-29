@@ -155,9 +155,14 @@ with a future RFC 3339 time or `never`. Whole-bench links retain their seven-day
 limit. Reissuing a named grant updates it in place. The API and bridge check
 posting and member writes separately.
 
-The channel coordinator skips simple greetings and can abstain from casual
-conversation. Direct mentions, broadcasts and delegated reports retain their
-usual routing. A conversation that needs model judgment still uses tokens.
+The agent form exposes participation, reply length, cooldown and optional
+follow-up questions for persistent channel bots. Members shows the effective
+level in each expanded card. The channel owner can change **Guest participation
+limit** here, independently of the invitation and guest settings. It defaults
+to Direct only. The server stores this channel setting on the shared
+coordinator via `update_budget`. Lowering it leaves guest preferences intact.
+Direct mentions, broadcasts and delegated reports retain their usual routing.
+A conversation that needs model judgment still uses tokens.
 
 ### Managed member invitations
 
