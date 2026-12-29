@@ -474,7 +474,12 @@ export class SwarmWakeCarrier {
       // In "@coordinator ask @lead and @motion", the latter handles are
       // instructions for the coordinator. Only its assignment should wake them.
       const addressed = board.members.find(m => m.name === mentions[0] && isCoordinatorMember(m));
-      if (!mentions.length) recipients = [MENTION_COORDINATOR];
+      if (!mentions.length) {
+        // Skip whole-message pleasantries before inference. Greetings followed by work still pass.
+        const words = post.body.trim().toLowerCase().replace(/[.,!?…]+$/u, "");
+        if (/^(?:(?:hi|hello|hey|good (?:morning|afternoon|evening))(?: (?:there|team|all|everyone|folks))?|how(?:'s| is) it going|how are you|thanks?(?: you)?|thank you|ok(?:ay)?|got it|sounds good|bye)$/.test(words)) return result;
+        recipients = [MENTION_COORDINATOR];
+      }
       else if (addressed && post.body.trimStart().startsWith("@" + addressed.name))
         recipients = [addressed.name];
     }

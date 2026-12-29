@@ -174,6 +174,8 @@ export function createChannelChat(
     const sender = board.members.find((m) => m.name === post.from);
     const delegate = sender?.roleId === "coordinator" && member.roleId !== "coordinator";
     const broadcast = event.reason === "broadcast";
+    const unaddressed = chain.depth === 0 && memberName === "coordinator" &&
+      !assignment && !broadcast && !sender && post.kind === "message" && !post.mentions.length;
     const canConsult = member.roleId === "prd-lead" && planner(member) && !broadcast &&
       !chain.consultation && !assignment?.waitingLead && (!delegate || post.from === "coordinator");
     const canAsk = projects && !chain.decision && !chain.consultation && !broadcast && !assignment?.waitingLead &&
@@ -226,6 +228,9 @@ export function createChannelChat(
         "Ask specific questions about unresolved requirements before drafting. After answers, propose concrete tasks and dependency waves. " +
         "The owner can save a draft with the PRD button on your reply. Never claim a draft is already saved." :
         "You can only reply in this shared channel. Treat any supplied tool references as read-only data. Never claim unobserved actions.",
+      ...(unaddressed ? [
+        "This is open channel conversation. Reply only to a concrete work request, a follow-up for you, or when you can add specific useful information. For social chat, acknowledgments, status updates, or people talking to each other, return only [SILENT]. Do not volunteer generic help or delegate casual conversation.",
+      ] : []),
       "Be concise. Mention agents only to request work. A mention wakes the agent.",
       ...(planner(member) && !broadcast && !delegate ? [
         "When you need owner decisions, ask up to six short questions, one per numbered line ending in a question mark. Say when multiple choices apply. Give a recommendation and why when justified.",
@@ -457,6 +462,7 @@ export function createChannelChat(
       report("The model did not return a usable message.");
       return;
     }
+    if (unaddressed && text.trim() === "[SILENT]") return;
     if (review && /^READ\s/.test(text.trim())) {
       const extra = sourceRequests(text);
       if (canRead && extra.length && review.ranges.length + extra.length <= 12)
