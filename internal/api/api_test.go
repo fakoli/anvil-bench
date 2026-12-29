@@ -2707,3 +2707,17 @@ func TestConcurrentRaceSafety(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestChannelInvitePermissions(t *testing.T) {
+	for _, access := range []string{"read", "post", "agents", "unknown"} {
+		benches := BenchesResponse{ChannelInvites: []InviteRecord{{SandboxID: "alice", ChannelID: "general", ChannelAccess: access, ExpiresAt: time.Now().Add(time.Hour)}}}
+		for suffix, write := range map[string]bool{"/members": access == "agents", "/board/posts": access == "agents" || access == "post", "/project": false} {
+			for method, want := range map[string]bool{"GET": true, "POST": write, "DELETE": false} {
+				req := httptest.NewRequest(method, "/api/v1/me/swarms/general"+suffix, nil)
+				if invitedChannelRequest(req, benches, "alice") != want {
+					t.Errorf("%s %s %s: want %v", access, method, suffix, want)
+				}
+			}
+		}
+	}
+}
