@@ -616,7 +616,7 @@
         "egress_proxy_healthy"
       ],
       "properties": {
-        "telemetry_unavailable": { "type": "boolean", "description": "When true only provisioner_healthy is measured. Ignore the other edge fields." },
+        "telemetry_unavailable": { "type": "boolean", "description": "When true only provisioner_healthy is guaranteed. Ignore the other edge fields." },
         "tunnel_healthy": { "type": "boolean" },
         "active_connectors": { "type": "integer", "minimum": 0 },
         "caddy_leaf_expires_in_seconds": { "type": "integer" },
@@ -702,6 +702,7 @@
       }
     },
     "BackupHealthSummary": {
+      "description": "Latest verified drill. Method identifies scope. A disposable volume drill does not establish live backup coverage.",
       "type": "object",
       "additionalProperties": false,
       "required": ["healthy", "status"],

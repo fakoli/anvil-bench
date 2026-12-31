@@ -687,34 +687,38 @@ func checkCert(ctx context.Context, spec certCheckSpec) ProbeResult {
 		return res
 	}
 
-	remaining := cert.NotAfter.Sub(now)
+	return certificateResult(res, now, cert.NotBefore, cert.NotAfter, spec.warnThreshold, spec.emitRestartWindow)
+}
+
+func certificateResult(res ProbeResult, now, validFrom, expiry time.Time, warnThreshold time.Duration, emitRestartWindow bool) ProbeResult {
+	remaining := expiry.Sub(now)
 	secs := int64(math.Floor(remaining.Seconds()))
 	res.SecondsToExpiry = int64Ptr(secs)
 
-	if !now.Before(cert.NotAfter) {
+	if !now.Before(expiry) {
 		res.Status = StatusExpired
 		res.ErrorCode = ErrCodeCertExpired
 		res.Error = "certificate has expired"
-		if spec.emitRestartWindow {
+		if emitRestartWindow {
 			res.RestartWindow = boolPtr(true)
 		}
 		return res
 	}
 
-	if now.Before(cert.NotBefore) {
+	if now.Before(validFrom) {
 		res.Status = StatusUnhealthy
 		res.ErrorCode = ErrCodeCertNotYetValid
 		res.Error = "certificate is not yet valid"
-		if spec.emitRestartWindow {
+		if emitRestartWindow {
 			res.RestartWindow = boolPtr(false)
 		}
 		return res
 	}
 
-	if remaining <= spec.warnThreshold {
+	if remaining <= warnThreshold {
 		res.Status = StatusExpiring
 		res.ErrorCode = ErrCodeCertExpiring
-		if spec.emitRestartWindow {
+		if emitRestartWindow {
 			res.RestartWindow = boolPtr(true)
 			res.Error = "certificate is inside restart window"
 		} else {
@@ -724,7 +728,7 @@ func checkCert(ctx context.Context, spec certCheckSpec) ProbeResult {
 	}
 
 	res.Status = StatusHealthy
-	if spec.emitRestartWindow {
+	if emitRestartWindow {
 		res.RestartWindow = boolPtr(false)
 	}
 	return res

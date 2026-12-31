@@ -1103,3 +1103,25 @@ func TestReadBoundedFileRejectsNonRegular(t *testing.T) {
 		t.Fatal("fifo read blocked")
 	}
 }
+
+func TestReadObservationRejectsUnsafeInput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "input")
+	for _, body := range []string{`{} {}`, `{"unexpected":1}`, strings.Repeat(" ", 8192) + "{}"} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if ReadObservation(path, &struct{}{}) == nil {
+			t.Fatal("accepted invalid input")
+		}
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	if ReadObservation(path+".link", &struct{}{}) == nil {
+		t.Fatal("followed symlink")
+	}
+}
