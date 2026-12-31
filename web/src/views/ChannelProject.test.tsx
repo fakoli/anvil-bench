@@ -6,21 +6,24 @@ import { ToolPicker } from "./WorkTools";
 
 it("selects a whole MCP server, keeps hidden choices and shows partial selection", () => {
   const methods = ["mcp:anvil-rs.status", "mcp:anvil-rs.list_tasks"];
-  const catalog = [...methods, ...Array.from({ length: 7 }, (_, i) => "skill:guide" + i)];
-  const view = render(<form><ToolPicker catalog={catalog} workers selected={["skill:guide1"]} /></form>);
+  const otherSelections = ["skill:guide1", "mcp:docs.find"];
+  const catalog = [...methods, "mcp:docs.find", "mcp:docs.open", ...Array.from({ length: 7 }, (_, i) => "skill:guide" + i)];
+  const view = render(<form><ToolPicker catalog={catalog} workers selected={otherSelections} /></form>);
   try {
     const values = () => new FormData(view.container.querySelector("form")!).getAll("workTools");
     const all = screen.getByRole("checkbox", { name: "All methods on anvil-rs" }) as HTMLInputElement;
     fireEvent.click(all);
-    expect(values()).toEqual(["skill:guide1", ...methods]);
+    expect(values()).toEqual([...otherSelections, ...methods]);
     fireEvent.change(screen.getByLabelText("Find tools"), {target:{value:"list_tasks"}});
     fireEvent.click(screen.getByRole("checkbox", { name: "MCP · anvil-rs.list_tasks" }));
     expect(all.indeterminate).toBe(true);
-    expect(values()).toEqual(["skill:guide1", methods[0]]);
+    expect(values()).toEqual([...otherSelections, methods[0]]);
     fireEvent.click(all);
     expect(all.checked).toBe(true);
     fireEvent.click(all);
-    expect(values()).toEqual(["skill:guide1"]);
+    expect(values()).toEqual(otherSelections);
+    fireEvent.change(screen.getByLabelText("Find tools"), {target:{value:""}});
+    expect((screen.getByRole("checkbox", { name: "All methods on docs" }) as HTMLInputElement).indeterminate).toBe(true);
   } finally { cleanup(); }
 });
 
@@ -84,6 +87,8 @@ it("shows the draft to participants and keeps approval separate from Start", asy
     expect(screen.queryByText(/Open in Anvil/)).toBeNull();
     view.rerender(<ChannelProject {...props} owner />);
     expect(screen.getByRole("link",{name:/Open in Anvil/}).getAttribute("href")).toBe("https://bench.example.test");
+    expect((screen.getByLabelText("Local merge") as HTMLSelectElement).value).toBe("manual");
+    expect(actions).toHaveLength(0);
     const dialog = view.container.querySelector("dialog")!;
     dialog.showModal = () => {
       dialog.open = true;
@@ -357,6 +362,7 @@ it.each([false, true])("pins the owner's merge to the displayed diff and target 
     dialog.close = () => { dialog.open = false; };
     fireEvent.click(await screen.findByText("Review changes · T001"));
     if (blocked) {
+      expect((screen.getByText("Retry local merge") as HTMLButtonElement).disabled).toBe(true);
       expect(screen.queryByText("Request changes")).toBeNull();
       expect(screen.queryByText("+45")).toBeNull();
       blocked = false;
@@ -369,6 +375,29 @@ it.each([false, true])("pins the owner's merge to the displayed diff and target 
     fireEvent.click(screen.getByText(retry ? "Retry local merge" : "Approve & merge"));
     await waitFor(() => expect(actions).toEqual([{...revision, action: "review-task", task: "T001",
       decision: "merge", commit, base}]));
+  } finally { cleanup(); }
+});
+
+it.each(["commit", "reviewBase"] as const)("requires a fresh review when the displayed %s changes", async field => {
+  const api = new AnvilApiClient();
+  const task = { id: "T001", title: "Timing", wave: 1, status: "review", dependencies: [],
+    commit: "a".repeat(40), reviewBase: "b".repeat(40), diff: "-37\n+45" };
+  const getProject = vi.spyOn(api, "channelProject").mockImplementation(async () => ({
+    projects: [{ source: 3, revision: 2, digest: "a".repeat(64), title: "Film", status: "review", tasks: [{ ...task }] }],
+  }));
+  const panel = (update: number) => <ChannelProject api={api} channel="general" ref={null} visible owner
+    update={update} onShare={vi.fn()} />;
+  try {
+    const view = render(panel(1));
+    const dialog = view.container.querySelector("dialog")!;
+    dialog.showModal = () => { dialog.open = true; };
+    fireEvent.click(await screen.findByText("Review changes · T001"));
+    expect(screen.getByRole("button", { name: "Approve & merge" })).toBeTruthy();
+    task[field] = "c".repeat(40);
+    view.rerender(panel(2));
+    await screen.findByText(/Reopen the task to review it/);
+    expect(screen.queryByRole("button", { name: "Approve & merge" })).toBeNull();
+    expect(getProject.mock.calls.every(([, action]) => !action)).toBe(true);
   } finally { cleanup(); }
 });
 

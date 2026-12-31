@@ -176,15 +176,19 @@ A restrained architectural palette where Prussian navy owns framing and structur
 - **Body** (`400`, `13px`, line-height `1.45`, tracking `0em`): Primary UI prose, message board posts, table cells, and input values.
 - **Label** (`650`, `12px`, line-height `1.3`, tracking `0em`): Button labels, form field labels, sub-tabs, and pane headers.
 - **Mono** (`500`, `12px`, line-height `1.4`, tabular figures): Metadata readouts, stamped badges, sequence numbers (`#042`), storage stats (`1.4 / 16.0 GiB`), and inline code.
+- **Render messages with `ChatMarkdown` in the feed, threads, profiles and preview.** Offer heading styles and Preview through `ComposerFormatting`. Keep inline and fenced code literal. Readers should see the intended hierarchy without having to interpret hash marks.
+  <!-- 2026-12-31: "all the messages should be rendered markdown" and "unless someone uses the backticks" -->
 
 ## Layout
 
 Operate-mode structural grid with strict `min-width: 0` containment and `overflow-x: clip` preventing viewport overflow across all breakpoints.
 
 - **Persistent Shell:** Sticky `56px` top bar spanning full width; collapsible left navigation rail (`240px` expanded, `56px` icon-only collapsed on desktop; slide-over drawer + `56px` 5-tab bottom bar on `<= 768px` mobile).
-- **Guest Context Strip:** Full-width amber strip pinned immediately beneath the top bar whenever viewing a collaborator's bench (`Viewing @bob's bench · Return to my bench`).
-- **Open Project chat first** at the root of a ready or running bench with `native_swarm_board`. Keep the channel rail, full-width feed and pinned composer together. Honor explicit workspace links. Conversation is the primary activity.
+- **Identify the host and show a back arrow on guest return controls.** For a full guest bench, keep the owner's name in the full-width amber strip pinned beneath the top bar. For a channel invitation, show the owner's bench and channel together in the heading. Name the return destination so guests can tell which workspace they are leaving.
+  <!-- 2026-12-31: "It should have an arrow button" and "show the particular bench that you are within" -->
+- **Open Project chat first** at the root of a ready or running bench with `native_swarm_board`. Keep the channel rail, full-width feed and pinned composer together. Honor explicit workspace links. Show collapsible Administration links in the sidebar only to verified platform admins. Within the same authorized workspace, keep chat mounted across navigation so the draft, scroll position, open thread, panel and unfinished answers survive a round trip.
   <!-- 2026-12-27: "something closer to Slack" -->
+  <!-- 2026-12-31: "Keep chat as the default, integrate the real admin controls into the sidebar, and make sure I don't lose my place in chat." -->
 - **Start with secondary panels closed.** On desktop, Projects and Members share one closable 332px panel. At 960px and below, start on Chat and switch views with tabs. Keep details collapsed until requested so users can concentrate on the conversation.
   <!-- 2026-12-27: "it’s just too much information" -->
 - **Only Active Bench uses the runtime split grid.** Keep the runtime header, embedded viewport and status strip together. The optional State & Swarm drawer is 368px wide, narrows to 320px below 1180px and stacks below 960px.
@@ -215,14 +219,30 @@ Sharp architectural drafting geometry (`0px` corner radius) across frames, cards
   <!-- 2026-12-27: "too many descriptions for some things" -->
 - **Group compact agent rows under their human owners in Members.** Expand a row for tokens, model and actions. Give the owner a settings gear. This shows who brought each agent without keeping its configuration on screen.
   <!-- 2026-12-27: "it should just have humans and bots within that same panel" -->
-- **Message composer** stays pinned below the feed. Enter sends, Shift+Enter inserts a newline and the mention picker supports keyboard selection.
+- **Keep the composer pinned and commands discoverable.** Enter sends, Shift+Enter inserts a newline and both mention and command pickers support keyboard selection. Typing `/` opens autocomplete with commands available to this user. `/clear` hides history only for this reader and `/restore` brings it back. Both commands leave the shared history unchanged and send no messages.
+  <!-- 2026-12-31: "if I hit the slash button that it at least shows the autocomplete" -->
+- **Fold long coordinator replies in the channel after eight source lines or 420 characters, whichever comes first.** Place Show more and Show less outside the excerpt so threads, questions and PRD actions stay accessible while folded. Readers need enough context at a glance and room for several messages.
+  <!-- 2026-12-31: "a little bit more text before the show more" and "more messages on the screen at the same time" -->
+- **Separate channel invitations from whole-bench links.** Name the target channel and expose Permissions and Access duration independently. Offer eligible member suggestions only to admins. Keep manual username entry available to authorized inviters. People should be able to find a guest and understand what access they grant.
+  <!-- 2026-12-31: "I don't see a dropdown or anything to select members" and "Both duration and permission controls" -->
+- **Keep protected instructions and the roster read-only. Limit Additional instructions to 2,048 UTF-8 bytes.** Use `ToolMeter` to show a stacked breakdown of role, routing, roster, customization and each selected plugin, skill and MCP method. Label reservations separately from actual usage so owners can see the impact of their choices without changing agent behavior by accident.
+  <!-- 2026-12-31: "divide up the system prompt into different layers" and "show as a stacked bar diagram" -->
+- **Group tool choices by type and MCP server in `ToolPicker`.** Use expandable groups, search for long lists, individual method checkboxes and a per-server All checkbox with a partial state. Filtering must preserve selections. Users can enable a whole server without working through a long checklist.
+  <!-- 2026-12-31: "list the individual parts of MCP" and "allow me to select all of the components of MCP at the same time" -->
 - **Navigation Rail & `⌘K` Bench Switcher:** Prussian-navy rail with `44px` links, `2px` Drafting Red active left bar, and tabular badge counts; sticky top-bar pill opens the keyboard-driven `<dialog>` switcher for benches, runtime adapters, workspaces, and primary actions.
 - **Native `<dialog>` Confirmations:** Every destructive action (`Delete user`, `Archive @bot`, `Revoke key`, `Revoke invite`, `Upgrade image`, `Revoke sessions`) uses native `<dialog>`—with typed-username verification required for permanent user deletion.
 
 ## Interaction
 
-- **Show one coordinator answer for delegated work.** Keep assignments, specialist reports and worker progress in a collapsed thread beneath it so the channel does not repeat the exchange. Direct mentions and intentional `@all` broadcasts get direct channel replies.
+- **Show one coordinator answer for delegated work.** Keep assignments, specialist reports and worker progress in a collapsed thread beneath it so the channel does not repeat the exchange. Direct mentions and intentional `@all` broadcasts get direct channel replies. Let each bot's participation setting govern unsolicited input. In Members, show the effective level and indicate when the channel owner's guest limit applies. Identify the coordinator for participation settings by role and ownership so a handle change preserves these controls.
   <!-- 2026-12-27: "the coordinator repeats it back" -->
+  <!-- 2026-12-31: "I do like the coordinator providing useful insights" and "participation settings per bot, including the channel owner's controls over guest bots" -->
+- **Resume the last authorized conversation for the signed-in account.** Keep exact unsent text, post category and reading position separate per bench and channel. Restore the reading anchor or follow the newest messages if caught up. Recheck shared access before showing a draft. With account sync, restore this state across devices. Without it, keep the draft and channel selection within the current tab. Never auto-send. Retain the draft on failure. Clear it only on explicit discard or confirmation of the matching send so another device cannot erase a newer edit.
+  <!-- 2026-12-31: "close the browser or switch devices and come back to the same bench and channel with my draft and reading position intact" -->
+- **Ask for unresolved decisions inline, one at a time.** Use `InlineQuestions` with radio buttons for one choice, checkboxes for multiple choices and an editable alternative. Mark a recommendation and explain it when available. Preserve answers on Back and collapse. Show a review step and require explicit submission. Send one channel reply before a draft exists or save a new draft revision afterward. This keeps decisions in context and avoids repeated interruptions.
+  <!-- 2026-12-31: "step through each one of them" and "Use that split, with an explicit final submit" -->
+- **Keep preview, Save draft, approval, Start and merge separate.** Show the exact revision being approved and require a new approval after a split. Default to owner review of the current diff before local merge. If the commit or base changes, require a fresh review. Owners need to know which changes will take effect and when.
+  <!-- 2026-12-31: "Let me click Start" and "let me review the diffs before merging by default" -->
 - **Link agent identities to the same profile** from messages, mentions, threads, tasks and member lists, including archived agents. Show chat history, assignments and changed files where applicable so users can inspect each contribution.
   <!-- 2026-12-27: "click on a dynamic worker and see what it did" -->
 - **Use `DirectoryPicker` for managed working directories.** Offer Browse, New folder and selection in the same interaction. Users can finish setup without leaving the application.

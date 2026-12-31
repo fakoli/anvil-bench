@@ -1,4 +1,5 @@
-import { lastLocation, rememberBench } from "./views/chatLocation";
+import { clearLocations, lastLocation, rememberBench } from "./views/chatLocation";
+import { clearChatDrafts } from "./views/chatDrafts";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -26,6 +27,8 @@ import { Shell } from "./components/Shell";
 
 afterEach(() => {
   cleanup();
+  clearChatDrafts();
+  clearLocations();
   document.documentElement.removeAttribute("data-theme");
   window.history.replaceState(null, "", "/#active");
   vi.restoreAllMocks();
@@ -572,6 +575,15 @@ describe("AnvilApiClient CSRF, abort handling, and plain-language errors", () =>
 });
 
 describe("Vellum Drafting & Blueprint Night token and HTML hygiene", () => {
+  it("routes the repository instruction files to one readable Bench design guide", () => {
+    const read = (name: string) => readFileSync(resolve(import.meta.dirname, "../..", name), "utf8");
+    for (const entry of ["CLAUDE.md", "GEMINI.md"]) {
+      expect(read(entry), entry).toMatch(/^@(?:\.\/)?AGENTS\.md$/m);
+    }
+    expect(read("AGENTS.md")).toContain("DESIGN.md");
+    expect(read("DESIGN.md")).toContain("## Interaction");
+  });
+
   const indexHtml = readFileSync(resolve(process.cwd(), "index.html"), "utf8");
   const tokensCss = readFileSync(
     resolve(process.cwd(), "src/styles/tokens.css"),
@@ -753,7 +765,8 @@ describe("Shell and pluggable App workspace slots", () => {
     );
 
     expect(screen.getByText(/Custom Adapter 2\.0/)).toBeTruthy();
-    expect(screen.getByTestId("guest-banner")).toBeTruthy();
+    const guestBanner = screen.getByTestId("guest-banner");
+    expect(guestBanner.textContent).toContain("@bob's bench");
 
     // Collapse the rail and confirm nav buttons retain accessible names (F7)
     fireEvent.click(
@@ -1098,6 +1111,60 @@ describe("Shell and pluggable App workspace slots", () => {
     );
     expect(screen.getByText(expected)).toBeTruthy();
     expect(screen.queryByText(expected === "chat" ? "runtime" : "chat")).toBeNull();
+  });
+
+  it("preserves the conversation, scroll, open thread, panel and unfinished answers across administration", async () => {
+    const { session, bench, benches } = memberWorkspace();
+    session.role = "admin";
+    const coordinator = { name: "coordinator", roleId: "coordinator", roleTitle: "Coordinator",
+      budget: { allowedProviders: ["anvil"], maxTokens: 10000 } };
+    const question = "Which format?";
+    const posts = [
+      { seq: 1, from: "bob", requestId: "request", body: "Plan the report" },
+      { seq: 2, from: "coordinator", requestId: "chat:1:coordinator:assignment", body: "Checking" },
+      { seq: 3, from: "coordinator", requestId: "chat:2:coordinator:answer:repo", body: question },
+    ].map(post => ({ ...post, at: 1735200000000 + post.seq, kind: "message", mentions: [] }));
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/me/swarms")) return Response.json({ agentChat: true, channelProjects: true,
+        viewerId: "bench", swarms: [{ id: "general", members: [coordinator], posts }] });
+      if (path.endsWith("/members")) return Response.json({ member: coordinator });
+      if (path.endsWith("/project")) return Response.json(init?.method === "POST"
+        ? [{ question, choices: ["Text", "PDF"], multiple: false }] : { projects: [] });
+      if (path.endsWith("/board/events")) return new Response(new ReadableStream(), {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+      return Response.json({ approvals: [] });
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
+    render(<App skipBootstrap initialWorkspace="swarm" apiClient={new AnvilApiClient({ fetchImpl })}
+      initialSession={session} initialBench={bench} initialBenches={benches} />);
+    const reply = await screen.findByTestId("board-post-3");
+    const open = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
+    const draft = screen.getByLabelText("Board message");
+    fireEvent.change(draft, { target: { value: "@coordinator\n\nAnother thought  " } });
+    fireEvent.change(screen.getByLabelText("Post category"), { target: { value: "decision" } });
+    open(/^Members/);
+    fireEvent.click(within(reply).getByText(/Agent thread/));
+    fireEvent.click(await within(reply).findByRole("button", { name: "Answer questions" }));
+    fireEvent.click(await within(reply).findByRole("radio", { name: "PDF" }));
+    const feed = screen.getByTestId("board-feed");
+    Object.defineProperties(feed, { scrollHeight: { value: 900 }, clientHeight: { value: 400 } });
+    feed.scrollTop = 135;
+    fireEvent.scroll(feed);
+    open("Administration links");
+    open("Approvals");
+    await screen.findByRole("heading", { name: "Router Approvals" });
+    expect(screen.queryByRole("textbox", { name: "Board message" })).toBeNull();
+    open("Project chat");
+    expect(screen.getByRole("heading", { name: "#general" })).toBeTruthy();
+    expect(screen.getByLabelText("Board message")).toBe(draft);
+    expect((draft as HTMLTextAreaElement).value).toBe("@coordinator\n\nAnother thought  ");
+    expect((screen.getByLabelText("Post category") as HTMLSelectElement).value).toBe("decision");
+    expect(screen.getByTestId("board-feed").scrollTop).toBe(135);
+    expect(screen.getByRole("button", { name: /^Members/ }).getAttribute("aria-expanded")).toBe("true");
+    expect(reply.querySelector("details")?.open).toBe(true);
+    expect(within(reply).getByRole("radio", { name: "PDF", checked: true })).toBeTruthy();
   });
 
   it("keeps drafts and the last admin view until the session changes", async () => {
