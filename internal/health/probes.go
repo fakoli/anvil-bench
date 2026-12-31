@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -692,7 +691,11 @@ func checkCert(ctx context.Context, spec certCheckSpec) ProbeResult {
 
 func certificateResult(res ProbeResult, now, validFrom, expiry time.Time, warnThreshold time.Duration, emitRestartWindow bool) ProbeResult {
 	remaining := expiry.Sub(now)
-	secs := int64(math.Floor(remaining.Seconds()))
+	// Unix seconds preserve the full certificate range beyond time.Duration.
+	secs := expiry.Unix() - now.Unix()
+	if expiry.Nanosecond() < now.Nanosecond() {
+		secs--
+	}
 	res.SecondsToExpiry = int64Ptr(secs)
 
 	if !now.Before(expiry) {

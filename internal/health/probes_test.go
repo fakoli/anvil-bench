@@ -1125,3 +1125,12 @@ func TestReadObservationRejectsUnsafeInput(t *testing.T) {
 		t.Fatal("followed symlink")
 	}
 }
+
+func TestLongCertificateCountdown(t *testing.T) {
+	now := time.Unix(1730000000, 1)
+	expiry := time.Unix(253402300799, 0)
+	result := certificateResult(ProbeResult{}, now, time.Time{}, expiry, time.Hour, false)
+	if result.SecondsToExpiry == nil || *result.SecondsToExpiry != expiry.Unix()-now.Unix()-1 {
+		t.Fatalf("incorrect long certificate countdown: %+v", result)
+	}
+}

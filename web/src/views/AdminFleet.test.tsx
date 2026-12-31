@@ -113,7 +113,7 @@ function makeHealthResponse(
         name: "connect_gateway_cert",
         status: "expiring",
         checked_at: "2026-12-26T12:40:00Z",
-        message: "cert_expiring",
+        error_code: "cert_expiring",
         latency_ms: 5,
       },
       {
@@ -665,7 +665,7 @@ describe("AdminFleet", () => {
     const edgeCard = await screen.findByTestId("fleet-edge-card");
     expect(within(edgeCard).getByText("4 connectors")).toBeTruthy();
     expect(within(edgeCard).getByText(/Expires in 30d 0h/i)).toBeTruthy();
-    expect(within(edgeCard).getByText("18h 0m")).toBeTruthy();
+    expect(within(edgeCard).getByText("18h 0m").classList.contains("stamp-amber")).toBe(false);
     expect(within(edgeCard).getByText("Authelia")).toBeTruthy();
     expect(within(edgeCard).getByText("bench-proxy")).toBeTruthy();
     expect(within(edgeCard).getByText("bench-provisioner")).toBeTruthy();
@@ -781,7 +781,7 @@ describe("AdminHealth", () => {
     expect(screen.getByText("Latency: 18 ms")).toBeTruthy();
     expect(screen.getByText("Caddy TLS Leaf")).toBeTruthy();
     expect(
-      screen.getByText("Connect 24h Cert Restart Window")
+      screen.getByText("Connect gateway certificate")
     ).toBeTruthy();
     expect(
       screen.getByText(/TLS certificate is approaching expiration/i)

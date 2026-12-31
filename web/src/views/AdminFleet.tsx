@@ -825,7 +825,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
                     {edge.tunnel_healthy ? "Healthy" : "Degraded"}
                   </span>
                   <span className="mono-muted tabular">
-                    {edge.active_connectors} connectors
+                    {edge.active_connectors} {edge.active_connectors === 1 ? "connector" : "connectors"}
                   </span>
                 </span>
               </div>
@@ -843,7 +843,7 @@ export function AdminFleet({ context }: AdminFleetProps) {
                     className={
                       edge.connect_gateway_cert_expires_in_seconds <= 0
                         ? "stamp stamp-red"
-                        : edge.connect_gateway_cert_expires_in_seconds <= 86_400
+                        : edge.connect_gateway_cert_expires_in_seconds <= 4 * 3600
                           ? "stamp stamp-amber"
                           : "stamp"
                     }

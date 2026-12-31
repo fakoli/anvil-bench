@@ -84,7 +84,7 @@ The verified session role controls visibility. Bench ownership grants no platfor
 | **Users & access** | Searchable table with collapsed row drawers, one-screen **`+ Create user`** modal (`username`, `email`, initial grants, password-setup email dispatch—closing the CLI-only gap), role/grant/disable editor (0 services allowed when disabled), dirty-checked inline Save, and typed-username `<dialog>` Delete. | `GET /api/v1/admin/users`<br>`POST /api/v1/admin/users`<br>`PATCH /api/v1/admin/users/{principal}`<br>`DELETE /api/v1/admin/users/{principal}` |
 | **Approvals** | Dedicated operator approval queue (separated from personal Router API Keys) with live nav badge count and `Approve` / `Decline` actions. | `GET /api/v1/admin/approvals`<br>`POST /api/v1/admin/approvals/{id}` |
 | **Benches & resources** | Live table of every guest bench (phase, runtime adapter, port, disk/inodes, image staleness, memory attached, WS count), confirmed **Start / Stop / Revoke / Upgrade** (`--upgrade-existing`), and global `max_sandboxes` + `/data` free-space bars. | `GET /api/v1/admin/fleet`<br>`POST /api/v1/admin/sandboxes/{id}/action` |
-| **System health** | Live status for Cloudflare Tunnel connectors, Caddy TLS leaf expiry, Connect gateway 24-hour cert restart window, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress-proxy`, and latest verified backup drill. | `GET /api/v1/admin/health` |
+| **System health** | Live status for Cloudflare Tunnel connectors, Caddy TLS leaf expiry, Connect gateway certificate with a four-hour restart warning, Authelia, `bench-proxy`, `bench-provisioner`, `bench-egress`, `bench-api`, and latest verified backup drill. | `GET /api/v1/admin/health` |
 
 ## Control API (`bench-api`) Contracts
 

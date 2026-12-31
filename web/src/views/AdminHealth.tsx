@@ -35,7 +35,7 @@ const EDGE_PROBE_SPECS: ProbeSpec[] = [
   },
   {
     id: "connect_gateway_cert",
-    label: "Connect 24h Cert Restart Window",
+    label: "Connect gateway certificate",
     aliases: [
       "connect_gateway_cert",
       "connect-gateway-cert",
@@ -183,8 +183,8 @@ function buildSafeProbeSummary(
   if (!probe) {
     return "Probe telemetry was not reported by the control API.";
   }
-  const msgKey = (probe.message ?? "").trim().toLowerCase();
-  if (msgKey && SAFE_ERROR_CODE_MESSAGES[msgKey]) {
+  const msgKey = (probe.error_code ?? probe.message ?? "").trim().toLowerCase();
+  if (msgKey && Object.hasOwn(SAFE_ERROR_CODE_MESSAGES, msgKey)) {
     return SAFE_ERROR_CODE_MESSAGES[msgKey];
   }
   if (level === "healthy") {
@@ -206,6 +206,7 @@ function isValidHealthProbe(value: unknown): value is HealthProbeResult {
   ) {
     return false;
   }
+  if (p.error_code !== undefined && typeof p.error_code !== "string") return false;
   if (p.message !== undefined && typeof p.message !== "string") {
     return false;
   }
@@ -427,7 +428,7 @@ export function AdminHealth({ context }: AdminHealthProps) {
           <div>
             <h1>Edge &amp; Cert Health</h1>
             <p>
-              Tunnel ingress, TLS leaf expiry, Connect 24h cert window, daemons,
+              Tunnel ingress, TLS leaf expiry, Connect restart window, daemons,
               and verified backup drills.
             </p>
           </div>

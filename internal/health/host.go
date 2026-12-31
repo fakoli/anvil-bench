@@ -49,7 +49,7 @@ func HostProbes(directory string, now time.Time) []Probe {
 	for _, name := range names {
 		result := ProbeResult{Name: name, CheckedAt: now, Status: StatusUnhealthy, ErrorCode: ErrCodeReadFailed}
 		if err == nil && age >= 0 && age <= 90*time.Second && len(report.Probes) == len(names) {
-			result.CheckedAt = report.CheckedAt
+			result.CheckedAt = report.CheckedAt.UTC()
 			result = hostResult(result, report.Probes[name], now)
 		}
 		probes = append(probes, hostProbe{result})

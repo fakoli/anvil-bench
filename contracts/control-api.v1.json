@@ -698,7 +698,12 @@
         "status": { "type": "string", "minLength": 1, "maxLength": 32 },
         "message": { "type": "string", "maxLength": 512 },
         "checked_at": { "type": "string", "format": "date-time" },
-        "latency_ms": { "type": "integer", "minimum": 0 }
+        "latency_ms": { "type": "integer", "minimum": 0 },
+        "seconds_to_expiry": { "type": "integer" },
+        "active_connectors": { "type": "integer", "minimum": 0 },
+        "restart_window": { "type": "boolean" },
+        "error_code": { "type": "string" },
+        "error": { "type": "string", "description": "Diagnostic only. Clients display curated text from error_code." }
       }
     },
     "BackupHealthSummary": {

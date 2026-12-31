@@ -26,7 +26,15 @@ func (p *ProbeHealthService) LookupDrill(context.Context) (*BackupHealthSummary,
 	if err != nil || receipt.Scope != "isolated-restic-volume-v1" || !drillSnapshotID.MatchString(receipt.SnapshotID) || receipt.SnapshotAt.IsZero() || receipt.VerifiedAt.Before(receipt.SnapshotAt) || receipt.VerifiedAt.After(now) {
 		return nil, errors.New("invalid or missing restore drill")
 	}
-	summary := &BackupHealthSummary{Method: "restic · isolated sample bench", LastSnapshotID: receipt.SnapshotID, LastSnapshotAt: &receipt.SnapshotAt, LastVerifiedAt: &receipt.VerifiedAt, Status: "healthy", Healthy: true, PreservesDataDir: true}
+	receipt.SnapshotAt = receipt.SnapshotAt.UTC()
+	receipt.VerifiedAt = receipt.VerifiedAt.UTC()
+	summary := &BackupHealthSummary{
+		Method:         "restic · isolated sample bench",
+		LastSnapshotID: receipt.SnapshotID,
+		LastSnapshotAt: &receipt.SnapshotAt,
+		LastVerifiedAt: &receipt.VerifiedAt,
+		Status:         "healthy", Healthy: true, PreservesDataDir: true,
+	}
 	if now.Sub(receipt.VerifiedAt) > 7*24*time.Hour {
 		summary.Status = "degraded"
 		summary.Healthy = false
@@ -41,7 +49,13 @@ func (p *ProbeHealthService) FleetEdge(ctx context.Context) FleetEdgeStatus {
 	if p.HostDirectory == "" {
 		return edge
 	}
-	report, _ := p.GetHealth(ctx, Caller{})
+	probes := health.HostProbes(p.HostDirectory, time.Now().UTC())
+	for _, probe := range p.Probes {
+		if probe != nil && probe.Name() == "bench-proxy" {
+			probes = append(probes, probe)
+		}
+	}
+	report := health.RunAll(ctx, probes...)
 	var tunnel, caddy, gateway bool
 	for _, probe := range report.Probes {
 		healthy := probe.Status == health.StatusHealthy

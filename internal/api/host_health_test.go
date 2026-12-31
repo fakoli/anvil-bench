@@ -38,7 +38,7 @@ func TestHostHealthAndFleet(t *testing.T) {
 		}
 		return report
 	}
-	now := time.Now().UTC()
+	now := time.Now().In(time.FixedZone("sample", 3600))
 	values := map[string]map[string]int64{}
 	for _, name := range []string{"cloudflare_tunnel", "authelia", "bench-api", "bench-egress", "caddy_leaf_cert", "connect_gateway_cert"} {
 		values[name] = map[string]int64{"value": 1, "latency_ms": 17}
@@ -58,7 +58,7 @@ func TestHostHealthAndFleet(t *testing.T) {
 	}
 	receipt := map[string]any{"snapshot_id": "abcdef12", "snapshot_at": now.Add(-time.Minute), "verified_at": now, "scope": "isolated-restic-volume-v1"}
 	write("drill.json", receipt)
-	if r := get(); r.Status != health.StatusHealthy || !r.Backup.Healthy || !strings.Contains(r.Backup.Method, "isolated") || r.Probes[0].LatencyMS != 17 {
+	if r := get(); r.Status != health.StatusHealthy || !r.Backup.Healthy || !strings.Contains(r.Backup.Method, "isolated") || r.Probes[0].LatencyMS != 17 || r.Probes[0].CheckedAt.Location() != time.UTC || r.Backup.LastVerifiedAt.Location() != time.UTC {
 		t.Fatalf("healthy report %+v", r)
 	}
 	if e := service.FleetEdge(ctx); e.TelemetryUnavailable || !e.AutheliaHealthy || !e.EgressProxyHealthy || !e.TunnelHealthy || e.ActiveConnectors != 1 || e.CaddyLeafExpiresInSeconds <= 0 || e.ConnectGatewayCertExpiresSeconds <= 0 {
