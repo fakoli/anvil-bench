@@ -2624,9 +2624,17 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   fireEvent.change(dialog.getByLabelText("Reply length"), {target:{value:"brief"}});
   fireEvent.change(dialog.getByLabelText("Cooldown (seconds)"), {target:{value:"0"}});
   fireEvent.click(dialog.getByLabelText("Ask follow-up questions"));
-  await dialog.findByText("Lead requirements");
-  expect(dialog.queryByDisplayValue("Wait for answers")).toBeNull();
+  const protectedLayers = (await dialog.findByText("Lead requirements")).closest("details")!;
+  for (const layer of ["Lead requirements", "Wait for answers", "#1 @prd-lead"]) {
+    expect(within(protectedLayers).getByText(layer)).toBeTruthy();
+    expect(dialog.queryByDisplayValue(layer)).toBeNull();
+  }
+  expect(protectedLayers.querySelector("input, textarea, [contenteditable=true]")).toBeNull();
+  const instructions = dialog.getByLabelText("Additional instructions") as HTMLTextAreaElement;
+  fireEvent.change(instructions, { target: { value: "é".repeat(1025) } });
+  expect(instructions.validity.valid).toBe(false);
   fireEvent.change(dialog.getByLabelText("Additional instructions"), {target:{value:"Use bullets."}});
+  expect(instructions.validity.valid).toBe(true);
   fireEvent.change(dialog.getByLabelText("When to use this agent"), {target:{value:"Product discovery"}});
   const thinking = dialog.getByLabelText("Thinking level") as HTMLSelectElement;
   expect(thinking.value).toBe("auto");
@@ -2638,6 +2646,11 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   const meter = dialog.getByRole("img", { name: /Context reserved/ });
   expect(meter.children).toHaveLength(7);
   expect(dialog.getByText("85 B · 2.1%")).toBeTruthy();
+  expect(Array.from(meter.children, el => el.getAttribute("title")?.split(" · ").slice(0, -1).join(" · ")))
+    .toEqual(["Role", "Routing", "Roster", "Your instructions", "Plugin · docs", "Skill · writing", "MCP · anvil-rs.status"]);
+  fireEvent.input(dialog.getByLabelText("Context window (tokens)"), { target: { value: "8192" } });
+  expect(dialog.getByText("85 B · 1.0%")).toBeTruthy();
+  fireEvent.input(dialog.getByLabelText("Context window (tokens)"), { target: { value: "4096" } });
   const widths = Array.from(meter.children, el => parseFloat((el as HTMLElement).style.width));
   expect(widths.reduce((total, width) => total + width, 0)).toBeCloseTo(100);
   fireEvent.click(dialog.getByRole("button", { name: "Save settings" }));
@@ -2647,6 +2660,7 @@ it("only removes the owner's local caps after saving the bench preference", asyn
   }));
   expect(savedLimits).not.toHaveProperty("maxTokens");
   expect(savedLimits).not.toHaveProperty("onLimit");
+  for (const key of ["role", "routing", "roster"]) expect(savedLimits).not.toHaveProperty(key);
   fireEvent.click(toggle);
   await waitFor(() => expect(screen.getByTestId("bot-tokens-prd-lead").textContent).toContain("200,000"));
 });
@@ -2681,6 +2695,32 @@ it("groups specialists under their owner and sends a single broadcast with Enter
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(posted).toHaveBeenCalledTimes(1));
   expect(posted.mock.calls[0][0].body).toBe("@all progress?");
+});
+
+it("applies the owner's participation limit by coordinator role and shows its effect on guest agents", async () => {
+  const [member] = makeSampleMembers();
+  const guide = { ...member, name: "guide", roleId: "coordinator", roleTitle: "Coordinator",
+    budget: { ...member.budget, guestParticipationLimit: "reserved" } };
+  const guest = { ...member, name: "scout", roleId: "specialist", owner: { id: "guest", username: "bob" },
+    budget: { ...member.budget, participation: "proactive" } };
+  const mutate = vi.fn((body: Record<string, unknown>) =>
+    Response.json(body.action === "join" ? { member: guide } : { ok: true }));
+  const { api, mockFetch } = createApiAndFetchFixture({
+    swarmsResponse: () => Response.json({ viewerId: "bench", agentChat: true,
+      swarms: [{ id: "design", members: [guest, guide], posts: [] }] }),
+    onMemberMutation: mutate,
+  });
+  render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
+  const card = within(await screen.findByTestId("bot-card-scout"));
+  fireEvent.click(card.getByLabelText("Details for @scout"));
+  expect(card.getByText("Participation · Reserved (channel limit)")).toBeTruthy();
+  const limit = screen.getByLabelText(/Guest participation limit/) as HTMLSelectElement;
+  expect(limit.value).toBe("reserved");
+  fireEvent.change(limit, { target: { value: "balanced" } });
+  await card.findByText("Participation · Balanced (channel limit)");
+  expect(mutate).toHaveBeenCalledWith(expect.objectContaining({
+    action: "update_budget", name: "guide", budget: { guestParticipationLimit: "balanced" },
+  }));
 });
 
 it("restores a shared channel and its own draft without opening the other bench, then falls back on revocation", async () => {
@@ -2722,6 +2762,8 @@ it("restores a shared channel and its own draft without opening the other bench,
   fireEvent.change(switcher, {target:{value:"channel:one"}});
   await screen.findByText("#general");
   await waitFor(()=>expect(requests.some(url=>url.includes("/general/board/events?bench_id=sb-alice"))).toBe(true));
+  expect(screen.getByRole("heading", { name: /@alice.*bench.*#general/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Return to my channels" }).textContent).toContain("←");
   expect(requests.filter(url=>url.includes("bench_id=sb-alice")).every(url=>url.includes("/swarms/general"))).toBe(true);
   expect(screen.queryByRole("button",{name:"Invite"})).toBeNull();
   expect(screen.queryByLabelText(/Limit tokens for my local agents/)).toBeNull();
@@ -2779,18 +2821,28 @@ it("folds only long coordinator replies and keeps the thread and PRD action avai
   const posts = [
     post(1, "alice", "request", "Context ".repeat(60)),
     post(2, "coordinator", "chat:1:coordinator:assignment", "Checking"),
-    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\n6\n7\nFull details"),
+    post(3, "coordinator", "chat:2:coordinator:answer:repo", "Summary\n1\n2\n3\n4\n5\n6\n7\nFull details?"),
     post(4, "coordinator", "chat:1:coordinator:direct", "Done"),
-    post(5, "coordinator", "chat:4:coordinator:direct", "Long paragraph ".repeat(50)),
+    post(5, "coordinator", "chat:4:coordinator:direct", "🟢".repeat(420) + "X"),
+    post(6, "coordinator", "chat:5:coordinator:direct", "🟢".repeat(420)),
+    post(7, "coordinator", "chat:6:coordinator:direct", "Summary\n1\n2\n3\n4\n5\n6\n7"),
   ];
   const { api, mockFetch } = createApiAndFetchFixture({
     swarmsResponse: () => Response.json({ agentChat: true, channelProjects: true, viewerId: "bench",
       swarms: [{ id: "design", members: [coordinator], posts }] }),
     onMemberMutation: () => Response.json({ member: coordinator }),
   });
+  vi.spyOn(api, "channelProject").mockResolvedValue({ projects: [] });
   render(<SwarmBoard api={api} fetchImpl={mockFetch} />);
   const reply = await screen.findByTestId("board-post-3");
   expect(screen.getAllByRole("button", { name: "Show more" })).toHaveLength(2);
+  expect(screen.getByTestId("board-post-5").textContent).toContain("🟢".repeat(420) + "…");
+  for (const seq of [1, 6, 7]) {
+    expect(within(screen.getByTestId("board-post-" + seq)).queryByRole("button", { name: "Show more" })).toBeNull();
+  }
+  expect(await within(reply).findByRole("button", { name: "Answer questions" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Board message"), { target: { value: "/" } });
+  expect(within(screen.getByRole("listbox", { name: "Slash commands" })).getByText("/prd")).toBeTruthy();
   expect(reply.textContent).not.toContain("Full details");
   expect(reply.querySelector("summary")).toBeTruthy();
   expect(within(reply).getByRole("button", { name: "Create or open PRD from #3" })).toBeTruthy();
@@ -2820,6 +2872,14 @@ it("threads both reports and worker progress without swallowing direct answers",
   expect(timeline[2].thread?.map(item => item.seq)).toEqual([7, 8]);
 });
 
+const formattedReport = "## Six shots\n\n`# raw`\n\n```md\n**literal**\n```";
+
+function expectFormattedReport(container: HTMLElement) {
+  expect(within(container).getByRole("heading", { name: "Six shots" })).toBeTruthy();
+  expect(container.querySelector("p code")?.textContent).toBe("# raw");
+  expect(container.querySelector("pre code")?.textContent).toBe("**literal**");
+}
+
 it.each([false, true])("opens the same worker profile from chat, mentions, threads, tasks and members (archived=%s)", async (archived) => {
   const [lead, implementer] = makeSampleMembers();
   const coordinator = { ...lead, name: "coordinator", roleId: "coordinator" };
@@ -2830,7 +2890,7 @@ it.each([false, true])("opens the same worker profile from chat, mentions, threa
   const posts = [
     post(1, "alice", "request", "Please ask @" + worker.name),
     post(2, "coordinator", "chat:1:coordinator:assignment", "Plan the shots"),
-    post(3, worker.name, "chat:2:" + worker.name + ":report", "Six shots"),
+    post(3, worker.name, "chat:2:" + worker.name + ":report", formattedReport),
     post(4, "coordinator", "chat:3:coordinator:answer", "Plan ready"),
     post(5, worker.name, "chat:1:" + worker.name + ":direct", "Timing confirmed"),
   ];
@@ -2852,6 +2912,7 @@ it.each([false, true])("opens the same worker profile from chat, mentions, threa
   expect(screen.queryByTestId("board-post-3")).toBeNull();
   fireEvent.click(within(answer).getByText(/Agent thread/));
   expect(thread.open).toBe(true);
+  expectFormattedReport(thread);
 
   async function checkProfile(button: HTMLElement) {
     expect(button.textContent).toContain("Storyboard Supervisor");
@@ -2860,7 +2921,7 @@ it.each([false, true])("opens the same worker profile from chat, mentions, threa
     expect(profile.getByRole("heading", { name: "Storyboard Supervisor" })).toBeTruthy();
     await profile.findByText("T001 · Storyboard");
     fireEvent.click(profile.getByText("Chat"));
-    expect(profile.getByText("Six shots")).toBeTruthy();
+    expectFormattedReport(screen.getByRole("dialog", { name: "Agent profile" }));
     fireEvent.click(profile.getByText("Files"));
     expect(profile.getByText("shots.md")).toBeTruthy();
     fireEvent.click(profile.getByRole("button", { name: "Close profile" }));
@@ -2919,6 +2980,10 @@ it.each([false, true])("reviews inline decisions before a single explicit submis
     await reply.findByRole("checkbox",{name:"Email"});
   }
   for (const name of ["Web","Email"]) fireEvent.click(reply.getByRole("checkbox",{name}));
+  fireEvent.click(reply.getByText("Hide questions"));
+  expect(reply.queryByRole("checkbox")).toBeNull();
+  fireEvent.click(reply.getByText("Resume answers"));
+  for (const name of ["Web", "Email"]) expect(reply.getByRole("checkbox", { name, checked: true })).toBeTruthy();
   fireEvent.click(reply.getByText("Back"));
   expect((reply.getByRole("radio",{name:/Text Recommended/}) as HTMLInputElement).checked).toBe(true);
   fireEvent.change(reply.getByRole("textbox"), {target:{value:"Plain text"}});

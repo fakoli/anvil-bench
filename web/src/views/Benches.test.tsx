@@ -19,6 +19,7 @@ import {
 } from "../api";
 import type { WorkspaceSlotContext } from "../App";
 import { Benches, isSafeJoinPath } from "./Benches";
+import { ChannelAccess } from "./ChannelAccess";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -154,6 +155,50 @@ function makeContext(
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("Channel invitations", () => {
+  it.each(["admin", "member"] as const)("offers member suggestions only to admins and accepts a username as %s", async role => {
+    const context = makeContext({ session: { ...makeSession(), role } });
+    const user = { principal: "bob", username: "bob", role: "member" as const,
+      disabled: false, email: "", created_at: "", grants: ["bench:member"] };
+    const search = vi.spyOn(context.api, "listAdminUsers").mockResolvedValue({ users: [
+      user, { ...user, username: "alice" }, { ...user, username: "disabled", disabled: true },
+      { ...user, username: "ungranted", grants: [] },
+    ] });
+    const create = vi.spyOn(context.api, "createInvite").mockResolvedValue(makeBenches().invites[0]);
+    render(<ChannelAccess context={context} channel="design" grants={[]} close={vi.fn()} />);
+    expect(screen.getByRole("heading", { name: "Invite to #design" })).toBeTruthy();
+    const username = screen.getByLabelText("Registered username") as HTMLInputElement;
+    if (role === "admin") {
+      await waitFor(() => expect(Array.from(username.list?.options ?? [], option => option.value)).toEqual(["bob"]));
+    } else {
+      expect(search).not.toHaveBeenCalled();
+      expect(username.list).toBeNull();
+    }
+    fireEvent.change(username, { target: { value: "@bob" } });
+    fireEvent.change(screen.getByLabelText("Permissions"), { target: { value: "post" } });
+    fireEvent.change(screen.getByLabelText("Access duration"), { target: { value: "never" } });
+    fireEvent.click(screen.getByRole("button", { name: "Grant channel access" }));
+    await waitFor(() => expect(context.refreshBench).toHaveBeenCalledTimes(1));
+    expect(create).toHaveBeenCalledWith({
+      channel_id: "design", recipient: "bob", channel_access: "post", channel_expiry: "never",
+    });
+  });
+
+  it("keeps the expiry when changing just the permission", async () => {
+    const context = makeContext();
+    const grant = { invite_id: "one", sandbox_id: "sbx-alice", owner_username: "alice",
+      recipient: "bob", channel_id: "design", channel_access: "agents" as const, expires_at: "2099-01-01T12:00:00Z" };
+    const create = vi.spyOn(context.api, "createInvite").mockResolvedValue(makeBenches().invites[0]);
+    render(<ChannelAccess context={context} channel="design" grants={[grant]} initial={grant} close={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Permissions"), { target: { value: "read" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save access" }));
+    await waitFor(() => expect(context.refreshBench).toHaveBeenCalledTimes(1));
+    expect(create).toHaveBeenCalledWith({
+      channel_id: "design", recipient: "bob", channel_access: "read", channel_expiry: grant.expires_at,
+    });
+  });
 });
 
 describe("Benches & Invites workspace (T504)", () => {
@@ -712,7 +757,7 @@ describe("Benches & Invites workspace (T504)", () => {
   it("gates invite creation and renders a clean notice when guest_invites capability is false (T904)", () => {
     const restrictedBench = makeBench();
     restrictedBench.runtime.ui.capabilities.guest_invites = false;
-    const context = makeContext({ bench: restrictedBench });
+    const context = makeContext({ bench: restrictedBench, setChannelAction: vi.fn() });
 
     render(<Benches context={context} />);
 
@@ -732,6 +777,9 @@ describe("Benches & Invites workspace (T504)", () => {
     ).toBe(true);
     expect(screen.getByTestId("guest-invites-disabled-notice")).toBeTruthy();
     expect(screen.getByText(/whole-bench links are off/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Invite to a channel" }));
+    expect(context.setChannelAction).toHaveBeenCalledWith({});
+    expect(context.navigate).toHaveBeenCalledWith("swarm");
   });
 
   it("uses Vellum Drafting tokens and zero external CDNs in Benches.css", () => {
