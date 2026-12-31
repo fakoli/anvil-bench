@@ -4,7 +4,12 @@
 
 ## Working Conventions
 
-Before building or changing UI, read DESIGN.md.
+Before building or changing UI, read DESIGN.md. It is the shared source for
+Bench layout, chat, collaboration, agent settings and review interactions.
+Keep UI rules there with their reasons and cover observable behavior in
+`web/src` tests. Run `npm --prefix web test` for UI changes. For chat recovery,
+also run `BENCH_TEST_CHROME=google-chrome go test ./internal/api -run TestBrowserChatResume -count=1`
+with Chrome installed and the current web bundle built. Use disposable data.
 
 - **Public-safe hygiene (strict):** Treat every tracked file as public from commit 1. Never commit real operator names, emails, private org names, real hostnames, tailnet names, non-synthetic IPs, personal home paths, principal hashes, or literal credentials. Use synthetic placeholders everywhere:
   - Public origins: `https://bench.example.test`, `https://auth.example.test`, `https://portal.example.test`
