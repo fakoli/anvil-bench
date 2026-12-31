@@ -30,6 +30,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing: Promise<void> | undefined;
+  let moving: Promise<void> | undefined;
   let refreshing = false;
   let pendingPosition: ReadingPosition | undefined;
   let dirty = false;
@@ -72,54 +73,59 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     update({status:"offline"});
   }
 
-  async function save() {
-    while (!stopped && saved && (dirty || (pendingPosition && current.positionFailed !== "conflict"))) {
-      const draft = dirty ? current.draft : undefined;
-      const position = pendingPosition;
+  async function saveDraft() {
+    while (!stopped && saved && dirty) {
+      const draft = current.draft;
+      if (byteLength(draft.text) > 32768) {
+        update({status:"invalid"});
+        return;
+      }
       try {
-        if (draft) {
-          if (byteLength(draft.text) > 32768) {
-            update({status:"invalid"});
-            break;
-          }
-          const response = await request({action:"draft", version:saved.draftVersion, draft});
-          saved.draftVersion = response.draftVersion;
-          dirty = current.draft !== draft;
-          if (!dirty) {
-            try { sessionStorage.removeItem(legacyKey); } catch { /* Optional cache. */ }
-            update({status:"saved"});
-          }
-        } else {
-          const response = await request({action:"position", version:saved.positionVersion, position});
-          saved.positionVersion = response.positionVersion;
-          if (current.positionFailed) update({positionFailed:false});
-          if (pendingPosition === position) pendingPosition = undefined;
+        const response = await request({action:"draft", version:saved.draftVersion, draft});
+        if (stopped || !saved) return;
+        saved.draftVersion = response.draftVersion;
+        dirty = current.draft !== draft;
+        if (!dirty) {
+          try { sessionStorage.removeItem(legacyKey); } catch { /* Optional cache. */ }
+          update({status:"saved"});
         }
       } catch (error) {
-        if (error instanceof ApiError && [400,401,403,413].includes(error.status)) {
-          syncFailure(error);
-          break;
-        }
-        if (!draft) {
-          if (error instanceof ApiError && error.status === 409) {
-            // Hold the latest local scroll until the reader decides which
-            // device to follow. A conflicting scroll never blocks drafts.
-            update({positionFailed:"conflict"});
-          } else {
-            update({positionFailed:true});
-            if (!dirty) break;
-          }
-          continue;
-        }
-        update({status:error instanceof ApiError && error.status === 409 ? "conflict" : "offline"});
-        break;
+        if (!saved) return;
+        if (error instanceof ApiError && error.status === 409) update({status:"conflict"});
+        else syncFailure(error);
+        return;
       }
     }
   }
-  function flush() {
+
+  async function savePosition() {
+    while (!stopped && saved && pendingPosition) {
+      const position = pendingPosition;
+      try {
+        const response = await request({action:"position", version:saved.positionVersion, position});
+        if (stopped || !saved) return;
+        saved.positionVersion = response.positionVersion;
+        if (pendingPosition === position) {
+          pendingPosition = undefined;
+          if (current.positionFailed) update({positionFailed:false});
+        }
+      } catch (error) {
+        if (!saved) return;
+        if (error instanceof ApiError && [401,403].includes(error.status)) syncFailure(error);
+        else update({positionFailed:error instanceof ApiError && error.status === 409 ? "conflict" : true});
+        return;
+      }
+    }
+  }
+
+  function flush(saveHere = false) {
     clearTimeout(timer);
-    if (!refreshing && !writing && saved && !stopped && current.status !== "conflict" && current.status !== "invalid") {
-      writing = save().finally(() => { writing = undefined; });
+    if (refreshing || !saved || stopped) return;
+    if (!moving && pendingPosition && (saveHere || current.positionFailed !== "conflict")) {
+      moving = savePosition().finally(() => { moving = undefined; });
+    }
+    if (!writing && dirty && current.status !== "conflict" && current.status !== "invalid") {
+      writing = saveDraft().finally(() => { writing = undefined; });
     }
     return writing;
   }
@@ -128,37 +134,40 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     timer = setTimeout(flush, 250);
   }
   function open(saveHere = false) {
-    const positionBeforeOpen = pendingPosition;
     // Serialize rapid channel changes so late responses cannot reorder navigation.
     opening = opening.then(async () => {
-      await flush();
-      if (stopped || !listeners.size) return;
+      flush();
       refreshing = true;
       try {
+        await Promise.all([writing, moving]);
+        if (stopped || !listeners.size) return;
         const result = await request({action:"open"});
         if (stopped) return;
-        if (dirty && (saved?.draftVersion ?? 0) !== result.draftVersion) {
-          if (!sameDraft(current.draft, result.draft)) {
-            update({status:"conflict"});
-            return;
-          }
-          dirty = false;
+        // A refresh can update the position baseline without accepting a
+        // new draft or discarding the place this reader chose to keep.
+        if (pendingPosition && saved?.positionVersion !== result.positionVersion) {
+          update({positionFailed:"conflict"});
         }
-        if (!saveHere && pendingPosition === positionBeforeOpen &&
-            saved?.positionVersion !== result.positionVersion) pendingPosition = undefined;
-        saved = result;
-        // A versioned empty draft is an explicit clear, never a migration target.
-        const legacy = !dirty && !result.draftVersion ? migrateDraft() : undefined;
-        const draft = dirty ? current.draft : legacy ?? result.draft;
-        dirty ||= !!legacy;
-        update({draft, anchor:pendingPosition ?? result.position, positionFailed:false, status:dirty ? "pending" : "saved"});
+        const draftChanged = dirty && (saved?.draftVersion ?? 0) !== result.draftVersion;
+        if (draftChanged && !sameDraft(current.draft, result.draft)) {
+          if (saved) saved.positionVersion = result.positionVersion;
+          update({status:"conflict"});
+        } else {
+          if (draftChanged) dirty = false;
+          saved = result;
+          // A versioned empty draft is an explicit clear, never a migration target.
+          const legacy = !dirty && !result.draftVersion ? migrateDraft() : undefined;
+          const draft = dirty ? current.draft : legacy ?? result.draft;
+          dirty ||= !!legacy;
+          update({draft, anchor:pendingPosition ?? result.position, status:dirty ? "pending" : "saved"});
+        }
       } catch (error) {
         syncFailure(error);
         return;
       } finally {
         refreshing = false;
       }
-      if (dirty || pendingPosition) void flush();
+      if (dirty || pendingPosition) void flush(saveHere);
     });
   }
 
@@ -187,7 +196,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
       // its own request ID and only the matching confirmation clears it.
       return !stopped && current.draft === draft && !["denied","conflict"].includes(current.status);
     },
-    reload() { dirty = false; update(initial); open(); },
+    reload() { dirty = false; update({draft:empty, status:"loading"}); open(); },
     move(position: ReadingPosition) {
       if (!saved || stopped) return;
       pendingPosition = position;

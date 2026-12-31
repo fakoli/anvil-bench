@@ -2085,6 +2085,7 @@ export function SwarmBoard({
 
   const feed = useRef<HTMLDivElement>(null);
   const followReplies = useRef(true);
+  const programmaticScroll = useRef<number | null>(null);
   const latestPost = visiblePosts.at(-1)?.seq;
   const accountAnchor = account?.anchor;
   const restoredAnchor = useRef<typeof accountAnchor>(undefined);
@@ -2104,13 +2105,17 @@ export function SwarmBoard({
     if (item) {
       const box = item.getBoundingClientRect();
       el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * accountAnchor.offset;
+      programmaticScroll.current = el.scrollTop;
     }
   }, [accountAnchor, defaultFeed, visible, latestPost, timeline, visibleLimit, mobilePane, sidePanel]);
   useLayoutEffect(() => {
     if (!accountAnchor?.seq) followReplies.current = true;
   }, [selectedSwarmId, filterKind, scopedBenchId, accountAnchor]);
   useLayoutEffect(() => {
-    if (visible && feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
+    if (visible && feed.current && followReplies.current) {
+      feed.current.scrollTop = feed.current.scrollHeight;
+      programmaticScroll.current = feed.current.scrollTop;
+    }
   }, [latestPost, mobilePane, sidePanel, filterKind, visible, clearedThrough]);
 
   const addressAgent = (handle = "") => {
@@ -2294,6 +2299,7 @@ export function SwarmBoard({
       if (!isCurrentOp()) return;
 
       followReplies.current = true;
+      account?.move({seq:0,offset:0});
       // Merge returned post locally WITHOUT advancing the SSE resume cursor so
       // intervening events created during SSE backoff are never skipped.
       const returnedPost = normalizePost(res);
@@ -3455,6 +3461,9 @@ export function SwarmBoard({
                 className="board-feed"
                 ref={feed}
                 onScroll={({ currentTarget: el }) => {
+                  const restored = programmaticScroll.current;
+                  programmaticScroll.current = null;
+                  if (restored === el.scrollTop) return;
                   followReplies.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
                   if (!account || !visible || !defaultFeed || !el.clientHeight || !accountAnchor ||
                     restoredAnchor.current !== accountAnchor) return;
