@@ -6,6 +6,7 @@
   "base_path": "/api/v1",
   "auth": "acai1-verified-plus-csrf-on-mutations",
   "endpoints": [
+    { "method": "POST", "path": "/me/chat-state", "scope": "member", "csrf": true, "description": "Open a private channel preference or conditionally save a draft or reading position. Check the signed account and current channel grant. Independent versions reject stale writes with 409." },
     { "method": "GET", "path": "/me/session", "scope": "member", "description": "Authenticated session metadata, principal identity, and CSRF token bootstrap. The verified admin role enables platform navigation. Bench ownership alone grants no admin access." },
     { "method": "POST", "path": "/me/signout", "scope": "member", "csrf": true, "description": "Expire CSRF cookie, record sign-out audit event, and return optional logout URL." },
     { "method": "GET", "path": "/me/bench", "scope": "member", "description": "User or authorized collaborator bench state (supports ?bench_id= or verified __Host-roam-target), storage/inodes, runtime toolchains, and capability flags." },
@@ -186,6 +187,14 @@
       "additionalProperties": false,
       "required": ["owned", "invited", "invites"],
       "properties": {
+        "chat_resume": {
+          "type": "object", "additionalProperties": false,
+          "required": ["parent", "bench", "channel"],
+          "properties": {
+            "parent": {"type":"string"}, "bench":{"type":"string"},
+            "channel":{"type":"string"}, "invitation":{"type":"string"}
+          }
+        },
         "active_sandbox_id": { "type": "string", "maxLength": 48 },
         "owned": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },
         "invited": { "type": "array", "items": { "$ref": "#/$defs/BenchSummary" } },

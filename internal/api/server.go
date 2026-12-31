@@ -206,6 +206,7 @@ type InviteRecord struct {
 
 // BenchesResponse is returned by GET /api/v1/me/benches.
 type BenchesResponse struct {
+	ChatResume      *ChatLocation     `json:"chat_resume,omitempty"`
 	Collaborators   map[string]string `json:"collaborators,omitempty"`
 	ChannelInvites  []InviteRecord    `json:"channel_invites,omitempty"`
 	ActiveSandboxID string            `json:"active_sandbox_id,omitempty"`
@@ -339,6 +340,7 @@ type apiRouteSpec struct {
 }
 
 var meAPIRoutes = []apiRouteSpec{
+	{Method: http.MethodPost, Path: "/me/chat-state", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/session", Scope: "member"},
 	{Method: http.MethodPost, Path: "/me/signout", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/bench", Scope: "member"},
@@ -376,6 +378,7 @@ func registeredAPIRoutes() []apiRouteSpec {
 
 // Config configures the Anvil Bench Control API and embedded static web server.
 type Config struct {
+	ChatState *ChatStateStore
 	// PublicOrigin is the canonical HTTPS origin serving the Operate shell (e.g. https://bench.example.test).
 	PublicOrigin string
 
@@ -458,6 +461,7 @@ type Config struct {
 
 // Server implements the anvil-bench api HTTP/SSE handler and embedded static UI server.
 type Server struct {
+	chatState     *ChatStateStore
 	publicOrigin  string
 	publicHost    string
 	runtimeOrigin string
@@ -654,6 +658,7 @@ func NewServer(cfg Config) (*Server, error) {
 		targetCookieCodec:          cfg.TargetCookieCodec,
 		csrf:                       csrfMgr,
 		protectedOperatorPrincipal: cfg.ProtectedOperatorPrincipal,
+		chatState:                  cfg.ChatState,
 		benchService:               cfg.BenchService,
 		capabilitiesService:        capSvc,
 		scopedBenchService:         scopedBenchSvc,
@@ -866,6 +871,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, claims *crypto
 	}
 
 	switch {
+	case rel == "/chat-state":
+		s.handleChatState(w, r, caller)
 	case rel == "/session":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -1256,6 +1263,12 @@ func (s *Server) handleMeBenches(w http.ResponseWriter, r *http.Request, caller 
 	if cookieBench := s.extractTargetCookieBenchID(r, caller); cookieBench != "" {
 		if _, authorized := findAuthorizedBenchSummary(resp, caller, cookieBench); authorized {
 			resp.ActiveSandboxID = cookieBench
+		}
+	}
+	if s.chatState != nil {
+		resp.ChatResume = &ChatLocation{}
+		if account, err := s.chatState.read(caller.Principal); err == nil && account.Location.allowed(resp, caller) {
+			resp.ChatResume = &account.Location
 		}
 	}
 	writeAPIJSON(w, r, http.StatusOK, resp)

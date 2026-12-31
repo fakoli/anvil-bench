@@ -37,8 +37,9 @@ import "./SwarmBoard.css";
 import { extractMentions, scanMentionSpans } from "../../../adapters/pi-roam/swarm/mentions";
 export { extractMentions };
 import { ChatMarkdown } from "./ChatMarkdown";
-import { channelKeyFor, invitationKey, lastLocation, rememberBench } from "./chatLocation";
+import { channelHint, rememberChannel, channelKeyFor, invitationKey, lastLocation, rememberBench } from "./chatLocation";
 import { accessLabel, ChannelAccess } from "./ChannelAccess";
+import { useAccountChat } from "./accountChat";
 import { useChatDraft } from "./chatDrafts";
 import { ComposerFormatting } from "./ComposerFormatting";
 
@@ -1092,7 +1093,15 @@ export function SwarmBoard({
     roster: null,
   });
 
-  const composer = useChatDraft(context?.session?.principal, scopedBenchId, selectedSwarmId);
+  const managed = !!context?.benches?.chat_resume;
+  const account = useAccountChat(baseApiClient, principal,
+    managed && parentBench && scopedBenchId && selectedSwarmId && swarmsApiClient &&
+      swarms.some(board => board.id === selectedSwarmId) ? {
+        parent: parentBench, bench: scopedBenchId, channel: selectedSwarmId, invitation: invited?.invite_id,
+      } : undefined);
+  const local = useChatDraft(managed ? undefined : principal, scopedBenchId, selectedSwarmId);
+  const composer = account ?? local;
+  const restoring = managed && (!account || account.status === "loading");
   // Refresh can interrupt the POST after the server has already accepted it.
   useEffect(() => {
     if (composer.requestId && posts.some(post => post.requestId === composer.requestId)) {
@@ -1243,7 +1252,7 @@ export function SwarmBoard({
         setLoadedScope(boardScope);
         let saved: string | null = null;
         if (channelKey && info?.agentChat === true) {
-          try { saved = window.sessionStorage.getItem(channelKey); } catch { /* Storage may be disabled. */ }
+          saved = channelHint(channelKey);
         }
         setSelectedSwarmId((prev) => {
           if (prev && list.some((s) => s.id === prev)) return prev;
@@ -1287,7 +1296,7 @@ export function SwarmBoard({
     if (!agentChat || !activeSwarm) return;
     rememberBench(principal, parentBench, invited);
     if (channelKey) {
-      try { window.sessionStorage.setItem(channelKey, activeSwarm.id); } catch { /* Optional preference. */ }
+      rememberChannel(channelKey, activeSwarm.id);
     }
   }, [activeSwarm, agentChat, channelKey, principal, parentBench, invited]);
 
@@ -2077,9 +2086,29 @@ export function SwarmBoard({
   const feed = useRef<HTMLDivElement>(null);
   const followReplies = useRef(true);
   const latestPost = visiblePosts.at(-1)?.seq;
+  const accountAnchor = account?.anchor;
+  const restoredAnchor = useRef<typeof accountAnchor>(undefined);
+  const defaultFeed = filterKind === "all" && !clearedThrough;
   useLayoutEffect(() => {
-    followReplies.current = true;
-  }, [selectedSwarmId, filterKind]);
+    if (!visible || !feed.current?.clientHeight || !defaultFeed || !latestPost || !accountAnchor ||
+      restoredAnchor.current === accountAnchor) return;
+    const el = feed.current;
+    const index = timeline.findIndex(post => post.seq === accountAnchor.seq);
+    if (index >= 0 && timeline.length - index > visibleLimit) {
+      setVisibleLimit(timeline.length - index);
+      return;
+    }
+    restoredAnchor.current = accountAnchor;
+    const item = el.querySelector<HTMLElement>(`[data-post-seq="${accountAnchor.seq}"]`);
+    followReplies.current = !item;
+    if (item) {
+      const box = item.getBoundingClientRect();
+      el.scrollTop += box.top - el.getBoundingClientRect().top + box.height * accountAnchor.offset;
+    }
+  }, [accountAnchor, defaultFeed, visible, latestPost, timeline, visibleLimit, mobilePane, sidePanel]);
+  useLayoutEffect(() => {
+    if (!accountAnchor?.seq) followReplies.current = true;
+  }, [selectedSwarmId, filterKind, scopedBenchId, accountAnchor]);
   useLayoutEffect(() => {
     if (visible && feed.current && followReplies.current) feed.current.scrollTop = feed.current.scrollHeight;
   }, [latestPost, mobilePane, sidePanel, filterKind, visible, clearedThrough]);
@@ -2222,7 +2251,7 @@ export function SwarmBoard({
   // cannot allow a stale POST response to wipe a newer draft on swarm A.
   const submitBoardPost = async () => {
     const targetSwarmId = selectedSwarmId;
-    if (!canPost || !targetSwarmId || submittingPost) return;
+    if (!canPost || !targetSwarmId || submittingPost || restoring || account?.status === "conflict") return;
     const trimmed = draft.trim();
     if (!trimmed) {
       setComposerError("Enter a message before posting to the board.");
@@ -2245,11 +2274,13 @@ export function SwarmBoard({
       activeSwarmIdRef.current === targetSwarmId;
 
     const requestId = composer.requestId ?? generateRequestId("post");
-    composer.sending(requestId);
+    const savingDraft = account ? account.prepare(requestId) : local.sending(requestId);
     setSubmittingPost(true);
     setComposerError(null);
 
     try {
+      if (account && !await savingDraft) return;
+      if (!isCurrentOp()) return;
       const res = await apiClient.postBoardMessage<unknown>(targetSwarmId, {
         body: trimmed,
         kind: postKind,
@@ -3422,6 +3453,20 @@ export function SwarmBoard({
                 ref={feed}
                 onScroll={({ currentTarget: el }) => {
                   followReplies.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+                  if (!account || !visible || !defaultFeed || !el.clientHeight || !accountAnchor ||
+                    restoredAnchor.current !== accountAnchor) return;
+                  if (followReplies.current) {
+                    account.move({seq:0,offset:0});
+                    return;
+                  }
+                  const top = el.getBoundingClientRect().top;
+                  const row = Array.from(el.querySelectorAll<HTMLElement>("[data-post-seq]"))
+                    .find(item => item.getBoundingClientRect().bottom > top);
+                  if (row) {
+                    const box = row.getBoundingClientRect();
+                    if (!box.height) return;
+                    account.move({seq:Number(row.dataset.postSeq),offset:Math.max(0, (top - box.top) / box.height)});
+                  }
                 }}
                 role="log"
                 aria-live="polite"
@@ -3499,6 +3544,7 @@ export function SwarmBoard({
                         }`}
                         data-testid={`board-post-${post.seq}`}
                         data-post-kind={post.kind}
+                        data-post-seq={post.seq}
                       >
                         {authorMember ? <button type="button" aria-label={"View profile of @"+authorMember.name} className="agent-link" onClick={()=>setProfileName(authorMember.name)}>
                           <Avatar name={post.from} role={authorMember.roleId} /></button> : <Avatar name={post.from} />}
@@ -3571,11 +3617,19 @@ export function SwarmBoard({
                 </div>
               )}
               {!agentChat && <div className="board-mode">Board only · Agent replies are off</div>}
-              {!canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
+              {restoring ? <p className="board-composer" role="status">Restoring chat…</p> : !canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
                 className="board-composer"
                 onSubmit={handleComposerFormSubmit}
                 aria-label="Post to Agent Message Board"
               >
+                {account?.status === "conflict" && <div className="inline-alert" role="alert">
+                  A newer draft was saved elsewhere. Copy this edit before loading the saved draft.
+                  <button type="button" className="btn btn-sm" onClick={account.reload}>Load saved draft</button>
+                </div>}
+                {account?.status === "offline" && <div className="inline-alert" role="alert">
+                  Draft sync unavailable. Keep this tab open.
+                  <button type="button" className="btn btn-sm" onClick={account.retry}>Retry</button>
+                </div>}
                 {composerError && (
                   <div className="inline-alert error" role="alert">
                     {composerError}
@@ -3681,15 +3735,16 @@ export function SwarmBoard({
                         </option>
                       ))}
                     </select>
+                    {account && draft && <button type="button" className="btn btn-sm" disabled={submittingPost || account.status === "conflict"} onClick={account.discard}>Discard draft</button>}
                     <span className="composer-shortcut-hint">
-                      Shift + Enter for a new line
+                      {account && draft ? (account.status === "saved" ? "Draft saved" : account.status === "pending" ? "Saving…" : "Unsaved") : "Shift + Enter for a new line"}
                     </span>
                   </div>
 
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={submittingPost || !draft.trim()}
+                    disabled={submittingPost || !draft.trim() || account?.status === "conflict"}
                     aria-busy={submittingPost}
                   >
                     <Icon name="send" />

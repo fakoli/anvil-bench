@@ -123,7 +123,15 @@ export interface ChannelInvite {
   expires_at:string;
   outgoing?:boolean;
 }
+export interface ChatLocation {
+  parent: string;
+  bench: string;
+  channel: string;
+  invitation?: string;
+}
+
 export interface BenchesResponse {
+  chat_resume?: ChatLocation;
   collaborators?: Record<string, string>;
   channel_invites?:ChannelInvite[];
   active_sandbox_id?: string;
@@ -1274,6 +1282,7 @@ export class AnvilApiClient {
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: upperMethod,
+        keepalive: path === "/me/chat-state",
         headers,
         body: serializedBody,
         credentials: "same-origin",
