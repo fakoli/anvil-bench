@@ -206,6 +206,7 @@ type InviteRecord struct {
 
 // BenchesResponse is returned by GET /api/v1/me/benches.
 type BenchesResponse struct {
+	ChatResume      *ChatLocation     `json:"chat_resume,omitempty"`
 	Collaborators   map[string]string `json:"collaborators,omitempty"`
 	ChannelInvites  []InviteRecord    `json:"channel_invites,omitempty"`
 	ActiveSandboxID string            `json:"active_sandbox_id,omitempty"`
@@ -339,6 +340,7 @@ type apiRouteSpec struct {
 }
 
 var meAPIRoutes = []apiRouteSpec{
+	{Method: http.MethodPost, Path: "/me/chat-state", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/session", Scope: "member"},
 	{Method: http.MethodPost, Path: "/me/signout", Scope: "member", CSRF: true},
 	{Method: http.MethodGet, Path: "/me/bench", Scope: "member"},
@@ -376,6 +378,7 @@ func registeredAPIRoutes() []apiRouteSpec {
 
 // Config configures the Anvil Bench Control API and embedded static web server.
 type Config struct {
+	ChatState *ChatStateStore
 	// PublicOrigin is the canonical HTTPS origin serving the Operate shell (e.g. https://bench.example.test).
 	PublicOrigin string
 
@@ -443,7 +446,7 @@ type Config struct {
 	// /api/* routes ALWAYS require valid acai1 regardless of this setting.
 	AllowAnonymousStatic bool
 
-	// MaxBodyBytes bounds JSON mutation bodies handled directly by bench-api (default 64 KiB).
+	// MaxBodyBytes bounds JSON mutation bodies handled directly by bench-api (default 64 KiB, 200 KiB for escaped chat state).
 	MaxBodyBytes int64
 
 	// SSEHeartbeatInterval sets the keepalive interval for /api/v1/me/bench/events (default 15s).
@@ -458,6 +461,7 @@ type Config struct {
 
 // Server implements the anvil-bench api HTTP/SSE handler and embedded static UI server.
 type Server struct {
+	chatState     *ChatStateStore
 	publicOrigin  string
 	publicHost    string
 	runtimeOrigin string
@@ -482,6 +486,7 @@ type Server struct {
 	webFS                fs.FS
 	allowAnonymousStatic bool
 	maxBodyBytes         int64
+	chatBodyBytes        int64
 	sseHeartbeatInterval time.Duration
 	now                  func() time.Time
 	logger               *slog.Logger
@@ -614,9 +619,11 @@ func NewServer(cfg Config) (*Server, error) {
 		webFS = sub
 	}
 
-	maxBodyBytes := cfg.MaxBodyBytes
+	maxBodyBytes, chatBodyBytes := cfg.MaxBodyBytes, cfg.MaxBodyBytes
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = DefaultMaxBodyBytes
+		// Up to six JSON bytes per decoded byte, plus navigation fields.
+		chatBodyBytes = 200 << 10
 	}
 
 	heartbeat := cfg.SSEHeartbeatInterval
@@ -654,6 +661,7 @@ func NewServer(cfg Config) (*Server, error) {
 		targetCookieCodec:          cfg.TargetCookieCodec,
 		csrf:                       csrfMgr,
 		protectedOperatorPrincipal: cfg.ProtectedOperatorPrincipal,
+		chatState:                  cfg.ChatState,
 		benchService:               cfg.BenchService,
 		capabilitiesService:        capSvc,
 		scopedBenchService:         scopedBenchSvc,
@@ -666,6 +674,7 @@ func NewServer(cfg Config) (*Server, error) {
 		webFS:                      webFS,
 		allowAnonymousStatic:       cfg.AllowAnonymousStatic,
 		maxBodyBytes:               maxBodyBytes,
+		chatBodyBytes:              chatBodyBytes,
 		sseHeartbeatInterval:       heartbeat,
 		now:                        nowFn,
 		logger:                     logger,
@@ -866,6 +875,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, claims *crypto
 	}
 
 	switch {
+	case rel == "/chat-state":
+		s.handleChatState(w, r, caller)
 	case rel == "/session":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -1256,6 +1267,12 @@ func (s *Server) handleMeBenches(w http.ResponseWriter, r *http.Request, caller 
 	if cookieBench := s.extractTargetCookieBenchID(r, caller); cookieBench != "" {
 		if _, authorized := findAuthorizedBenchSummary(resp, caller, cookieBench); authorized {
 			resp.ActiveSandboxID = cookieBench
+		}
+	}
+	if s.chatState != nil {
+		resp.ChatResume = &ChatLocation{}
+		if account, err := s.chatState.read(caller.Principal); err == nil && account.Location.allowed(resp, caller) {
+			resp.ChatResume = &account.Location
 		}
 	}
 	writeAPIJSON(w, r, http.StatusOK, resp)
@@ -2171,6 +2188,10 @@ func (s *Server) readStrictJSONBody(
 	allowedKeys map[string]struct{},
 	required bool,
 ) (map[string]json.RawMessage, bool) {
+	return readLimitedJSONBody(w, r, allowedKeys, required, s.maxBodyBytes)
+}
+
+func readLimitedJSONBody(w http.ResponseWriter, r *http.Request, allowedKeys map[string]struct{}, required bool, limit int64) (map[string]json.RawMessage, bool) {
 	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
 		mt, _, err := mime.ParseMediaType(ct)
 		if err != nil || !strings.EqualFold(mt, "application/json") {
@@ -2179,7 +2200,7 @@ func (s *Server) readStrictJSONBody(
 		}
 	}
 
-	if r.ContentLength > s.maxBodyBytes {
+	if r.ContentLength > limit {
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size")
 		return nil, false
 	}
@@ -2192,7 +2213,7 @@ func (s *Server) readStrictJSONBody(
 		return map[string]json.RawMessage{}, true
 	}
 
-	limited := http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	limited := http.MaxBytesReader(w, r.Body, limit)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		var maxErr *http.MaxBytesError

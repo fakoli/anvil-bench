@@ -35,7 +35,7 @@ import { AdminUsers } from "./views/AdminUsers";
 import { Benches } from "./views/Benches";
 import { Capabilities } from "./views/Capabilities";
 import { StatePanel } from "./views/StatePanel";
-import { clearLocations, lastLocation, rememberBench } from "./views/chatLocation";
+import { restoreSelection, clearLocations, lastLocation, rememberBench } from "./views/chatLocation";
 import { clearChatDrafts } from "./views/chatDrafts";
 import { SwarmBoard } from "./views/SwarmBoard";
 
@@ -596,6 +596,7 @@ export function App({
           apiClient.listMyBenches(),
         ]);
         let benchRes = serverBench;
+        if (restoreFor && benchesRes.chat_resume) restoreSelection(restoreFor, benchesRes);
         const saved = lastLocation(restoreFor).bench;
         // Only a full grant can restore a runtime. Channel invitations stay inside chat.
         if (saved && saved !== serverBench.sandbox_id) {

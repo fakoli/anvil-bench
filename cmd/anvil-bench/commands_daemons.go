@@ -525,7 +525,16 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		return exitFailure
 	}
 
+	var chatState *api.ChatStateStore
+	if opts.chatStateDir != "" {
+		chatState, err = api.NewChatStateStore(opts.chatStateDir)
+		if err != nil {
+			writeError(stderr, opts.jsonOutput, "api", &cliError{Code: "service_init_failed", Message: err.Error()})
+			return exitFailure
+		}
+	}
 	apiSrv, err := api.NewServer(api.Config{
+		ChatState:                  chatState,
 		PublicOrigin:               manifest.PublicOrigin,
 		RuntimeOrigin:              runtimeOrigin,
 		ResourceID:                 api.DefaultResourceID,

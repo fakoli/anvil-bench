@@ -2318,7 +2318,7 @@ func TestControlAPIContractParity(t *testing.T) {
 	}
 
 	// 3. Exercise every contract endpoint live against Server (authorized 200/201 + CSRF/admin gates).
-	h := newTestHarness(t, 1000)
+	h := newTestHarness(t, 1000, withChatStore(t, t.TempDir()))
 	memberCSRF := h.fetchCSRF(testAlicePrincipal, "member")
 	adminCSRF := h.fetchCSRF(testAdminPrincipal, "admin")
 
@@ -2345,6 +2345,8 @@ func TestControlAPIContractParity(t *testing.T) {
 
 		body := ""
 		switch ep.Method + " " + ep.Path {
+		case "POST /me/chat-state":
+			body = `{"principal":"` + sub + `","parent":"alice","bench":"alice","channel":"general","action":"open"}`
 		case "POST /me/benches/join":
 			body = `{"join_path":"/_anvil/join/bob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 		case "POST /me/invites":

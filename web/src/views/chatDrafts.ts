@@ -1,4 +1,5 @@
 import { useMemo, useSyncExternalStore } from "react";
+import { clearAccountChat } from "./accountChat";
 import type { BoardPostKind } from "../api";
 
 type Draft = { text: string; kind: BoardPostKind; requestId?: string };
@@ -43,6 +44,7 @@ function createDraft(key: string | null) {
 const drafts = new Map<string, ReturnType<typeof createDraft>>();
 
 export function clearChatDrafts() {
+  clearAccountChat();
   drafts.clear();
   try {
     for (const key of Object.keys(sessionStorage)) {
