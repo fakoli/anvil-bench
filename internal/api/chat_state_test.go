@@ -85,17 +85,25 @@ func TestAccountResume(t *testing.T) {
 }
 
 func TestEscapedChatDraft(t *testing.T) {
-	h := newTestHarness(t, 1000, withChatStore(t, t.TempDir()))
-	csrf := h.fetchCSRF(testAlicePrincipal, "member")
-	for _, size := range []int{32768, 32769} {
-		draft := chatDraft{Kind: "message", Text: strings.Repeat("\n", size)}
+	for _, tc := range []struct {
+		limit        int64
+		size, status int
+	}{
+		{0, 32768, 200},
+		{0, 32769, 400},
+		{0, 35000, 413},
+		{DefaultMaxBodyBytes, 32768, 413},
+	} {
+		h := newTestHarness(t, 1000, withChatStore(t, t.TempDir()), func(cfg *Config) { cfg.MaxBodyBytes = tc.limit })
+		csrf := h.fetchCSRF(testAlicePrincipal, "member")
+		draft := chatDraft{Kind: "message", Text: strings.Repeat("\x01", tc.size)}
 		change := chatChange{ChatLocation: ChatLocation{Parent: "alice", Bench: "alice", Channel: "general"}, Principal: testAlicePrincipal, Action: "draft", Draft: &draft, Version: new(int64)}
 		raw, _ := json.Marshal(change)
 		req := h.newAuthReq(testAlicePrincipal, "member", "POST", "/api/v1/me/chat-state", string(raw))
 		req.Header.Set(CSRFHeaderName, csrf)
 		rr := h.do(req)
-		if size == 32768 && rr.Code != 200 || size > 32768 && rr.Code != 400 {
-			t.Fatalf("%d bytes, status %d", size, rr.Code)
+		if rr.Code != tc.status {
+			t.Fatalf("limit %d, %d bytes, status %d, want %d", tc.limit, tc.size, rr.Code, tc.status)
 		}
 	}
 }

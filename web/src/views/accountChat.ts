@@ -8,8 +8,11 @@ type Saved = {
   draftVersion: number; positionVersion: number;
 };
 type Status = "loading" | "saved" | "pending" | "offline" | "conflict" | "denied" | "invalid";
+function sameDraft(a: Draft, b: Draft) {
+  return a.text === b.text && a.kind === b.kind && a.requestId === b.requestId;
+}
 const empty: Draft = { text: "", kind: "message" };
-type View = { draft: Draft; positionFailed?: boolean; anchor?: ReadingPosition; status: Status };
+type View = { draft: Draft; positionFailed?: boolean | "conflict"; anchor?: ReadingPosition; status: Status };
 const byteLength = (text:string) => new TextEncoder().encode(text).length;
 const initial: View = { draft: empty, status: "loading" };
 const stores = new Map<string, ReturnType<typeof createStore>>();
@@ -70,7 +73,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
   }
 
   async function save() {
-    while (!stopped && saved && (dirty || pendingPosition)) {
+    while (!stopped && saved && (dirty || (pendingPosition && current.positionFailed !== "conflict"))) {
       const draft = dirty ? current.draft : undefined;
       const position = pendingPosition;
       try {
@@ -99,9 +102,9 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
         }
         if (!draft) {
           if (error instanceof ApiError && error.status === 409) {
-            // Never retry a superseded scroll against a newer version.
-            pendingPosition = undefined;
-            update({positionFailed:false});
+            // Hold the latest local scroll until the reader decides which
+            // device to follow. A conflicting scroll never blocks drafts.
+            update({positionFailed:"conflict"});
           } else {
             update({positionFailed:true});
             if (!dirty) break;
@@ -115,7 +118,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
   }
   function flush() {
     clearTimeout(timer);
-    if (!refreshing && !writing && saved && !stopped && current.status !== "conflict") {
+    if (!refreshing && !writing && saved && !stopped && current.status !== "conflict" && current.status !== "invalid") {
       writing = save().finally(() => { writing = undefined; });
     }
     return writing;
@@ -124,7 +127,8 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     clearTimeout(timer);
     timer = setTimeout(flush, 250);
   }
-  function open() {
+  function open(saveHere = false) {
+    const positionBeforeOpen = pendingPosition;
     // Serialize rapid channel changes so late responses cannot reorder navigation.
     opening = opening.then(async () => {
       await flush();
@@ -134,15 +138,14 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
         const result = await request({action:"open"});
         if (stopped) return;
         if (dirty && (saved?.draftVersion ?? 0) !== result.draftVersion) {
-          const local = current.draft;
-          if (local.text !== result.draft.text || local.kind !== result.draft.kind ||
-              local.requestId !== result.draft.requestId) {
+          if (!sameDraft(current.draft, result.draft)) {
             update({status:"conflict"});
             return;
           }
           dirty = false;
         }
-        if (pendingPosition && saved?.positionVersion !== result.positionVersion) pendingPosition = undefined;
+        if (!saveHere && pendingPosition === positionBeforeOpen &&
+            saved?.positionVersion !== result.positionVersion) pendingPosition = undefined;
         saved = result;
         // A versioned empty draft is an explicit clear, never a migration target.
         const legacy = !dirty && !result.draftVersion ? migrateDraft() : undefined;
@@ -175,8 +178,9 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     stop() { stopped = true; clearTimeout(timer); },
     open, flush, write,
     async prepare(original: Draft, requestId: string) {
-      if (refreshing) await opening;
-      if (original !== current.draft || current.status === "conflict") return false;
+      if (!saved && !refreshing) open();
+      if (refreshing || !saved) await opening;
+      if (!sameDraft(original, current.draft) || current.status === "conflict") return false;
       const draft = {...original, requestId};
       await write(draft, true);
       // A sync outage must not disable explicit posting. The post keeps
@@ -190,7 +194,11 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
       schedule();
     },
     confirm(requestId: string) {
-      if (current.draft.requestId === requestId) void write(empty, true);
+      if (current.draft.requestId !== requestId) return;
+      void write(empty, true);
+      // An initial outage may have left us without a version. Retry
+      // the open before clearing and keep a different server draft intact.
+      if (!saved && !refreshing && !stopped) open();
     },
   };
 }
@@ -226,7 +234,9 @@ export function useAccountChat(api: AnvilApiClient, principal?: string, location
 
   if (!store) return null;
   return {
-    ...state.draft, ...state, tooLarge:byteLength(state.draft.text) > 32768, retryPosition:store.flush, move:store.move, reload:store.reload, retry:store.open,
+    ...state.draft, ...state, tooLarge:byteLength(state.draft.text) > 32768, move:store.move, reload:store.reload,
+    retryPosition() { if (state.positionFailed === "conflict") store.open(true); else void store.flush(); },
+    retry() { store.open(); },
     edit(text: string, kind = state.draft.kind) { void store.write({text, kind}); },
     prepare(requestId: string) { return store.prepare(state.draft, requestId); },
     confirmed:store.confirm,

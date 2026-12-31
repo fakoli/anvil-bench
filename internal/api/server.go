@@ -446,7 +446,7 @@ type Config struct {
 	// /api/* routes ALWAYS require valid acai1 regardless of this setting.
 	AllowAnonymousStatic bool
 
-	// MaxBodyBytes bounds JSON mutation bodies handled directly by bench-api (default 64 KiB).
+	// MaxBodyBytes bounds JSON mutation bodies handled directly by bench-api (default 64 KiB, 200 KiB for escaped chat state).
 	MaxBodyBytes int64
 
 	// SSEHeartbeatInterval sets the keepalive interval for /api/v1/me/bench/events (default 15s).
@@ -486,6 +486,7 @@ type Server struct {
 	webFS                fs.FS
 	allowAnonymousStatic bool
 	maxBodyBytes         int64
+	chatBodyBytes        int64
 	sseHeartbeatInterval time.Duration
 	now                  func() time.Time
 	logger               *slog.Logger
@@ -618,9 +619,11 @@ func NewServer(cfg Config) (*Server, error) {
 		webFS = sub
 	}
 
-	maxBodyBytes := cfg.MaxBodyBytes
+	maxBodyBytes, chatBodyBytes := cfg.MaxBodyBytes, cfg.MaxBodyBytes
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = DefaultMaxBodyBytes
+		// Up to six JSON bytes per decoded byte, plus navigation fields.
+		chatBodyBytes = 200 << 10
 	}
 
 	heartbeat := cfg.SSEHeartbeatInterval
@@ -671,6 +674,7 @@ func NewServer(cfg Config) (*Server, error) {
 		webFS:                      webFS,
 		allowAnonymousStatic:       cfg.AllowAnonymousStatic,
 		maxBodyBytes:               maxBodyBytes,
+		chatBodyBytes:              chatBodyBytes,
 		sseHeartbeatInterval:       heartbeat,
 		now:                        nowFn,
 		logger:                     logger,

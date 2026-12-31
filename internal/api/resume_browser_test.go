@@ -41,7 +41,7 @@ func TestBrowserChatResume(t *testing.T) {
 		h := newTestHarness(t, 1000, withChatStore(t, dir), func(cfg *Config) {
 			cfg.BenchService = resumeFixture{cfg.BenchService.(*mockBenchService), stage != "revoked"}
 		})
-		var unavailable atomic.Bool
+		var unavailable, movedElsewhere atomic.Bool
 		unavailable.Store(stage == "outage")
 		static := http.FileServer(http.Dir("../../web/dist"))
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +64,19 @@ func TestBrowserChatResume(t *testing.T) {
 				}
 				raw, _ := io.ReadAll(io.LimitReader(r.Body, 200<<10))
 				if path == "/api/v1/me/chat-state" {
+					if stage == "seed" && strings.Contains(string(raw), `"seq":56`) && !movedElsewhere.Swap(true) {
+						// A second device moved while the first was reading.
+						var move chatChange
+						if err := json.Unmarshal(raw, &move); err != nil || move.Position == nil {
+							t.Error("invalid position fixture")
+							return
+						}
+						move.Position.Seq = 23
+						if _, err := h.server.chatState.apply(testAlicePrincipal, move); err != nil {
+							t.Error(err)
+							return
+						}
+					}
 					if stage == "denied" {
 						http.Error(w, "forbidden", 403)
 						return
@@ -180,6 +193,9 @@ const edit=async (text,category)=>{
    const row=document.querySelector('[data-post-seq="56"]');
    feed().scrollTop+=row.getBoundingClientRect().top-feed().getBoundingClientRect().top+5;
    feed().dispatchEvent(new Event("scroll"));
+   const resume = () => [...document.querySelectorAll("button")].find(b=>b.textContent==="Save my place here");
+   (await find(resume)).click();
+   await find(()=>!resume());
    await wait(800);
  }else if(stage==="failed" || stage==="retry"){
    if(!shared()||box().value!==draft)throw Error("failed send lost draft");

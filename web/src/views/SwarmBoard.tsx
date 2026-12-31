@@ -2279,7 +2279,10 @@ export function SwarmBoard({
     setComposerError(null);
 
     try {
-      if (account && !await savingDraft) return;
+      if (account && !await savingDraft) {
+        if (isCurrentOp()) setComposerError("Draft changed. Review it before sending.");
+        return;
+      }
       if (!isCurrentOp()) return;
       const res = await apiClient.postBoardMessage<unknown>(targetSwarmId, {
         body: trimmed,
@@ -3617,8 +3620,11 @@ export function SwarmBoard({
                 </div>
               )}
               {!agentChat && <div className="board-mode">Board only · Agent replies are off</div>}
-              {account?.positionFailed && <div className="board-mode" role="status">Reading position unsaved.
-                <button type="button" className="btn btn-sm" onClick={account.retryPosition}>Retry</button>
+              {account?.positionFailed && <div className="board-mode" role="status">
+                {account.positionFailed === "conflict" ? "Another device saved a different reading position." : "Reading position unsaved."}
+                <button type="button" className="btn btn-sm" onClick={account.retryPosition}>
+                  {account.positionFailed === "conflict" ? "Save my place here" : "Retry"}
+                </button>
               </div>}
               {restoring ? <p className="board-composer" role="status">Restoring chat…</p> :
                 account?.status === "denied" ? <p className="board-composer" role="alert">Channel access changed. Refresh to check your memberships.</p> : !canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
