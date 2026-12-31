@@ -376,6 +376,7 @@ export interface SandboxActionResponse {
 }
 
 export interface HealthProbeResult {
+  error_code?: string;
   name: string;
   status: string;
   message?: string;

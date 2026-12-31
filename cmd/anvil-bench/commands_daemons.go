@@ -444,21 +444,6 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 		return exitFailure
 	}
 
-	adminSvc, err := service.NewAdminService(service.AdminServiceConfig{
-		MemberEnrollmentSocket:     opts.memberEnrollmentSocket,
-		Client:                     adminClient,
-		ProtectedOperatorPrincipal: manifest.Identity.AdminHostPrincipal,
-		AuthOrigin:                 manifest.Identity.AuthOrigin,
-		PublicOrigin:               manifest.PublicOrigin,
-	})
-	if err != nil {
-		writeError(stderr, opts.jsonOutput, "api", &cliError{
-			Code:    "service_init_failed",
-			Message: err.Error(),
-		})
-		return exitFailure
-	}
-
 	socketRoot := strings.TrimSpace(opts.socketRoot)
 	if socketRoot == "" {
 		socketRoot = service.DefaultSocketRoot
@@ -513,6 +498,31 @@ func runAPI(ctx context.Context, opts *cmdOptions, _ io.Reader, _, stderr io.Wri
 			health.NewProxyDaemonProbe("http://"+validatedProxyHealthAddr+proxy.RouteHealthz, health.DefaultProbeTimeout),
 			health.NewProvisionerDaemonProbe(adminSocketPath, health.DefaultProbeTimeout),
 		},
+	}
+
+	if opts.healthDir != "" {
+		if !filepath.IsAbs(opts.healthDir) || filepath.Clean(opts.healthDir) == "/" {
+			writeError(stderr, opts.jsonOutput, "api", &cliError{Code: "invalid_flag", Message: "--health-dir requires an absolute non-root directory"})
+			return exitFailure
+		}
+		healthSvc.HostDirectory = opts.healthDir
+		healthSvc.BackupLookup = healthSvc.LookupDrill
+	}
+
+	adminSvc, err := service.NewAdminService(service.AdminServiceConfig{
+		EdgeStatus:                 healthSvc.FleetEdge,
+		MemberEnrollmentSocket:     opts.memberEnrollmentSocket,
+		Client:                     adminClient,
+		ProtectedOperatorPrincipal: manifest.Identity.AdminHostPrincipal,
+		AuthOrigin:                 manifest.Identity.AuthOrigin,
+		PublicOrigin:               manifest.PublicOrigin,
+	})
+	if err != nil {
+		writeError(stderr, opts.jsonOutput, "api", &cliError{
+			Code:    "service_init_failed",
+			Message: err.Error(),
+		})
+		return exitFailure
 	}
 
 	apiSrv, err := api.NewServer(api.Config{

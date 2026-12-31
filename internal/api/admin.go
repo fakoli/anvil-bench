@@ -189,9 +189,10 @@ type HealthService interface {
 
 // ProbeHealthService adapts internal/health.Runner + probes into a HealthService.
 type ProbeHealthService struct {
-	Runner       *health.Runner
-	Probes       []health.Probe
-	BackupLookup func(ctx context.Context) (*BackupHealthSummary, error)
+	HostDirectory string
+	Runner        *health.Runner
+	Probes        []health.Probe
+	BackupLookup  func(ctx context.Context) (*BackupHealthSummary, error)
 }
 
 // GetHealth runs all configured probes concurrently and attaches optional backup drill status.
@@ -200,7 +201,11 @@ func (p *ProbeHealthService) GetHealth(ctx context.Context, _ Caller) (AdminHeal
 	if runner == nil {
 		runner = health.NewRunner()
 	}
-	report := runner.RunAll(ctx, p.Probes...)
+	probes := p.Probes
+	if p.HostDirectory != "" {
+		probes = append(append([]health.Probe(nil), probes...), health.HostProbes(p.HostDirectory, time.Now().UTC())...)
+	}
+	report := runner.RunAll(ctx, probes...)
 	resp := AdminHealthResponse{
 		Status:    report.Status,
 		CheckedAt: report.CheckedAt,

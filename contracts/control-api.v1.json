@@ -616,7 +616,7 @@
         "egress_proxy_healthy"
       ],
       "properties": {
-        "telemetry_unavailable": { "type": "boolean", "description": "When true only provisioner_healthy is measured. Ignore the other edge fields." },
+        "telemetry_unavailable": { "type": "boolean", "description": "When true only provisioner_healthy is guaranteed. Ignore the other edge fields." },
         "tunnel_healthy": { "type": "boolean" },
         "active_connectors": { "type": "integer", "minimum": 0 },
         "caddy_leaf_expires_in_seconds": { "type": "integer" },
@@ -698,10 +698,16 @@
         "status": { "type": "string", "minLength": 1, "maxLength": 32 },
         "message": { "type": "string", "maxLength": 512 },
         "checked_at": { "type": "string", "format": "date-time" },
-        "latency_ms": { "type": "integer", "minimum": 0 }
+        "latency_ms": { "type": "integer", "minimum": 0 },
+        "seconds_to_expiry": { "type": "integer" },
+        "active_connectors": { "type": "integer", "minimum": 0 },
+        "restart_window": { "type": "boolean" },
+        "error_code": { "type": "string" },
+        "error": { "type": "string", "description": "Diagnostic only. Clients display curated text from error_code." }
       }
     },
     "BackupHealthSummary": {
+      "description": "Latest verified drill. Method identifies scope. A disposable volume drill does not establish live backup coverage.",
       "type": "object",
       "additionalProperties": false,
       "required": ["healthy", "status"],

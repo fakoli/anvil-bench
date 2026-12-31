@@ -101,6 +101,7 @@ type cmdOptions struct {
 	// daemon flags
 	listenAddr             string
 	proxyHealthAddr        string
+	healthDir              string
 	socketPath             string
 	adminSocket            string
 	controlSocket          string
@@ -285,6 +286,7 @@ func allSubcommands() []subcommand {
 			Flags: func(fs *flag.FlagSet, opts *cmdOptions) {
 				fs.StringVar(&opts.configPath, "config", "", "Path to the deployment manifest JSON file (required)")
 				fs.StringVar(&opts.listenAddr, "listen", api.DefaultListenAddr, "Loopback listen address (e.g. 127.0.0.1:18468)")
+				fs.StringVar(&opts.healthDir, "health-dir", "", "Absolute read-only directory for host probe and restore drill reports")
 				fs.StringVar(&opts.proxyHealthAddr, "proxy-health-addr", proxy.DefaultListenAddr, "Loopback address of bench-proxy for /healthz probes")
 				fs.StringVar(&opts.adminSocket, "admin-socket", provisioner.DefaultAdminSocketPath, "Scoped Unix admin.sock path served by bench-provisioner")
 				fs.StringVar(&opts.identityKeyFile, "identity-key-file", "", "Optional 0600 per-resource acai1 HMAC key file (defaults to env or /etc/anvil-bench/api/bench-api-identity.env)")
