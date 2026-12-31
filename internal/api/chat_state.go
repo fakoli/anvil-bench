@@ -198,7 +198,13 @@ func (s *Server) handleChatState(w http.ResponseWriter, r *http.Request, caller 
 		writeAPIError(w, 503, "backend_unavailable", "Chat sync is unavailable.")
 		return
 	}
-	fields, ok := s.readStrictJSONBody(w, r, map[string]struct{}{"principal": {}, "parent": {}, "bench": {}, "channel": {}, "invitation": {}, "action": {}, "version": {}, "draft": {}, "position": {}}, true)
+	// Account for JSON escapes (up to six bytes per input byte) without
+	// raising a deployment's explicitly configured request limit.
+	limit := s.maxBodyBytes
+	if limit == DefaultMaxBodyBytes {
+		limit = 200 << 10
+	}
+	fields, ok := readLimitedJSONBody(w, r, map[string]struct{}{"principal": {}, "parent": {}, "bench": {}, "channel": {}, "invitation": {}, "action": {}, "version": {}, "draft": {}, "position": {}}, true, limit)
 	if !ok {
 		return
 	}

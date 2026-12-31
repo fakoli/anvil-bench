@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,6 +81,22 @@ func TestAccountResume(t *testing.T) {
 	call(save, 409)
 	if call(open, 200).Draft.Text != "" {
 		t.Fatal("revived stale draft")
+	}
+}
+
+func TestEscapedChatDraft(t *testing.T) {
+	h := newTestHarness(t, 1000, withChatStore(t, t.TempDir()))
+	csrf := h.fetchCSRF(testAlicePrincipal, "member")
+	for _, size := range []int{32768, 32769} {
+		draft := chatDraft{Kind: "message", Text: strings.Repeat("\n", size)}
+		change := chatChange{ChatLocation: ChatLocation{Parent: "alice", Bench: "alice", Channel: "general"}, Principal: testAlicePrincipal, Action: "draft", Draft: &draft, Version: new(int64)}
+		raw, _ := json.Marshal(change)
+		req := h.newAuthReq(testAlicePrincipal, "member", "POST", "/api/v1/me/chat-state", string(raw))
+		req.Header.Set(CSRFHeaderName, csrf)
+		rr := h.do(req)
+		if size == 32768 && rr.Code != 200 || size > 32768 && rr.Code != 400 {
+			t.Fatalf("%d bytes, status %d", size, rr.Code)
+		}
 	}
 }
 

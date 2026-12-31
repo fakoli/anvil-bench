@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -22,7 +23,7 @@ type resumeFixture struct {
 func (f resumeFixture) ListMyBenches(ctx context.Context, c Caller) (BenchesResponse, error) {
 	b, err := f.mockBenchService.ListMyBenches(ctx, c)
 	if f.shared {
-		b.ChannelInvites = []InviteRecord{{InviteID: "channel-abc", SandboxID: "sam", ChannelID: "general", OwnerUsername: "sam", Recipient: "alice", ExpiresAt: time.Now().Add(time.Hour), ChannelAccess: "agents"}}
+		b.ChannelInvites = []InviteRecord{{InviteID: "channel-abc", SandboxID: "sam", ChannelID: "general", OwnerUsername: "sam", Recipient: "alice", UntilRevoked: true, ExpiresAt: time.Unix(253402300799, 0).UTC(), ChannelAccess: "agents"}}
 	}
 	return b, err
 }
@@ -36,10 +37,12 @@ func TestBrowserChatResume(t *testing.T) {
 	}
 	dir := t.TempDir()
 	profile := t.TempDir()
-	for i, stage := range []string{"seed", "reopen", "device", "failed", "retry", "cleared", "discarded", "revoked"} {
+	for i, stage := range []string{"outage", "seed", "reopen", "device", "failed", "retry", "cleared", "discarded", "revoked", "interrupted", "denied"} {
 		h := newTestHarness(t, 1000, withChatStore(t, dir), func(cfg *Config) {
 			cfg.BenchService = resumeFixture{cfg.BenchService.(*mockBenchService), stage != "revoked"}
 		})
+		var unavailable atomic.Bool
+		unavailable.Store(stage == "outage")
 		static := http.FileServer(http.Dir("../../web/dist"))
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
@@ -55,7 +58,21 @@ func TestBrowserChatResume(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch path {
 			case "/api/v1/me/bench", "/api/v1/me/session", "/api/v1/me/benches", "/api/v1/me/chat-state":
-				raw, _ := io.ReadAll(io.LimitReader(r.Body, 65536))
+				if path == "/api/v1/me/chat-state" && unavailable.Swap(false) {
+					http.Error(w, "unavailable", 503)
+					return
+				}
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 200<<10))
+				if path == "/api/v1/me/chat-state" {
+					if stage == "denied" {
+						http.Error(w, "forbidden", 403)
+						return
+					}
+					if stage == "interrupted" && strings.Contains(string(raw), `"action":"draft"`) {
+						http.Error(w, "unavailable", 503)
+						return
+					}
+				}
 				req := h.newAuthReq(testAlicePrincipal, "member", r.Method, r.URL.RequestURI(), string(raw))
 				req.Header.Set(CSRFHeaderName, r.Header.Get(CSRFHeaderName))
 				rr := h.do(req)
@@ -64,7 +81,7 @@ func TestBrowserChatResume(t *testing.T) {
 			case "/api/v1/me/swarms", "/api/v1/me/swarms/general":
 				var posts []any
 				total := 100
-				if i > 0 {
+				if i > 1 {
 					total = 190
 				}
 				for j := 1; j <= total; j++ {
@@ -82,7 +99,7 @@ func TestBrowserChatResume(t *testing.T) {
 					return
 				}
 				switch stage {
-				case "failed":
+				case "failed", "interrupted":
 					w.WriteHeader(http.StatusBadGateway)
 					io.WriteString(w, `{"error":"temporarily_unavailable"}`)
 				case "retry":
@@ -97,11 +114,11 @@ func TestBrowserChatResume(t *testing.T) {
 				io.WriteString(w, "{}")
 			}
 		}))
-		if i >= 2 {
+		if i >= 3 {
 			profile = t.TempDir()
 		}
 		width := 1280
-		if i == 2 {
+		if i == 3 {
 			width = 860
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -135,8 +152,27 @@ const edit=async (text,category)=>{
  await find(()=>document.body.innerText.includes("Draft saved"));
 };
 (async()=>{
+ if(stage==="denied"){
+   await find(()=>document.body.innerText.includes("Channel access changed"));
+   if(box())throw Error("composer visible after denial");
+   document.body.textContent="test-passed-"+stage;
+   return;
+ }
  await find(box);
- if(stage==="seed"){
+ if(stage==="interrupted"){
+   document.querySelector(".board-composer button[type=submit]").click();
+   await find(()=>document.querySelectorAll(".board-composer [role=alert]").length===2);
+   if(box().value!=="private")throw Error("post failed during outage and lost draft");
+ }else if(stage==="outage"){
+   const retry=await find(()=>document.querySelector(".board-composer [role=alert] button"));
+   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(box(),"local edit");
+   box().dispatchEvent(new Event("input",{bubbles:true}));
+   retry.click();
+   await find(()=>document.body.innerText.includes("Draft saved"));
+   if(box().value!=="local edit")throw Error("lost transient edit");
+ }else if(stage==="seed"){
+   if(box().value!=="local edit")throw Error("retry did not sync");
+   await edit('"'.repeat(32768),"brief");
    await edit("private","brief");
    (await find(()=>[...document.querySelectorAll(".channel-link")].find(b=>b.textContent.includes("@sam")))).click();
    await find(()=>shared() && box() && box().value==="");

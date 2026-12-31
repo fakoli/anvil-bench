@@ -1282,7 +1282,10 @@ export class AnvilApiClient {
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: upperMethod,
-        keepalive: path === "/me/chat-state",
+        // Background requests share a 64 KiB browser quota. Normal saves,
+        // including large escaped JSON bodies, use ordinary fetch.
+        keepalive: path === "/me/chat-state" && typeof document !== "undefined" &&
+          document.hidden && new TextEncoder().encode(serializedBody).length <= 48 * 1024,
         headers,
         body: serializedBody,
         credentials: "same-origin",

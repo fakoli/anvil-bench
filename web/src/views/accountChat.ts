@@ -7,9 +7,10 @@ type Saved = {
   draft: Draft; position: ReadingPosition;
   draftVersion: number; positionVersion: number;
 };
-type Status = "loading" | "saved" | "pending" | "offline" | "conflict";
+type Status = "loading" | "saved" | "pending" | "offline" | "conflict" | "denied" | "invalid";
 const empty: Draft = { text: "", kind: "message" };
-type View = { draft: Draft; anchor?: ReadingPosition; status: Status };
+type View = { draft: Draft; positionFailed?: boolean; anchor?: ReadingPosition; status: Status };
+const byteLength = (text:string) => new TextEncoder().encode(text).length;
 const initial: View = { draft: empty, status: "loading" };
 const stores = new Map<string, ReturnType<typeof createStore>>();
 let opening = Promise.resolve();
@@ -26,6 +27,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing: Promise<void> | undefined;
+  let refreshing = false;
   let pendingPosition: ReadingPosition | undefined;
   let dirty = false;
   const legacyKey = "bench.chatDraft." + JSON.stringify([principal, location.bench, location.channel]);
@@ -34,7 +36,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
       const d = JSON.parse(sessionStorage.getItem(legacyKey) ?? "null");
       if (typeof d?.text === "string" && d.text && ["message","brief","decision","review"].includes(d.kind)
           && (d.requestId === undefined || typeof d.requestId === "string")) {
-        return {text:d.text, kind:d.kind, requestId:d.requestId};
+        return {text:d.text, kind:d.kind, requestId:d.requestId && byteLength(d.requestId) <= 128 ? d.requestId : undefined};
       }
     } catch { /* Optional tab cache. */ }
   }
@@ -50,12 +52,33 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     });
   }
 
+  function syncFailure(error: unknown) {
+    if (error instanceof ApiError) {
+      if (error.status === 401 || error.status === 403) {
+        saved = undefined;
+        pendingPosition = undefined;
+        dirty = false;
+        update({...initial, status:"denied", positionFailed:false, anchor:undefined});
+        return;
+      }
+      if (error.status === 400 || error.status === 413) {
+        update({status:"invalid"});
+        return;
+      }
+    }
+    update({status:"offline"});
+  }
+
   async function save() {
     while (!stopped && saved && (dirty || pendingPosition)) {
       const draft = dirty ? current.draft : undefined;
       const position = pendingPosition;
       try {
         if (draft) {
+          if (byteLength(draft.text) > 32768) {
+            update({status:"invalid"});
+            break;
+          }
           const response = await request({action:"draft", version:saved.draftVersion, draft});
           saved.draftVersion = response.draftVersion;
           dirty = current.draft !== draft;
@@ -66,12 +89,23 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
         } else {
           const response = await request({action:"position", version:saved.positionVersion, position});
           saved.positionVersion = response.positionVersion;
+          if (current.positionFailed) update({positionFailed:false});
           if (pendingPosition === position) pendingPosition = undefined;
         }
       } catch (error) {
+        if (error instanceof ApiError && [400,401,403,413].includes(error.status)) {
+          syncFailure(error);
+          break;
+        }
         if (!draft) {
-          pendingPosition = undefined;
-          // A stale scroll never wins over a newer reading position.
+          if (error instanceof ApiError && error.status === 409) {
+            // Never retry a superseded scroll against a newer version.
+            pendingPosition = undefined;
+            update({positionFailed:false});
+          } else {
+            update({positionFailed:true});
+            if (!dirty) break;
+          }
           continue;
         }
         update({status:error instanceof ApiError && error.status === 409 ? "conflict" : "offline"});
@@ -81,7 +115,7 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
   }
   function flush() {
     clearTimeout(timer);
-    if (!writing && saved && !stopped && current.status !== "conflict") {
+    if (!refreshing && !writing && saved && !stopped && current.status !== "conflict") {
       writing = save().finally(() => { writing = undefined; });
     }
     return writing;
@@ -95,28 +129,38 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     opening = opening.then(async () => {
       await flush();
       if (stopped || !listeners.size) return;
+      refreshing = true;
       try {
         const result = await request({action:"open"});
         if (stopped) return;
-        if (dirty && (!saved || saved.draftVersion !== result.draftVersion)) {
-          update({status:"conflict"});
-          return;
+        if (dirty && (saved?.draftVersion ?? 0) !== result.draftVersion) {
+          const local = current.draft;
+          if (local.text !== result.draft.text || local.kind !== result.draft.kind ||
+              local.requestId !== result.draft.requestId) {
+            update({status:"conflict"});
+            return;
+          }
+          dirty = false;
         }
+        if (pendingPosition && saved?.positionVersion !== result.positionVersion) pendingPosition = undefined;
         saved = result;
         // A versioned empty draft is an explicit clear, never a migration target.
         const legacy = !dirty && !result.draftVersion ? migrateDraft() : undefined;
         const draft = dirty ? current.draft : legacy ?? result.draft;
         dirty ||= !!legacy;
-        update({draft, anchor:result.position, status:dirty ? "pending" : "saved"});
-        if (dirty) void flush();
-      } catch {
-        update({status:"offline"});
+        update({draft, anchor:pendingPosition ?? result.position, positionFailed:false, status:dirty ? "pending" : "saved"});
+      } catch (error) {
+        syncFailure(error);
+        return;
+      } finally {
+        refreshing = false;
       }
+      if (dirty || pendingPosition) void flush();
     });
   }
 
   function write(draft: Draft, immediate = false) {
-    if (stopped) return;
+    if (stopped || current.status === "denied") return;
     dirty = true;
     update({draft, status:current.status === "conflict" ? "conflict" : saved ? "pending" : "offline"});
     if (immediate) return flush();
@@ -130,9 +174,14 @@ function createStore(api: AnvilApiClient, principal: string, location: ChatLocat
     },
     stop() { stopped = true; clearTimeout(timer); },
     open, flush, write,
-    async prepare(draft: Draft) {
+    async prepare(original: Draft, requestId: string) {
+      if (refreshing) await opening;
+      if (original !== current.draft || current.status === "conflict") return false;
+      const draft = {...original, requestId};
       await write(draft, true);
-      return !stopped && current.status === "saved" && current.draft === draft;
+      // A sync outage must not disable explicit posting. The post keeps
+      // its own request ID and only the matching confirmation clears it.
+      return !stopped && current.draft === draft && !["denied","conflict"].includes(current.status);
     },
     reload() { dirty = false; update(initial); open(); },
     move(position: ReadingPosition) {
@@ -163,10 +212,13 @@ export function useAccountChat(api: AnvilApiClient, principal?: string, location
     store.open();
     const flush = () => { void store.flush(); };
     const onVisibility = () => { if (document.hidden) flush(); };
+    const reconnect = () => { if (store.snapshot().status === "offline") store.open(); else flush(); };
     window.addEventListener("pagehide", flush);
+    window.addEventListener("online", reconnect);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("pagehide", flush);
+      window.removeEventListener("online", reconnect);
       document.removeEventListener("visibilitychange", onVisibility);
       flush();
     };
@@ -174,9 +226,9 @@ export function useAccountChat(api: AnvilApiClient, principal?: string, location
 
   if (!store) return null;
   return {
-    ...state.draft, ...state, move:store.move, reload:store.reload, retry:store.open,
+    ...state.draft, ...state, tooLarge:byteLength(state.draft.text) > 32768, retryPosition:store.flush, move:store.move, reload:store.reload, retry:store.open,
     edit(text: string, kind = state.draft.kind) { void store.write({text, kind}); },
-    prepare(requestId: string) { return store.prepare({...state.draft, requestId}); },
+    prepare(requestId: string) { return store.prepare(state.draft, requestId); },
     confirmed:store.confirm,
     discard() { void store.write(empty, true); },
   };

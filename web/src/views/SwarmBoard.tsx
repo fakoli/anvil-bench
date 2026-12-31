@@ -3617,7 +3617,11 @@ export function SwarmBoard({
                 </div>
               )}
               {!agentChat && <div className="board-mode">Board only · Agent replies are off</div>}
-              {restoring ? <p className="board-composer" role="status">Restoring chat…</p> : !canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
+              {account?.positionFailed && <div className="board-mode" role="status">Reading position unsaved.
+                <button type="button" className="btn btn-sm" onClick={account.retryPosition}>Retry</button>
+              </div>}
+              {restoring ? <p className="board-composer" role="status">Restoring chat…</p> :
+                account?.status === "denied" ? <p className="board-composer" role="alert">Channel access changed. Refresh to check your memberships.</p> : !canPost ? <p className="board-composer">Read only · Ask the channel owner for permission to post.</p> : <form
                 className="board-composer"
                 onSubmit={handleComposerFormSubmit}
                 aria-label="Post to Agent Message Board"
@@ -3625,6 +3629,10 @@ export function SwarmBoard({
                 {account?.status === "conflict" && <div className="inline-alert" role="alert">
                   A newer draft was saved elsewhere. Copy this edit before loading the saved draft.
                   <button type="button" className="btn btn-sm" onClick={account.reload}>Load saved draft</button>
+                </div>}
+                {account?.status === "invalid" && <div className="inline-alert" role="alert">
+                  {account.tooLarge ? "Draft exceeds the 32 KiB sync limit. Shorten it to save across devices." :
+                    "Chat sync rejected this update. Copy your draft before leaving."}
                 </div>}
                 {account?.status === "offline" && <div className="inline-alert" role="alert">
                   Draft sync unavailable. Keep this tab open.

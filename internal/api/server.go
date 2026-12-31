@@ -2184,6 +2184,10 @@ func (s *Server) readStrictJSONBody(
 	allowedKeys map[string]struct{},
 	required bool,
 ) (map[string]json.RawMessage, bool) {
+	return readLimitedJSONBody(w, r, allowedKeys, required, s.maxBodyBytes)
+}
+
+func readLimitedJSONBody(w http.ResponseWriter, r *http.Request, allowedKeys map[string]struct{}, required bool, limit int64) (map[string]json.RawMessage, bool) {
 	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
 		mt, _, err := mime.ParseMediaType(ct)
 		if err != nil || !strings.EqualFold(mt, "application/json") {
@@ -2192,7 +2196,7 @@ func (s *Server) readStrictJSONBody(
 		}
 	}
 
-	if r.ContentLength > s.maxBodyBytes {
+	if r.ContentLength > limit {
 		writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size")
 		return nil, false
 	}
@@ -2205,7 +2209,7 @@ func (s *Server) readStrictJSONBody(
 		return map[string]json.RawMessage{}, true
 	}
 
-	limited := http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	limited := http.MaxBytesReader(w, r.Body, limit)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		var maxErr *http.MaxBytesError
